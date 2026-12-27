@@ -145,7 +145,8 @@ func (s *Store) SweepSES(ctx context.Context, now int64) error {
 	if now-last < sesSweepEvery || !s.sesSwept.CompareAndSwap(last, now) {
 		return nil
 	}
-	// Sends are counted by the store's clock, so only that one says when a count is over.
+	// Sends are counted by the store's clock. A count is over when that one and this process's
+	// both say so: a jump of either ends none.
 	counted, err := s.SendNow(ctx, time.Unix(now, 0))
 	if err != nil {
 		s.sesSwept.Store(last)
@@ -159,7 +160,7 @@ func (s *Store) SweepSES(ctx context.Context, now int64) error {
 		{`DELETE FROM ses_events WHERE at<=?`, now - sesWindow},
 		{`DELETE FROM ses_suppressions WHERE at<=? AND reason<>'complaint'`, now - sesBounceRetention},
 		{`DELETE FROM ses_pending WHERE at<=?`, now - sesPendingHold},
-		{`DELETE FROM domain_send_ledger WHERE at<=?`, counted.Unix() - sendDay},
+		{`DELETE FROM domain_send_ledger WHERE at<=?`, min(counted.Unix(), now) - sendDay},
 	} {
 		if _, err := s.db.ExecContext(ctx, d.q, d.until); err != nil {
 			s.sesSwept.Store(last) // retry on the next pass
