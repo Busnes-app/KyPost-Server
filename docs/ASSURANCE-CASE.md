@@ -90,7 +90,7 @@ Native outbound scanning trusts an operator-controlled private Rspamd with plain
 3c. **KyIdentity's domain feed → customer mail domains.** Only the authenticated feed says which
    organization a customer's domain belongs to (`backend/internal/tenancy/mail_domains.go`); no
    request or client field does. One malformed entry refuses the whole answer, a lower revision
-   changes nothing, the database allows one holder per domain, and an organization's deletion or
+   or a read that began before the last one applied changes nothing, the database allows one holder per domain, and an organization's deletion or
    its move to another cell drops its domains here. `TestApplyMailDomains`,
    `TestListMailDomainsRefusesTheWholeAnswer`, `TestDeletedOrgLosesItsDomains`,
    `TestOrgDeletedDuringADomainPoll` and `TestPurgeMailDomains` test this. The same feed names the

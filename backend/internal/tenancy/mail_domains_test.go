@@ -159,6 +159,20 @@ func TestApplyMailDomains(t *testing.T) {
 		applyDomains(t, g, now)
 		wantDomains(t, g, "after the next domain poll", "1 verified 1")
 	})
+	// A slow poll that began before a refresh and ends after it lacks what the refresh found.
+	t.Run("an older read changes nothing", func(t *testing.T) {
+		g := openCache(t)
+		added := binding(1, orgOne, "acme.example", DomainPending, 1)
+		applyDomains(t, g, now, added)
+		applyDomains(t, g, now.Add(-time.Second), binding(2, orgOne, "old.example", DomainVerified, 2))
+		wantDomains(t, g, "older read", "1 pending 1")
+		// A newer one does, also over the stamp of a clock that ran ahead.
+		applyDomains(t, g, now)
+		wantDomains(t, g, "newer read")
+		applyDomains(t, g, now.Add(time.Hour), added)
+		applyDomains(t, g, now)
+		wantDomains(t, g, "after a clock ran ahead")
+	})
 	t.Run("the poll stamp only moves on", func(t *testing.T) {
 		g := openCache(t)
 		applyDomains(t, g, now)
