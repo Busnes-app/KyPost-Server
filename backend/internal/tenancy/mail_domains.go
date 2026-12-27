@@ -145,12 +145,21 @@ const MailDomainClockSkew = 10 * time.Second
 //   - Of two that hold one domain, the higher revision has it and the other is removed.
 //   - The DKIM labels follow in the same transaction (applyLabels), so no label is made for a
 //     binding that already has one.
+//   - A read that began before the one the copy comes from changes nothing: it lacks what was
+//     added since. A copy stamped in the future is a wrong clock's and is replaced.
 func ApplyMailDomains(ctx context.Context, db *sql.DB, cells []string, listed []MailDomain, at time.Time) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	var polled int64
+	if err := tx.QueryRowContext(ctx, `SELECT polled_at FROM mail_domain_poll WHERE id = 1`).Scan(&polled); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if polled > at.Unix() && polled <= time.Now().Add(MailDomainClockSkew).Unix() {
+		return nil
+	}
 	gone := map[string]bool{}
 	if err := scanTx(ctx, tx, `SELECT id FROM orgs WHERE status = 'deleted' UNION SELECT id FROM foreign_orgs`, func(row *sql.Rows) error {
 		var id string
@@ -239,11 +248,8 @@ WHERE excluded.revision >= mail_domains.revision`,
 	if err := applyLabels(ctx, tx, slices.DeleteFunc(labelled, func(d MailDomain) bool { return gone[d.Org] }), at); err != nil {
 		return err
 	}
-	// The time only rises, whichever read ends last. One in the future is a wrong clock's and is
-	// replaced.
 	if _, err := tx.ExecContext(ctx, `INSERT INTO mail_domain_poll(id, polled_at) VALUES(1, ?)
-ON CONFLICT(id) DO UPDATE SET polled_at = excluded.polled_at
-WHERE excluded.polled_at > mail_domain_poll.polled_at OR mail_domain_poll.polled_at > ?`, at.Unix(), time.Now().Add(MailDomainClockSkew).Unix()); err != nil {
+ON CONFLICT(id) DO UPDATE SET polled_at = excluded.polled_at`, at.Unix()); err != nil {
 		return err
 	}
 	return tx.Commit()
