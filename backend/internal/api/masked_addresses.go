@@ -41,11 +41,11 @@ const (
 var maskedLifetimes = map[string]time.Duration{"": 0, "24h": 24 * time.Hour, "7d": 7 * 24 * time.Hour, "30d": 30 * 24 * time.Hour}
 
 var (
-	errMaskedUnknown = errors.New("masked address not found")
-	errMaskedDeleted = errors.New("a deleted masked address stays reserved and cannot be used again")
+	errMaskedUnknown = errors.New("address not found")
+	errMaskedDeleted = errors.New("a deleted address stays reserved and cannot be used again")
 	errMaskedExpired = errors.New("this disposable address has expired")
-	errMaskedLimit   = errors.New("masked address limit reached")
-	errMaskedRate    = errors.New("too many masked addresses made today")
+	errMaskedLimit   = errors.New("address limit reached")
+	errMaskedRate    = errors.New("too many of these addresses made today")
 	errMaskedNote    = errors.New("note must be at most 100 characters")
 )
 
@@ -413,9 +413,9 @@ func (s *Server) answerMasked(w http.ResponseWriter, userID, action string, err 
 	case errors.Is(err, errAddressKeySecret), errors.Is(err, errAddressKeyPaused), errors.Is(err, errMaskedDeleted), errors.Is(err, errMaskedExpired), errors.Is(err, sso.ErrNativeAddressConflict), errors.Is(err, sso.ErrNativeRestoreHold), errors.Is(err, sso.ErrNativeAddressDomain):
 		http.Error(w, err.Error(), http.StatusConflict)
 	case errors.Is(err, sso.ErrNativeAddressAdministrator):
-		http.Error(w, "administrator accounts own no masked addresses; use your everyday account", http.StatusConflict)
+		http.Error(w, "administrator accounts own none of these addresses; use your everyday account", http.StatusConflict)
 	default:
-		http.Error(w, "masked address change refused; storage must be readable", http.StatusServiceUnavailable)
+		http.Error(w, "address change refused; storage must be readable", http.StatusServiceUnavailable)
 	}
 	return true
 }

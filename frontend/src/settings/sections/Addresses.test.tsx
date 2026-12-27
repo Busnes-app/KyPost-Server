@@ -68,7 +68,7 @@ it("explains when no masked domain is set and when the mailbox is not hosted", a
 });
 
 it("shows the organisation's daily cap and its refusal", async () => {
-  const refusal = "your organisation has made as many masked addresses today as its plan allows (3 per 24 hours); try again later";
+  const refusal = "your organisation has made as many of these addresses today as its plan allows (3 per 24 hours); try again later";
   vi.stubGlobal("fetch", vi.fn<typeof fetch>(async (_url, init) =>
     init?.method === "POST" ? new Response(refusal + "\n", { status: 429 }) : json({ ...base, maskedOrgPerDay: 3 })));
   render(<Addresses />);

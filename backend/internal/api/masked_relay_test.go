@@ -289,8 +289,8 @@ func TestMaskedCreateReadsTheCapAtTheAdmission(t *testing.T) {
 	db := fx.srv.tenancy
 	for quotas, want := range map[string]string{
 		`{"maskedPerOrg":0}`:  "as its plan allows (0 per 24 hours)",
-		`{"maskedPerUser":0}`: "masked address limit reached (0)",
-		`{"maskedPerDay":0}`:  "too many masked addresses made today (0 per 24 hours)",
+		`{"maskedPerUser":0}`: "address limit reached (0)",
+		`{"maskedPerDay":0}`:  "too many of these addresses made today (0 per 24 hours)",
 	} {
 		setOrg(t, db, orgA, "active", true, `{}`)
 		prev := relayCode

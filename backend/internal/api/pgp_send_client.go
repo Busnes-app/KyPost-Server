@@ -749,9 +749,9 @@ func validateDeliveryFrom(delivery, authorizedFrom string) error {
 	return nil
 }
 
-const maskedSignedMessage = "Mail from a masked address can't be signed. Turn off Sign, or update this app if it is off; nothing was sent"
+const maskedSignedMessage = "Mail from this address can't be signed. Turn off Sign, or update this app if it is off; nothing was sent"
 
-const maskedCopyMessage = "The copy to keep of mail from a masked address must be encrypted, unsigned and from that address. Update this app; nothing was sent"
+const maskedCopyMessage = "The copy to keep of mail from this address must be encrypted, unsigned and from the same address. Update this app; nothing was sent"
 
 // unsignedDelivery reports whether a client-built message shows nothing but ciphertext and
 // an envelope, which may have the headers in more, and the client says it isn't signed.

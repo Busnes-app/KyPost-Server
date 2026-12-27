@@ -8,12 +8,13 @@ import { KyCalendar } from "../../settings/sections/KyCalendar";
 import { KyPulse } from "../../settings/sections/KyPulse";
 import { Conversations } from "../../settings/sections/Conversations";
 import { Signatures } from "../../settings/sections/Signatures";
+import { SenderName } from "../../settings/sections/SenderName";
 import { SendDelay } from "../../settings/sections/SendDelay";
 import { OutOfOffice } from "../../settings/sections/OutOfOffice";
 import { BlockedSenders } from "../../settings/sections/BlockedSenders";
 import { Forwarding } from "../../settings/sections/Forwarding";
 import { useAuth } from "../../auth";
-import { CALENDAR_NAME } from "../../brand";
+import { CALENDAR_NAME, MASKED } from "../../brand";
 
 /**
  * Everything about getting mail in and out: the server it comes from, the
@@ -33,6 +34,7 @@ export function MailPanel() {
     { id: "storage", label: "Storage", body: <MailStorage /> },
     ...(nativeOnly ? [] : [{ id: "send-as", label: "Send-as addresses", body: <SendAs /> }]),
     { id: "addresses", label: "Masked & plus addresses", body: <Addresses /> },
+    { id: "sender-name", label: "Sender name", body: <SenderName /> },
     { id: "signatures", label: "Signatures", body: <Signatures /> },
     { id: "send-delay", label: "Send delay", body: <SendDelay /> },
     { id: "out-of-office", label: "Out of office", body: <OutOfOffice /> },
@@ -46,7 +48,7 @@ export function MailPanel() {
     <section className="panel">
       <div className="config-header">
         <h2 className="visually-hidden">Mail</h2>
-        <p>{nativeOnly ? "Conversation grouping" : "Your mail server, conversation grouping"}, mailbox storage, {nativeOnly ? "your signatures" : "the addresses you send as and their signatures"}, plus and masked addresses, your out-of-office reply, forwarding, {CALENDAR_NAME} invitations, {nativeOnly ? "" : "KyPulse alerts, "}contact sync and mailbox rules.</p>
+        <p>{nativeOnly ? "Conversation grouping" : "Your mail server, conversation grouping"}, mailbox storage, {nativeOnly ? "your sender name and signatures" : "your sender name, the addresses you send as and their signatures"}, plus addresses and {MASKED.many}, your out-of-office reply, forwarding, {CALENDAR_NAME} invitations, {nativeOnly ? "" : "KyPulse alerts, "}contact sync and mailbox rules.</p>
       </div>
       <PanelTabs
         ariaLabel="Mail sections"

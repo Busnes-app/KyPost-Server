@@ -23,7 +23,7 @@ import { NoMessageKeyError } from "../lib/pgpEngine";
 import { getPGPMessagePayload } from "../api/pgp";
 import { listContacts } from "../api/contacts";
 import { privateContacts } from "../lib/contactBook";
-import { listGeneration, listHeaders, listKey, listSenderName, rememberDecrypted, useListHeaders } from "./read/listHeaders";
+import { listGeneration, listHeaders, listKey, listSenderName, protectedSenderName, rememberDecrypted, useListHeaders } from "./read/listHeaders";
 import { accountAddress, isClientProtected, needsUnlock, pgpCustody, subscribePGPSession, type PGPSessionState } from "../lib/pgpSession";
 import { PgpUnlockDialog } from "../components/PgpUnlockDialog";
 import { apiURL, downloadFile, getBytes, getJSON, mailboxHeaders, postJSON, selectedMailboxId, toErrorMessage } from "../api/client";
@@ -108,9 +108,9 @@ function bytesToBase64(bytes: Uint8Array): string {
 const NAME_SHOWN = 80;
 const SUBJECT_SHOWN = 200;
 
-/** The reader's sender: a capped, cleaned name and the full address, or the cleaned value. */
-function readerSender(sender: string): string {
-  const name = displayText(displayName(sender), NAME_SHOWN);
+/** The reader's sender: a capped, cleaned name (the protected one first, as in the list) and the full address, or the cleaned value. */
+function readerSender(sender: string, protectedFrom?: string): string {
+  const name = displayText(protectedSenderName(sender, protectedFrom) || displayName(sender), NAME_SHOWN);
   const address = displayText(firstAddressFromText(sender), 320);
   return (name && address ? `${name} <${address}>` : displayText(sender, 400)) || "-";
 }
@@ -1811,8 +1811,8 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     return sentFromUnlisted(item) ? [...own, firstAddressFromText(item.sender ?? "")] : own;
   }
 
-  /** The addresses a forward leaves out of the header it quotes; undefined when it quotes it as it is. */
-  function hiddenInForward(item: InboxEmail, delivered: string[] = []): string[] | undefined {
+  /** The addresses a reply or forward leaves out of the header it quotes; undefined when it quotes it as it is. */
+  function hiddenInQuote(item: InboxEmail, delivered: string[] = []): string[] | undefined {
     // Without the list any address in the header may be the user's own.
     if (!mailboxesKnown) return [item.sender, item.sentTo].flatMap((a) => listAddressesFromText(a ?? ""));
     if (delivered.every(isListed) && !sentFromUnlisted(item) && !mailboxes.some((m) => m.masked?.length)) return undefined;
@@ -1821,13 +1821,13 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
 
   async function replyToSelectedEmail() {
     if (!selected || !onOpenDraft) return;
-    const { from } = await replyFrom(selected);
+    const { from, delivered } = await replyFrom(selected);
     openDraft({
       from,
       sentTo: firstAddressFromText(selected.sender || ""),
       subject: ensureSubjectPrefix(displaySubject(selected, decryptedView(selected)), "Re:"),
       intent: "reply",
-      body: buildReplyBody(selected, decrypted[decryptedKey(selected)])
+      body: buildReplyBody(selected, decrypted[decryptedKey(selected)], hiddenInQuote(selected, delivered))
     });
     setSelected(null);
   }
@@ -1840,7 +1840,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
       sentTo: "",
       subject: ensureSubjectPrefix(displaySubject(selected, decryptedView(selected)), "Fwd:"),
       intent: "forward",
-      body: buildForwardBody(selected, decrypted[decryptedKey(selected)], hiddenInForward(selected, delivered))
+      body: buildForwardBody(selected, decrypted[decryptedKey(selected)], hiddenInQuote(selected, delivered))
     });
     setSelected(null);
   }
@@ -1877,7 +1877,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
       cc: recipients.cc,
       subject: ensureSubjectPrefix(displaySubject(selected, decryptedView(selected)), "Re:"),
       intent: "reply",
-      body: buildReplyBody(selected, decrypted[decryptedKey(selected)])
+      body: buildReplyBody(selected, decrypted[decryptedKey(selected)], hiddenInQuote(selected, delivered))
     });
     setSelected(null);
   }
@@ -2559,7 +2559,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                 );
               })()}
               <div className="email-reader-facts email-reader-from">
-                <p><strong>Sender</strong><span className="email-reader-sender" dir="auto">{readerSender(selected.sender || "")}</span>
+                <p><strong>Sender</strong><span className="email-reader-sender" dir="auto">{readerSender(selected.sender || "", decryptedView(selected)?.protectedHeaders?.from)}</span>
                   <ChatButton className="email-reader-chat" address={firstAddressFromText(selected.sender || "")} origin={chatOrigin} /></p>
                 <time dateTime={selected.atUtc}>{formatReaderTime(selected.atUtc)}</time>
               </div>
