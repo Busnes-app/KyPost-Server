@@ -42,7 +42,7 @@ func (e restoredError) Error() string {
 	back := "its last mark is from " + at(e.database) + ", " + (time.Duration(e.bucket-e.database) * time.Second).String() + " before the bucket's"
 	if e.database == 0 {
 		back = "it has no mark, and the bucket has one"
-		hint = " (a new database whose very first start was interrupted is refused too: docs/OPERATIONS.md, \"The start check for a restored database\")"
+		hint = " (a new database is refused too if its very first start was interrupted or its bucket prefix was used before: docs/OPERATIONS.md, \"The start check for a restored database\")"
 	}
 	return "this database was restored from a backup and is not safe to use: " + back + "; stop every KyPost process and run: kypost-server " + fenceRestoredCommand + hint
 }
@@ -162,9 +162,14 @@ func checkRestored(ctx context.Context) (guard *restoreGuard, err error) {
 		if err != nil {
 			return nil, err
 		}
-		err = db.QueryRowContext(ctx, `SELECT `+onlyProvisioned("meta")).Scan(&fresh)
-		if err = errors.Join(err, db.Close()); err != nil {
+		defer func() { _ = db.Close() }()
+		if err := db.QueryRowContext(ctx, `SELECT `+onlyProvisioned("meta")).Scan(&fresh); err != nil {
 			return nil, err
+		}
+		if fresh { // or a used one, restored to before its first start: then the bucket has a mark
+			if _, _, err := g.compare(ctx, "", state.OnlyProvisioned(db).RestoreMark); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if fresh { // a new database: nothing in it can be from before
@@ -311,7 +316,8 @@ func onlyProvisioned(meta string) string {
 // readConnection is the database's name in the bucket and its mark as c sees them, which
 // server run and database c is connected to, and whether that database is new: it has no
 // store at all, or shared_v2's state store as provisioning left it, which the first start
-// writes before anything else. So nothing in it can be from before.
+// writes before anything else. The second may also be an old copy: checkRestored asks the bucket
+// before it accepts one, and a process that has seen a mark refuses it.
 func readConnection(ctx context.Context, c *pgx.Conn) (id string, mark int64, server string, fresh bool, err error) {
 	schema, _, err := dbbackend.SchemaName(filepath.Join(config.StateDir(), "state.db"))
 	if err != nil {

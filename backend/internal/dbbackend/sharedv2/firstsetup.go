@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 )
@@ -28,7 +27,7 @@ ALTER ROLE kypost SET idle_in_transaction_session_timeout = '30s';`
 // FirstSetup is Provision for a cell that has no mail on this layout yet: in the same
 // transaction it also refuses a database that is in use or not KyPost's, refuses while a KyPost
 // process is connected anywhere in the cluster (the roles' settings are cluster-wide), and gives
-// the login roles the passwords the servers will use. Stopped at any point it has changed
+// kypost_system and kypost_purge the passwords the servers will use. Stopped at any point it has changed
 // nothing, and it may run again until a server has stored something. conn must lead to database,
 // in the cluster to which the servers' own URL leads. logins are the servers' URLs by role.
 func FirstSetup(ctx context.Context, conn *pgx.Conn, database string, logins map[string]*pgx.ConnConfig, scope []dbbackend.ScopeKey, purge []PurgeKey) error {
@@ -37,6 +36,9 @@ func FirstSetup(ctx context.Context, conn *pgx.Conn, database string, logins map
 	}
 	verifiers := map[string]string{}
 	for _, role := range dbbackend.LoginRoles {
+		if role == "kypost" {
+			continue // signs in already
+		}
 		v, err := scramVerifier(logins[role].Password, salt())
 		if err != nil {
 			return fmt.Errorf("the password for %s: %w", role, err)
@@ -47,9 +49,7 @@ func FirstSetup(ctx context.Context, conn *pgx.Conn, database string, logins map
 	if err != nil {
 		return fmt.Errorf("nothing was changed: %w", err)
 	}
-	if held != nil {
-		defer held.Close(context.Background())
-	}
+	defer held.Close(context.Background())
 	err = provisionWith(ctx, conn, scope, purge, &hooks{
 		begin: func(tx pgx.Tx) error { return alone(ctx, tx, true, sessionWait, own) },
 		ours:  func(tx pgx.Tx) error { return refuseUsed(ctx, tx) },
@@ -72,16 +72,14 @@ func FirstSetup(ctx context.Context, conn *pgx.Conn, database string, logins map
 }
 
 // sameCluster refuses a superuser connection that leads somewhere else than was meant: to another
-// database than the one named, or to another cluster than the servers' own URL. Where kypost has
-// a password, that URL must sign in with it, so a wrong one is found before anything is changed.
-// Only a cluster without that password may have the URL turned down: a new cell. The connection
-// stays open for the whole run, so that no one gets its place in a pooler, and is not counted as
-// a server's: own is its process.
+// database than the one named, or to another cluster than the servers' own URL. That one has to
+// sign in as kypost: a refusal would not tell which cluster it came from, and a wrong password is
+// found before anything is changed. The connection stays open for the whole run, so that no one
+// gets its place in a pooler, and is not counted as a server's: own is its process.
 func sameCluster(ctx context.Context, conn *pgx.Conn, database string, runtime *pgx.ConnConfig) (own uint32, held *pgx.Conn, err error) {
 	const started = `SELECT pg_backend_pid(), extract(epoch FROM pg_postmaster_start_time())::text`
 	var name, here, there string
-	var has bool
-	if err := conn.QueryRow(ctx, `SELECT current_database(), EXISTS (SELECT 1 FROM pg_authid WHERE rolname = 'kypost' AND rolpassword IS NOT NULL)`).Scan(&name, &has); err != nil {
+	if err := conn.QueryRow(ctx, `SELECT current_database()`).Scan(&name); err != nil {
 		return 0, nil, err
 	}
 	if name != database {
@@ -92,10 +90,7 @@ func sameCluster(ctx context.Context, conn *pgx.Conn, database string, runtime *
 	}
 	held, err = pgx.ConnectConfig(ctx, runtime)
 	if err != nil {
-		if answer := (*pgconn.PgError)(nil); !has && errors.As(err, &answer) {
-			return 0, nil, nil
-		}
-		return 0, nil, fmt.Errorf("%s does not sign in, so it can't be told whether it leads to this cluster: %w", dbbackend.EnvURL, err)
+		return 0, nil, fmt.Errorf("%s does not sign in, so it can't be told whether it leads to this cluster; role kypost and its password must exist before: %w", dbbackend.EnvURL, err)
 	}
 	if err = held.QueryRow(ctx, started).Scan(&own, &there); err == nil && there != here {
 		err = fmt.Errorf("the superuser URL and %s lead to different PostgreSQL clusters", dbbackend.EnvURL)
@@ -242,25 +237,16 @@ func refuseUsed(ctx context.Context, tx pgx.Tx) error {
 	return nil
 }
 
-// setPasswords gives kypost_system and kypost_purge their passwords, and kypost one if it has
-// none: on a cluster that already serves KyPost it keeps the one it has. PostgreSQL gets salted
-// verifiers, never a password, and even those are kept out of its logs and statistics.
+// setPasswords gives kypost_system and kypost_purge their passwords; kypost has its own already.
+// PostgreSQL gets salted verifiers, never a password, and even those are kept out of its logs
+// and statistics.
 func setPasswords(ctx context.Context, tx pgx.Tx, verifiers map[string]string) error {
 	if _, err := tx.Exec(ctx, quietSQL); err != nil {
 		return err
 	}
-	for _, role := range dbbackend.LoginRoles {
-		if role == "kypost" {
-			var has bool
-			if err := tx.QueryRow(ctx, `SELECT rolpassword IS NOT NULL FROM pg_authid WHERE rolname = $1`, role).Scan(&has); err != nil {
-				return err
-			}
-			if has {
-				continue
-			}
-		}
+	for role, verifier := range verifiers {
 		// Only base64, "$", ":" and "-" besides letters and digits: nothing to quote.
-		if _, err := tx.Exec(ctx, `ALTER ROLE `+role+` PASSWORD '`+verifiers[role]+`'`); err != nil {
+		if _, err := tx.Exec(ctx, `ALTER ROLE `+role+` PASSWORD '`+verifier+`'`); err != nil {
 			return fmt.Errorf("setting the password of %s failed: %w", role, err)
 		}
 	}

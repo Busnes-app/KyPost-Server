@@ -52,8 +52,8 @@ import (
 // refused or that code still asks for a database of its own.
 //
 // Then its database is taken for a restored one: fence-restored-database makes it safe.
-// The first start on a database as provisioning leaves it, also when the bucket still has the
-// mark of an earlier one, then the next start, and then the same database restored to before.
+// The first start on a database as provisioning leaves it, then the next start, and then the
+// same database restored to before its mark and to before its first start.
 func TestFirstStartOnAProvisionedDatabase(t *testing.T) {
 	t.Setenv("KYPOST_STAFF_ORG_ID", sharedStaffOrg)
 	t.Setenv("KY_CELLS", "test-1")
@@ -67,9 +67,15 @@ func TestFirstStartOnAProvisionedDatabase(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	objects, err := openObjects([]string{"test-1"})
+	provisioned := map[string]string{}
+	rows, err := e.Super.Query(t.Context(), `SELECT key, value FROM kypost_state.meta`)
 	ck(err)
-	ck(objects.SetRestoreMark(t.Context(), "an-earlier-database", 5))
+	for rows.Next() {
+		var k, v string
+		ck(rows.Scan(&k, &v))
+		provisioned[k] = v
+	}
+	ck(rows.Err())
 	for range 2 {
 		dbbackend.ResetPoolsForTest() // every start has new connections
 		if _, err := checkRestored(t.Context()); err != nil {
@@ -90,6 +96,20 @@ func TestFirstStartOnAProvisionedDatabase(t *testing.T) {
 	dbbackend.ResetPoolsForTest()
 	if _, err := checkRestored(t.Context()); !errors.As(err, new(restoredError)) {
 		t.Fatal("a used database without a mark was taken for a new one:", err)
+	}
+	// Restored to before the first start: just what provisioning left, but the bucket has a mark.
+	_, err = e.Super.Exec(t.Context(), `DELETE FROM kypost_state.meta`)
+	ck(err)
+	for k, v := range provisioned {
+		_, err = e.Super.Exec(t.Context(), `INSERT INTO kypost_state.meta (key, value) VALUES ($1, $2)`, k, v)
+		ck(err)
+	}
+	dbbackend.ResetPoolsForTest()
+	if _, err := checkRestored(t.Context()); !errors.As(err, new(restoredError)) {
+		t.Fatal("a copy from before the first start was taken for a new database:", err)
+	}
+	if n := e.Int(t, `SELECT count(*) FROM kypost_state.meta`); n != 1 {
+		t.Fatalf("the refused start wrote to the database: %d entries", n)
 	}
 }
 

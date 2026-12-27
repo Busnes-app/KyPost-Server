@@ -37,6 +37,12 @@ func firstSetupAs(t *testing.T, conn *pgx.Conn, database string, server *pgx.Con
 		t.Fatal(err)
 	}
 	defer unlock()
+	// The servers' role is there before, as on every cluster.
+	if n := count(t, conn, `SELECT count(*) FROM pg_roles WHERE rolname = 'kypost'`); n == 0 {
+		if _, err := conn.Exec(context.Background(), `CREATE ROLE kypost LOGIN`); err != nil {
+			t.Fatal(err)
+		}
+	}
 	secret := make([]byte, 32)
 	_, _ = rand.Read(secret)
 	keys, err := dbbackend.ParseScopeKeys([]byte("1 " + base64.StdEncoding.EncodeToString(secret) + "\n"))
@@ -88,13 +94,19 @@ func TestFirstSetup(t *testing.T) {
 	if _, err := conn.Exec(ctx, `DROP EVENT TRIGGER stop; DROP FUNCTION pg_temp.stop()`); err != nil {
 		t.Fatal(err)
 	}
+	const kyposts = `SELECT hashtext(COALESCE(rolpassword, '')) FROM pg_authid WHERE rolname = 'kypost'`
+	own := count(t, conn, kyposts)
+	const verifiers = `SELECT count(*) FROM pg_authid WHERE rolname IN ('kypost_system', 'kypost_purge') AND rolpassword LIKE 'SCRAM-SHA-256$4096:%'`
 	for range 2 {
 		if err := firstSetup(t, conn); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if n := count(t, conn, `SELECT count(*) FROM pg_authid WHERE rolname = ANY ($1) AND rolpassword LIKE 'SCRAM-SHA-256$4096:%'`, dbbackend.LoginRoles); n != 3 {
-		t.Fatalf("%d of 3 roles have a password", n)
+	if n := count(t, conn, verifiers); n != 2 {
+		t.Fatalf("%d of 2 roles have a password", n)
+	}
+	if count(t, conn, kyposts) != own {
+		t.Fatal("kypost was given another password: it brings its own")
 	}
 	settings, err := sharedv2.DescribeRoleSettings(ctx, conn)
 	if err != nil || !strings.Contains(settings, "kypost: ") || !strings.Contains(settings, "transaction_timeout=60s") {
@@ -201,7 +213,7 @@ func TestFirstSetupInTheRightPlace(t *testing.T) {
 	gone := conn.Config()
 	gone.Database = "kypost_no_such_database"
 	if err := firstSetupAs(t, conn, conn.Config().Database, gone); err == nil || !strings.Contains(err.Error(), "does not sign in") {
-		t.Fatalf("a servers' URL that does not sign in, though kypost has a password: %v", err)
+		t.Fatalf("a servers' URL that does not sign in: %v", err)
 	}
 	// Another start time stands in for another cluster.
 	elsewhere := superConn(t, dbbackend.FreshDatabaseForTest(t))

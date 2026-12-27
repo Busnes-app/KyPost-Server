@@ -119,7 +119,7 @@ provisioning does, it:
 
 - refuses unless the superuser URL leads to the database you named and to the same PostgreSQL
   cluster as `KYPOST_DATABASE_URL`. That URL must sign in, whichever of the cluster's databases
-  it names; only a new cluster, where `kypost` has no password yet, may turn it down;
+  it names. So create the role `kypost` with its password before, also on a new cluster;
 - waits up to 90 seconds until no session of a KyPost role is left in the cluster and nobody
   else is in this database (its own connections aside), and refuses with their roles, databases and ages otherwise.
   PgBouncer closes the idle ones it kept after its `server_idle_timeout`, 60 seconds on a
@@ -127,9 +127,9 @@ provisioning does, it:
 - refuses PostgreSQL's own `postgres` database, another encoding or locale, somebody else's
   schemas, tables or functions, a database of the per-store layout, and one in which a server has already stored something;
 - gives `kypost_system` and `kypost_purge` the passwords in `KYPOST_SYSTEM_DATABASE_URL` and
-  `KYPOST_PURGE_DATABASE_URL` (or their `_FILE`), and `kypost` the one in `KYPOST_DATABASE_URL`
-  only if it has none yet. PostgreSQL gets salted verifiers, never a password, and does not log
-  those statements. Then it signs in as each role.
+  `KYPOST_PURGE_DATABASE_URL` (or their `_FILE`); `kypost` keeps its own. PostgreSQL gets
+  salted verifiers, never a password, and does not log those statements. Then it signs in as
+  each role.
 
 All of it but the last check is one transaction. If it stops, nothing has changed; run it
 again. It may also run again after it finished, until a server has started on the database.
@@ -382,11 +382,16 @@ What does not trip it:
   running process logs it and goes on, unless PostgreSQL was started again too;
 - an existing cell without a mark: it starts and creates one;
 - a new database beside an old bucket. New means that KyPost's catalog lists no store
-  at all, or, in the shared-table layout, that the database is still as provisioning left it;
-  a database with any other store and no mark is refused once the bucket has one, also
-  one that was restored right after a first start had found it empty;
+  at all; a database with any other store and no mark is refused once the bucket has one,
+  also one that was restored right after a first start had found it empty;
 - any change of `KY_CELLS`, also one made together with a restore: the mark belongs to
   the database, not to a cell.
+
+A database of the shared-table layout starts for the first time only with a prefix that has
+no mark yet. As provisioning leaves it, it looks the same as a backup from before the first
+start, and with a mark in the bucket KyPost takes it for one. Such a copy holds no data, and
+`fence-restored-database` cannot help it: restore a later backup, or, if the database really is
+new, give it its own prefix.
 
 An existing database that has no mark yet is refused if the bucket already has a mark
 under the same prefix, since it could be a backup from before the first mark. So give
