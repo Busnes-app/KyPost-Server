@@ -117,11 +117,17 @@ func (k DKIMKey) publicRecord() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	spki, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	return dkimRecord(&key.PublicKey)
+}
+
+const dkimRecordStart = "v=DKIM1; k=rsa; p="
+
+func dkimRecord(key *rsa.PublicKey) (string, error) {
+	spki, err := x509.MarshalPKIXPublicKey(key)
 	if err != nil {
 		return "", err
 	}
-	return "v=DKIM1; k=rsa; p=" + base64.StdEncoding.EncodeToString(spki), nil
+	return dkimRecordStart + base64.StdEncoding.EncodeToString(spki), nil
 }
 
 func (k DKIMKey) recordName() string { return k.Selector + "._domainkey." + k.Domain }

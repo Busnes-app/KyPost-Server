@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
 
 // A recovery run holds everybody's names and addresses, and ends with a restore.
@@ -21,5 +22,12 @@ func TestCollectSkipsOutboundIdleMark(t *testing.T) {
 		if !skip(name) {
 			t.Error("backup collects", name)
 		}
+	}
+}
+
+// The credential of the DNS zone stays on the server: whoever opens a capsule must not get it.
+func TestCollectSkipsTheDNSCredential(t *testing.T) {
+	if !skip(tenancy.DKIMCredentialsFile) || skip(tenancy.DomainKeyFile) {
+		t.Error("a capsule takes the DNS credential or loses the key of the DKIM keys")
 	}
 }

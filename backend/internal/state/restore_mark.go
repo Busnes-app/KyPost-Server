@@ -28,6 +28,10 @@ func (s *Store) RestoreMark(ctx context.Context) (id string, mark int64, err err
 	return id, mark, err
 }
 
+// OnlyProvisioned is the store of a shared_v2 database that no server has started on, for its
+// RestoreMark alone: OpenReadOnly wants what the first start writes, and New would write it.
+func OnlyProvisioned(db *sql.DB) *Store { return &Store{db: db} }
+
 // RestoreMarkDue is RestoreMark, and whether RaiseRestoreMark would raise it.
 func (s *Store) RestoreMarkDue(ctx context.Context, age time.Duration) (id string, mark int64, due bool, err error) {
 	err = s.db.QueryRowContext(ctx, `SELECT id, mark, mark NOT BETWEEN `+restoreMarkNow+`-?::bigint AND `+restoreMarkNow+` FROM (
