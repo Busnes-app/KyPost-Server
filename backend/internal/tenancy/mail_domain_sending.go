@@ -24,6 +24,9 @@ const (
 	dmarcCounts    = 24 * time.Hour
 	dmarcEvery     = time.Hour
 	dmarcEveryOpen = 5 * time.Minute // while no good policy was seen
+	// sendTime is what one delivery may take: a last question to this store, connecting, the
+	// message, and some room. The evidence must outlast it.
+	sendTime = 100 * time.Second
 )
 
 const pgMailDomainSendingMigration = `ALTER TABLE mail_domain_labels
@@ -66,7 +69,7 @@ var (
 type SendGrant struct {
 	Binding, Scope string
 	Key            mailmsg.DKIMKey
-	Until          time.Time // when the first piece of evidence runs out
+	Until          time.Time // no delivery begins after it: sendTime before the first evidence runs out
 	// NewDomain is the name the first week's cap counts under, "" once that is over.
 	NewDomain string
 }
@@ -136,8 +139,16 @@ func (k DomainKeeper) SendGrant(ctx context.Context, domain, org string, cells [
 	for _, d := range keys {
 		seen = min(seen, d.checked)
 	}
-	until := min(seen+int64(checkCounts/time.Second), l.dmarcOK+int64(dmarcCounts/time.Second))
+	until := min(seen+int64(checkCounts/time.Second), l.dmarcOK+int64(dmarcCounts/time.Second)) - int64(sendTime/time.Second)
+	if now.Unix() >= until {
+		return waits("its evidence is about to run out")
+	}
 	g := SendGrant{Binding: l.ID, Scope: l.scope, Key: private, Until: time.Unix(until, 0)}
+	// The week is counted on the store's clock, by which it was started: a replica whose clock is
+	// ahead must not end it early.
+	if now, err = storeNow(ctx, k.DB, now); err != nil {
+		return SendGrant{}, err
+	}
 	if l.sendSince == 0 || now.Unix() < l.sendSince+int64(newDomainWeek/time.Second) {
 		g.NewDomain = registrable(l.Domain)
 	}
@@ -164,7 +175,11 @@ func (k DomainKeeper) noteFirstSend(ctx context.Context, l domainLabel) error {
 	} else if err != nil {
 		return err
 	}
-	_, err := k.DB.ExecContext(ctx, `UPDATE mail_domain_labels SET send_since = ? WHERE binding_id = ? AND send_since = 0`, k.Now().Unix(), l.ID)
+	now, err := storeNow(ctx, k.DB, k.Now())
+	if err != nil {
+		return err
+	}
+	_, err = k.DB.ExecContext(ctx, `UPDATE mail_domain_labels SET send_since = ? WHERE binding_id = ? AND send_since = 0`, now.Unix(), l.ID)
 	return err
 }
 

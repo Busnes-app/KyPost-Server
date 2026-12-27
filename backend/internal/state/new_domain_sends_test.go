@@ -193,6 +193,21 @@ func TestNewDomainLedgerCleanUp(t *testing.T) {
 	if got := newDomainUsed(t, s, "acme.example"); got != 7 {
 		t.Errorf("%d recipients kept, want 7", got)
 	}
+	// A cell that sends nothing outside any more forgets them too, an hour later.
+	if _, err := newDomainSend(t, s, "native:quiet", "u", "org1", "quiet.example", 7, now.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		after int64
+		want  int
+	}{{sendDay + sendHour - sesSweepEvery, 7}, {sendDay + sendHour, 0}} {
+		if err := s.SweepSES(t.Context(), now.Unix()+c.after); err != nil {
+			t.Fatal(err)
+		}
+		if got := newDomainUsed(t, s, "quiet.example"); got != c.want {
+			t.Errorf("after %d seconds %d recipients kept, want %d", c.after, got, c.want)
+		}
+	}
 }
 
 // A message charged before, tried again when a limit has become lower than what was charged: it

@@ -324,7 +324,8 @@ there is no Gmail per-recipient complaint adapter here.
    reading aggregate metrics. Real JMRP and CFL captures, including JMRP's
    anticipated header-only format, are still needed to verify provider behavior.
 
-Direct SMTP sends with the customer signature and the platform signature.
+Direct SMTP sends with the customer signature and the platform signature, also for
+[an organization's own domain](ASSURANCE-CASE.md): there the platform's is always the second one.
 Both cover `X-KyPost-Delivery-ID`, `Feedback-ID` and standard message headers.
 `Feedback-ID` is `<stream>:<code>:kypost:krotri`. The stream is `user` for
 account-authored mail and `system` for server-generated out-of-office replies

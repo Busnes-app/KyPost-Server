@@ -26,6 +26,7 @@ func TestDomainSendingAnswers(t *testing.T) {
 	t.Setenv("KYPOST_STAFF_ORG_ID", orgB)
 	t.Setenv("KY_CELLS", "cell-a")
 	t.Setenv(config.CustomDomainsEnv, "true")
+	t.Setenv(config.InternalEncryptionEnv, config.EncryptionEnforce)
 	t.Setenv(config.DKIMSuffixEnv, "dkim.mail.example")
 	t.Setenv(config.DomainResolverEnv, "127.0.0.1:1")
 	if DomainSending(nil, settings, nil) != nil {

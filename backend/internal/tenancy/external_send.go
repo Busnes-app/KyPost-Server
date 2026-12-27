@@ -187,6 +187,16 @@ func ExternalRecipients(ctx context.Context, db *sql.DB, recipients, localDomain
 	return external, nil
 }
 
+// storeNow is the database's time, one clock for every replica. SQLite serves one server: now.
+func storeNow(ctx context.Context, db *sql.DB, now time.Time) (time.Time, error) {
+	if !dbbackend.Postgres() {
+		return now, nil
+	}
+	var unix int64
+	err := db.QueryRowContext(ctx, `SELECT CAST(extract(epoch FROM clock_timestamp()) AS bigint)`).Scan(&unix)
+	return time.Unix(unix, 0), err
+}
+
 // CheckExternal returns the outside recipients and their current ceiling from
 // the same payment snapshot. Existing org admission remains independent.
 func (g *Gate) CheckExternal(ctx context.Context, org string, recipients, localDomains []string, now time.Time) ([]string, config.SendQuota, error) {
@@ -200,12 +210,9 @@ func (g *Gate) CheckExternal(ctx context.Context, org string, recipients, localD
 	if g.Now != nil {
 		now = g.Now()
 	}
-	if dbbackend.Postgres() {
-		var unix int64
-		if err := g.DB.QueryRowContext(ctx, `SELECT CAST(extract(epoch FROM clock_timestamp()) AS bigint)`).Scan(&unix); err != nil {
-			return nil, empty, err
-		}
-		now = time.Unix(unix, 0)
+	now, err := storeNow(ctx, g.DB, now)
+	if err != nil {
+		return nil, empty, err
 	}
 	external, err := ExternalRecipients(ctx, g.DB, recipients, localDomains, now)
 	if err != nil || len(external) == 0 {

@@ -239,6 +239,10 @@ func CustomDomainsEnabled() (bool, error) {
 	if mode, _, err := Tenancy(); err != nil || mode != TenancyMulti {
 		return false, errors.New(CustomDomainsEnv + " requires KYPOST_TENANCY=multi")
 	}
+	// report would let readable mail to a member's address on such a domain through.
+	if mode, err := InternalEncryption(); err != nil || mode != EncryptionEnforce {
+		return false, errors.New(CustomDomainsEnv + " requires " + InternalEncryptionEnv + "=" + EncryptionEnforce)
+	}
 	return true, nil
 }
 
@@ -281,6 +285,9 @@ func CheckEnv() error {
 		if _, err := EnvBool(key); err != nil {
 			bad = append(bad, err.Error())
 		}
+	}
+	if _, err := CustomDomainsEnabled(); err != nil {
+		bad = append(bad, err.Error())
 	}
 	if _, err := SESVerifier(); err != nil {
 		bad = append(bad, err.Error())

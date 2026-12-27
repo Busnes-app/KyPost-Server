@@ -52,6 +52,9 @@ type DomainRelay struct {
 	// NewDomain is the name under which the cap on a customer's new domain counts this one
 	// message, "" where none applies. It is never stored.
 	NewDomain string
+	// Binding names the customer's domain this one message is from, "" for the platform's. It is
+	// never stored.
+	Binding string
 }
 
 // Signs reports whether KyPost signs this profile's mail: always in direct

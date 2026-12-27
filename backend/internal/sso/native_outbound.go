@@ -1,6 +1,7 @@
 package sso
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -164,6 +165,10 @@ func (s NativeOutbound) withAuthority(ctx context.Context, mailboxID, from strin
 	_, configured := current.Domains[domain]
 	custom := !configured && s.Customers != nil && !current.Known(domain)
 	if !configured && !custom {
+		if config.HostedCell() && !current.Known(domain) {
+			// Customers' domains are switched off here. Their mail waits for the switch.
+			return ErrCustomerDomainWaits
+		}
 		return ErrNativeOutboundStale
 	}
 	if custom {
@@ -288,6 +293,7 @@ func (s NativeOutbound) withAuthority(ctx context.Context, mailboxID, from strin
 					relay = relay.ForCustomer(grant.Key)
 					relay.NewDomain = grant.NewDomain
 				}
+				relay.Binding = grant.Binding // also where only the relay is unusable: local mail still goes
 				key, err := cryptutil.LoadKey(s.keyPath())
 				if errors.Is(err, os.ErrNotExist) && !exists {
 					key, err = cryptutil.LoadOrCreateKey(s.keyPath())
@@ -808,7 +814,30 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 	return s.deliver(ctx, claim)
 }
 
+// checkCustomer asks again, after the fences, whether the claim's customer domain may send: the
+// answer it was claimed under is older by then, and staff, a payment or DNS may have ended it.
+// What changes after this no longer recalls the message.
+func (s NativeOutbound) checkCustomer(ctx context.Context, c nativeOutboundClaim) error {
+	if c.relay.Binding == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	g, err := s.Customers.SendGrant(ctx, AddressDomain(c.from), c.orgID)
+	if err != nil {
+		return err
+	}
+	if g.Binding != c.relay.Binding || len(c.relay.DKIM) > 0 && !bytes.Equal(g.Key.Private, c.relay.DKIM[0].Private) || !time.Now().Before(g.Until) {
+		return ErrNativeOutboundHeld // the next attempt takes the new binding or key
+	}
+	return nil
+}
+
 func (s NativeOutbound) deliver(ctx context.Context, c nativeOutboundClaim) (NativeOutboundResult, error) {
+	if err := s.checkCustomer(ctx, c); err != nil {
+		s.giveBack(c)
+		return NativeOutboundResult{Independent: c.independent, Deliveries: c.deliveries}, err
+	}
 	// All authority/device locks are released before TLS/AUTH/DATA. Record the
 	// real outcome even if the HTTP caller disconnected after the durable claim.
 	messageID, directID, submission := s.submitDelivery(ctx, c)

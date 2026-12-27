@@ -165,15 +165,18 @@ func TestCells(t *testing.T) {
 
 func TestCustomDomainsEnabled(t *testing.T) {
 	for _, c := range []struct {
-		value, mode string
-		on, ok      bool
+		value, mode, encryption string
+		on, ok                  bool
 	}{
-		{"", "", false, true},
-		{"false", "multi", false, true},
-		{"true", "multi", true, true},
-		{"true", "", false, false}, // a self-hosted install has no such feed
-		{"yes", "multi", false, false},
+		{"", "", "", false, true},
+		{"false", "multi", "report", false, true},
+		{"true", "multi", "enforce", true, true},
+		{"true", "multi", "report", false, false}, // readable mail would reach members there
+		{"true", "multi", "", false, false},
+		{"true", "", "enforce", false, false}, // a self-hosted install has no such feed
+		{"yes", "multi", "enforce", false, false},
 	} {
+		t.Setenv(InternalEncryptionEnv, c.encryption)
 		t.Setenv("KYPOST_TENANCY", c.mode)
 		t.Setenv("KYPOST_STAFF_ORG_ID", "")
 		t.Setenv("KY_CELLS", "")
@@ -183,7 +186,11 @@ func TestCustomDomainsEnabled(t *testing.T) {
 		}
 		t.Setenv(CustomDomainsEnv, c.value)
 		if on, err := CustomDomainsEnabled(); on != c.on || (err == nil) != c.ok {
-			t.Errorf("%q in mode %q: %v %v", c.value, c.mode, on, err)
+			t.Errorf("%q in mode %q with %q: %v %v", c.value, c.mode, c.encryption, on, err)
+		}
+		// Startup says so too.
+		if err := CheckEnv(); (err != nil && strings.Contains(err.Error(), CustomDomainsEnv)) == c.ok {
+			t.Errorf("startup with %q in mode %q with %q: %v", c.value, c.mode, c.encryption, err)
 		}
 	}
 }
