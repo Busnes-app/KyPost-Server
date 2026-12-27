@@ -110,9 +110,13 @@ func (s *Server) handlePurgeStatus(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if err != nil {
+	shared, sharedErr := dbbackend.ServesShared(r.Context())
+	if err != nil || sharedErr != nil {
 		writeUnavailable(w)
 		return
+	}
+	if shared && status.DoneAt == nil {
+		status.WaitingFor = "erasure_order" // errPurgeShared
 	}
 	writeJSON(w, http.StatusOK, status)
 }
@@ -482,8 +486,17 @@ func purgeDirs(configDir, stateDir string, users, mailboxes []string) ([]string,
 	return slices.Compact(dirs), nil
 }
 
+// errPurgeShared keeps a purge recorded and owed: its access is ended (steps 1 and 2), its
+// storage is not touched yet.
+var errPurgeShared = errors.New("erasing mail on the shared_v2 layout needs its signed purge order, which this version does not send yet")
+
 // Step 3: storage, then the users' pickup records.
 func (s *Server) purgeStorage(ctx context.Context, scope tenancy.PurgeScope, snap tenancy.PurgeSnapshot) error {
+	if shared, err := dbbackend.ServesShared(ctx); err != nil {
+		return err
+	} else if shared {
+		return errPurgeShared
+	}
 	// Removing accounts first closes the same-database owner guard. A paused D
 	// writer cannot recreate a document or org key after the following deletes.
 	if users.TableMode(s.configDir) {

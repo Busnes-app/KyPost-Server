@@ -69,6 +69,8 @@ export type DecryptedView = {
   error: string;
   /** Encrypted to none of this account's keys, in a mailbox that is not theirs alone. No error. */
   noAccess?: boolean;
+  /** The message hides whose key it needs, and more addresses can be tried from this one on. No error. */
+  moreKeysFrom?: number;
   /**
    * True when `body` was parsed out of bytes this browser cryptographically
    * checked — the decrypted plaintext, or the verified signed part.

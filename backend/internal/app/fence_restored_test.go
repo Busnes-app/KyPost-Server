@@ -157,6 +157,10 @@ func TestFenceRestoredCommand(t *testing.T) {
 		t.Fatal("a start on the restored database:", err)
 	}
 
+	if runtime.GOOS == "darwin" {
+		t.Skip("the command's own process cannot be told to trust the test bucket on macOS")
+	}
+
 	// An older version's stores: a run that may write brings them up to date.
 	db, err := sql.Open("pgx", fresh)
 	if err != nil {
@@ -253,10 +257,15 @@ func TestFenceRestoredCommand(t *testing.T) {
 	if held, started := held(); held || started != 0 {
 		t.Fatalf("a refused run changed something: held %v, %d runs audited", held, started)
 	}
-	if runtime.GOOS == "darwin" {
-		t.Skip("the command's own process cannot be told to trust the test bucket on macOS")
-	}
 	for attempt := 1; attempt <= 2; attempt++ {
+		if attempt == 2 { // nothing tells the fenced database from the live one
+			before = everything()
+			if out, err := run(confirmed...); err == nil || !strings.Contains(out, "--without-restore-mark") {
+				t.Fatalf("a run on a database that is not behind the bucket: %v\n%s", err, out)
+			}
+			unchanged("a run without a restore mark")
+			confirmed = append(confirmed, "--without-restore-mark")
+		}
 		out, err := run(confirmed...)
 		var report backup.RestoreReport
 		if err != nil || json.NewDecoder(strings.NewReader(out[strings.Index(out, "{\n"):])).Decode(&report) != nil || len(report.Refusals) != 0 || !strings.Contains(out, "Native mail is held") ||

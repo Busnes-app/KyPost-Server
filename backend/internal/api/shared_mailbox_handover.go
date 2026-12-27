@@ -98,7 +98,10 @@ func standing(u users.User) sso.Standing {
 	return sso.StandingOpen
 }
 
-func (h sharedMailboxes) Ready(ctx context.Context, box, to string, erased bool) (err error) {
+// Ready also grants the former owner the mail that is there. The ledger still names them, so
+// however late HandOver finishes, no mail to the new owner is among it. What arrives between
+// this and the ledger's commit isn't granted: their account has ended by then.
+func (h sharedMailboxes) Ready(ctx context.Context, box, from, to string, erased bool) (err error) {
 	defer h.failed(box, &err)
 	if h.s.backup == nil {
 		return errors.New("a mailbox hand-over needs the audit log")
@@ -107,21 +110,25 @@ func (h sharedMailboxes) Ready(ctx context.Context, box, to string, erased bool)
 	if err != nil {
 		return err
 	}
-	if !erased { // the former owner is granted the earlier mail
-		st, err := h.s.openAssigned(a)
-		if err != nil {
-			return err
-		}
-		_ = st.Close()
+	if err := vol.OpenDocument(a.Dir(h.s.stateDir)).ChangeOwner(ctx, to, true); err != nil || erased {
+		return err
 	}
-	return vol.OpenDocument(a.Dir(h.s.stateDir)).ChangeOwner(ctx, to, true)
+	if listed, err := tenancy.MembersListed(ctx, h.s.tenancy, box); err != nil || !listed {
+		return err
+	}
+	st, err := h.s.openAssigned(a)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	return st.GrantReads(ctx, from, pgpmail.OuterPlaceholderSubject)
 }
 
-// handOverHook is a test seam: it runs before each step of HandOver, 1 to 4, and as 5 after
+// handOverHook is a test seam: it runs before each step of HandOver, 1 to 3, and as 4 after
 // the last one, while the ledger still says that all of it is owed.
 var handOverHook func(step int) error
 
-// HandOver keeps the former owner as a member who can go on reading, or takes them off the
+// HandOver keeps the former owner as a member, for the mail that Ready granted, or takes them off the
 // list if they are being erased, gives the mailbox's documents to the new owner's account and
 // writes the audit entry, with opaque account and mailbox IDs only. Stopped after that, it
 // writes the entry again. A mailbox without a list lost it in a restore, since nobody knows who
@@ -148,17 +155,6 @@ func (h sharedMailboxes) HandOver(ctx context.Context, box, from, to string, era
 			return tenancy.KeepFormerOwner(ctx, h.s.tenancy, box, from)
 		},
 		func() error {
-			if !listed || erased {
-				return nil
-			}
-			st, err := h.s.openAssigned(a)
-			if err != nil {
-				return err
-			}
-			defer st.Close()
-			return st.GrantReads(ctx, from, pgpmail.OuterPlaceholderSubject)
-		},
-		func() error {
 			if h.s.backup == nil {
 				return errors.New("a mailbox hand-over needs the audit log")
 			}
@@ -175,7 +171,7 @@ func (h sharedMailboxes) HandOver(ctx context.Context, box, from, to string, era
 		}
 	}
 	if handOverHook != nil {
-		if err := handOverHook(5); err != nil {
+		if err := handOverHook(4); err != nil {
 			return err
 		}
 	}

@@ -265,17 +265,19 @@ func (s *Store) appendSharedTx(ctx context.Context, a appendShared) (int64, erro
 			// A retired message (sys_retire_mailbox_rows) leaves its receipt
 			// as the bare delivery key (envelope and digest empty, message 0):
 			// a replay of that delivery is answered as delivered, ID 0, and
-			// nothing is stored. Callers ignore Import's ID.
-			err := tx.QueryRow(ctx, `SELECT r.envelope, r.digest, r.message_id, COALESCE(m.copy_id, '') FROM kypost_mail.receipts AS r
+			// nothing is stored. Callers ignore Import's ID. A deleted one kept
+			// its digest but not the envelope (expungeShared).
+			var deleted bool
+			err := tx.QueryRow(ctx, `SELECT r.envelope, r.digest, r.message_id, COALESCE(m.copy_id, ''), COALESCE(m.body_state = 0, FALSE) FROM kypost_mail.receipts AS r
  LEFT JOIN kypost_mail.messages AS m ON m.org_id = r.org_id AND m.mailbox_id = r.mailbox_id AND m.id = r.message_id AND m.mailbox_id = $2
  WHERE r.org_id = $1 AND r.mailbox_id = $2 AND r.gateway = $3 AND r.delivery = $4`,
-				s.org(), s.mbx(), a.gateway, a.delivery).Scan(&oldEnvelope, &oldDigest, &id, &oldCopyID)
+				s.org(), s.mbx(), a.gateway, a.delivery).Scan(&oldEnvelope, &oldDigest, &id, &oldCopyID, &deleted)
 			if err == nil && oldDigest == "" {
 				return nil
 			}
 			if err == nil {
 				legacyMatch := oldCopyID == "" && a.copy.id == "" && a.copy.digest != "" && oldDigest == a.copy.digest
-				if oldEnvelope != a.envelope || oldDigest != a.digest && !legacyMatch || oldCopyID != "" && a.copy.id != "" && oldCopyID != a.copy.id {
+				if !deleted && oldEnvelope != a.envelope || oldDigest != a.digest && !legacyMatch || oldCopyID != "" && a.copy.id != "" && oldCopyID != a.copy.id {
 					return ErrConflict
 				}
 				return nil
@@ -975,12 +977,15 @@ func (s *Store) relocateShared(ctx context.Context, folder string, id int64, tar
 		if target != "" {
 			return s.changeShared(ctx, tx, id, target, false)
 		}
-		return nil
+		// Its sorting history and the notifications waiting for phones name it too.
+		_, err = tx.Exec(ctx, `SELECT kypost_mail.sys_forget_messages($1)`, []int64{id})
+		return err
 	})
 }
 
 // sharedExpungeRow tombstones a message row: only its digest stays (an
-// outbox receipt checks its filed Sent copy against it), and expunged_at
+// outbox receipt checks its filed Sent copy against it, a repeated delivery
+// its bytes), and expunged_at
 // starts BodyRetention before sys_retire_mailbox_rows removes the row.
 const sharedExpungeRow = `UPDATE kypost_mail.messages SET body_state = 0, size_bytes = 0, is_pgp = FALSE, sender = '',
  subject = '', sent_to = '', cc = '', bcc = '', at_utc = '', labels = '[]', thread_own = NULL, thread_refs = NULL,
@@ -990,6 +995,7 @@ const sharedExpungeRow = `UPDATE kypost_mail.messages SET body_state = 0, size_b
 func (s *Store) expungeShared(ctx context.Context, tx pgx.Tx, id int64) error {
 	for _, q := range []string{
 		`DELETE FROM kypost_mail.shared_reads WHERE org_id = $1 AND mailbox_id = $2 AND message_id = $3`,
+		`UPDATE kypost_mail.receipts SET envelope = '' WHERE org_id = $1 AND mailbox_id = $2 AND message_id = $3`,
 		sharedExpungeRow,
 	} {
 		if _, err := tx.Exec(ctx, q, s.org(), s.mbx(), id); err != nil {
