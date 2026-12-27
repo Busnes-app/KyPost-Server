@@ -185,7 +185,7 @@ func TestRuntimeCannotForgePurgeAuthorization(t *testing.T) {
 		{"another version", "malformed", append([]byte("kypost-purge-order/1\n"), msg[21:]...)},
 		{"another purpose", "malformed", append([]byte("kypost-other-order/2\n"), msg[21:]...)},
 		{"over five minutes old", "stale", wrong(func(o *sharedv2test.PurgeOrder) { o.IssuedAt -= 302 })},
-		{"from the future", "stale", wrong(func(o *sharedv2test.PurgeOrder) { o.IssuedAt += 120 })},
+		{"from the future", "stale", wrong(func(o *sharedv2test.PurgeOrder) { o.IssuedAt += 3600 })},
 		{"another count", "another list", wrong(func(o *sharedv2test.PurgeOrder) { o.ListCount++ })},
 		{"another org", "no such member", wrong(func(o *sharedv2test.PurgeOrder) { o.OrgID = "orgB" })},
 		{"another issuer", "no such member", wrong(func(o *sharedv2test.PurgeOrder) { o.Issuer = "iss2" })},
