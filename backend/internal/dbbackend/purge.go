@@ -75,3 +75,24 @@ func ReplaceDatabaseID(ctx context.Context) error {
 	_, err = cat.ExecContext(ctx, `UPDATE kypost_rls.database_id SET id = replace(gen_random_uuid()::text, '-', '')`)
 	return err
 }
+
+// LoginRoles are the roles whose URLs a hosted cell's processes have.
+var LoginRoles = []string{"kypost", "kypost_system", "kypost_purge"}
+
+// LoginPasswords reads the three URLs and returns the password of each role, for the first
+// set-up of a cell. Its errors name the setting, never a value.
+func LoginPasswords() (map[string]string, error) {
+	passwords := map[string]string{}
+	for i, env := range [][2]string{{EnvURL, EnvURLFile}, {EnvSystemURL, EnvSystemURLFile}, {EnvPurgeURL, EnvPurgeURLFile}} {
+		raw, err := readURL(env[0], env[1])
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", env[0], err)
+		}
+		cfg, err := pgdialect.Config(raw)
+		if raw == "" || err != nil || cfg.User != LoginRoles[i] || cfg.Password == "" {
+			return nil, fmt.Errorf("%s must be a URL with a password for the role %s", env[0], LoginRoles[i])
+		}
+		passwords[LoginRoles[i]] = cfg.Password
+	}
+	return passwords, nil
+}

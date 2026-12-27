@@ -79,7 +79,8 @@ every tenant's rows, but only in the tables that
 [system_areas.txt](../backend/internal/dbbackend/sharedv2/system_areas.txt)
 lists; mail, mailbox state and the capability keys are not among them. The list
 gets shorter with each release, and the role goes when it is empty. Give each
-role its own password; provisioning sets none. PostgreSQL does not write the
+role its own password; provisioning sets them only for a [first set-up](#the-first-set-up-of-a-cell).
+PostgreSQL does not write the
 parameters of their statements to its log, also when it logs slow ones.
 Don't widen these roles: a server refuses to start, and names the role, when one is a
 superuser, bypasses row security or is a member of another role.
@@ -108,6 +109,64 @@ A rerun also refuses, and names what it found, when:
 `KYPOST_DATABASE_URL`, fails unless that role is contained (no superuser, no
 `BYPASSRLS`, no `CREATE`, no access to the key table) and a forged capability is
 refused.
+
+#### The first set-up of a cell
+
+`kypost-server shared-v2 provision --first-setup …` makes a new cell's database ready in
+one run. Create the empty database first, stop every KyPost process, also those that use
+another database of the cluster, and run it with the daemon's environment. Besides what
+provisioning does, it:
+
+- waits up to 90 seconds until no session of a KyPost role is left in the cluster and nobody
+  else is in this database, and refuses with their roles, databases and ages otherwise.
+  PgBouncer closes the idle ones it kept after its `server_idle_timeout`, 60 seconds on a
+  hosted cell;
+- refuses PostgreSQL's own `postgres` database, another encoding or locale, somebody else's
+  tables, a database of the per-store layout, and one in which a server has already stored something;
+- gives `kypost_system` and `kypost_purge` the passwords in `KYPOST_SYSTEM_DATABASE_URL` and
+  `KYPOST_PURGE_DATABASE_URL` (or their `_FILE`), and `kypost` the one in `KYPOST_DATABASE_URL`
+  only if it has none yet. PostgreSQL gets salted verifiers, never a password, and does not log
+  those statements. Then it signs in as each role.
+
+All of it but the last check is one transaction. If it stops, nothing has changed; run it
+again. It may also run again after it finished, until a server has started on the database.
+For later releases and for new keys use `provision` without the switch.
+
+Provisioning, with or without the switch, sets timeouts on the roles, and those hold in
+**every database of the PostgreSQL cluster**. They are too short for servers of the per-store
+layout, which use the role `kypost` too. The command prints the settings. To go back to servers of
+that layout, stop every KyPost process and run
+
+```
+kypost-server shared-v2 role-settings --database-url-file <file> per-store
+```
+
+with the superuser URL. It changes only those settings and refuses while a KyPost role is
+connected. `shared` in place of `per-store` sets them again.
+
+#### Load run of the connection pools
+
+`TestPoolLoad` (`backend/internal/app/pool_load_test.go`) compares the two layouts' connection
+pools under load. It starts two web servers and a daemon, each a process of its own, with
+invented people, and a bucket, a KyIdentity and a DNS server of its own on loopback. Build it with
+`GOOS=linux go test -c -o app.test ./internal/app` in `backend` and run it on the
+machine you want to measure. It creates and drops databases, creates KyPost's roles and changes
+their settings: give it a **throwaway** PostgreSQL 18 cluster behind a throwaway PgBouncer, never one
+that holds anything. Both listen on loopback only and trust their clients (`trust`), because the
+driver uses no passwords.
+
+```
+POOL_LOAD=shared POOL_LOAD_TENANT=8 POOL_LOAD_SYSTEM=8 POOL_LOAD_OUT=<directory> \
+POOL_LOAD_STAGES=<reads:sends:accepts:seconds,…> \
+KYPOST_TEST_DATABASE_URL=<superuser URL, direct> POOL_LOAD_BOUNCER=<host:port of PgBouncer> \
+./app.test -test.run '^TestPoolLoad$' -test.v -test.timeout 60m
+```
+
+`POOL_LOAD=base` runs the per-store layout with one pool of `POOL_LOAD_TENANT` connections.
+`POOL_LOAD_STAGES` lists the stages: reads, sends and incoming mails per second, and how many
+seconds the stage lasts (`40:1:4:45,80:2:8:120`). The
+result is `report.txt` in the directory: response times and errors per stage, and what waited in
+PgBouncer and PostgreSQL. Stop the run if anything else on the machine suffers.
 
 #### Erasing mail
 
