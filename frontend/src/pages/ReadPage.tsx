@@ -24,7 +24,7 @@ import { getPGPMessagePayload } from "../api/pgp";
 import { listContacts } from "../api/contacts";
 import { privateContacts } from "../lib/contactBook";
 import { listGeneration, listHeaders, listKey, listSenderName, rememberDecrypted, useListHeaders } from "./read/listHeaders";
-import { accountAddress, isClientProtected, needsUnlock, subscribePGPSession, type PGPSessionState } from "../lib/pgpSession";
+import { accountAddress, isClientProtected, needsUnlock, pgpCustody, subscribePGPSession, type PGPSessionState } from "../lib/pgpSession";
 import { PgpUnlockDialog } from "../components/PgpUnlockDialog";
 import { apiURL, downloadFile, getBytes, getJSON, mailboxHeaders, postJSON, selectedMailboxId, toErrorMessage } from "../api/client";
 import { usePagination } from "../hooks/usePagination";
@@ -68,7 +68,7 @@ import {
   READING_PANE_QUERY
 } from "./read/types";
 import type { InboxDeltaResponse } from "./read/inboxDelta";
-import { MORE_KEYS, NO_ACCESS } from "./read/encryption";
+import { encryptionState, MORE_KEYS, NO_ACCESS } from "./read/encryption";
 import { SaveToDrive } from "./read/SaveToDrive";
 import { OfficeActions } from "./read/OfficeActions";
 import { loadDriveStatus, officeViewable, type DriveStatus } from "../api/kydrive";
@@ -296,12 +296,13 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   // a verdict computed for one mailbox's UID 7 be served for a DIFFERENT
   // message at UID 7 in another — including its green "signature verified"
   // badge. Qualify with `mailbox` as listed: "" and "INBOX" select different
-  // folders when the account's default is another folder.
-  const decryptedKey = (messageId: string) => `${mailbox}\u0000${messageId}`;
+  // folders when the account's default is another folder. A folder that was
+  // rebuilt numbers its mail anew, so time and sender count too (listKey).
+  const decryptedKey = (item: Pick<InboxEmail, "messageId" | "atUtc" | "sender">) => listKey(box, mailbox, item);
   const withdrawalTarget = inJunk && boxName?.kind === "shared" && !canCreateReport ? selected : null;
   const canWithdrawOwnIntent = useCanWithdrawOwnIntent(box, reportActor, withdrawalTarget?.messageId,
-    withdrawalTarget ? decrypted[decryptedKey(withdrawalTarget.messageId)]?.receipt ?? withdrawalTarget.receipt : undefined);
-  const selectedAttachments = selected ? decrypted[decryptedKey(selected.messageId)]?.attachments : undefined;
+    withdrawalTarget ? decrypted[decryptedKey(withdrawalTarget)]?.receipt ?? withdrawalTarget.receipt : undefined);
+  const selectedAttachments = selected ? decrypted[decryptedKey(selected)]?.attachments : undefined;
   // cid: images a decrypted body references, built once per decrypted message.
   const inlineImages = useMemo(() => inlineImageMap(selectedAttachments ?? []), [selectedAttachments]);
 
@@ -318,7 +319,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     if (!message || !message.pgpEncrypted || message.pgpDecryptError) {
       return;
     }
-    if (!isClientProtected() || decrypted[decryptedKey(message.messageId)]) {
+    if (!isClientProtected() || decrypted[decryptedKey(message)]) {
       return;
     }
     if (needsUnlock()) {
@@ -338,14 +339,14 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
           firstAddressFromText(message.sender || ""),
           {
             addresses: listAddressesFromText([message.sentTo, message.cc].filter(Boolean).join(", ")),
-            from: keySearch?.key === decryptedKey(message.messageId) ? keySearch.from : 0
+            from: keySearch?.key === decryptedKey(message) ? keySearch.from : 0
           }
         );
         if (cancelled) return;
         rememberDecrypted(listKey(box, listedMailbox, message), listGen, result.protectedHeaders, result.body, result.bodyMode);
         setDecrypted((prev) => ({
           ...prev,
-          [decryptedKey(message.messageId)]: {
+          [decryptedKey(message)]: {
             receipt: result.receipt,
             body: result.body,
             // Read off the decrypted entity's own Content-Type by pgpClient.
@@ -371,7 +372,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
         if (cancelled) return;
         setDecrypted((prev) => ({
           ...prev,
-          [decryptedKey(message.messageId)]: {
+          [decryptedKey(message)]: {
             body: "",
             signed: false,
             verified: false,
@@ -412,7 +413,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     if (!message || !message.pgpSigned || message.pgpEncrypted) {
       return;
     }
-    if (decrypted[decryptedKey(message.messageId)]) {
+    if (decrypted[decryptedKey(message)]) {
       return;
     }
 
@@ -444,7 +445,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
         if (cancelled) return;
         setDecrypted((prev) => ({
           ...prev,
-          [decryptedKey(message.messageId)]: {
+          [decryptedKey(message)]: {
             body: result.body,
             bodyMode: result.bodyMode,
             signed: result.signed,
@@ -471,7 +472,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
         // body too.
         setDecrypted((prev) => ({
           ...prev,
-          [decryptedKey(message.messageId)]: {
+          [decryptedKey(message)]: {
             body: "",
             signed: true,
             verified: false,
@@ -493,7 +494,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     // guard reads the latest value through the closure on each selection change.
     // The two flags are: a row from search learns them only with its body.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selected?.messageId, selected?.pgpSigned === true, selected?.pgpEncrypted === true, listedMailbox]);
+  }, [selected && decryptedKey(selected), selected?.pgpSigned === true, selected?.pgpEncrypted === true, listedMailbox]);
 
   const swipeSessionRef = useRef<{
     messageId: string;
@@ -605,8 +606,14 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
       // may clear swipe state, because a delta can land mid-dismiss and
       // un-hide a row whose action is still in flight.
       const nextByTab = data.delta ? applyInboxDelta(byTabRef.current, data) : data.byTab ?? {};
+      // A number that now names another message: every action sends only the number,
+      // so nothing chosen or opened under it before may stay.
+      const before = new Map(Object.values(byTabRef.current).flat().map((row) => [row.messageId, decryptedKey(row)]));
+      const now = new Map(Object.values(nextByTab).flat().map((row) => [row.messageId, decryptedKey(row)]));
+      setSelected((current) => current && (now.get(current.messageId) ?? decryptedKey(current)) !== decryptedKey(current) ? null : current);
       setByTab(nextByTab);
       const surviving = messageIDsIn(nextByTab);
+      before.forEach((key, id) => { if (now.get(id) !== key) surviving.delete(id); });
       if (!data.delta) {
         setSwipeRows({});
         setSwipeRemovedIds([]);
@@ -1528,7 +1535,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   // carries. Shares attachmentQuery with the attachment endpoints because
   // /api/mail/body takes the identical messageId+mailbox pair.
   async function fetchMessageBody(item: InboxEmail): Promise<MessageBody> {
-    const key = decryptedKey(item.messageId);
+    const key = decryptedKey(item);
     const cached = bodyCacheRef.current.get(key);
     if (cached) return cached;
 
@@ -1637,8 +1644,8 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
       // Every caller is a bare `void openEmailDetails(item)`, so a rejection
       // here would surface as an unhandled one and nothing else.
       let withBody = item;
-      // First of all the body: only it says for certain that the draft is encrypted.
-      if (item.body === undefined && !item.pgpEncrypted) {
+      // First of all the body: only it says for certain whether the draft is encrypted.
+      if (item.body === undefined) {
         try {
           withBody = { ...item, ...(await fetchMessageBody(item)) };
         } catch (e) {
@@ -1686,7 +1693,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
         }
         return;
       }
-      const draft = displayBody(withBody, decrypted[decryptedKey(item.messageId)]);
+      const draft = displayBody(withBody, decrypted[decryptedKey(item)]);
       // The attachments are parts of the stored draft. Reopen them too, or Send
       // goes out without them; refuse to open a partial draft. Pinned to this
       // page's mailbox: the user may have switched mailboxes since the click.
@@ -1774,7 +1781,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
 
   const ownMailbox = mailboxes.find((m) => (box ? m.id === box : m.kind === "primary"));
   const ownAddresses = () => ownMailbox?.addresses ?? [];
-  const decryptedView = (item: InboxEmail) => decrypted[decryptedKey(item.messageId)];
+  const decryptedView = (item: InboxEmail) => decrypted[decryptedKey(item)];
 
   // The receipt's recipients come with the body; a failed fetch leaves From
   // for the user to choose rather than the primary. So does a missing mailbox list.
@@ -1820,7 +1827,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
       sentTo: firstAddressFromText(selected.sender || ""),
       subject: ensureSubjectPrefix(displaySubject(selected, decryptedView(selected)), "Re:"),
       intent: "reply",
-      body: buildReplyBody(selected, decrypted[decryptedKey(selected.messageId)])
+      body: buildReplyBody(selected, decrypted[decryptedKey(selected)])
     });
     setSelected(null);
   }
@@ -1833,7 +1840,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
       sentTo: "",
       subject: ensureSubjectPrefix(displaySubject(selected, decryptedView(selected)), "Fwd:"),
       intent: "forward",
-      body: buildForwardBody(selected, decrypted[decryptedKey(selected.messageId)], hiddenInForward(selected, delivered))
+      body: buildForwardBody(selected, decrypted[decryptedKey(selected)], hiddenInForward(selected, delivered))
     });
     setSelected(null);
   }
@@ -1870,31 +1877,44 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
       cc: recipients.cc,
       subject: ensureSubjectPrefix(displaySubject(selected, decryptedView(selected)), "Re:"),
       intent: "reply",
-      body: buildReplyBody(selected, decrypted[decryptedKey(selected.messageId)])
+      body: buildReplyBody(selected, decrypted[decryptedKey(selected)])
     });
     setSelected(null);
   }
 
   // List rows are loaded without bodies (bodies=0): fetch each one first, or
-  // every page prints "No message body available". Encrypted rows stay as
-  // they are; only the reader shows their decrypted text.
+  // every page prints "No message body available". The answer also says for
+  // certain what is encrypted; that prints from what the reader decrypted.
   async function printListed(items: InboxEmail[]) {
     try {
       printEmails(await Promise.all(items.map(async (item) =>
-        item.body !== undefined || item.pgpEncrypted ? item : { ...item, ...(await fetchMessageBody(item)) }
+        item.body !== undefined ? item : { ...item, ...(await fetchMessageBody(item)) }
       )));
     } catch (e) {
       setActionError(toErrorMessage(e, "could not load the messages to print"));
     }
   }
 
+  // Encrypted mail nobody opened, or that did not open: only a placeholder could be printed or forwarded.
+  const notOpen = (item: InboxEmail) => item.pgpEncrypted === true
+    && encryptionState(item, decryptedView(item), pgpCustody() !== "other") !== "encrypted";
+  // The open message while its text is still on its way. One that failed can still be answered.
+  const opening = selected !== null && (selected.body === undefined || decryptingId === selected.messageId);
+  const nothingToPassOn = selected !== null && !decryptedView(selected)?.bodyFromVerifiedPart
+    && (opening || bodyStatus !== "" || notOpen(selected));
+
   function printEmails(items: InboxEmail[]) {
     if (items.length === 0) return;
+    const closed = items.filter(notOpen).length;
+    if (closed > 0) {
+      setActionError(`${closed} of ${items.length} messages are encrypted and not open, so nothing was printed. Open them first, or leave them out.`);
+      return;
+    }
     const sections = items
       .map((item, index) => {
         // displayBody, so printing a client-protected account's mail prints the
         // decrypted text at its own render mode rather than the envelope's.
-        const resolved = displayBody(item, decrypted[decryptedKey(item.messageId)]);
+        const resolved = displayBody(item, decrypted[decryptedKey(item)]);
         const body = resolved.body || "No message body available.";
         const isHtml = resolved.mode === "html" && Boolean(resolved.body);
         // Sender-controlled HTML must pass through the sanitizer here just like
@@ -1961,7 +1981,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     <section className="panel read-page-panel">
       {spamTarget && reportActor && <SpamDialog userId={reportActor} key={spamTarget.messageId} messageRef={spamTarget.messageId} box={box}
         shared={boxName?.shared === true} undo={inJunk}
-        receipt={decrypted[decryptedKey(spamTarget.messageId)]?.receipt ?? spamTarget.receipt}
+        receipt={decrypted[decryptedKey(spamTarget)]?.receipt ?? spamTarget.receipt}
         dismiss={() => setSpamTarget(null)}
         saved={() => { setSpamTarget(null); setSelected(null); void loadInbox(); }}
         moveOnly={async () => {
@@ -2103,7 +2123,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                         className={`inbox-row ${item.status === "read" ? "" : "inbox-row-unread"}`.trim()}
                         data-open={selected?.messageId === item.messageId || undefined}
                       >
-                        <EncryptionCell email={item} local={decrypted[decryptedKey(item.messageId)]} clientProtected={isClientProtected()} />
+                        <EncryptionCell email={item} local={decrypted[decryptedKey(item)]} clientProtected={isClientProtected()} />
                         <td className="inbox-cell">
                           {/* Not setSelected: opening a message is more than
                               assigning it. openEmailDetails also clears the
@@ -2301,7 +2321,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                           />
                         </label>
                       </td>
-                      <EncryptionCell email={item} local={decrypted[decryptedKey(item.messageId)]} clientProtected={isClientProtected()} />
+                      <EncryptionCell email={item} local={decrypted[decryptedKey(item)]} clientProtected={isClientProtected()} />
                       <td className="inbox-cell">
                         {swipeState?.showHint ? (
                           <span
@@ -2356,7 +2376,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
             ) : null}
             <div className="email-reader-head">
               <h2 id="email-reader-title" className="email-reader-title" ref={readerTitleRef} tabIndex={-1}>
-                {decrypted[decryptedKey(selected.messageId)]?.subject ?? selected.subject ?? "(no subject)"}
+                {decrypted[decryptedKey(selected)]?.subject ?? selected.subject ?? "(no subject)"}
               </h2>
               <button type="button" className="btn-ghost icon-button email-reader-close" aria-label="Close" title="Close" onClick={() => setSelected(null)}>
                 <CloseIcon />
@@ -2364,9 +2384,9 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
             </div>
             <div className="email-reader-actions">
               <div className="email-reader-reply">
-                <button type="button" onClick={() => void replyToSelectedEmail()} disabled={actionLoading}>Reply</button>
-                <button type="button" onClick={() => void replyAllToSelectedEmail()} disabled={actionLoading}>Reply All</button>
-                <button type="button" onClick={() => void forwardSelectedEmail()} disabled={actionLoading}>Forward</button>
+                <button type="button" onClick={() => void replyToSelectedEmail()} disabled={actionLoading || opening}>Reply</button>
+                <button type="button" onClick={() => void replyAllToSelectedEmail()} disabled={actionLoading || opening}>Reply All</button>
+                <button type="button" onClick={() => void forwardSelectedEmail()} disabled={actionLoading || nothingToPassOn}>Forward</button>
                 {calendarOrigin && mayMeet(selected) ? <button type="button" onClick={replyWithMeeting}>Reply with meeting</button> : null}
               </div>
               {ownBox ? <button type="button" className="btn-danger email-reader-delete" onClick={() => applyInboxAction("delete", [selected.messageId], { closeModal: true })} disabled={actionLoading}>
@@ -2383,7 +2403,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                     : { id: "flag", label: "Flag…", icon: <FlagIcon />, onClick: () => setFlagTarget([selected.messageId]) },
                   { id: "read", label: selected.status === "read" ? "Mark as unread" : "Mark as Read", icon: <CheckIcon />, onClick: () => applyInboxAction(selected.status === "read" ? "unread" : "read", [selected.messageId]) }] : []),
                   ...((canCreateReport || (inJunk && canWithdrawOwnIntent)) && bodyStatus !== "loading" && decryptingId !== selected.messageId ? [{ id: "spam", label: inJunk ? "Not Spam" : "Mark as Spam", icon: <WarningIcon />, onClick: () => setSpamTarget(selected) }] : []),
-                  { id: "print", label: "Print", icon: <PrintIcon />, onClick: () => printEmails([selected]) },
+                  { id: "print", label: "Print", icon: <PrintIcon />, onClick: () => printEmails([selected]), off: nothingToPassOn },
                   {
                     // Keyed by id, not label: this label flips, and a new key would remount the focused button.
                     id: "remote-content",
@@ -2392,7 +2412,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                     onClick: () => setShowImagesFor((current) => (current === selected.messageId ? null : selected.messageId)),
                     always: true
                   }
-                ].map(({ id, label, icon, onClick, always }) => (
+                ].map(({ id, label, icon, onClick, always, off }) => (
                   <button
                     key={id}
                     type="button"
@@ -2401,7 +2421,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                     aria-label={label}
                     title={label}
                     onClick={onClick}
-                    disabled={!always && actionLoading}
+                    disabled={off || (!always && actionLoading)}
                   >
                     <span className="inbox-action-icon" aria-hidden="true">{icon}</span>
                     <span className="inbox-action-text">{label}</span>
@@ -2456,7 +2476,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                 // local decrypt or the local signature check, not from the
                 // server. Fall back to the server's fields for legacy accounts'
                 // encrypted mail — the one case where the server still has one.
-                const local = decrypted[decryptedKey(selected.messageId)];
+                const local = decrypted[decryptedKey(selected)];
                 // Anybody can write these headers into a message of theirs; they count only in Sent.
                 const copies = folderKind === "sent" ? local?.protectedHeaders : undefined;
                 const explained = Boolean(local?.protection || copies?.readableRecipients);
@@ -2500,7 +2520,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                     {local?.moreKeysFrom !== undefined && !decryptingNow ? (
                       <button type="button" className="contacts-action" style={{ marginLeft: 6 }}
                         onClick={() => {
-                          const key = decryptedKey(selected.messageId);
+                          const key = decryptedKey(selected);
                           setDecrypted(({ [key]: _tried, ...rest }) => rest);
                           setKeySearch({ key, from: local.moreKeysFrom! });
                         }}>
@@ -2600,13 +2620,13 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                 // or ciphertext, where the server's outer list could include an
                 // unsigned part appended in transit. See displayBody for the
                 // same rule applied to the body.
-                const view = decrypted[decryptedKey(selected.messageId)];
+                const view = decrypted[decryptedKey(selected)];
                 if (view?.bodyFromVerifiedPart && !view.error) {
                   return <DecryptedAttachments attachments={view.attachments ?? []} omitted={view.attachmentsOmitted ?? 0} />;
                 }
                 return null;
               })()}
-              {selected.hasAttachments && !decrypted[decryptedKey(selected.messageId)]?.bodyFromVerifiedPart ? (
+              {selected.hasAttachments && !decrypted[decryptedKey(selected)]?.bodyFromVerifiedPart ? (
                 <div className="email-attachments">
                   <strong>Attachments:</strong>
                   {attachmentsLoading ? <span className="email-attachments-status"> loading…</span> : null}
@@ -2651,14 +2671,14 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                 </div>
               ) : null}
               {(() => {
-                const invitePart = decrypted[decryptedKey(selected.messageId)]?.bodyFromVerifiedPart ? undefined : inviteAttachment(attachments);
+                const invitePart = decrypted[decryptedKey(selected)]?.bodyFromVerifiedPart ? undefined : inviteAttachment(attachments);
                 // The body brings the receipt that says which address may answer, the list which are masked.
                 if (!invitePart || selected.body === undefined || !mailboxesKnown) return null;
                 // The primary's own address list may be empty on an IMAP account; the bootstrap knows it.
                 const own = ownAddresses();
                 return (
                   <InviteCard
-                    key={`${decryptedKey(selected.messageId)}:${invitePart.index}`}
+                    key={`${decryptedKey(selected)}:${invitePart.index}`}
                     attachment={invitePart}
                     query={attachmentQuery(selected)}
                     messageId={selected.messageId}
@@ -2675,10 +2695,10 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                 // Inbox only and never on flagged mail: no copy shortcut for
                 // a message already judged suspicious.
                 if (isFlaggedPhishing(selected) || (mailbox && mailbox.toUpperCase() !== "INBOX")) return null;
-                const { body, mode } = displayBody(selected, decrypted[decryptedKey(selected.messageId)]);
+                const { body, mode } = displayBody(selected, decrypted[decryptedKey(selected)]);
                 return (
                   <OtpCard
-                    key={decryptedKey(selected.messageId)}
+                    key={decryptedKey(selected)}
                     subject={selected.subject}
                     body={body}
                     mode={mode}
@@ -2696,13 +2716,13 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                     key="raw"
                     className="email-reader-body-block email-reader-raw"
                   >
-                    {displayBody(selected, decrypted[decryptedKey(selected.messageId)]).body || emptyBodyText}
+                    {displayBody(selected, decrypted[decryptedKey(selected)]).body || emptyBodyText}
                   </pre>
                 ) : null}
                 {!showRawEmail ? (() => {
                   // Body and mode come from one place, together. See
                   // read/body.ts for why picking them separately is the bug.
-                  const { body, mode } = displayBody(selected, decrypted[decryptedKey(selected.messageId)]);
+                  const { body, mode } = displayBody(selected, decrypted[decryptedKey(selected)]);
                   const shown = body || emptyBodyText;
 
                   if (mode === "html" && body) {

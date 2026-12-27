@@ -18,7 +18,7 @@ vi.mock("../api/pgp", () => ({
   getPGPMessagePayload: () => Promise.resolve({ messageId: "41", mailbox: "INBOX", encryptedPayload: "cipher", signerKeys: [] })
 }));
 vi.mock("../lib/pgpClient", () => ({ decryptMessage, decryptForList: () => Promise.reject(new Error("closed")), verifySignedMessage: vi.fn() }));
-vi.mock("../lib/pgpSession", () => ({ isClientProtected: () => true, needsUnlock: () => false, subscribePGPSession: () => () => {}, loadPGPSession: vi.fn() }));
+vi.mock("../lib/pgpSession", () => ({ isClientProtected: () => true, pgpCustody: () => "client", needsUnlock: () => false, subscribePGPSession: () => () => {}, loadPGPSession: vi.fn() }));
 vi.mock("../components/PgpUnlockDialog", () => ({ PgpUnlockDialog: () => null }));
 
 import { MailboxContext } from "../app/mailboxes";
