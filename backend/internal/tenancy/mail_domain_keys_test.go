@@ -142,6 +142,10 @@ func newKeeper(t *testing.T) *keeperFixture {
 			f.takeReport(w, r, parts[0])
 		case len(parts) == 1 && parts[0] == "rotations" && r.Method == http.MethodGet && r.URL.RawQuery == "cell="+oneCell:
 			_ = json.NewEncoder(w).Encode(map[string]any{"rotations": append([]rotationRequest{}, f.requests...)})
+		case r.URL.Path == "/api/suite/v1/org-domains/rotations" && r.URL.RawQuery == "cell=down":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case r.URL.Path == "/api/suite/v1/org-domains/rotations" && r.URL.RawQuery == "cell=malformed":
+			_, _ = w.Write([]byte(`{}`))
 		case len(parts) == 2 && parts[1] == "rotation" && r.Method == http.MethodPost:
 			var in struct {
 				ID      string `json:"request_id"`

@@ -459,7 +459,9 @@ func (k DomainKeeper) tend(ctx context.Context, l domainLabel, opened map[int64]
 				continue
 			}
 			opened[key.generation] = private
-			if verified && key.published == 0 && k.Publisher != nil {
+			// Also a record that is gone: a replica that stood still for minutes may have
+			// deleted it for the slot's last key.
+			if verified && (key.published == 0 || key.keyCheck == checkMissing) && k.Publisher != nil {
 				err := k.publish(ctx, l, key, private)
 				fail("DKIM record "+key.selector, err)
 				if err == nil {
