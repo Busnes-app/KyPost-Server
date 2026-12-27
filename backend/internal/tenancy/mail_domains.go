@@ -76,10 +76,13 @@ const RelinkWithin = 90 * 24 * time.Hour
 // follows is the scope of a binding that holds its domain for the first time: that of its
 // organisation's last binding of the domain, if that one ended within RelinkWithin and no
 // other organisation has held the domain since, else its own. known is every other binding.
+// KyIdentity numbers the changes of all bindings with one counter, so revisions also order
+// those of different organisations. One of its own that never held the domain has no scope and
+// does not count; another organisation's does, because the feed does not tell the two apart.
 func (d MailDomain) follows(known []MailDomain, now time.Time) string {
 	var last MailDomain
 	for _, k := range known {
-		if k.Domain == d.Domain && k.Org == d.Org && k.ID != d.ID && k.State == DomainRemoved && k.Revision > last.Revision {
+		if k.Domain == d.Domain && k.Org == d.Org && k.ID != d.ID && k.State == DomainRemoved && k.scope != "" && k.Revision > last.Revision {
 			last = k
 		}
 	}
@@ -91,7 +94,7 @@ func (d MailDomain) follows(known []MailDomain, now time.Time) string {
 			return d.ID
 		}
 	}
-	return cmp.Or(last.scope, last.ID)
+	return last.scope
 }
 
 func (d MailDomain) bound() bool {
@@ -344,27 +347,32 @@ type LiveMailDomain struct {
 	Holder string
 }
 
-// LiveMailDomains lists them, or only domain unless that is "".
-func LiveMailDomains(ctx context.Context, db *sql.DB, domain string) ([]LiveMailDomain, error) {
-	query, args := `SELECT d.domain, d.scope, d.org_id, COALESCE(CASE WHEN o.holder_revision = o.revision THEN o.holder END, '')
- FROM mail_domains d LEFT JOIN orgs o ON o.id = d.org_id WHERE d.state IN ('verified','lapsed') AND d.scope <> ''`, []any(nil)
+// LiveMailDomains lists them, or only domain unless that is "". dormant lists the others whose
+// addresses may work again: a binding that waits, or one removed no longer than RelinkWithin ago.
+func LiveMailDomains(ctx context.Context, db *sql.DB, domain string) (live, dormant []LiveMailDomain, err error) {
+	query, args := `SELECT d.domain, d.scope, d.org_id, COALESCE(CASE WHEN o.holder_revision = o.revision THEN o.holder END, ''), d.state IN ('verified','lapsed')
+ FROM mail_domains d LEFT JOIN orgs o ON o.id = d.org_id WHERE d.scope <> '' AND (d.state <> 'removed' OR d.removed_at >= ?)`, []any{time.Now().Add(-RelinkWithin).Unix()}
 	if domain != "" {
-		query, args = query+` AND d.domain = ?`, []any{domain}
+		query, args = query+` AND d.domain = ?`, append(args, domain)
 	}
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
-	var out []LiveMailDomain
 	for rows.Next() {
 		var d LiveMailDomain
-		if err := rows.Scan(&d.Domain, &d.Scope, &d.Org, &d.Holder); err != nil {
-			return nil, err
+		var works bool
+		if err := rows.Scan(&d.Domain, &d.Scope, &d.Org, &d.Holder, &works); err != nil {
+			return nil, nil, err
 		}
-		out = append(out, d)
+		if works {
+			live = append(live, d)
+		} else {
+			dormant = append(dormant, d)
+		}
 	}
-	return out, rows.Err()
+	return live, dormant, rows.Err()
 }
 
 // SetHolder records the account holder ("" for none) KyIdentity listed with org's revision.

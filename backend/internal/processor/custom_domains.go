@@ -25,7 +25,7 @@ type ledgerDomains struct {
 }
 
 func (l ledgerDomains) Live(ctx context.Context, domain string) (map[string]sso.CustomDomain, error) {
-	rows, err := tenancy.LiveMailDomains(ctx, l.db, domain)
+	rows, _, err := tenancy.LiveMailDomains(ctx, l.db, domain)
 	if err != nil {
 		return nil, err
 	}
@@ -35,6 +35,18 @@ func (l ledgerDomains) Live(ctx context.Context, domain string) (map[string]sso.
 		live[d.Domain] = sso.CustomDomain{Scope: d.Scope, Org: d.Org, HolderIssuer: issuer, HolderSubject: d.Holder}
 	}
 	return live, nil
+}
+
+func (l ledgerDomains) Dormant(ctx context.Context) (map[string]bool, error) {
+	_, rows, err := tenancy.LiveMailDomains(ctx, l.db, "")
+	if err != nil {
+		return nil, err
+	}
+	scopes := make(map[string]bool, len(rows))
+	for _, d := range rows {
+		scopes[d.Scope] = true
+	}
+	return scopes, nil
 }
 
 func (l ledgerDomains) SubjectOrg(ctx context.Context, issuer, subject string) (string, error) {

@@ -16,6 +16,7 @@ import (
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/processor"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
 
@@ -60,6 +61,18 @@ func (fx *orgFixture) holderCall(m orgMember, method, path, body string) *httpte
 	return fx.staffCallGrant(m.User, method, path, body, "", func(g *ssoStepUp) { g.Org = m.OrgID })
 }
 
+// domainHolder is ctx for the account holder of address's domain, or ctx where it is not a
+// customer's.
+func (fx *orgFixture) domainHolder(ctx context.Context, address string) context.Context {
+	fx.t.Helper()
+	live, err := fx.srv.ssoLifecycle.Custom.Live(ctx, sso.AddressDomain(address))
+	check(fx, err)
+	for _, d := range live {
+		return sso.WithAccountHolder(ctx, sso.AccountHolder{Org: d.Org, Issuer: d.HolderIssuer, Subject: d.HolderSubject})
+	}
+	return ctx
+}
+
 // seedDomainAddress gives m an address on its organisation's own domain, released or active.
 func seedDomainAddress(released bool) func(fx *orgFixture, m orgMember) string {
 	return func(fx *orgFixture, m orgMember) string {
@@ -67,10 +80,11 @@ func seedDomainAddress(released bool) func(fx *orgFixture, m orgMember) string {
 		if released {
 			address = "sales" + strings.TrimPrefix(address, "info")
 		}
-		_, err := fx.srv.ssoLifecycle.AddNativeAlias(context.Background(), fx.srv.stateDir, m.extra, address)
+		ctx := fx.domainHolder(context.Background(), address)
+		_, err := fx.srv.ssoLifecycle.AddNativeAlias(ctx, fx.srv.stateDir, m.extra, address)
 		check(fx, err)
 		if released {
-			_, err = fx.srv.ssoLifecycle.ReleaseNativeAlias(context.Background(), fx.srv.stateDir, address)
+			_, err = fx.srv.ssoLifecycle.ReleaseNativeAlias(ctx, fx.srv.stateDir, address)
 			check(fx, err)
 		}
 		return address
@@ -230,13 +244,55 @@ func TestDomainAddressesLifecycle(t *testing.T) {
 		t.Errorf("reassigned: %+v %v", x, err)
 	}
 
-	// Staff do the same through their own routes, for the organisation they selected only.
-	staffAdd := func(org, box, address string) *httptest.ResponseRecorder {
-		return fx.staffCall(staff, "POST", "/api/admin/mail-addresses", `{"mailbox":"`+box+`","address":"`+address+`"}`, org)
+	// Staff neither see nor change these addresses; their own routes serve every other one.
+	const admin = "/api/admin/mail-addresses"
+	for _, domain := range []string{"acme.example", "beta.example"} {
+		refused("staff add on "+domain, fx.staffCall(staff, "POST", admin, `{"mailbox":"`+fx.a.extra+`","address":"desk@`+domain+`"}`, orgA), http.StatusConflict)
 	}
-	refused("staff", staffAdd(orgA, fx.a.extra, "desk@acme.example"), http.StatusOK)
-	if w := staffAdd(orgA, fx.a.extra, "desk@beta.example"); w.Code != http.StatusConflict {
-		t.Errorf("staff gave A an address on B's domain: %d %s", w.Code, w.Body)
+	refused("staff release", fx.staffCall(staff, "DELETE", admin+"/info@acme.example", `{}`, orgA), http.StatusNotFound)
+	refused("release for staff", fx.holderCall(fx.a, "DELETE", "/api/domain-addresses/admin@acme.example", `{}`), http.StatusOK)
+	refused("staff reassign", fx.staffCall(staff, "POST", admin+"/admin@acme.example/reassign", `{"mailbox":"`+fx.other.extra+`"}`, orgA), http.StatusNotFound)
+	w := fx.staffCall(staff, "GET", admin, "", orgA)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "quiet@example.test") || strings.Contains(w.Body.String(), "acme.example") {
+		t.Errorf("staff list: %d %s", w.Code, w.Body)
+	}
+	refused("staff on a platform alias", fx.staffCall(staff, "DELETE", admin+"/quiet@example.test", `{}`, orgA), http.StatusOK)
+}
+
+// lateHolder names another account holder as soon as the request was admitted.
+type lateHolder struct {
+	sso.CustomDomains
+	admitted bool
+}
+
+func (d *lateHolder) Live(ctx context.Context, domain string) (map[string]sso.CustomDomain, error) {
+	live, err := d.CustomDomains.Live(ctx, domain)
+	if d.admitted {
+		for name, x := range live {
+			x.HolderSubject = "somebody-else"
+			live[name] = x
+		}
+	}
+	d.admitted = true
+	return live, err
+}
+
+// The account holder changes between the request's check and the ledger's write.
+func TestDomainAddressesOfAFormerHolder(t *testing.T) {
+	fx, _ := newOrgFixture(t)
+	ownDomains(t, fx)
+	namePolicyFixture(t, fx.srv, allowTestName)
+	real := fx.srv.ssoLifecycle.Custom
+	for _, late := range []bool{true, false} {
+		if late {
+			fx.srv.ssoLifecycle.Custom = &lateHolder{CustomDomains: real}
+		} else {
+			fx.srv.ssoLifecycle.Custom = real
+		}
+		w := fx.holderCall(fx.a, "POST", "/api/domain-addresses", `{"mailbox":"`+fx.a.extra+`","address":"info@acme.example"}`)
+		if late && (w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "account_holder_only")) || !late && w.Code != http.StatusOK {
+			t.Errorf("late %t: %d %s", late, w.Code, w.Body)
+		}
 	}
 }
 
@@ -250,7 +306,7 @@ func TestDomainAddressesDoNotSend(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, address := range []string{"info@acme.example", "second@example.test"} {
-		if _, err := fx.srv.ssoLifecycle.AddNativeAlias(t.Context(), fx.srv.stateDir, fx.a.extra, address); err != nil {
+		if _, err := fx.srv.ssoLifecycle.AddNativeAlias(fx.domainHolder(t.Context(), address), fx.srv.stateDir, fx.a.extra, address); err != nil {
 			t.Fatal(err)
 		}
 	}

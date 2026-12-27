@@ -3,6 +3,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -57,8 +58,9 @@ func customAddresses(t *testing.T) (r *receivingRuntime, created []users.User, a
 		t.Fatal(err)
 	}
 	r.life.Custom = processor.LedgerDomains(r.tenancy, sso.NewStore(r.configDir))
+	holder := sso.WithAccountHolder(t.Context(), sso.AccountHolder{Org: receivingOrgA, Issuer: created[0].SSOIssuer, Subject: created[0].SSOSub})
 	for _, address := range []string{"info@acme.example", "info@xn--mller-kva.example"} {
-		if _, err := r.life.AddNativeAlias(t.Context(), r.stateDir, assignment(t, r, created[0]).Owner.Mailbox, address); err != nil {
+		if _, err := r.life.AddNativeAlias(holder, r.stateDir, assignment(t, r, created[0]).Owner.Mailbox, address); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -228,6 +230,136 @@ func TestHostedCustomDomainEndsBeforeTheMessage(t *testing.T) {
 	}
 }
 
+// passDomain gives acme.example to org B under a new binding, as a poll does, before any pass of
+// the ledger.
+func passDomain(t *testing.T, r *receivingRuntime) {
+	t.Helper()
+	if _, err := r.tenancy.Exec(`UPDATE mail_domains SET org_id = ?, scope = ? WHERE domain = 'acme.example'`, receivingOrgB, "99999999-9999-4999-8999-999999999999"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const plainMessage = "Subject: x\r\n\r\nx"
+
+// The domain passes to another organisation between RCPT and the message's end: nothing
+// reaches the former one, the mail for postmaster@ included.
+func TestHostedCustomDomainPassesBeforeTheMessage(t *testing.T) {
+	r, created, _ := customAddresses(t)
+	for _, name := range []string{"info", "postmaster"} {
+		if err := r.bind(t.Context(), name, tlsSender, name+"@acme.example"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	passDomain(t, r)
+	for _, name := range []string{"info", "postmaster"} {
+		if err := r.acceptWithRecipients(t.Context(), name, tlsSender, strings.NewReader(plainMessage), name+"@acme.example"); !errors.Is(err, ingress.ErrRoute) {
+			t.Errorf("%s: %v", name, err)
+		}
+		// Past the check before the fence, which the domain passed a moment too early.
+		d, err := r.holding.GetMetadata(t.Context(), r.gatewayID(), name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.commitAccept(t.Context(), d, tlsSender, name+"@acme.example", []byte(plainMessage), []sso.NativeDomain{}, ingress.ScanUnknown, receipt.Payload{}); !errors.Is(err, ingress.ErrRoute) {
+			t.Errorf("%s under the fence: %v", name, err)
+		}
+	}
+	// The binding alone refuses too, where the gateway does not name the recipients again.
+	if err := r.accept(t.Context(), "info", tlsSender, strings.NewReader(plainMessage)); !errors.Is(err, ingress.ErrRoute) {
+		t.Errorf("without recipients: %v", err)
+	}
+	pass(t, r, "worker")
+	for i := range created {
+		if got := inbox(t, r, created[i]); len(got) != 0 {
+			t.Errorf("member %d has %q", i, got)
+		}
+	}
+}
+
+// The mailbox's owner is no longer in the organisation that holds the domain.
+func TestHostedCustomAddressOwnerMovesBeforeTheMessage(t *testing.T) {
+	r, _, _ := customAddresses(t)
+	if err := r.bind(t.Context(), "moved", tlsSender, "info@acme.example"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.tenancy.Exec(`UPDATE mail_domains SET org_id = ? WHERE domain = 'acme.example'`, receivingOrgB); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.accept(t.Context(), "moved", tlsSender, strings.NewReader(plainMessage)); !errors.Is(err, ingress.ErrRoute) {
+		t.Fatal(err)
+	}
+}
+
+// Mail accepted for one organisation and not yet imported when the domain passes to another one
+// waits in quarantine, also before the ledger's pass has seen the change.
+func TestHostedCustomDomainPassesBeforeImport(t *testing.T) {
+	r, created, _ := customAddresses(t)
+	deliver(t, r, "passed", "info@acme.example")
+	passDomain(t, r)
+	pass(t, r, "worker")
+	for i := range created {
+		if got := inbox(t, r, created[i]); len(got) != 0 {
+			t.Errorf("member %d has %q", i, got)
+		}
+	}
+	if s := stateOf(t, r, r.gatewayID(), "passed"); s != "quarantined" {
+		t.Errorf("the delivery is %s", s)
+	}
+}
+
+// Customers' domains are turned off: a message whose recipient was bound before is put off, one
+// accepted before still arrives.
+func TestHostedCustomDomainsTurnedOff(t *testing.T) {
+	r, created, _ := customAddresses(t)
+	if err := r.bind(t.Context(), "staged", tlsSender, "info@acme.example"); err != nil {
+		t.Fatal(err)
+	}
+	deliver(t, r, "accepted", "info@acme.example")
+	r.customDomains, r.life.Custom = nil, nil
+	if err := r.accept(t.Context(), "staged", tlsSender, strings.NewReader(plainMessage)); !errors.Is(err, errDomainCopyOld) {
+		t.Errorf("staged: %v", err)
+	}
+	pass(t, r, "worker")
+	if got := inbox(t, r, created[0]); !slices.Equal(got, []string{"accepted"}) {
+		t.Errorf("inbox %q", got)
+	}
+}
+
+// The domains can't be read: neither the message nor the import is decided.
+func TestHostedCustomDomainsUnreadable(t *testing.T) {
+	r, created, _ := customAddresses(t)
+	if err := r.bind(t.Context(), "staged", tlsSender, "info@acme.example"); err != nil {
+		t.Fatal(err)
+	}
+	deliver(t, r, "accepted", "info@acme.example")
+	real := r.life.Custom
+	r.life.Custom = unreadableDomains{}
+	if err := r.accept(t.Context(), "staged", tlsSender, strings.NewReader(plainMessage)); err == nil || errors.Is(err, ingress.ErrRoute) {
+		t.Errorf("staged: %v", err)
+	}
+	pass(t, r, "worker")
+	if s := stateOf(t, r, r.gatewayID(), "accepted"); s == "quarantined" || len(inbox(t, r, created[0])) != 0 {
+		t.Errorf("decided without knowing: %s", s)
+	}
+	r.life.Custom = real
+	pass(t, r, "worker")
+	if got := inbox(t, r, created[0]); !slices.Equal(got, []string{"accepted"}) {
+		t.Errorf("inbox %q", got)
+	}
+}
+
+type unreadableDomains struct{}
+
+func (unreadableDomains) Live(context.Context, string) (map[string]sso.CustomDomain, error) {
+	return nil, errors.New("down")
+}
+func (unreadableDomains) Dormant(context.Context) (map[string]bool, error) {
+	return nil, errors.New("down")
+}
+func (unreadableDomains) SubjectOrg(context.Context, string, string) (string, error) {
+	return "", errors.New("down")
+}
+
 // An own domain's mail is never signed for Calendar as mail from outside.
 func TestCustomDomainIsNotSignedAsOutside(t *testing.T) {
 	r, _, apply := customAddresses(t)
@@ -239,7 +371,7 @@ func TestCustomDomainIsNotSignedAsOutside(t *testing.T) {
 			}
 		}
 	}
-	answers("bound", map[string]string{"info@acme.example": unsignedOwnDomain, "x@müller.example": unsignedOwnDomain, "x@guests.test": "", "x@example.test": unsignedOwnDomain})
+	answers("bound", map[string]string{"info@acme.example": unsignedOwnDomain, "x@müller.example": unsignedOwnDomain, "x@guests.test": "", "x@foo_bar.example": "", "x@ab--cd.example": "", "x@example.test": unsignedOwnDomain})
 	apply(tenancy.DomainRemoved)
 	answers("removed", map[string]string{"info@acme.example": "", "x@example.test": unsignedOwnDomain})
 	if err := r.tenancy.Close(); err != nil {

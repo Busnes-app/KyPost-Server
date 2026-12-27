@@ -131,20 +131,22 @@ func (s *Server) staffMailboxAdmit(r *http.Request, mailboxID string) (bool, err
 }
 
 // staffAddressAdmit is staffMailboxAdmit for the mailbox that holds address. An account
-// holder's request reaches only the addresses on the organisation's own domains.
+// holder's request reaches only the addresses on the organisation's own domains, and staff
+// reach every other one.
 func (s *Server) staffAddressAdmit(r *http.Request, address string) (bool, error) {
 	if !s.multiTenant() {
 		return true, nil
 	}
 	x, err := s.ssoLifecycle.NativeAddress(strings.ToLower(address))
-	if err != nil || x.Address == "" || !holderNames(r, x.Address) {
+	if err != nil || x.Address == "" || !holderNames(r, x.Address) || byHolder(r) != (x.Scope() != "") {
 		return false, err
 	}
 	return s.staffMailboxAdmit(r, x.Mailbox)
 }
 
 // staffOrgMailboxes keeps the mailboxes whose account is in the selected org (all, in
-// single mode).
+// single mode). Staff do not see the addresses on the organisation's own domains, which are
+// its account holder's.
 func (s *Server) staffOrgMailboxes(r *http.Request, mailboxes []sso.NativeMailbox) ([]sso.NativeMailbox, error) {
 	if !s.multiTenant() {
 		return mailboxes, nil
@@ -157,7 +159,13 @@ func (s *Server) staffOrgMailboxes(r *http.Request, mailboxes []sso.NativeMailbo
 	for _, u := range all {
 		in[u.ID] = s.staffOrgAdmit(r, u)
 	}
-	return slices.DeleteFunc(mailboxes, func(m sso.NativeMailbox) bool { return !in[m.User] }), nil
+	mailboxes = slices.DeleteFunc(mailboxes, func(m sso.NativeMailbox) bool { return !in[m.User] })
+	if !byHolder(r) {
+		for i := range mailboxes {
+			mailboxes[i].Addresses = slices.DeleteFunc(mailboxes[i].Addresses, func(x sso.NativeAddress) bool { return x.Scope() != "" })
+		}
+	}
+	return mailboxes, nil
 }
 
 // isStaff is K7 on the request side: in multi mode an administrator must also be in the
