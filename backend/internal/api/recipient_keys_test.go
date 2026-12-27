@@ -364,7 +364,7 @@ func TestHostedMissesCostTheSameReads(t *testing.T) {
 		return strings.Join(reads, " ")
 	}
 	want := cost("nobody@example.test")
-	if want != "ledger settings account members" {
+	if want != "ledger settings account members store" {
 		t.Errorf("an unknown address reads %q", want)
 	}
 	for why, address := range map[string]string{"no key": b, "tagged": "nobody+tag@example.test", "released": released, "masked": masked, "disabled": off, "shared": shared, "no key, a colleague": hostedAddress(fx, fx.other.User, "")} {
@@ -509,7 +509,7 @@ func TestUmlautDomainIsThisServers(t *testing.T) {
 	fx := newRuleFixture(t)
 	const typed, stored = "xy@BÜCHER.test", "xy@xn--bcher-kva.test"
 	for _, address := range []string{typed, stored, "xy@bu\u0308cher.test"} {
-		err := fx.srv.internalAccounts(t.Context(), "", []string{address}, func(string, *users.User) error { return nil })
+		err := fx.srv.internalAccounts(t.Context(), "", []string{address}, func(string, *users.User, string) error { return nil })
 		if err != nil {
 			t.Errorf("somewhere else, %s: %v", address, err)
 		}
@@ -517,7 +517,7 @@ func TestUmlautDomainIsThisServers(t *testing.T) {
 	must1(fx.srv.nativeDomains.ConfigureDomain(t.Context(), "xn--bcher-kva.test", must1(fx.srv.nativeDomains.ReadSet()).Issuer))
 	for _, address := range []string{typed, stored, "xy@bu\u0308cher.test"} {
 		seen := false
-		err := fx.srv.internalAccounts(t.Context(), "", []string{address}, func(string, *users.User) error { seen = true; return nil })
+		err := fx.srv.internalAccounts(t.Context(), "", []string{address}, func(string, *users.User, string) error { seen = true; return nil })
 		if err == nil && !seen { // not verified yet: can't be told; verified: seen
 			t.Errorf("%s is taken for an address elsewhere", address)
 		}

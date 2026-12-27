@@ -61,6 +61,8 @@ type resolvedKey struct {
 	// for this send (e.g. "v4" when a v4-only or expired-v6 signer must fall
 	// back from a recipient's v6 PQ key).
 	SelectedCapability string
+	// masked: the key is a masked address's own, so it tells nothing about an account.
+	masked bool
 }
 
 // keyResolver runs the PGP key discovery ladder — pinned contact key → WKD

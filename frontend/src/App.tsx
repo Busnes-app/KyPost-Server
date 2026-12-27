@@ -8,6 +8,7 @@ import { AppRail, loadSuiteApps, type SuiteApp } from "./components/AppRail";
 import { calendarOrigin } from "./lib/meetingLink";
 import { chatOrigin } from "./api/kymessage";
 import { ComposeWindow } from "./components/ComposeWindow";
+import { AddressKeyNotice } from "./components/AddressKeyNotice";
 import { SessionMovedNotice } from "./components/SessionMovedNotice";
 import { SignOutPending, type SignOutScreen } from "./components/SignOutPending";
 import { clearSignOutFlag, requestSignOut, setSignOutFlag, signOutFlags } from "./app/signOut";
@@ -1276,6 +1277,7 @@ export function App() {
             quiet: the chunks are same-origin and small, and a spinner that
             flashes for 30 ms is worse than nothing. */}
         <SessionMovedNotice />
+        <AddressKeyNotice />
         {mailboxNotice && onReadPage ? (
           <p className="notice notice-warning" role="alert">
             {mailboxNotice}{" "}

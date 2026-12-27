@@ -159,6 +159,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON
     kypost_user_state.pending_notifications, kypost_user_state.deferrals, kypost_user_state.sorter_predictions, kypost_user_state.sorter_corrections,
     kypost_user_state.snoozes, kypost_user_state.ooo_messages, kypost_user_state.ooo_senders
 TO kypost;
+-- A record of an address key never changes, only whether it is published.
+GRANT SELECT, INSERT, DELETE, UPDATE (published) ON kypost_user_state.address_keys TO kypost;
 GRANT SELECT, INSERT, UPDATE ON
     kypost_mail.mailbox_dirty, kypost_mail.incoming_replacements, kypost_mail.imported, kypost_mail.receipts,
     kypost_mail.message_junk_links, kypost_mail.message_junk_fences

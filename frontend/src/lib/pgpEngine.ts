@@ -49,8 +49,8 @@ export interface PgpEngine {
   inspect(armoredKey: string): Promise<KeyInfo>;
   /** A ring member with a fresh secret for address keys. */
   newAddressSecret(): Promise<{ armoredPrivateKey: string; fingerprint: string }>;
-  /** The key of one address, calculated from that member; always the same for the same three inputs. */
-  addressKey(opts: { secret: string; address: string; version: 4 | 6 }): Promise<{ armoredPrivateKey: string; fingerprint: string; subkey: string }>;
+  /** The key of one address, calculated from that member; always the same for the same three inputs. `certificate` is what is published of it. */
+  addressKey(opts: { secret: string; address: string; version: 4 | 6 }): Promise<{ armoredPrivateKey: string; fingerprint: string; subkey: string; certificate: Uint8Array }>;
   messageKeys(armoredMessage: string): Promise<MessageKey[]>;
   /** One delivery group: every recipient key must be the same version. */
   encrypt(opts: { text: string; encryptionKeys: string[]; signingKey?: string }): Promise<string>;
