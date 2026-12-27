@@ -71,6 +71,20 @@ async function loadQuill(): Promise<typeof Quill> {
   return quill.default;
 }
 
+/**
+ * Puts html into the editor without losing any of it. Quill drops an element it does not
+ * know from its root, with the text inside: <pre>, <div> and plain lists, so most quoted
+ * mail and drafts of other clients. Its own converter keeps that text but folds runs of
+ * spaces, so it only steps in when something would be missing.
+ */
+function fillEditor(editor: Quill, html: string) {
+  const held = () => [(editor.root.textContent ?? "").replace(/\s+/g, ""), editor.root.querySelectorAll("img").length].join("\n");
+  editor.root.innerHTML = html;
+  const given = held();
+  editor.update();
+  if (held() !== given) editor.setContents(editor.clipboard.convert({ html }));
+}
+
 export type Compose = ReturnType<typeof useCompose>;
 
 /** A sent message the server holds for the Send delay, with what reopens it if canceled. */
@@ -343,7 +357,7 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
 
     const editor = quillInstanceRef.current;
     if (editor && editor.root.innerHTML !== composeHtmlBody) {
-      editor.root.innerHTML = composeHtmlBody;
+      fillEditor(editor, composeHtmlBody);
     }
   }, [composeOpen, composeHtmlBody, quillCtor, quillHost]);
 
@@ -602,6 +616,9 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
   const composeFromMasked = isMasked(composeFrom);
   const signing = composeSign && !composeFromMasked;
 
+  /** A member of a shared mailbox reads it but writes from their own. */
+  const writableMailbox = (id: string) => (mailboxOf(id)?.kind === "shared" ? "" : id);
+
   // The default signature usually names its author: a masked address, or a From
   // still to be chosen, gets only one set for that address.
   const withoutDefaultSignature = composeFromMasked || (composeFromRequired && !composeFrom);
@@ -610,7 +627,8 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
   }, [composeFrom, withoutDefaultSignature]);
 
   /** Pins compose to the selected mailbox, sending from its primary address. */
-  function pinComposeMailbox(id = selectedMailboxId()) {
+  function pinComposeMailbox(selected = selectedMailboxId()) {
+    const id = writableMailbox(selected);
     setComposeMailbox(id);
     setWantedAlias("");
     setComposeFrom(mailboxOf(id)?.addresses[0] ?? "");
@@ -631,9 +649,12 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
    * mailbox cannot send from (a masked address since paused or deleted) is
    * chosen again, never replaced by the primary. So is one an account without
    * mailboxes has no verified send-as alias for: the default is another address.
+   * A member answering mail in a shared mailbox gets their own primary: its
+   * address is not theirs to send from.
    */
-  function keepFrom(id: string, wanted: string) {
+  function keepFrom(selected: string, wanted: string) {
     awaitedFrom.current = null;
+    const id = writableMailbox(selected);
     const from = wanted.trim().toLowerCase();
     const isAccount = !mailboxesKnown && !id && from !== "" && from === accountAddress().toLowerCase();
     if (isAccount || accountOnly) {
@@ -645,15 +666,18 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
     const addresses = mailboxOf(id)?.addresses ?? [];
     const usable = from !== "" && (addresses.includes(from) || addresses.includes(plusBase(from)));
     if (!usable && !mailboxesKnown) awaitedFrom.current = from;
-    setComposeFrom(usable ? from : "");
-    setComposeFromRequired(!usable);
+    const member = id !== selected && from !== "";
+    setComposeFrom(usable ? from : member ? addresses[0] ?? "" : "");
+    setComposeFromRequired(!usable && !member);
   }
 
   // Compose opened before the list arrived has no From yet. Only the list's arrival fills it.
   const fillMissingFrom = useEffectEvent(() => {
-    if (!composeOpen || composeFrom) return;
+    const id = writableMailbox(composeMailbox);
+    if (!composeOpen || (composeFrom && id === composeMailbox)) return;
+    setComposeMailbox(id);
     if (awaitedFrom.current !== null) keepFrom(composeMailbox, awaitedFrom.current);
-    else if (!composeFromRequired) setComposeFrom(mailboxOf(composeMailbox)?.addresses[0] ?? "");
+    else if (!composeFromRequired || composeFrom) setComposeFrom(mailboxOf(id)?.addresses[0] ?? "");
   });
   useEffect(() => {
     fillMissingFrom();

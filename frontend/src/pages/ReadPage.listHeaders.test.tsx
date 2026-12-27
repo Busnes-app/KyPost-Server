@@ -53,6 +53,7 @@ vi.mock("../lib/keyVault", async (original) => ({
 vi.mock("../lib/pgpSession", () => ({
   accountAddress: () => "me@example.com",
   isClientProtected: () => true,
+  pgpCustody: () => "client",
   needsUnlock: () => !vault.unlocked,
   subscribePGPSession: (l: (s: { unlocked: boolean }) => void) => {
     vault.sessionListener = l;

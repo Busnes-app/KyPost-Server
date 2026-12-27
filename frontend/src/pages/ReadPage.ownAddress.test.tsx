@@ -20,6 +20,7 @@ vi.mock("../api/client", async (importOriginal) => ({
 vi.mock("../lib/pgpSession", () => ({
   accountAddress: () => "bob@example.com",
   isClientProtected: () => false,
+  pgpCustody: () => "other",
   needsUnlock: () => false,
   subscribePGPSession: () => () => {}
 }));
@@ -77,7 +78,7 @@ describe("the address a message was delivered to", () => {
     ["Reply", "the receipt's", async () => [quiet], quiet],
     ["Forward", "the receipt's", async () => [quiet], quiet],
     ["Forward", "nobody's of this user", async () => ["gone.fox.1234@example.com"], null],
-    ["Forward", "unreadable", async () => { throw new Error("offline"); }, null]
+    ["Reply", "unreadable", async () => { throw new Error("offline"); }, null]
   ] as const)("%s uses it: %s", async (action, _name, receipt, from) => {
     deliveredTo = receipt as typeof deliveredTo;
     const { user, onOpenDraft } = await open();
