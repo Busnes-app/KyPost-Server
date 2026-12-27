@@ -5,22 +5,29 @@ import type { EngineKey } from "./pgpEngine";
 import { pgpEngine, NoMessageKeyError } from "./pgpEngine";
 import { addAddressSecret, addPQCertificate, parseKeyring } from "./pgpKeyring";
 
-const api = vi.hoisted(() => ({ list: [] as unknown[], error: null as Error | null, body: null as unknown, calls: 0, during: null as null | (() => void) }));
-vi.mock("../api/client", async (original) => ({
-  ...(await original<object>()),
-  getJSON: vi.fn(async (path: string) => {
-    if (path !== "/api/addresses/keys") throw new Error(`unexpected ${path}`);
-    api.calls++;
-    api.during?.();
-    if (api.error) throw api.error;
-    return api.body ?? { addressSecret: "", records: api.list };
-  }),
-}));
+const api = vi.hoisted(() => ({ list: [] as unknown[], error: null as Error | null, body: null as unknown, response: null as Response | null, calls: 0, during: null as null | (() => void) }));
+vi.mock("../api/client", async (original) => {
+  const real = await original<typeof import("../api/client")>();
+  return {
+    ...real,
+    getJSONWithin: vi.fn(async (path: string, maxBytes: number) => {
+      if (path !== "/api/addresses/keys") throw new Error(`unexpected ${path}`);
+      api.calls++;
+      api.during?.();
+      if (api.error) throw api.error;
+      if (api.response) {
+        vi.stubGlobal("fetch", async () => api.response);
+        return real.getJSONWithin(path, maxBytes);
+      }
+      return api.body ?? { addressSecret: "", records: api.list };
+    }),
+  };
+});
 const hosted = vi.hoisted(() => ({ session: undefined as undefined | { scope: object; load: () => Promise<unknown>; keys?: () => Promise<unknown[]> } }));
 vi.mock("./contactBook", () => ({ hostedSession: () => hosted.session }));
 vi.mock("../api/pgp", () => ({ getPGPBootstrap: vi.fn() }));
 
-import { AddressListError, dropAddressKeys, HIDDEN_LIMIT, MAX_ANSWER, MAX_RECORDS, MoreAddressKeysError } from "./addressKeys";
+import { AddressListError, dropAddressKeys, HIDDEN_LIMIT, MAX_ANSWER, MAX_ANSWER_BYTES, MAX_RECORDS, MoreAddressKeysError } from "./addressKeys";
 import { lock, unlockWithArmoredKey } from "./keyVault";
 import { decryptForList, decryptMessage, generateIdentity, openRing, openSealedToSelf } from "./pgpClient";
 import type { Progress } from "./exportProgress";
@@ -51,7 +58,7 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   vi.useRealTimers();
-  Object.assign(api, { list: [], error: null, body: null, calls: 0, during: null });
+  Object.assign(api, { list: [], error: null, body: null, response: null, calls: 0, during: null });
   kept.clear();
   vi.stubGlobal("localStorage", { getItem: (k: string) => kept.get(k) ?? null, setItem: (k: string, v: string) => void kept.set(k, v), removeItem: (k: string) => void kept.delete(k) });
   const kek = await crypto.subtle.importKey("raw", crypto.getRandomValues(new Uint8Array(32)), "HKDF", false, ["deriveBits", "deriveKey"]);
@@ -270,6 +277,48 @@ it("refuses an answer with more records than it can hold, and leaves none out un
   api.list = [...others(MAX_RECORDS), a.record, ...others(MAX_ANSWER - MAX_RECORDS - 1)];
   expect((await open(message)).body).toContain("Hello");
 }, 60_000);
+
+it("doesn't parse an answer that is too long, and goes on with the kept records", async () => {
+  const a = await make("quiet.fox@example.test"), b = await make("brave.lynx@example.test");
+  api.list = [a.record];
+  await open(await mail(a.keys[4]));
+  reload();
+  // Valid, with the right record in it: only its length is wrong.
+  api.response = new Response(JSON.stringify({ records: [b.record] }) + " ".repeat(MAX_ANSWER_BYTES));
+  const parse = vi.spyOn(JSON, "parse");
+  expect((await open(await mail(a.keys[4]))).body).toContain("Hello");
+  await expect(open(await mail(b.keys[4]))).rejects.toThrow(/could not be loaded/);
+  expect(parse.mock.calls.some(([text]) => text.includes("brave.lynx"))).toBe(false);
+  parse.mockRestore();
+});
+
+it("has room for as many full records as it can hold", async () => {
+  const a = await make("quiet.fox@example.test");
+  const { certificates: _, ...listed } = a.record;
+  // JSON writes one character as six at most.
+  const longest = JSON.stringify({ ...listed, address: `${"\u0001".repeat(252)}@b` });
+  expect(longest.length).toBeGreaterThan(252 * 6);
+  expect((new TextEncoder().encode(longest).length + 1) * MAX_ANSWER).toBeLessThan(MAX_ANSWER_BYTES);
+});
+
+it("reads the recipients once, however many records there are", async () => {
+  const a = await make("quiet.fox@example.test");
+  const message = await mail(a.keys[4]);
+  // The search starts with the newest record, so the right one is the last it looks at.
+  api.list = [a.record, ...Array.from({ length: 500 }, (_, i) => {
+    const print = i.toString(16).padStart(40, "0");
+    return { ...a.record, address: `box.${i}@example.test`, v4: { fingerprint: print, subkey: print } };
+  })];
+  const engine = await pgpEngine();
+  const [right] = await engine.messageKeys(message);
+  let reads = 0;
+  const others = Array.from({ length: 200 }, (_, i) => ({ ...right, fingerprint: "", get keyID() { reads++; return (i + 1).toString(16).padStart(16, "F"); } }));
+  const messageKeys = vi.spyOn(engine, "messageKeys").mockResolvedValue([...others, right]);
+  expect((await open(message)).body).toContain("Hello");
+  // A few passes over the recipients, none of them per record.
+  expect(reads).toBeLessThan(others.length * 10);
+  messageKeys.mockRestore();
+});
 
 it("keeps no key that doesn't match the list, and still uses it for a record it does match", async () => {
   const a = await make("quiet.fox@example.test");

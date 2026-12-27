@@ -291,6 +291,24 @@ export async function getJSON<T>(path: string, headers?: Record<string, string>,
   return requestJSON<T>(path, (headers || signal) && { headers, signal });
 }
 
+/** getJSON for an answer that can be long: once it is over maxBytes the rest isn't read, and nothing is parsed. */
+export async function getJSONWithin<T>(path: string, maxBytes: number): Promise<T> {
+  const reader = (await requestResponse(path)).body?.getReader();
+  if (!reader) throw new Error("The answer is empty.");
+  const text = new TextDecoder();
+  const parts: string[] = [];
+  let size = 0;
+  for (let next = await reader.read(); !next.done; next = await reader.read()) {
+    size += next.value.byteLength;
+    if (size > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new Error("The answer is too long.");
+    }
+    parts.push(text.decode(next.value, { stream: true }));
+  }
+  return JSON.parse(parts.join("") + text.decode()) as T;
+}
+
 // The optional headers carry a KySignOn step-up grant (see api/stepup.ts);
 // nothing else should need them.
 export async function putJSON<T>(path: string, body: unknown, headers: Record<string, string> = {}): Promise<T> {
