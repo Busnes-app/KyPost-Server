@@ -241,6 +241,9 @@ func runAcceptReplicaConfig(args []string, stdout io.Writer) (result error) {
 	if _, err := tenancy.LoadDomainKey(config.SecretDir()); err != nil {
 		return err
 	}
+	if _, err := tenancy.LoadDKIMPublisher(config.SecretDir()); err != nil {
+		return err
+	}
 	changed, err := replica.Accept(ctx, st, config.SecretFile("TOTP_SECRET_KEY_FILE", "totp-secret.key"), keys)
 	if err != nil {
 		return err

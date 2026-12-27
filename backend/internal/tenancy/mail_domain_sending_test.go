@@ -1,11 +1,15 @@
 package tenancy
 
 import (
+	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/suitedir"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/dnscheck"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 )
@@ -42,7 +46,7 @@ func TestSendGrant(t *testing.T) {
 	if g.Binding != bindID(1) || g.Scope == "" || g.Key.Domain != "acme.example" || g.Key.State != mailmsg.DKIMActive || g.Key.Selector != "k1" {
 		t.Errorf("grant %s %s %s %s", g.Binding, g.Scope, g.Key.Domain, g.Key.Selector)
 	}
-	if left := g.Until.Sub(f.now); left <= 0 || left > checkCounts {
+	if left := g.Until.Sub(f.now); left <= 0 || left > checkCounts-sendTime {
 		t.Error("it counts for", left)
 	}
 	// The first piece of evidence to run out ends it, whichever that is.
@@ -52,9 +56,9 @@ func TestSendGrant(t *testing.T) {
 			t.Errorf("%s: it counts until %v, want %v from now (%v)", what, g.Until, want, err)
 		}
 	}
-	f.exec(`UPDATE mail_domain_keys SET checked_at = ? WHERE selector = 'k3'`, f.now.Unix()-200)
-	until("an unused CNAME", checkCounts-200*time.Second)
-	f.exec(`UPDATE mail_domain_labels SET dmarc_ok_at = ?`, f.now.Add(time.Minute-dmarcCounts).Unix())
+	f.exec(`UPDATE mail_domain_keys SET checked_at = ? WHERE selector = 'k3'`, f.now.Unix()-120)
+	until("an unused CNAME", checkCounts-120*time.Second-sendTime)
+	f.exec(`UPDATE mail_domain_labels SET dmarc_ok_at = ?`, f.now.Add(time.Minute+sendTime-dmarcCounts).Unix())
 	until("DMARC", time.Minute)
 
 	for name, tc := range map[string]struct {
@@ -87,6 +91,9 @@ func TestSendGrant(t *testing.T) {
 		}},
 		"one CNAME old": {set: func(f *keeperFixture) {
 			f.exec(`UPDATE mail_domain_keys SET checked_at = checked_at - 400 WHERE selector = 'k3'`)
+		}},
+		"no time left to send": {set: func(f *keeperFixture) {
+			f.exec(`UPDATE mail_domain_keys SET checked_at = ? WHERE selector = 'k3'`, f.now.Add(sendTime-checkCounts).Unix())
 		}},
 		"cache wait":        {set: func(f *keeperFixture) { f.exec(`UPDATE mail_domain_keys SET ready_at = ?`, f.now.Unix()+1) }},
 		"key does not open": {set: func(f *keeperFixture) { f.k.Wrap = make([]byte, 32) }},
@@ -158,8 +165,13 @@ func TestNewDomainFirstWeek(t *testing.T) {
 	capped("before the week is stored", "acme.example")
 	f.pass()
 	start := f.num("l.send_since")
-	if start != f.now.Unix() {
-		t.Fatalf("the week starts at %d, not at %d", start, f.now.Unix())
+	started := f.now // PostgreSQL's own clock counts the week, for all replicas
+	if dbbackend.Postgres() {
+		started = time.Now()
+	}
+	if d := started.Unix() - start; d < -1 || d > 60 || // PostgreSQL rounds to the nearest second
+		!dbbackend.Postgres() && d != 0 {
+		t.Fatalf("the week starts at %d, not at %d", start, started.Unix())
 	}
 	since(start)
 	for _, hold := range []bool{true, false} {
@@ -183,9 +195,22 @@ func TestNewDomainFirstWeek(t *testing.T) {
 		f.exec(`UPDATE mail_domain_keys SET ok_at = ? WHERE state = 'active'`, when)
 		f.exec(`UPDATE orgs SET external_send = 'plan'`)
 	}
-	at(start + int64(newDomainWeek/time.Second) - 1)
-	capped("the week's last second", "acme.example")
-	at(start + int64(newDomainWeek/time.Second))
+	const week = int64(newDomainWeek / time.Second)
+	if dbbackend.Postgres() {
+		at(start + week)
+		capped("a replica whose clock is ahead", "acme.example")
+		left := func(seconds int64) {
+			f.exec(`UPDATE mail_domain_labels SET send_since = CAST(extract(epoch FROM clock_timestamp()) AS bigint) - ?`, week-seconds)
+		}
+		left(30)
+		capped("the week's last seconds", "acme.example")
+		left(0)
+		at(start)
+	} else {
+		at(start + week - 1)
+		capped("the week's last second", "acme.example")
+		at(start + week)
+	}
 	capped("after the week", "")
 
 	if err := f.k.HoldSending(t.Context(), bindID(1), true); err != nil {
@@ -255,5 +280,79 @@ func TestTakenOverLabelWaitsForStaff(t *testing.T) {
 	f.domain(DomainVerified, 1)
 	if f.one(`SELECT held || ' ' || send_held FROM mail_domain_labels`) != "restored 1" {
 		t.Error("it is not held")
+	}
+}
+
+// A hold is the domain's: adding the domain again, in the same organization or another, does
+// not end it. Only staff do, and what they released does not come back.
+func TestStaffHoldSurvivesNewBinding(t *testing.T) {
+	f := newKeeper(t)
+	f.maySend()
+	held := func(n int) string {
+		t.Helper()
+		return f.one(`SELECT send_held FROM mail_domain_labels WHERE binding_id = ?`, bindID(n))
+	}
+	hold := func(n int, on bool) {
+		t.Helper()
+		if err := f.k.HoldSending(t.Context(), bindID(n), on); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rev := int64(1)
+	list := func(n int, org, domain, state string) {
+		t.Helper()
+		rev++
+		d := binding(n, org, domain, state, rev)
+		if d.Proof != "" {
+			f.zone.public[d.ProofName] = dnscheck.Answer{Result: dnscheck.Found, TXT: []string{d.Proof}, TTL: time.Minute}
+		}
+		applyDomains(t, f.g, f.now, d)
+	}
+	move := func(from int, fromOrg string, to int, org string) {
+		t.Helper()
+		list(from, fromOrg, "acme.example", DomainRemoved)
+		f.pass()
+		list(to, org, "acme.example", DomainVerified)
+		f.pass()
+	}
+	hold(1, true)
+	clear(f.zone.cname) // the customer takes the old records away
+	move(1, orgOne, 2, orgOne)
+	for _, s := range domainSelectors {
+		f.zone.cname[s+"._domainkey.acme.example"] = s + "." + f.one(`SELECT label FROM mail_domain_labels WHERE binding_id = ?`, bindID(2)) + "." + testSuffix
+	}
+	f.pass()
+	f.jump(absentCache)
+	f.paid()
+	if _, err := f.grant(); !errors.Is(err, ErrDomainWaits) || !strings.Contains(err.Error(), "staff") {
+		t.Fatal("a domain that was added again sends in spite of the hold:", err)
+	}
+	if all, err := f.k.CustomerDomains(t.Context()); err != nil || !slices.ContainsFunc(all, func(d CustomerDomain) bool { return d.ID == bindID(2) && d.SendHeld }) {
+		t.Errorf("staff do not see the hold: %+v, %v", all, err)
+	}
+	hold(2, false)
+	if g, err := f.grant(); err != nil || g.Binding != bindID(2) || !slices.Equal(g.Earlier, []EarlierBinding{{orgOne, bindID(1)}}) {
+		t.Fatal("after the release:", g.Binding, g.Earlier, err)
+	}
+	// Binding 1 is still held; the last one counts.
+	move(2, orgOne, 3, orgOne)
+	if held(1) != "1" || held(3) != "0" {
+		t.Error("a hold that was released came back")
+	}
+	hold(3, true)
+	// A binding that ended before it had a label passes nothing on and hides nothing.
+	list(3, orgOne, "acme.example", DomainRemoved)
+	list(4, orgOne, "acme.example", DomainVerified)
+	if err := ApplyOrg(t.Context(), f.g.DB, suitedir.Org{ID: orgTwo, Status: "active", Revision: 1, Enabled: true, Quotas: json.RawMessage(`{}`), HomeRegion: oneCell}, f.now); err != nil {
+		t.Fatal(err)
+	}
+	move(4, orgOne, 5, orgTwo)
+	if held(5) != "1" {
+		t.Error("another organization's binding ended the hold")
+	}
+	list(6, orgOne, "beta.example", DomainVerified)
+	f.pass()
+	if held(6) != "0" {
+		t.Error("another domain is held")
 	}
 }

@@ -113,24 +113,23 @@ func ParsePurgeKeys(b []byte) ([]PurgeKey, error) {
 // A run waits its turn behind another one in the same database, and at most three
 // seconds for any other lock.
 func Provision(ctx context.Context, conn *pgx.Conn, scope []dbbackend.ScopeKey, purge []PurgeKey) error {
+	return provisionWith(ctx, conn, scope, purge, nil)
+}
+
+// hooks are FirstSetup's and LaterRelease's own steps in the transaction: before anything else, once the database
+// is known to be KyPost's or empty, and as the last thing.
+type hooks struct{ begin, ours, end func(pgx.Tx) error }
+
+func provisionWith(ctx context.Context, conn *pgx.Conn, scope []dbbackend.ScopeKey, purge []PurgeKey, first *hooks) error {
 	if len(scope) == 0 || len(purge) == 0 {
 		return errors.New("provisioning needs at least one scope key and one purge verify key")
 	}
-	var super bool
-	var version int
-	if err := conn.QueryRow(ctx, `SELECT r.rolsuper, pg_catalog.current_setting('server_version_num')::int
-		FROM pg_catalog.pg_roles AS r WHERE r.rolname = current_user`).Scan(&super, &version); err != nil {
+	err := needSuperuser(ctx, conn)
+	if err != nil {
 		return err
 	}
-	if !super {
-		return errors.New("shared-v2 provision must run as a PostgreSQL superuser")
-	}
-	if version < 180000 {
-		return errors.New("the shared_v2 layout needs PostgreSQL 18 or newer (transaction_timeout)")
-	}
-	var err error
 	for range provisionAttempts {
-		if err = provision(ctx, conn, scope, purge); !roleRaced(err) {
+		if err = provision(ctx, conn, scope, purge, first); !roleRaced(err) {
 			var pg *pgconn.PgError
 			if errors.As(err, &pg) && pg.Code == "55P03" {
 				return fmt.Errorf("a table or one of KyPost's roles is in use, perhaps because another database of this cluster is being provisioned, and nothing was changed; stop the servers, or wait for a quiet moment, and run provisioning again: %w", err)
@@ -153,7 +152,23 @@ func roleRaced(err error) bool {
 	return errors.As(err, &pg) && pg.Code == "XX000" && pg.Message == "tuple concurrently updated"
 }
 
-func provision(ctx context.Context, conn *pgx.Conn, scope []dbbackend.ScopeKey, purge []PurgeKey) error {
+func needSuperuser(ctx context.Context, conn *pgx.Conn) error {
+	var super bool
+	var version int
+	if err := conn.QueryRow(ctx, `SELECT r.rolsuper, pg_catalog.current_setting('server_version_num')::int
+		FROM pg_catalog.pg_roles AS r WHERE r.rolname = current_user`).Scan(&super, &version); err != nil {
+		return err
+	}
+	if !super {
+		return errors.New("this command must run as a PostgreSQL superuser")
+	}
+	if version < 180000 {
+		return errors.New("the shared_v2 layout needs PostgreSQL 18 or newer (transaction_timeout)")
+	}
+	return nil
+}
+
+func provision(ctx context.Context, conn *pgx.Conn, scope []dbbackend.ScopeKey, purge []PurgeKey, first *hooks) error {
 	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT pg_catalog.pg_advisory_xact_lock($1)`, provisionLock); err != nil {
 			return err
@@ -168,6 +183,11 @@ func provision(ctx context.Context, conn *pgx.Conn, scope []dbbackend.ScopeKey, 
 		// may create in public.
 		if _, err := tx.Exec(ctx, `SET LOCAL search_path TO pg_catalog`); err != nil {
 			return err
+		}
+		if first != nil {
+			if err := first.begin(tx); err != nil {
+				return err
+			}
 		}
 		names, err := sqlNames()
 		if err != nil {
@@ -194,6 +214,11 @@ func provision(ctx context.Context, conn *pgx.Conn, scope []dbbackend.ScopeKey, 
 		if err := refuseStrangers(ctx, tx); err != nil {
 			return err
 		}
+		if first != nil {
+			if err := first.ours(tx); err != nil {
+				return err
+			}
+		}
 		if err := dbbackend.ProvisionFixed(ctx, tx); err != nil {
 			return err
 		}
@@ -212,9 +237,11 @@ func provision(ctx context.Context, conn *pgx.Conn, scope []dbbackend.ScopeKey, 
 		if err := recordRelease(ctx, tx); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO kypost_state.meta (key, value) VALUES ('storage_layout', 'shared_v2')
-			ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`)
-		return err
+		if _, err = tx.Exec(ctx, `INSERT INTO kypost_state.meta (key, value) VALUES ('storage_layout', 'shared_v2')
+			ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`); err != nil || first == nil {
+			return err
+		}
+		return first.end(tx)
 	})
 }
 

@@ -50,7 +50,9 @@ func (z *fakeZone) Get(_ context.Context, name string) ([]string, error) {
 }
 
 func (z *fakeZone) Put(ctx context.Context, name, value string, ttl time.Duration) error {
+	z.mu.Lock()
 	z.until, _ = ctx.Deadline()
+	z.mu.Unlock()
 	if z.onPut != nil {
 		z.onPut()
 	}
@@ -64,13 +66,20 @@ func (z *fakeZone) Put(ctx context.Context, name, value string, ttl time.Duratio
 	return nil
 }
 
-func (z *fakeZone) Delete(ctx context.Context, name string) error {
+var errNotOurs = errors.New("not ours")
+
+func (z *fakeZone) Delete(ctx context.Context, name string, ours func(string) bool) error {
+	z.mu.Lock()
 	z.until, _ = ctx.Deadline()
+	z.mu.Unlock()
 	if z.onDelete != nil {
 		z.onDelete()
 	}
 	z.mu.Lock()
 	defer z.mu.Unlock()
+	if v := z.records[name]; z.delErr == nil && len(v) != 0 && (len(v) != 1 || !ours(v[0])) {
+		return errNotOurs
+	}
 	if z.delErr == nil && !z.keeps {
 		delete(z.records, name)
 	}
@@ -845,6 +854,23 @@ func TestDomainKeeperRemoval(t *testing.T) {
 			t.Error("the label did not stay as used")
 		}
 	})
+	t.Run("another's record stays, and so do the keys", func(t *testing.T) {
+		f := newKeeper(t)
+		f.domain(DomainVerified, 1)
+		f.pass()
+		target := "k1." + f.label() + "." + testSuffix
+		ours := f.zone.records[target]
+		f.zone.records[target] = []string{"foreign"}
+		f.now = f.now.Add(publishSettled)
+		f.domain(DomainRemoved, 2)
+		if err := f.run(); !errors.Is(err, errNotOurs) || gone(f) || f.zone.records[target][0] != "foreign" {
+			t.Fatal(err, f.zone.records)
+		}
+		f.zone.records[target] = ours
+		if err := f.run(); err != nil || !gone(f) {
+			t.Error(err)
+		}
+	})
 	t.Run("a write under way is waited for", func(t *testing.T) {
 		f := newKeeper(t)
 		f.domain(DomainVerified, 1)
@@ -962,6 +988,165 @@ func TestPurgeRestoredWithoutPublisher(t *testing.T) {
 	}
 }
 
+// Checks that fill their time leave the removals theirs, and what was not reached stays due.
+func TestDomainKeeperSharesItsTime(t *testing.T) {
+	f := newKeeper(t)
+	const n = 40
+	all := []MailDomain{}
+	for i := range n {
+		d := binding(i+1, orgOne, fmt.Sprintf("d%d.example", i), DomainVerified, 1)
+		f.zone.public[d.ProofName] = dnscheck.Answer{Result: dnscheck.Found, TXT: []string{d.Proof}, TTL: time.Minute}
+		all = append(all, d)
+	}
+	applyDomains(t, f.g, f.now, all...)
+	f.pass()
+	if len(f.zone.records) != n {
+		t.Fatal("published", len(f.zone.records))
+	}
+	f.now = f.now.Add(publishSettled)
+	all[0].State, all[0].Revision, all[0].Label = DomainRemoved, 2, f.labels[all[0].ID]
+	applyDomains(t, f.g, f.now, all[0])
+	f.k.DNS, f.k.step = slowDNS{f.zone, 50 * time.Millisecond}, 100*time.Millisecond
+	if err := f.run(); !errors.Is(err, errStepOver) || strings.Contains(err.Error(), "deadline") {
+		t.Fatal(err)
+	}
+	due := func() string {
+		return f.one(`SELECT count(*) FROM mail_domain_labels WHERE checked_at < ? AND cleared_at = 0`, f.now.Unix())
+	}
+	if due() == "0" || due() == fmt.Sprint(n-1) {
+		t.Error("not checked:", due())
+	}
+	if len(f.zone.records) != n-1 {
+		t.Error("the removal waited for the checks")
+	}
+	f.k.step = 0
+	if err := f.run(); err != nil || due() != "0" {
+		t.Error("never checked:", due(), err)
+	}
+	// Removals that fill their time leave the rest for the next pass.
+	all[1].State, all[1].Revision, all[1].Label = DomainRemoved, 2, f.labels[all[1].ID]
+	applyDomains(t, f.g, f.now, all[1])
+	if err := f.k.Reset(t.Context(), all[2].ID); err != nil {
+		t.Fatal(err)
+	}
+	f.k.step = time.Nanosecond
+	if err := f.run(); !errors.Is(err, errStepOver) || len(f.zone.records) != n-1 {
+		t.Error("removed after the time was over:", err, len(f.zone.records))
+	}
+	// An erasure is all or nothing, whatever time it takes.
+	f.org("deleted", 9, true)
+	if err := f.k.PurgeOrg(t.Context(), orgOne); err != nil || len(f.zone.records) != 0 {
+		t.Error("purged with records left:", err, len(f.zone.records))
+	}
+}
+
+// The deadline of a step also ends what has begun, however slow the provider is, and what it
+// cuts off is no failed check. Passes that are cut off still get everything done.
+func TestDomainKeeperEndsWhatItBegan(t *testing.T) {
+	f := newKeeper(t)
+	const n = 8
+	all := []MailDomain{}
+	for i := range n {
+		d := binding(i+1, orgOne, fmt.Sprintf("d%d.example", i), DomainVerified, 1)
+		f.zone.public[d.ProofName] = dnscheck.Answer{Result: dnscheck.Found, TXT: []string{d.Proof}, TTL: time.Minute}
+		all = append(all, d)
+	}
+	applyDomains(t, f.g, f.now, all...)
+	slow := &slowPublisher{f.k.Publisher, 40 * time.Millisecond, make(chan struct{}, 1)}
+	f.k.Publisher, f.k.step = slow, 200*time.Millisecond
+	passes := func(what string, done func() bool) {
+		t.Helper()
+		for range 60 {
+			start := time.Now()
+			err := f.run()
+			if took := time.Since(start); took > 10*time.Second {
+				t.Fatal(what, "took", took)
+			}
+			if done() {
+				return
+			}
+			if !errors.Is(err, errStepOver) || strings.Contains(err.Error(), "deadline") {
+				t.Fatal(what, err)
+			}
+			f.now = f.now.Add(domainCheckEvery)
+		}
+		t.Fatal(what, "never done")
+	}
+	passes("publishing", func() bool {
+		return f.one(`SELECT count(*) FROM mail_domain_keys WHERE published_at > 0`) == fmt.Sprint(n)
+	})
+	f.now = f.now.Add(publishSettled)
+	for i := range all {
+		all[i].State, all[i].Revision, all[i].Label = DomainRemoved, 2, f.labels[all[i].ID]
+	}
+	applyDomains(t, f.g, f.now, all...)
+	f.k.step = 500 * time.Millisecond
+	passes("removal", func() bool { return f.one(`SELECT count(*) FROM mail_domain_labels WHERE cleared_at = 0`) == "0" })
+	if len(f.zone.records) != 0 {
+		t.Error("records left:", len(f.zone.records))
+	}
+	// A provider that never answers holds one step, not the pass.
+	applyDomains(t, f.g, f.now, binding(n+1, orgOne, "last.example", DomainVerified, 3))
+	slow.wait = time.Hour
+	start := time.Now()
+	if err := f.run(); !errors.Is(err, errStepOver) || time.Since(start) > 10*time.Second {
+		t.Error(err, "after", time.Since(start))
+	}
+}
+
+// slowPublisher takes one call at a time, as Route 53's client does.
+type slowPublisher struct {
+	DKIMPublisher
+	wait time.Duration
+	turn chan struct{}
+}
+
+func (p *slowPublisher) slow(ctx context.Context) error {
+	select {
+	case p.turn <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-p.turn }()
+	select {
+	case <-time.After(p.wait):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (p *slowPublisher) Get(ctx context.Context, name string) ([]string, error) {
+	if err := p.slow(ctx); err != nil {
+		return nil, err
+	}
+	return p.DKIMPublisher.Get(ctx, name)
+}
+
+func (p *slowPublisher) Put(ctx context.Context, name, value string, ttl time.Duration) error {
+	if err := p.slow(ctx); err != nil {
+		return err
+	}
+	return p.DKIMPublisher.Put(ctx, name, value, ttl)
+}
+
+func (p *slowPublisher) Delete(ctx context.Context, name string, ours func(string) bool) error {
+	if err := p.slow(ctx); err != nil {
+		return err
+	}
+	return p.DKIMPublisher.Delete(ctx, name, ours)
+}
+
+type slowDNS struct {
+	*fakeZone
+	wait time.Duration
+}
+
+func (d slowDNS) TXT(ctx context.Context, name string) dnscheck.Answer {
+	time.Sleep(d.wait)
+	return d.fakeZone.TXT(ctx, name)
+}
+
 func TestDomainKeeperPurge(t *testing.T) {
 	f := newKeeper(t)
 	f.domain(DomainVerified, 1)
@@ -1044,6 +1229,7 @@ func TestLoadDomainKey(t *testing.T) {
 	t.Setenv("KYPOST_STAFF_ORG_ID", staffA)
 	t.Setenv("KY_CELLS", oneCell)
 	t.Setenv(config.CustomDomainsEnv, "true")
+	t.Setenv(config.InternalEncryptionEnv, config.EncryptionEnforce)
 	if _, err := LoadDomainKey(dir); err == nil || !strings.Contains(err.Error(), DomainKeyFile) {
 		t.Error("no key file:", err)
 	}

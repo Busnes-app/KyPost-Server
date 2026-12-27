@@ -1,6 +1,7 @@
 package sso
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -165,6 +166,10 @@ func (s NativeOutbound) withAuthority(ctx context.Context, mailboxID, from strin
 	_, configured := current.Domains[domain]
 	custom := !configured && s.Customers != nil && !current.Known(domain)
 	if !configured && !custom {
+		if config.HostedCell() && !current.Known(domain) {
+			// Customers' domains are switched off here. Their mail waits for the switch.
+			return ErrCustomerDomainWaits
+		}
 		return ErrNativeOutboundStale
 	}
 	if custom {
@@ -286,9 +291,10 @@ func (s NativeOutbound) withAuthority(ctx context.Context, mailboxID, from strin
 					relay = mailmsg.DomainRelay{}
 					relayErr = mailmsg.ErrDomainRelay
 				case custom:
-					relay = relay.ForCustomer(grant.Key, grant.Binding)
+					relay = relay.ForCustomer(grant.Key)
 					relay.NewDomain = grant.NewDomain
 				}
+				relay.Binding = grant.Binding // also where only the relay is unusable: local mail still goes
 				key, err := cryptutil.LoadKey(s.keyPath())
 				if errors.Is(err, os.ErrNotExist) && !exists {
 					key, err = cryptutil.LoadOrCreateKey(s.keyPath())
@@ -809,7 +815,30 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 	return s.deliver(ctx, claim)
 }
 
+// checkCustomer asks again, after the fences, whether the claim's customer domain may send: the
+// answer it was claimed under is older by then, and staff, a payment or DNS may have ended it.
+// What changes after this no longer recalls the message.
+func (s NativeOutbound) checkCustomer(ctx context.Context, c nativeOutboundClaim) error {
+	if c.relay.Binding == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	g, err := s.Customers.SendGrant(ctx, AddressDomain(c.from), c.orgID)
+	if err != nil {
+		return err
+	}
+	if g.Binding != c.relay.Binding || len(c.relay.DKIM) > 0 && !bytes.Equal(g.Key.Private, c.relay.DKIM[0].Private) || !time.Now().Before(g.Until) {
+		return ErrNativeOutboundHeld // the next attempt takes the new binding or key
+	}
+	return nil
+}
+
 func (s NativeOutbound) deliver(ctx context.Context, c nativeOutboundClaim) (NativeOutboundResult, error) {
+	if err := s.checkCustomer(ctx, c); err != nil {
+		s.giveBack(c)
+		return NativeOutboundResult{Independent: c.independent, Deliveries: c.deliveries}, err
+	}
 	// All authority/device locks are released before TLS/AUTH/DATA. Record the
 	// real outcome even if the HTTP caller disconnected after the durable claim.
 	messageID, directID, submission := s.submitDelivery(ctx, c)
@@ -928,8 +957,8 @@ func (s NativeOutbound) recordDirectAttempt(ctx context.Context, c nativeOutboun
 	registration, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	err = s.Feedback.RecordDirectAttempt(registration, state.DirectDelivery{ID: id, UserID: c.userID, OrgID: c.orgID, Mailbox: c.owner.Mailbox, Job: c.id, Sequence: c.sequence, Recipient: c.delivery.Recipients[0]}, time.Now().Unix())
-	if err == nil && c.relay.Customer != "" {
-		err = s.Feedback.BindDomainMessage(registration, state.DirectMessageID(id), c.relay.Customer)
+	if err == nil && c.relay.Binding != "" {
+		err = s.Feedback.BindDomainMessage(registration, state.DirectMessageID(id), c.relay.Binding)
 	}
 	return id, err
 }
@@ -984,8 +1013,8 @@ func (s NativeOutbound) recordSESMessage(ctx context.Context, c nativeOutboundCl
 	for _, wait := range sesRecordRetries {
 		time.Sleep(wait)
 		err = s.Feedback.RecordSESMessage(ctx, messageID, c.userID, c.orgID, len(c.delivery.Recipients), time.Now().Unix())
-		if err == nil && c.relay.Customer != "" {
-			err = s.Feedback.BindDomainMessage(ctx, messageID, c.relay.Customer)
+		if err == nil && c.relay.Binding != "" {
+			err = s.Feedback.BindDomainMessage(ctx, messageID, c.relay.Binding)
 		}
 		if err == nil {
 			return

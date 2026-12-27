@@ -239,6 +239,10 @@ func CustomDomainsEnabled() (bool, error) {
 	if mode, _, err := Tenancy(); err != nil || mode != TenancyMulti {
 		return false, errors.New(CustomDomainsEnv + " requires KYPOST_TENANCY=multi")
 	}
+	// report would let readable mail to a member's address on such a domain through.
+	if mode, err := InternalEncryption(); err != nil || mode != EncryptionEnforce {
+		return false, errors.New(CustomDomainsEnv + " requires " + InternalEncryptionEnv + "=" + EncryptionEnforce)
+	}
 	return true, nil
 }
 
@@ -249,6 +253,8 @@ const (
 	DKIMSuffixEnv = "KYPOST_DKIM_SUFFIX"
 	// DomainResolverEnv is the validating DNS resolver (host:port) for customers' domains.
 	DomainResolverEnv = "KYPOST_DOMAIN_RESOLVER"
+	// DKIMZoneEnv is the ID of the Amazon Route 53 hosted zone at the DKIM suffix.
+	DKIMZoneEnv = "KYPOST_DKIM_ROUTE53_ZONE"
 )
 
 var dkimSuffix = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -279,6 +285,9 @@ func CheckEnv() error {
 		if _, err := EnvBool(key); err != nil {
 			bad = append(bad, err.Error())
 		}
+	}
+	if _, err := CustomDomainsEnabled(); err != nil {
+		bad = append(bad, err.Error())
 	}
 	if _, err := SESVerifier(); err != nil {
 		bad = append(bad, err.Error())

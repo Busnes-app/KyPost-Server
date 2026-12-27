@@ -223,8 +223,9 @@ kypost_state.send_ledger SELECT, INSERT, UPDATE, DELETE
 	state.Store.AdmitOrgSend
 	state.Store.ExternalCellUsage
 	state.Store.SendCharged
-	state.Store.orgSendUsage
 	state.Store.sendQuotaWait
+	state.chargedSend
+	state.orgSendUsage
 	state.pgExternalCellSchema
 	state.purgeCount
 	state.purgeDeletes
@@ -638,6 +639,7 @@ kypost_tenancy.mail_domains SELECT, INSERT, UPDATE, DELETE
 	tenancy.DomainKeeper.Reset
 	tenancy.DomainKeeper.SendGrant
 	tenancy.DomainKeeper.checkProof
+	tenancy.DomainKeeper.earlier
 	tenancy.DomainKeeper.forget
 	tenancy.DomainKeeper.labels
 	tenancy.DomainKeeper.start
@@ -942,6 +944,7 @@ kypost_state.external_cell_send_ledger SELECT, INSERT, UPDATE, DELETE
 	state.sqliteExternalCellSchema
 kypost_state.domain_send_ledger SELECT, INSERT, UPDATE, DELETE
 	state.Store.SpendExternalCell
+	state.Store.SweepSES
 	state.chargeNewDomain
 kypost_state.ses_pending SELECT, INSERT, UPDATE, DELETE
 	state.Store.HoldSESEvent

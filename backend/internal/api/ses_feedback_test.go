@@ -412,7 +412,7 @@ func TestSESBreakerLift(t *testing.T) {
 	for i := range 3 {
 		_, _ = srv.globalStore.RecordSESEvent(ctx, "d"+strconv.Itoa(i), "someone", "domain-msg", state.SESHard, "r"+strconv.Itoa(i)+"@example.org", now)
 	}
-	if err := srv.globalStore.DomainRefusal(ctx, "org-a", "b1", time.Now()); !errors.Is(err, state.ErrSendPaused) {
+	if err := srv.globalStore.DomainRefusal(ctx, "org-a", "b1", nil, time.Now()); !errors.Is(err, state.ErrSendPaused) {
 		t.Fatalf("domain not paused: %v", err)
 	}
 	for _, c := range []struct {
@@ -423,7 +423,7 @@ func TestSESBreakerLift(t *testing.T) {
 			t.Fatalf("domain lift for %s: %d, want %d", c.org, code, c.want)
 		}
 	}
-	if err := srv.globalStore.DomainRefusal(ctx, "org-a", "b1", time.Now()); err != nil {
+	if err := srv.globalStore.DomainRefusal(ctx, "org-a", "b1", nil, time.Now()); err != nil {
 		t.Fatalf("after the lift: %v", err)
 	}
 }

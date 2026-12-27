@@ -20,7 +20,9 @@ Native `/api/mail/send` and `/api/mail/send-pgp` safety refusals (spam, files to
   first send (Unix seconds, 0 until then): its [first week](NATIVE_PROVISIONING.md#addresses-on-customers-own-domains)
   counts from there. Both take an optional
   `case` (a support case's number: up to 40 letters, digits and hyphens), need step-up, are
-  audited and give the same errors. Receiving and stored mail stay as they are.
+  audited and give the same errors. Receiving and stored mail stay as they are. A hold belongs to
+  the domain: when it is removed and added again, by the same organization or another, its new
+  entry is held too until staff release it.
 - Hosted platform staff: `GET /api/admin/tenancy/purge-status?org=<org_id>` reads one
   committed purge record; pass `subject=<KyIdentity subject>` for a member erasure.
   A missing record returns 404. While an unfinished hand-over of a shared mailbox keeps a
@@ -102,7 +104,7 @@ User management (admin only). Every non-GET route needs a step-up bound to the e
 - `PUT /api/users/{id}/send-quota` (body `{"sendQuota":{"messagesPerHour","recipientsPerDay"}}` overrides the account's sending quota; `{"sendQuota":null}` returns it to the install-wide one; in multi-tenant mode an override can only lower the hosted 20 messages an hour and 100 recipients a day)
 - `POST /api/users/{id}/send-pause/lift` (lifts an automatic sending pause after review; rates restart from the lift; audited; 404 when the account is not paused)
 - `POST /api/users/{id}/suppressions/remove` (body `{"address"}` removes one suppression entry, a complaint included; audited)
-- `GET /api/admin/send-pauses` (platform admin: `{"pauses":[{scope,userId,orgId,domainId,pausedAt,reason}]}`; `scope` is `account`, `org`, `domain` or `cell`; `domainId` is the ID of a customer domain's binding)
+- `GET /api/admin/send-pauses` (platform admin: `{"pauses":[{scope,userId,orgId,domainId,pausedAt,reason}]}`; `scope` is `account`, `org`, `domain` or `cell`; `domainId` is the ID of a customer domain's binding, which can be an earlier one: an open pause also stops the domain's later bindings)
 - `POST /api/admin/send-pauses/lift` (platform admin, step-up: body `{"scope":"org","orgId"}`, `{"scope":"domain","orgId","domainId"}` or `{"scope":"cell"}` lifts the breaker of an org, of a customer domain or of the cell; that breaker's rates restart from the lift; audited; 404 when not paused)
 
 Outbound feedback policy is always enabled with the shared ledger, independent of SES. Historical records and the existing staff authorization/step-up rules are retained. Intake transports are optional:

@@ -24,6 +24,9 @@ const (
 	dmarcCounts    = 24 * time.Hour
 	dmarcEvery     = time.Hour
 	dmarcEveryOpen = 5 * time.Minute // while no good policy was seen
+	// sendTime is what one delivery may take: a last question to this store, connecting, the
+	// message, and some room. The evidence must outlast it.
+	sendTime = 100 * time.Second
 )
 
 const pgMailDomainSendingMigration = `ALTER TABLE mail_domain_labels
@@ -66,10 +69,15 @@ var (
 type SendGrant struct {
 	Binding, Scope string
 	Key            mailmsg.DKIMKey
-	Until          time.Time // when the first piece of evidence runs out
+	Until          time.Time // no delivery begins after it: sendTime before the first evidence runs out
 	// NewDomain is the name the first week's cap counts under, "" once that is over.
 	NewDomain string
+	// Earlier is the bindings that had the domain before this one, whichever organisation's.
+	Earlier []EarlierBinding
 }
+
+// EarlierBinding names a binding that is over.
+type EarlierBinding struct{ Org, ID string }
 
 // SendGrant answers for exactly this organisation's binding of domain, at a server that serves
 // cells. Its errors are ErrDomainWaits, ErrDomainGone or a store that can't be read, and name
@@ -136,12 +144,40 @@ func (k DomainKeeper) SendGrant(ctx context.Context, domain, org string, cells [
 	for _, d := range keys {
 		seen = min(seen, d.checked)
 	}
-	until := min(seen+int64(checkCounts/time.Second), l.dmarcOK+int64(dmarcCounts/time.Second))
+	until := min(seen+int64(checkCounts/time.Second), l.dmarcOK+int64(dmarcCounts/time.Second)) - int64(sendTime/time.Second)
+	if now.Unix() >= until {
+		return waits("its evidence is about to run out")
+	}
 	g := SendGrant{Binding: l.ID, Scope: l.scope, Key: private, Until: time.Unix(until, 0)}
+	// The week is counted on the store's clock, by which it was started: a replica whose clock is
+	// ahead must not end it early.
+	if now, err = storeNow(ctx, k.DB, now); err != nil {
+		return SendGrant{}, err
+	}
 	if l.sendSince == 0 || now.Unix() < l.sendSince+int64(newDomainWeek/time.Second) {
 		g.NewDomain = registrable(l.Domain)
 	}
+	if g.Earlier, err = k.earlier(ctx, l); err != nil {
+		return SendGrant{}, err
+	}
 	return g, nil
+}
+
+func (k DomainKeeper) earlier(ctx context.Context, l domainLabel) ([]EarlierBinding, error) {
+	rows, err := k.DB.QueryContext(ctx, `SELECT org_id, id FROM mail_domains WHERE domain = ? AND id <> ? ORDER BY id`, l.Domain, l.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []EarlierBinding
+	for rows.Next() {
+		var e EarlierBinding
+		if err := rows.Scan(&e.Org, &e.ID); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
 }
 
 // registrable is the name a customer registered: domains below it share one first-week count,
@@ -164,7 +200,11 @@ func (k DomainKeeper) noteFirstSend(ctx context.Context, l domainLabel) error {
 	} else if err != nil {
 		return err
 	}
-	_, err := k.DB.ExecContext(ctx, `UPDATE mail_domain_labels SET send_since = ? WHERE binding_id = ? AND send_since = 0`, k.Now().Unix(), l.ID)
+	now, err := storeNow(ctx, k.DB, k.Now())
+	if err != nil {
+		return err
+	}
+	_, err = k.DB.ExecContext(ctx, `UPDATE mail_domain_labels SET send_since = ? WHERE binding_id = ? AND send_since = 0`, now.Unix(), l.ID)
 	return err
 }
 
@@ -197,8 +237,9 @@ func (k DomainKeeper) checkDMARC(ctx context.Context, l domainLabel) error {
 	return oneRow(res, err)
 }
 
-// HoldSending stops a binding's sending until staff release it, or ends that hold. Receiving,
-// stored mail and the first week stay as they are.
+// HoldSending stops a binding's sending until staff release it, or ends that hold. The domain's
+// next binding takes the hold over (start). Receiving, stored mail and the first week stay as
+// they are.
 func (k DomainKeeper) HoldSending(ctx context.Context, id string, hold bool) error {
 	held := 0
 	if hold {

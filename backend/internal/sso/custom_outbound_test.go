@@ -24,10 +24,15 @@ type fakeSending struct {
 	grant       CustomerGrant
 	err         error
 	asked       []string
+	// again answers the question asked after the fences, nil like the first.
+	again func(ctx context.Context) (CustomerGrant, error)
 }
 
-func (f *fakeSending) SendGrant(_ context.Context, domain, org string) (CustomerGrant, error) {
+func (f *fakeSending) SendGrant(ctx context.Context, domain, org string) (CustomerGrant, error) {
 	f.asked = append(f.asked, domain+" "+org)
+	if f.again != nil && len(f.asked)%2 == 0 {
+		return f.again(ctx)
+	}
 	if domain != f.domain || org != f.org {
 		return CustomerGrant{}, ErrCustomerDomainGone
 	}
@@ -182,8 +187,8 @@ func TestCustomDomainAuthority(t *testing.T) {
 
 	// A hosted cell holds everything until its relay profile signs, a customer's mail too.
 	t.Setenv("KYPOST_TENANCY", config.TenancyMulti)
-	if _, _, _, _, err := f.authority(t, "info@acme.example"); !errors.Is(err, mailmsg.ErrDomainRelay) {
-		t.Errorf("with an unsigned relay profile: %v", err)
+	if _, relay, _, _, err := f.authority(t, "info@acme.example"); !errors.Is(err, mailmsg.ErrDomainRelay) || relay.Binding != "b1" {
+		t.Errorf("with an unsigned relay profile: binding %q, %v", relay.Binding, err)
 	}
 	t.Setenv("KYPOST_TENANCY", "")
 
@@ -201,6 +206,15 @@ func TestCustomDomainAuthority(t *testing.T) {
 	if _, _, _, _, err := f.authority(t, "info@acme.example"); !errors.Is(err, ErrNativeOutboundStale) || errors.Is(err, ErrCustomerDomainGone) {
 		t.Errorf("without customers' domains: %v", err)
 	}
+	// Where a cell has them switched off, only names that never were the platform's wait.
+	t.Setenv("KYPOST_TENANCY", config.TenancyMulti)
+	if _, _, _, _, err := f.authority(t, "info@acme.example"); !errors.Is(err, ErrCustomerDomainWaits) {
+		t.Errorf("switched off on a cell: %v", err)
+	}
+	if _, _, _, _, err := f.authority(t, "two@old.test"); !errors.Is(err, ErrNativeOutboundStale) {
+		t.Errorf("a retired platform domain on a cell: %v", err)
+	}
+	t.Setenv("KYPOST_TENANCY", "")
 	if ok, err := f.Stored(t.Context(), f.u.ID, customID); err != nil || ok {
 		t.Errorf("a refused message was stored: %v %v", ok, err)
 	}
@@ -251,6 +265,106 @@ func TestCustomDomainWaits(t *testing.T) {
 	}
 	if got := folderTexts(t, f.NativeOutbound, f.u.ID, "Drafts"); len(got) != 1 {
 		t.Errorf("%d drafts, want the message back", len(got))
+	}
+}
+
+// Switching customers' domains off loses no queued mail: it waits, and comes back in the end.
+func TestCustomDomainsSwitchedOff(t *testing.T) {
+	ctx := t.Context()
+	f := customOutboundFixture(t)
+	if err := f.Queue(ctx, f.u.ID, customID, f.job("info@acme.example")); err != nil {
+		t.Fatal(err)
+	}
+	f.Customers = nil
+	t.Setenv("KYPOST_TENANCY", config.TenancyMulti)
+	for _, want := range []string{"queued", "failed"} {
+		if err := f.Recover(ctx, f.u.ID, customID); err != nil || f.state(t) != want {
+			t.Errorf("%s, want %s (%v)", f.state(t), want, err)
+		}
+		f.clock = f.clock.Add(customerDomainWait + time.Minute)
+	}
+	if got := folderTexts(t, f.NativeOutbound, f.u.ID, "Drafts"); len(got) != 1 {
+		t.Errorf("%d drafts, want the message back", len(got))
+	}
+}
+
+// The domain is asked about once more when the fences are gone, before anything leaves. A
+// changed answer stops the message, which costs it no attempt.
+func TestCustomDomainAskedAgain(t *testing.T) {
+	down := errors.New("database is locked")
+	for name, tc := range map[string]struct {
+		change func(g *CustomerGrant) error
+		want   error
+	}{
+		"nothing":            {},
+		"staff stopped it":   {func(*CustomerGrant) error { return ErrCustomerDomainWaits }, ErrCustomerDomainWaits},
+		"taken away":         {func(*CustomerGrant) error { return ErrCustomerDomainGone }, ErrCustomerDomainGone},
+		"store unreadable":   {func(*CustomerGrant) error { return down }, down},
+		"another binding":    {func(g *CustomerGrant) error { g.Binding = "b2"; return nil }, ErrNativeOutboundHeld},
+		"another key":        {func(g *CustomerGrant) error { g.Key.Private = []byte("other"); return nil }, ErrNativeOutboundHeld},
+		"the evidence is up": {func(g *CustomerGrant) error { g.Until = time.Now(); return nil }, ErrNativeOutboundHeld},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := customOutboundFixture(t)
+			sent := 0
+			mailmsg.SetRelayTransportForTest(func(string, []string, []byte) (string, error) { sent++; return "id", nil })
+			t.Cleanup(func() { mailmsg.SetRelayTransportForTest(nil) })
+			f.fake.again = func(context.Context) (CustomerGrant, error) {
+				g := f.fake.grant
+				if tc.change != nil {
+					if err := tc.change(&g); err != nil {
+						return CustomerGrant{}, err
+					}
+				}
+				return g, nil
+			}
+			expect := func(what string, result NativeOutboundResult, err error, state string) {
+				t.Helper()
+				if !errors.Is(err, tc.want) || (tc.want == nil) != (err == nil) || result.NotStored || result.Deliveries != 1 {
+					t.Errorf("%s: %+v, %v, want %v", what, result, err, tc.want)
+				}
+				if statuses, _, err := f.Status(t.Context(), f.u.ID, customID); err != nil || len(statuses) != 1 || statuses[0].State != state || state == "queued" && statuses[0].Attempts != 0 {
+					t.Errorf("%s: %+v, %v, want %s", what, statuses, err, state)
+				}
+			}
+			if tc.want == nil {
+				result, err := f.Send(t.Context(), f.u.ID, customID, f.job("info@acme.example"))
+				expect("sent", result, err, "accepted")
+				if sent != 1 || len(f.fake.asked) != 2 {
+					t.Errorf("%d sent, asked %d times", sent, len(f.fake.asked))
+				}
+				return
+			}
+			result, err := f.Send(t.Context(), f.u.ID, customID, f.job("info@acme.example"))
+			expect("sent", result, err, "queued")
+			// The worker's attempt asks the same.
+			const other = "00000002-0000-4000-8000-000000000000"
+			f.fake.asked = nil
+			if err := f.Queue(t.Context(), f.u.ID, other, f.job("info@acme.example")); err != nil {
+				t.Fatal(err)
+			}
+			f.fake.asked = nil
+			if _, err := f.Submit(t.Context(), f.u.ID, other, 0); !errors.Is(err, tc.want) {
+				t.Errorf("tried again: %v, want %v", err, tc.want)
+			}
+			if sent != 0 {
+				t.Errorf("%d messages left", sent)
+			}
+		})
+	}
+	// A caller who hung up doesn't stop what is stored, and the platform's mail asks nobody.
+	f := customOutboundFixture(t)
+	gone, cancel := context.WithCancel(t.Context())
+	cancel()
+	f.fake.again = func(ctx context.Context) (CustomerGrant, error) { return f.fake.grant, ctx.Err() }
+	f.fake.asked = []string{""}
+	c := nativeOutboundClaim{from: "info@acme.example", orgID: heldOrg, relay: mailmsg.DomainRelay{Binding: "b1"}}
+	if err := f.checkCustomer(gone, c); err != nil {
+		t.Error("the caller hung up:", err)
+	}
+	f.Customers = nil
+	if err := f.checkCustomer(gone, nativeOutboundClaim{from: "two@example.test"}); err != nil {
+		t.Error("the platform's mail:", err)
 	}
 }
 
@@ -408,7 +522,7 @@ func TestCustomDomainFeedback(t *testing.T) {
 			paused := func() bool {
 				t.Helper()
 				// 50 recipients, 2 of them bounced: only what is bound to the domain is over 2 %.
-				err := f.SendLedger.DomainRefusal(ctx, heldOrg, "b1", time.Now())
+				err := f.SendLedger.DomainRefusal(ctx, heldOrg, "b1", nil, time.Now())
 				if err != nil && !errors.Is(err, state.ErrSendPaused) {
 					t.Fatal(err)
 				}

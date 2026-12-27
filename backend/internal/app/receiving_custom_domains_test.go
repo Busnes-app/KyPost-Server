@@ -245,6 +245,7 @@ func TestHostedMXCustomDomains(t *testing.T) {
 		t.Fatalf("switch off: %v %v", c, err)
 	}
 	t.Setenv(config.CustomDomainsEnv, "true")
+	t.Setenv(config.InternalEncryptionEnv, config.EncryptionEnforce)
 	c, err := openCustomDomains(configDir, f.db)
 	if err != nil {
 		t.Fatal(err)
