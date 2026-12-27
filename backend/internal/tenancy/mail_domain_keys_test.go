@@ -28,18 +28,19 @@ const testSuffix = "dkim.mail.example"
 // fakeZone is the provider's zone and, through TXT, the public DNS: names below a customer's
 // domain answer from public, and a CNAME there ends at what the zone holds.
 type fakeZone struct {
-	mu      sync.Mutex
-	records map[string][]string
-	public  map[string]dnscheck.Answer // "<name>": given answers
-	cname   map[string]string
-	puts    int
-	ttl     time.Duration
-	getErr  error
-	putErr  error
-	delErr  error
-	keeps   bool // a deletion is accepted and does nothing
-	onPut   func()
-	until   time.Time // the deadline of the last write
+	mu       sync.Mutex
+	records  map[string][]string
+	public   map[string]dnscheck.Answer // "<name>": given answers
+	cname    map[string]string
+	puts     int
+	ttl      time.Duration
+	getErr   error
+	putErr   error
+	delErr   error
+	keeps    bool // a deletion is accepted and does nothing
+	onPut    func()
+	until    time.Time // the deadline of the last write
+	onDelete func()
 }
 
 func (z *fakeZone) Get(_ context.Context, name string) ([]string, error) {
@@ -63,7 +64,11 @@ func (z *fakeZone) Put(ctx context.Context, name, value string, ttl time.Duratio
 	return nil
 }
 
-func (z *fakeZone) Delete(_ context.Context, name string) error {
+func (z *fakeZone) Delete(ctx context.Context, name string) error {
+	z.until, _ = ctx.Deadline()
+	if z.onDelete != nil {
+		z.onDelete()
+	}
 	z.mu.Lock()
 	defer z.mu.Unlock()
 	if z.delErr == nil && !z.keeps {
@@ -582,6 +587,27 @@ func TestDomainKeeperPutDeadline(t *testing.T) {
 	f.pass()
 	if f.zone.puts == 0 {
 		t.Fatal("no write")
+	}
+}
+
+// A slow check must not undo the failure another replica stored meanwhile.
+func TestDomainKeeperOlderCheck(t *testing.T) {
+	f := newKeeper(t)
+	f.signs()
+	l, name := f.due(), "k1._domainkey.acme.example"
+	keys, err := f.k.keys(t.Context(), l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	private, err := mailmsg.OpenHostedDKIM(keys[0].sealed, f.k.owner(l, "k1", keys[0].generation, keys[0].state), f.k.Wrap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.zone.public[name] = dnscheck.Answer{Result: dnscheck.Absent}
+	f.pass()
+	delete(f.zone.public, name)
+	if err := f.k.observe(t.Context(), l, keys[0], private); !errors.Is(err, errBindingMoved) || f.num("k.ready_at")+f.num("k.ok_at") != 0 {
+		t.Error("the older check counted", err, f.slot("k1"))
 	}
 }
 
