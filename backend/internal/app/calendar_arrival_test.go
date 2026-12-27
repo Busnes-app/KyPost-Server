@@ -25,6 +25,7 @@ import (
 	"github.com/Busnes-app/ky-primitives/xwing"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/kycalendar"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
@@ -173,6 +174,43 @@ func TestCalendarPartAtArrival(t *testing.T) {
 	// Nobody knows a key for the second person: KyCalendar is asked for it.
 	if wanted, err := f.r.holding.ClaimCalendarKeys(context.Background(), time.Now(), 5); err != nil || len(wanted) != 1 || wanted[0] == f.one {
 		t.Fatal(wanted, err)
+	}
+}
+
+// What comes to a masked address brings the calendar nothing, whether its owner's key is known or
+// not, also when the same mail comes to the main address; the poller looks at the receipt itself.
+func TestCalendarPartNeverForAMaskedAddress(t *testing.T) {
+	f := newArrivalFixture(t)
+	ctx := context.Background()
+	const masked = "quiet.otter.4821@example.test"
+	if _, err := f.r.life.AddNativeAlias(ctx, f.r.stateDir, f.one, masked); err != nil {
+		t.Fatal(err)
+	}
+	setAddressSettings(t, f.r, f.one, func(s *config.UserSettings) {
+		s.MaskedAddresses = []config.MaskedAddress{{Address: masked, State: "active", CreatedAt: time.Now().Unix()}}
+	})
+	invitation := f.mail(t, strings.Replace(arrivalReply, "METHOD:REPLY", "METHOD:REQUEST", 1))
+	f.arrives(t, "no-key", invitation, masked)
+	if wanted, err := f.r.holding.ClaimCalendarKeys(ctx, time.Now(), 5); err != nil || len(wanted) != 0 {
+		t.Fatal("KyCalendar would be asked", wanted, err)
+	}
+	f.setKey(t)
+	f.arrives(t, "masked", f.mail(t, arrivalReply), masked)
+	if err := f.r.bind(ctx, "both", "guest@guests.test", "one@example.test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.r.bind(ctx, "both", "guest@guests.test", "quiet.otter.4821+x@example.test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.r.accept(ctx, "both", "guest@guests.test", bytes.NewReader(f.mail(t, arrivalReply))); err != nil {
+		t.Fatal(err)
+	}
+	if p := f.part(t); p != nil {
+		t.Fatalf("part %+v", p)
+	}
+	f.arrives(t, "main", f.mail(t, arrivalReply), "one@example.test")
+	if f.part(t) == nil {
+		t.Fatal("no part for the main address")
 	}
 }
 

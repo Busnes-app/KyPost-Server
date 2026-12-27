@@ -61,7 +61,7 @@ export type DraftComposePayload = {
   attachments?: ComposeAttachment[];
   /** The mailbox the draft was opened from ("" is the primary). */
   mailbox?: string;
-  /** A reply's From: the own (possibly plus-tagged or masked) address the message was delivered to; null when unknown, so the user must choose. */
+  /** The own (possibly plus-tagged or masked) address a reply or forward was delivered to, or a saved draft was written from; null when unknown, so the user must choose. */
   from?: string | null;
   /** Set for a new message (the compose deep link), reply or forward, which may get a signature; absent for a saved draft. */
   intent?: "new" | "reply" | "forward";
