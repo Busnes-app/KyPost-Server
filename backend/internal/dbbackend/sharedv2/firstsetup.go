@@ -71,6 +71,43 @@ func FirstSetup(ctx context.Context, conn *pgx.Conn, database string, logins map
 	return nil
 }
 
+// LaterRelease is Provision for a cell whose database is already in use: for a release that changes
+// tables, and for new keys. It has FirstSetup's care about the place and about other processes: database must
+// be the one to which the servers' own URL leads, it must have been set up before, and no KyPost
+// process may be connected anywhere in the cluster. It changes everything or nothing, no password,
+// and may run again at any time.
+func LaterRelease(ctx context.Context, conn *pgx.Conn, database string, runtime *pgx.ConnConfig, scope []dbbackend.ScopeKey, purge []PurgeKey) error {
+	if err := needSuperuser(ctx, conn); err != nil {
+		return err
+	}
+	own, held, err := sameCluster(ctx, conn, database, runtime)
+	if err != nil {
+		return fmt.Errorf("nothing was changed: %w", err)
+	}
+	defer held.Close(context.Background())
+	var serves string
+	if err := held.QueryRow(ctx, `SELECT current_database()`).Scan(&serves); err != nil {
+		return err
+	}
+	if serves != database {
+		return fmt.Errorf("nothing was changed: %s leads to database %q, not to %q", dbbackend.EnvURL, serves, database)
+	}
+	return provisionWith(ctx, conn, scope, purge, &hooks{
+		begin: func(tx pgx.Tx) error { return alone(ctx, tx, false, sessionWait, own) },
+		ours: func(tx pgx.Tx) error {
+			var known bool
+			if err := tx.QueryRow(ctx, `SELECT to_regclass('kypost_catalog.releases') IS NOT NULL`).Scan(&known); err != nil {
+				return err
+			}
+			if !known {
+				return fmt.Errorf("nothing was changed: database %s was never set up for KyPost; a new cell needs --first-setup", database)
+			}
+			return nil
+		},
+		end: func(tx pgx.Tx) error { return alone(ctx, tx, false, 0, own) },
+	})
+}
+
 // sameCluster refuses a superuser connection that leads somewhere else than was meant: to another
 // database than the one named, or to another cluster than the servers' own URL. That one has to
 // sign in as kypost: a refusal would not tell which cluster it came from, and a wrong password is

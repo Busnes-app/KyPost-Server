@@ -38,7 +38,8 @@ const sharedV2Usage = "usage: kypost-server shared-v2 provision|role-settings|ch
 // runSharedV2 is `kypost-server shared-v2 provision|role-settings|check`, the only way to make a
 // database of the shared_v2 layout (KyPost database redesign PR 1). provision runs as a
 // PostgreSQL superuser named by --database-url-file and refuses a database that
-// still holds legacy per-user stores; with --first-setup it does a new cell's whole set-up.
+// still holds legacy per-user stores; with --first-setup it does a new cell's whole set-up, with --later-release it
+// takes the same care with a cell's database in use.
 // role-settings takes back, or gives again, the settings that provisioning makes for the
 // whole cluster; check probes the runtime role's containment.
 func runSharedV2(args []string, out io.Writer) error {
@@ -52,11 +53,12 @@ func runSharedV2(args []string, out io.Writer) error {
 		scopeFile := fs.String("scope-keys", filepath.Join(config.SecretDir(), dbbackend.ScopeKeyFile), "capability signing keys")
 		purgeFile := fs.String("purge-verify-keys", "", "KyIdentity's public keys for erasures: \"<key id> <cell> <hex Ed25519> <hex SLH-DSA-SHA2-192s>\" lines")
 		first := fs.String("first-setup", "", "a cell's first set-up, in the database of this `name`: refuse one in use, set the login roles' passwords from the servers' own URLs")
+		later := fs.String("later-release", "", "for a cell already in use, whose servers' database has this `name`: refuse a new or another one, and while a KyPost process is connected")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
-		if *urlFile == "" || *purgeFile == "" || fs.NArg() != 0 {
-			return errors.New("usage: kypost-server shared-v2 provision --database-url-file FILE --purge-verify-keys FILE [--scope-keys FILE] [--first-setup DATABASE]")
+		if *urlFile == "" || *purgeFile == "" || fs.NArg() != 0 || *first != "" && *later != "" {
+			return errors.New("usage: kypost-server shared-v2 provision --database-url-file FILE --purge-verify-keys FILE [--scope-keys FILE] [--first-setup DATABASE | --later-release DATABASE]")
 		}
 		b, err := os.ReadFile(*scopeFile)
 		if err != nil {
@@ -76,7 +78,7 @@ func runSharedV2(args []string, out io.Writer) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
 		var logins map[string]*pgx.ConnConfig
-		if *first != "" {
+		if *first != "" || *later != "" {
 			if logins, err = dbbackend.LoginURLs(); err != nil {
 				return err
 			}
@@ -87,7 +89,12 @@ func runSharedV2(args []string, out io.Writer) error {
 		}
 		defer conn.Close(context.Background())
 		if *first == "" {
-			if err := sharedv2.Provision(ctx, conn, scope, purge); err != nil {
+			if *later != "" {
+				err = sharedv2.LaterRelease(ctx, conn, *later, logins["kypost"], scope, purge)
+			} else {
+				err = sharedv2.Provision(ctx, conn, scope, purge)
+			}
+			if err != nil {
 				return err
 			}
 			_, err = fmt.Fprintf(out, "shared_v2 foundation provisioned on %s\n", where)
