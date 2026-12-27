@@ -45,6 +45,8 @@ type ruleFixture struct {
 	box  *mailbox.Store
 	key  []byte
 	logs *syncBuffer
+	// signers sign with an account's v6 key, by account (equipAddressSecret).
+	signers map[string]func([]byte) (string, error)
 }
 
 func newRuleFixture(t *testing.T) *ruleFixture {
@@ -53,7 +55,7 @@ func newRuleFixture(t *testing.T) *ruleFixture {
 	keyPath := filepath.Join(config.SecretDir(), "native-relay.key")
 	_, err := mailmsg.SaveDomainRelay(t.Context(), filepath.Join(fx.srv.configDir, "native-relay.json"), keyPath, mailmsg.DomainRelay{Domains: []string{"example.test"}, Issuer: "https://idp.example", Host: "127.0.0.1", Port: 1, Username: "u", Password: "p"})
 	check(fx, err)
-	return &ruleFixture{orgFixture: fx, from: hostedAddress(fx, fx.a.User, ""), box: fx.openMailbox(fx.a), key: must1(cryptutil.LoadKey(keyPath)), logs: logs}
+	return &ruleFixture{orgFixture: fx, from: hostedAddress(fx, fx.a.User, ""), box: fx.openMailbox(fx.a), key: must1(cryptutil.LoadKey(keyPath)), logs: logs, signers: map[string]func([]byte) (string, error){}}
 }
 
 // equip gives m a v4 and a v6 key and returns its address.

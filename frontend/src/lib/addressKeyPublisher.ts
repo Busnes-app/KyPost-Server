@@ -22,6 +22,7 @@ type Published = { address?: unknown; version?: unknown; secret?: unknown; certi
 type Answer = { addressSecret?: unknown; published?: unknown } | null;
 type Listed = { addressKeys?: boolean; masked?: { address: string; state: string; expiresAt?: number }[] };
 type Secret = { armored: string; fingerprint: string };
+type Secrets = { all: Secret[]; current: Secret; signer: string };
 
 const CHECKED = "kypost.address-keys-checked";
 const CHECK_EVERY_MS = 12 * 3600_000;
@@ -74,15 +75,17 @@ const base64 = (bytes: Uint8Array) => {
 /** Lets the page answer between two addresses: calculating a key takes a moment. */
 const pause = () => new Promise((done) => setTimeout(done, 0));
 
-/** The ring's address secrets and the one in use. Undefined: this account or page publishes nothing. */
-async function openSecrets(): Promise<{ all: Secret[]; current: Secret } | undefined> {
+/** The ring's address secrets, the one in use, and the account's own key. Undefined: this account or page publishes nothing. */
+async function openSecrets(): Promise<Secrets | undefined> {
   const session = hostedSession();
   const named = pgpSessionState().bootstrap?.keyring?.addressSecret;
   // An export-only page changes nothing.
   if (!session || session.keys || !named) return undefined;
-  const all = (await parseKeyring(requireUnlockedKeyMaterial())).addressSecrets.map(({ armored, info }) => ({ armored, fingerprint: info.fingerprint }));
+  const ring = await parseKeyring(requireUnlockedKeyMaterial());
+  const all = ring.addressSecrets.map(({ armored, info }) => ({ armored, fingerprint: info.fingerprint }));
   const current = only(all, named);
-  return current && { all, current };
+  const signer = ring.activeKeys.find((key) => key.info.version === 6) ?? ring.activeKey;
+  return current && { all, current, signer: signer.armored };
 }
 const only = (secrets: Secret[], fingerprint: unknown) => {
   const found = secrets.filter((s) => s.fingerprint === fingerprint);
@@ -96,8 +99,15 @@ async function calculate(secret: Secret, address: string) {
   return { v4, v6, certificates: { v4: base64(v4.certificate), v6: base64(v6.certificate) } };
 }
 
+/** What the account's own key signs to publish a key. The server checks it, so a stolen session alone can't put another key there. */
+export async function addressKeyProof(address: string, secret: string, v4: Uint8Array, v6: Uint8Array): Promise<Uint8Array> {
+  const sum = async (bytes: Uint8Array) =>
+    [...new Uint8Array(await crypto.subtle.digest("SHA-256", Uint8Array.from(bytes)))].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return new TextEncoder().encode(["kypost-address-key/v1", address, secret, await sum(v4), await sum(v6)].join("\n"));
+}
+
 /** Publishes one address's key, after a trial: what is written to it opens with a key calculated anew. */
-async function publish(secret: Secret, address: string, stillOpen: () => void): Promise<void> {
+async function publish({ current: secret, signer }: Secrets, address: string, stillOpen: () => void): Promise<void> {
   const engine = await pgpEngine();
   const made = await calculate(secret, address);
   const again = await calculate(secret, address);
@@ -107,9 +117,11 @@ async function publish(secret: Secret, address: string, stillOpen: () => void): 
     const opened = await engine.decrypt({ armoredMessage, decryptionKeys: [again[version].armoredPrivateKey], verificationKeys: [], maxBytes: 4096 });
     if (opened.data !== text) throw new Error("The new key did not open its own mail.");
   }
+  const message = await addressKeyProof(address, secret.fingerprint, made.v4.certificate, made.v6.certificate);
+  const { armoredSignature: proof } = await engine.signDetached(message, signer);
   stillOpen();
   const record = await putJSON<{ address?: string; secret?: string; v4?: Pair; v6?: Pair }>(`/api/addresses/masked/${encodeURIComponent(address)}/key`,
-    { version: "v1", secret: secret.fingerprint, certificates: made.certificates });
+    { version: "v1", secret: secret.fingerprint, certificates: made.certificates, proof });
   const same = (pair: Pair | undefined, key: Pair) => pair?.fingerprint === key.fingerprint && pair.subkey === key.subkey;
   if (record?.address !== address || record.secret !== secret.fingerprint || !same(record.v4, made.v4) || !same(record.v6, made.v6)) {
     throw new Error("The server recorded another key.");
@@ -137,7 +149,7 @@ export function publishAddressKey(address: string): Promise<void> {
     try {
       const stillOpen = keySession();
       const secrets = await openSecrets();
-      if (secrets) await publish(secrets.current, address, stillOpen);
+      if (secrets) await publish(secrets, address, stillOpen);
       done = true;
     } catch {
       done = false;
@@ -147,7 +159,7 @@ export function publishAddressKey(address: string): Promise<void> {
 }
 
 type Verdict = "right" | "older" | "newer" | "missing" | "changed";
-async function judge(found: Published | undefined, secrets: { all: Secret[]; current: Secret }, address: string): Promise<Verdict> {
+async function judge(found: Published | undefined, secrets: Secrets, address: string): Promise<Verdict> {
   if (!found) return "missing";
   if (found.version !== "v1") return "newer";
   const secret = only(secrets.all, found.secret);
@@ -209,7 +221,7 @@ async function check(): Promise<void> {
     await pause();
     stillOpen();
     try {
-      await publish(secrets.current, address, stillOpen);
+      await publish(secrets, address, stillOpen);
     } catch (e) {
       stillOpen();
       failed = true;

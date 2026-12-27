@@ -4,6 +4,7 @@ package api
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -53,7 +54,9 @@ func (fx *ruleFixture) equipAddressSecret(m orgMember, name string) users.User {
 	old := must1(pgpmail.InspectPublicKey(v4.ArmoredPublicKey))
 	u = must1(fx.srv.users.SetPGPIdentityClientProtected(u.ID, old.Fingerprint, old.KeyID, old.ArmoredPublicKey, `{"v":2}`, "generated", "now", nil))
 	u = must1(fx.srv.users.SetDerivedAuth(fx.t.Context(), u.ID, strings.Repeat("a", 64), base64.StdEncoding.EncodeToString([]byte("0123456789abcdef")), 600000, false))
-	pq := testV6Key(fx.t, address, true)
+	pq, sign, err := pgpmailtest.GenerateV6Signer(u.Username, address)
+	check(fx.orgFixture, err)
+	fx.signers[m.ID] = sign
 	info := must1(pgpmail.InspectPQCKey(pq))
 	return must1(fx.srv.users.CommitPGPKeyring(fx.t.Context(), u.ID, users.PGPKeyringUpdate{
 		ExpectedRevision:    u.PGPRevision,
@@ -74,7 +77,23 @@ func addressKeyBody(secret []byte, name, address string) string {
 		V4: must1(addresskey.V4(secret, address)).Certificate, V6: must1(addresskey.V6(secret, address)).Certificate}})))
 }
 
+// signedAddressKey adds sign's proof to a request, if it is one.
+func (fx *ruleFixture) signedAddressKey(sign func([]byte) (string, error), address, body string) string {
+	var req map[string]any
+	var sent struct {
+		Version, Secret string
+		Certificates    addressKeyCertificates
+	}
+	if sign == nil || json.Unmarshal([]byte(body), &req) != nil || json.Unmarshal([]byte(body), &sent) != nil {
+		return body
+	}
+	req["proof"] = must1(sign(addressKeyProofMessage(state.AddressKey{Address: address, Version: sent.Version, Secret: sent.Secret, V4Certificate: sent.Certificates.V4, V6Certificate: sent.Certificates.V6})))
+	return string(must1(json.Marshal(req)))
+}
+
+// publish is what m's own client sends.
 func (fx *ruleFixture) publish(m orgMember, address, body string) *httptest.ResponseRecorder {
+	body = fx.signedAddressKey(fx.signers[m.ID], address, body)
 	return fx.call(m, http.MethodPut, "/api/addresses/masked/"+address+"/key", body, nil)
 }
 
@@ -270,6 +289,53 @@ func TestAddressKeyPublishRefusals(t *testing.T) {
 	}
 	if w := fx.publish(fx.b, second, addressKeyBody(secret, name, second)); w.Code != 429 {
 		t.Error("the twenty-first of a day:", w.Code, w.Body)
+	}
+}
+
+// A web session is not enough to publish: whoever has only that can't sign with the account's key.
+func TestAddressKeyNeedsTheAccountsSignature(t *testing.T) {
+	_, fx := newSharedRuleFixture(t)
+	secret, name := addressSecretOf(7)
+	foreign, _ := addressSecretOf(8)
+	fx.equipAddressSecret(fx.b, name)
+	fx.equipAddressSecret(fx.other, name)
+	namePolicyFixture(t, fx.srv, allowTestName)
+	masked, second := seedMasked(fx.orgFixture, fx.b), seedMasked(fx.orgFixture, fx.b)
+	theirs, good := addressKeyBody(foreign, name, masked), addressKeyBody(secret, name, masked)
+	proofOf := func(address, body string) string {
+		var req struct{ Proof string }
+		check(fx.orgFixture, json.Unmarshal([]byte(fx.signedAddressKey(fx.signers[fx.b.ID], address, body)), &req))
+		return req.Proof
+	}
+	with := func(body, proof string) string {
+		return strings.TrimSuffix(body, "}") + `,"proof":` + string(must1(json.Marshal(proof))) + "}"
+	}
+	for what, body := range map[string]string{
+		"no proof":                      theirs,
+		"somebody else's":               fx.signedAddressKey(fx.signers[fx.other.ID], masked, theirs),
+		"for the right certificates":    with(theirs, proofOf(masked, good)),
+		"for another address":           with(good, proofOf(second, addressKeyBody(secret, name, second))),
+		"right certificates, unsigned":  good,
+		"right certificates, not armor": with(good, "x"),
+	} {
+		if w := fx.call(fx.b, http.MethodPut, "/api/addresses/masked/"+masked+"/key", body, nil); w.Code != 403 {
+			t.Errorf("%s: %d %s", what, w.Code, w.Body)
+		}
+	}
+	if got := fx.addressKeys(fx.b, "?published=1"); len(got.Records)+len(got.Published) != 0 {
+		t.Errorf("recorded: %+v", got)
+	}
+	if w := fx.publish(fx.b, masked, good); w.Code != 200 {
+		t.Error(w.Code, w.Body)
+	}
+}
+
+// What webmail signs, byte for byte (frontend/src/lib/addressKeyPublisher.test.ts has the same).
+func TestAddressKeyProofMessage(t *testing.T) {
+	got := string(addressKeyProofMessage(state.AddressKey{Address: "quiet.fox@example.test", Version: "v1", Secret: "ABCD", V4Certificate: []byte{1, 2, 3}, V6Certificate: []byte{4, 5}}))
+	want := "kypost-address-key/v1\nquiet.fox@example.test\nABCD\n039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81\n" + fmt.Sprintf("%x", sha256.Sum256([]byte{4, 5}))
+	if got != want {
+		t.Errorf("%q, want %q", got, want)
 	}
 }
 

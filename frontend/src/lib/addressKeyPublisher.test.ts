@@ -5,7 +5,7 @@ import { pgpEngine } from "./pgpEngine";
 import { addPQCertificate, parseKeyring } from "./pgpKeyring";
 
 type Certificates = { v4: string; v6: string };
-type Sent = { version: string; secret: string; certificates: Certificates };
+type Sent = { version: string; secret: string; certificates: Certificates; proof?: string };
 type Entry = { address: string } & Sent;
 /** A small server: what it lists, what it publishes, and what it refuses. */
 const server = vi.hoisted(() => ({
@@ -57,7 +57,7 @@ const named = vi.hoisted(() => ({ secret: undefined as string | undefined }));
 vi.mock("./pgpSession", () => ({ pgpSessionState: () => ({ bootstrap: { keyring: { addressSecret: named.secret } } }) }));
 vi.mock("../api/pgp", () => ({ getPGPBootstrap: vi.fn() }));
 
-import { addressKeyState, checkAddressKeys, dismissChangedAddressKeys, dropAddressKeyChecks, publishAddressKey } from "./addressKeyPublisher";
+import { addressKeyProof, addressKeyState, checkAddressKeys, dismissChangedAddressKeys, dropAddressKeyChecks, publishAddressKey } from "./addressKeyPublisher";
 import { dropAddressKeys } from "./addressKeys";
 import { lock, unlockWithArmoredKey } from "./keyVault";
 import { decryptMessage, generateIdentity } from "./pgpClient";
@@ -117,6 +117,22 @@ it("publishes what is missing for the addresses in use, and mail to them opens a
   }
   // The record came with the answer to publishing.
   expect(server.calls).not.toContain("GET /api/addresses/keys");
+});
+
+it("signs what it publishes with the account's own key, the v6 one when there is one", async () => {
+  // The server's test has the same bytes (TestAddressKeyProofMessage).
+  expect(new TextDecoder().decode(await addressKeyProof(FOX, "ABCD", Uint8Array.of(1, 2, 3), Uint8Array.of(1, 2, 3)))).toBe(
+    `kypost-address-key/v1\n${FOX}\nABCD\n${"039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81\n".repeat(2).trim()}`);
+  await checkAddressKeys();
+  const { secret, certificates, proof } = entry(FOX);
+  const bytes = (certificate: string) => Uint8Array.from(atob(certificate), (c) => c.charCodeAt(0));
+  const message = await addressKeyProof(FOX, secret, bytes(certificates.v4), bytes(certificates.v6));
+  const v6 = (await parseKeyring(raw)).activeKeys.find((key) => key.info.version === 6)!;
+  const engine = await pgpEngine();
+  const signatures = await engine.verifyDetached({
+    data: message, armoredSignature: proof!, verificationKeys: [await engine.armor(v6.info.publicKey, "PGP PUBLIC KEY BLOCK")],
+  });
+  expect(signatures).toMatchObject([{ valid: true }]);
 });
 
 it("leaves right ones alone, and looks at most twice a day unless told to", async () => {

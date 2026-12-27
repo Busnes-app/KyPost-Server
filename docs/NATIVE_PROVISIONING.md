@@ -534,8 +534,9 @@ recorded as `address_conflict`.
   masked address can have a v4 and a v6 certificate of its own, which name nothing but
   the address. The owner's web app calculates them from a secret in the account's ring
   (ky-primitives `addresskey`) and publishes them when the address is made or resumed,
-  and what is missing after an unlock; the server stores no private half and calculates
-  nothing. Until then, and on every other installation, a masked address has no key to
+  and what is missing after an unlock, each signed with the account's own key, so a
+  stolen web session publishes nothing (`TestAddressKeyNeedsTheAccountsSignature`); the
+  server stores no private half and calculates nothing. Until then, and on every other installation, a masked address has no key to
   look up (`TestMaskedAddressHasNoKeyToLookUp`), so members can't write to it. Lookups
   answer with the published certificates of a live address, also for its plus tags, and
   as for an unknown address when it is paused, expired, deleted or without a key, or

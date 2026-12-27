@@ -410,6 +410,8 @@ func (s *Server) answerMasked(w http.ResponseWriter, userID, action string, err 
 		http.Error(w, "too many new address keys; try again tomorrow", http.StatusTooManyRequests)
 	case errors.Is(err, state.ErrNoAddressKeys), errors.Is(err, state.ErrAddressKeyConflict):
 		http.Error(w, "this server can't keep that address key", http.StatusConflict)
+	case errors.Is(err, errAddressKeyProof):
+		http.Error(w, err.Error(), http.StatusForbidden)
 	case errors.Is(err, errAddressKeySecret), errors.Is(err, errAddressKeyPaused), errors.Is(err, errMaskedDeleted), errors.Is(err, errMaskedExpired), errors.Is(err, sso.ErrNativeAddressConflict), errors.Is(err, sso.ErrNativeRestoreHold), errors.Is(err, sso.ErrNativeAddressDomain):
 		http.Error(w, err.Error(), http.StatusConflict)
 	case errors.Is(err, sso.ErrNativeAddressAdministrator):

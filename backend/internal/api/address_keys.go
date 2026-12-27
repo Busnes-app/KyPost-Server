@@ -1,7 +1,9 @@
 package api
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +16,7 @@ import (
 	"github.com/Busnes-app/ky-primitives/addresskey"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
@@ -21,6 +24,7 @@ import (
 var (
 	errAddressKeyForm    = errors.New("not the certificates of this address in a form this server knows")
 	errAddressKeySecret  = errors.New("your encryption keys changed; reload and try again")
+	errAddressKeyProof   = errors.New("the address key isn't signed with the account's own key")
 	errAddressKeyPaused  = errors.New("a paused masked address gets no key; resume it first")
 	errAddressKeyVersion = errors.New("this version of address keys isn't known here")
 )
@@ -152,9 +156,10 @@ func (s *Server) publishedAddressKeys(ctx context.Context, userID string) ([]add
 }
 
 // handleAddressKeyPublish is PUT /api/addresses/masked/{address}/key {version, secret,
-// certificates: {v4, v6}}: it records the key the owner's client calculated for the address and
+// certificates: {v4, v6}, proof}: it records the key the owner's client calculated for the address and
 // gives it to senders from then on. The fingerprints are the server's own reading of the
-// certificates.
+// certificates. It can't tell whether they come from the secret, so the account's own key signs
+// them: a web session without the unlocked ring publishes nothing.
 func (s *Server) handleAddressKeyPublish(w http.ResponseWriter, r *http.Request) {
 	userID, mailboxID, ok := s.maskedGate(w, r)
 	if !ok {
@@ -164,6 +169,7 @@ func (s *Server) handleAddressKeyPublish(w http.ResponseWriter, r *http.Request)
 		Version      string                 `json:"version"`
 		Secret       string                 `json:"secret"`
 		Certificates addressKeyCertificates `json:"certificates"`
+		Proof        string                 `json:"proof"`
 	}
 	if json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req) != nil {
 		http.Error(w, "invalid request", http.StatusBadRequest)
@@ -206,6 +212,9 @@ func (s *Server) handleAddressKeyPublish(w http.ResponseWriter, r *http.Request)
 		if u.PGPProtection() != users.PGPProtectionClient || u.PGPKeyring == nil || u.PGPKeyring.AddressSecret != k.Secret {
 			return errAddressKeySecret
 		}
+		if own := cmp.Or(u.PGPPublicKeyV6, u.PGPPublicKey); !pgpmail.SignedBy(own, addressKeyProofMessage(k), []byte(req.Proof)) {
+			return errAddressKeyProof
+		}
 		store, err := s.userStore(ac.UserID)
 		if err != nil {
 			return err
@@ -220,6 +229,12 @@ func (s *Server) handleAddressKeyPublish(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeJSON(w, http.StatusOK, addressKeyRecordOf(state.AddressKey{Address: k.Address, Version: k.Version, Secret: k.Secret, V4: k.V4, V4Subkey: k.V4Subkey, V6: k.V6, V6Subkey: k.V6Subkey}))
+}
+
+// addressKeyProofMessage is what the account's v6 key signs, or its v4 key when it has no v6 one, to
+// publish k. No mail starts like it, so a signature on mail is never one of these.
+func addressKeyProofMessage(k state.AddressKey) []byte {
+	return fmt.Appendf(nil, "kypost-address-key/%s\n%s\n%s\n%x\n%x", k.Version, k.Address, k.Secret, sha256.Sum256(k.V4Certificate), sha256.Sum256(k.V6Certificate))
 }
 
 // addressKeyOf checks what a client sent. The certificates must be exactly of the frozen form and
