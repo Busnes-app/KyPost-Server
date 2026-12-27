@@ -181,11 +181,27 @@ func TestLaterRelease(t *testing.T) {
 	if n := count(t, conn, `SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'kypost%'`); n != 0 {
 		t.Fatalf("a refused run left %d schemas", n)
 	}
+	without := func(what, undo, redo string) {
+		t.Helper()
+		if _, err := conn.Exec(ctx, undo); err != nil {
+			t.Fatal(err)
+		}
+		refused(what, "was never set up for KyPost", later(cfg.Database, cfg))
+		if _, err := conn.Exec(ctx, redo); err != nil {
+			t.Fatal(err)
+		}
+	}
+	without("only a table of that name", `CREATE SCHEMA kypost_rls; CREATE SCHEMA kypost_catalog; CREATE TABLE kypost_catalog.releases (n BIGINT)`,
+		`DROP SCHEMA kypost_rls, kypost_catalog CASCADE`)
 
 	// In use, set up by the release before.
 	if err := sharedv2.Provision(ctx, conn, keys, sharedv2test.PurgeKeys()); err != nil {
 		t.Fatal(err)
 	}
+	without("no release", `CREATE TEMP TABLE kept AS TABLE kypost_catalog.releases; DELETE FROM kypost_catalog.releases`,
+		`INSERT INTO kypost_catalog.releases TABLE kept; DROP TABLE kept`)
+	without("no layout", `DELETE FROM kypost_state.meta WHERE key = 'storage_layout'`,
+		`INSERT INTO kypost_state.meta (key, value) VALUES ('storage_layout', 'shared_v2')`)
 	if _, err := conn.Exec(ctx, `UPDATE kypost_catalog.releases SET n = n - 1, definitions = 'before';
 		INSERT INTO kypost_mail.mailboxes
 		(org_id, mailbox_id, issuer, subject, status, message_bytes_limit, payload_bytes_limit, records_limit, namespace_token, ref_gen_token, created_at)

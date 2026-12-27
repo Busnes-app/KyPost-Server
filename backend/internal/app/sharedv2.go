@@ -57,7 +57,11 @@ func runSharedV2(args []string, out io.Writer) error {
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
-		if *urlFile == "" || *purgeFile == "" || fs.NArg() != 0 || *first != "" && *later != "" {
+		given := map[string]bool{}
+		fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
+		// An empty name, from a variable that isn't set, must not become the plain run without their checks.
+		if *urlFile == "" || *purgeFile == "" || fs.NArg() != 0 || given["first-setup"] && given["later-release"] ||
+			given["first-setup"] && *first == "" || given["later-release"] && *later == "" {
 			return errors.New("usage: kypost-server shared-v2 provision --database-url-file FILE --purge-verify-keys FILE [--scope-keys FILE] [--first-setup DATABASE | --later-release DATABASE]")
 		}
 		b, err := os.ReadFile(*scopeFile)

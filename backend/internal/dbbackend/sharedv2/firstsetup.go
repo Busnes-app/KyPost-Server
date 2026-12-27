@@ -95,12 +95,18 @@ func LaterRelease(ctx context.Context, conn *pgx.Conn, database string, runtime 
 	return provisionWith(ctx, conn, scope, purge, &hooks{
 		begin: func(tx pgx.Tx) error { return alone(ctx, tx, false, sessionWait, own) },
 		ours: func(tx pgx.Tx) error {
-			var known bool
-			if err := tx.QueryRow(ctx, `SELECT to_regclass('kypost_catalog.releases') IS NOT NULL`).Scan(&known); err != nil {
-				return err
-			}
-			if !known {
-				return fmt.Errorf("nothing was changed: database %s was never set up for KyPost; a new cell needs --first-setup", database)
+			// What every finished provisioning leaves; the tables alone prove none.
+			for _, q := range []string{
+				`SELECT to_regclass('kypost_catalog.releases') IS NOT NULL AND to_regclass('kypost_state.meta') IS NOT NULL`,
+				`SELECT EXISTS (SELECT 1 FROM kypost_catalog.releases) AND EXISTS (SELECT 1 FROM kypost_state.meta WHERE key = 'storage_layout' AND value = 'shared_v2')`,
+			} {
+				var known bool
+				if err := tx.QueryRow(ctx, q).Scan(&known); err != nil {
+					return err
+				}
+				if !known {
+					return fmt.Errorf("nothing was changed: database %s was never set up for KyPost; a new cell needs --first-setup", database)
+				}
 			}
 			return nil
 		},
