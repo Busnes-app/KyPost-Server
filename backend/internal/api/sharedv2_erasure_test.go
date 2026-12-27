@@ -117,7 +117,7 @@ func TestSharedMemberErasure(t *testing.T) {
 		}
 		return x.srv.runPurges(ctx, time.Now())
 	})
-	check(x.orgFixture, x.daemon.pass(t.Context(), time.Now()))
+	check(x.orgFixture, x.daemon.pass(t.Context(), time.Now().Add(2*settleTime)))
 	if n := x.e.Int(t, `SELECT count(*) FROM kypost_tenancy.org_purges WHERE state = 's3_objects_deleted'`); n != 1 {
 		t.Error("the daemon did not finish the member's erasure")
 	}
@@ -134,6 +134,91 @@ func TestSharedMemberErasure(t *testing.T) {
 	}
 	if a, ok := after["held@example.test"]; ok || !p.tombstoned(t, "held@example.test") {
 		t.Errorf("the member's address: %+v", a)
+	}
+}
+
+// TestSharedMailboxThatPassedOnStays: a shared mailbox that ever had another owner goes with
+// its organization only, neither with that owner nor with its founder, also once it came back.
+func TestSharedMailboxThatPassedOnStays(t *testing.T) {
+	x := newSharedErasure(t)
+	hx, ctx := handoversOf(x.purgeFixture), t.Context()
+	objects, _ := objecttest.NewFake(t, true, "testcell")
+	x.srv.objects, x.srv.cells = objects, []string{"testcell"}
+	body := objects.BodyPrefix("testcell", orgA, hx.box) + "kept"
+	_, err := objects.Write(ctx, body, []byte("sealed"), 0)
+	check(x.orgFixture, err)
+	hx.members(hx.a.ID)
+	hx.deliver("before")
+
+	// grants lets m read the messages with subject, if any, and counts all that m may read.
+	grants := func(m orgMember, subject string) int {
+		t.Helper()
+		a, _, err := x.srv.ssoLifecycle.NativeMailboxAssignment(hx.box)
+		check(x.orgFixture, err)
+		st, err := x.srv.openAssigned(a)
+		check(x.orgFixture, err)
+		defer st.Close()
+		check(x.orgFixture, st.GrantReads(ctx, m.ID, subject))
+		n, err := st.ReadGrants(ctx, m.ID)
+		check(x.orgFixture, err)
+		return n
+	}
+	// a member's erasure, to its end.
+	gone := func(m orgMember) {
+		t.Helper()
+		if n := grants(m, "before"); n != 1 {
+			t.Fatalf("%s may read %d messages, want 1", m.SSOSub, n)
+		}
+		hx.event("user.erased", m.SSOSub, false)
+		check(x.orgFixture, x.erase(ctx))
+		check(x.orgFixture, x.srv.runPurges(ctx, time.Now()))
+		check(x.orgFixture, x.daemon.pass(ctx, time.Now().Add(2*settleTime)))
+		if n := x.e.Int(t, `SELECT count(*) FROM kypost_tenancy.org_purges WHERE state = 's3_objects_deleted' AND subject = $1`, m.SSOSub); n != 1 {
+			t.Fatalf("the erasure of %s did not finish", m.SSOSub)
+		}
+	}
+	left := func() string {
+		t.Helper()
+		var mail, documents, ledger, marks int64
+		if err := x.e.Super.QueryRow(ctx, `SELECT (SELECT count(*) FROM kypost_mail.messages WHERE mailbox_id = $1),
+			(SELECT count(*) FROM kypost_volumes.documents WHERE path LIKE 'mailboxes/' || $1 || '/%'),
+			(SELECT count(*) FROM kypost_native_authority.mailboxes WHERE id = $1),
+			(SELECT count(*) FROM kypost_native_authority.meta WHERE key LIKE '%:' || $1)`, hx.box).Scan(&mail, &documents, &ledger, &marks); err != nil {
+			t.Fatal(err)
+		}
+		keys, err := objects.List(ctx, objects.BodyPrefix("testcell", orgA, hx.box))
+		check(x.orgFixture, err)
+		return fmt.Sprintf("mail %t, documents %t, ledger %t, marks %t, objects %d", mail > 0, documents > 0, ledger > 0, marks > 0, len(keys))
+	}
+	const all = "mail true, documents true, ledger true, marks true, objects 1"
+
+	hx.event("user.deleted", "member-a2", false) // its founder
+	hx.owner(hx.a.User, true)
+	hx.event("user.updated", "member-a2", true)
+	hx.members(hx.other.ID)
+	gone(hx.a)
+	hx.owner(hx.other.User, true) // back with its founder
+	if got := left(); got != all {
+		t.Fatalf("after the owner's erasure: %s", got)
+	}
+	gone(hx.other)
+	if got := left(); got != all {
+		t.Fatalf("after the founder's erasure: %s", got)
+	}
+	for _, m := range []orgMember{hx.a, hx.other} {
+		if n := grants(m, "none"); n != 0 {
+			t.Errorf("%s may still read %d messages", m.SSOSub, n)
+		}
+	}
+	if _, native, err := x.srv.nativeMailboxAssignment(ctx, hx.other.ID, hx.box); native && err == nil {
+		t.Error("the mailbox is open without an owner")
+	}
+
+	setOrg(t, x.db, orgA, "deleted", false, `{}`)
+	check(x.orgFixture, x.erase(ctx))
+	check(x.orgFixture, x.srv.runPurges(ctx, time.Now()))
+	if got := left(); got != "mail false, documents false, ledger false, marks false, objects 0" || x.rows(orgA) != 0 {
+		t.Errorf("after the organization's erasure: %s, %d rows", got, x.rows(orgA))
 	}
 }
 
@@ -266,27 +351,57 @@ func TestSharedOrgErasure(t *testing.T) {
 		t.Fatalf("at the end: waits for %q", got)
 	}
 	// An object that a write brought after the runner's look goes too, and the backups' date
-	// moves with it. The daemon is content only when it finds nothing.
+	// moves with it. The daemon is content only when it finds nothing, an hour after the runner.
 	state := func() (state string, due int64) {
 		check(x.orgFixture, x.db.QueryRow(`SELECT state, storage_erasure_due_at FROM org_purges WHERE org_id = ?`, orgA).Scan(&state, &due))
 		return state, due
 	}
-	_, due := state()
-	late, err := vol.NewObjectID()
-	check(x.orgFixture, err)
-	_, err = objects.Write(ctx, objects.BodyPrefix("testcell", orgA, x.a.ID)+late, []byte("sealed"), 0)
-	check(x.orgFixture, err)
-	audited := len(x.audited)
-	check(x.orgFixture, x.daemon.pass(ctx, time.Now().Add(50*time.Hour)))
-	if keys, err := objects.List(ctx, objects.BodyPrefix("testcell", orgA, x.a.ID)); err != nil || len(keys) != 0 || len(x.audited) != audited {
-		t.Errorf("a late object: %v %v, audited %q", keys, err, x.audited[audited:])
+	const day = 24 * 60 * 60
+	start, audited := time.Now(), len(x.audited)
+	pass := func(after time.Duration) {
+		t.Helper()
+		check(x.orgFixture, x.daemon.pass(ctx, start.Add(after)))
 	}
-	if s, d := state(); s != tenancy.RowsRemoved || d != due+3*24*60*60 {
+	write := func() {
+		t.Helper()
+		late, err := vol.NewObjectID()
+		check(x.orgFixture, err)
+		_, err = objects.Write(ctx, objects.BodyPrefix("testcell", orgA, x.a.ID)+late, []byte("sealed"), 0)
+		check(x.orgFixture, err)
+	}
+	found := func() int {
+		t.Helper()
+		keys, err := objects.List(ctx, objects.BodyPrefix("testcell", orgA, x.a.ID))
+		check(x.orgFixture, err)
+		return len(keys)
+	}
+	_, due := state()
+	pass(settleTime - time.Minute)
+	if s, d := state(); s != tenancy.RowsRemoved || d != due || len(x.audited) != audited {
+		t.Errorf("within the hour: %s, due %d seconds later, audited %q", s, d-due, x.audited[audited:])
+	}
+	write()
+	pass(50 * time.Hour)
+	if n := found(); n != 0 || len(x.audited) != audited {
+		t.Errorf("%d late objects, audited %q", n, x.audited[audited:])
+	}
+	if s, d := state(); s != tenancy.RowsRemoved || d != due+3*day {
 		t.Errorf("after a late object: %s, due %d seconds later", s, d-due)
 	}
-	check(x.orgFixture, x.daemon.pass(ctx, time.Now()))
-	if s, d := state(); s != tenancy.ObjectsDeleted || d != due+3*24*60*60 || !strings.HasPrefix(x.audited[len(x.audited)-1], "tenancy.purge_storage org:"+orgA+" verified ") {
+	pass(50 * time.Hour)
+	if s, d := state(); s != tenancy.ObjectsDeleted || d != due+3*day || !strings.HasPrefix(x.audited[len(x.audited)-1], "tenancy.purge_storage org:"+orgA+" verified ") {
 		t.Errorf("after the last look: %s, due %d seconds later, audited %q", s, d-due, x.audited[audited:])
+	}
+	// Then it looks once a day until the backups have expired.
+	pass(51 * time.Hour)
+	write()
+	pass(52 * time.Hour)
+	if s, _ := state(); s != tenancy.ObjectsDeleted || found() != 1 {
+		t.Errorf("two looks within a day: %s, %d objects", s, found())
+	}
+	pass(51*time.Hour + lookInterval)
+	if s, d := state(); s != tenancy.ObjectsDeleted || d != due+7*day || found() != 0 {
+		t.Errorf("a day later: %s, due %d seconds later, %d objects", s, d-due, found())
 	}
 	x.assertPurged(t)
 	if n := x.e.Int(t, `SELECT count(*) FROM kypost_native_authority.meta WHERE key LIKE '%:' || $1`, x.a.extra); n != 0 {
@@ -308,10 +423,20 @@ func TestSharedOrgErasure(t *testing.T) {
 	if err := x.daemon.pass(ctx, time.Now().Add(60*24*time.Hour)); err == nil || !strings.Contains(err.Error(), "have not expired") {
 		t.Errorf("the caller's clock: %v", err)
 	}
-	if _, err := x.db.Exec(`UPDATE org_purges SET storage_erasure_due_at = 1`); err != nil {
-		t.Fatal(err)
+	// Right before it the daemon looks once more.
+	expire := func() {
+		t.Helper()
+		_, err := x.db.Exec(`UPDATE org_purges SET storage_erasure_due_at = 1`)
+		check(x.orgFixture, err)
 	}
-	check(x.orgFixture, x.daemon.pass(ctx, time.Now()))
+	expire()
+	write()
+	pass(60 * 24 * time.Hour)
+	if s, d := state(); s != tenancy.ObjectsDeleted || d < 60*day || found() != 0 {
+		t.Errorf("an object at the end: %s, due %d, %d objects", s, d, found())
+	}
+	expire()
+	pass(60 * 24 * time.Hour)
 	if n := x.e.Int(t, `SELECT count(*) FROM kypost_tenancy.org_purges WHERE state = 'backups_expired'`); n != 1 {
 		t.Error("the last state is not recorded")
 	}

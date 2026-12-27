@@ -12,8 +12,13 @@ import (
 // The org purge's ledger step (tenancy design K10, "Purge (`deleted`)" step 4). Multi-tenant
 // only: nothing here runs in a single-tenant install.
 
-// PurgeOwner is one subject whose ledger rows a purge scrubs.
-type PurgeOwner struct{ Issuer, Subject string }
+// PurgeOwner is one subject whose ledger rows a purge scrubs. Founded is a member's erasure on
+// the shared_v2 layout: it takes only the mailboxes that the member founded and that never
+// passed on (kypost_tenancy.sys_purge_list), not every one that the member owns now.
+type PurgeOwner struct {
+	Issuer, Subject string
+	Founded         bool
+}
 
 // purgeTriggers are the never-delete triggers the purge's named exception suspends. They are
 // dropped and recreated (SQLite) or disabled and enabled (PostgreSQL) inside the purge's own
@@ -61,7 +66,7 @@ func (s *LifecycleStore) v3(ctx context.Context, write bool, fn func(*sqliteTx) 
 }
 
 // NativePurgeMailboxes lists the owners' mailboxes, primary and extra: those they own now,
-// not one that has passed to somebody else.
+// not one that has passed to somebody else (and see PurgeOwner.Founded).
 func (s *LifecycleStore) NativePurgeMailboxes(ctx context.Context, owners []PurgeOwner) ([]string, error) {
 	var out []string
 	err := s.v3(ctx, false, func(t *sqliteTx) error {
@@ -75,7 +80,7 @@ func (s *LifecycleStore) NativePurgeMailboxes(ctx context.Context, owners []Purg
 func ownerMailboxes(t *sqliteTx, owners []PurgeOwner) ([]string, error) {
 	var out []string
 	for _, o := range owners {
-		owned, args, err := t.ownedMailboxes(o.Issuer, o.Subject)
+		owned, args, err := t.ownedMailboxes(o.Issuer, o.Subject, o.Founded)
 		if err != nil {
 			return nil, err
 		}
@@ -226,7 +231,7 @@ func (s *LifecycleStore) NativePurgeLeft(ctx context.Context, owners []PurgeOwne
 				o.Issuer, o.Subject, o.Issuer, o.Subject, o.Issuer, o.Subject); err != nil {
 				return err
 			}
-			owned, args, err := t.ownedMailboxes(o.Issuer, o.Subject)
+			owned, args, err := t.ownedMailboxes(o.Issuer, o.Subject, o.Founded)
 			if err != nil {
 				return err
 			}

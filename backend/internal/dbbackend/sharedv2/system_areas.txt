@@ -543,7 +543,6 @@ kypost_tenancy.mailbox_members SELECT, INSERT, UPDATE, DELETE
 kypost_tenancy.org_purges SELECT, INSERT (org_id, subject, step, started_at), UPDATE (step, done_at, storage_erasure_due_at)
 	tenancy.BindUserAccount
 	tenancy.DeletedOrgsToPurge
-	tenancy.ExpiredPurges
 	tenancy.ExtendPurge
 	tenancy.FinishPurge
 	tenancy.HandOverMembers
@@ -557,6 +556,7 @@ kypost_tenancy.org_purges SELECT, INSERT (org_id, subject, step, started_at), UP
 	tenancy.ReadSharedPurge
 	tenancy.StartPurge
 	tenancy.UnerasedPurges
+	tenancy.UnexpiredPurges
 	tenancy.forgetRestored
 kypost_tenancy.org_purge_members SELECT, INSERT, DELETE
 	tenancy.FinishPurge

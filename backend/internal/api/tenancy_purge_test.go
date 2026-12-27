@@ -270,7 +270,7 @@ func TestOrgPurgeResumesAfterTheLedgerAlone(t *testing.T) {
 				check(px.orgFixture, err)
 				key, err := tenancy.TombstoneKey(ctx, px.db, config.SecretDir())
 				check(px.orgFixture, err)
-				check(px.orgFixture, px.srv.ssoLifecycle.PurgeNative(ctx, purgeOwners(snap.Subjects), func() error { return nil }, func(addresses []string) error {
+				check(px.orgFixture, px.srv.ssoLifecycle.PurgeNative(ctx, purgeOwners(snap.Subjects, false), func() error { return nil }, func(addresses []string) error {
 					hashes := make([]string, len(addresses))
 					for i, a := range addresses {
 						hashes[i] = tenancy.Tombstone(key, a)

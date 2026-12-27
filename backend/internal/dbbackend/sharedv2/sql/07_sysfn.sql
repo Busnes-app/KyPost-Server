@@ -287,16 +287,17 @@ BEGIN
     FROM (
         SELECT e.kind, e.issuer, e.id, e.kind || E'\t' || e.issuer || E'\t' || e.id AS line
         FROM (
-            -- A mailbox belongs to its founder until it passes on, which one ledger row records
-            -- (handover:<mailbox ID>, a JSON array of issuer and subject). A shared mailbox with
-            -- another owner stays when its founder goes. Only a shared mailbox passes on, and
-            -- only within its org: a hand-over says which member has it, never which org.
+            -- A member's erasure takes the mailboxes that member founded, except one that ever
+            -- passed on, which one ledger row records (handover:<mailbox ID>) and nothing takes
+            -- back. Such a mailbox goes with its org only: the ledger's writers could name
+            -- anybody in that row, but nobody can write a founder anew. Only a shared mailbox
+            -- passes on. The ledger's founder counts before the mail tables'.
             SELECT 'mailbox' AS kind, '' AS issuer, b.mailbox_id AS id
             FROM kypost_mail.mailboxes AS b
             LEFT JOIN kypost_native_authority.mailboxes AS l ON l.id = b.mailbox_id
             LEFT JOIN kypost_native_authority.meta AS h ON l.kind = 'extra' AND h.key = 'handover:' || b.mailbox_id
             WHERE b.org_id = p_org_id AND b.status <> 'purged' AND (p_subject = ''
-                OR COALESCE(h.value::JSONB ->> 0, b.issuer) = p_issuer AND COALESCE(h.value::JSONB ->> 1, b.subject) = p_subject)
+                OR h.key IS NULL AND COALESCE(l.issuer, b.issuer) = p_issuer AND COALESCE(l.subject, b.subject) = p_subject)
             UNION
             -- One that the ledger has and that no mail was ever stored for: its founder's org is its own.
             SELECT 'mailbox', '', l.id
@@ -304,7 +305,7 @@ BEGIN
             JOIN kypost_tenancy.subject_orgs AS f ON f.issuer = l.issuer AND f.subject = l.subject
             LEFT JOIN kypost_native_authority.meta AS h ON l.kind = 'extra' AND h.key = 'handover:' || l.id
             WHERE f.org_id = p_org_id AND (p_subject = ''
-                OR COALESCE(h.value::JSONB ->> 0, l.issuer) = p_issuer AND COALESCE(h.value::JSONB ->> 1, l.subject) = p_subject)
+                OR h.key IS NULL AND l.issuer = p_issuer AND l.subject = p_subject)
               AND NOT EXISTS (SELECT 1 FROM kypost_mail.mailboxes AS b WHERE b.mailbox_id = l.id AND b.org_id <> p_org_id)
             UNION
             -- A user scope belongs to its account's member. Provisioning makes the primary
@@ -474,8 +475,9 @@ BEGIN
 END
 $fn$;
 
--- Who owns a shared mailbox is part of a signed member's erasure: from then on it changes no
--- hands. An org's erasure takes its mailboxes whoever has them. As with
+-- That a shared mailbox passed on keeps it out of every member's erasure, so the first
+-- hand-over is refused once a signed one has the mailbox, and none is ever taken back: later
+-- ones only change the row. An org's erasure takes its mailboxes whoever has them. As with
 -- forbid_purged_admission, the lock orders this against sys_authorize_purge.
 CREATE OR REPLACE FUNCTION kypost_native_authority.forbid_signed_handover()
 RETURNS trigger
@@ -483,16 +485,19 @@ LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog
 AS $fn$
 DECLARE
-    v_row     RECORD := COALESCE(NEW, OLD);
-    v_mailbox TEXT := pg_catalog.substr(v_row.key, 10); -- after 'handover:'
+    v_mailbox TEXT;
     v_org     TEXT;
 BEGIN
+    IF TG_OP = 'DELETE' OR TG_OP = 'UPDATE' AND NEW.key <> OLD.key THEN
+        RAISE EXCEPTION 'a hand-over is never taken back' USING ERRCODE = '42501';
+    END IF;
+    IF TG_OP = 'UPDATE' THEN
+        RETURN NEW;
+    END IF;
     IF pg_catalog.current_setting('transaction_isolation') <> 'read committed' THEN
         RAISE EXCEPTION 'hand-overs are recorded only at READ COMMITTED' USING ERRCODE = '42501';
     END IF;
-    IF TG_OP = 'UPDATE' AND NEW.key <> OLD.key THEN
-        RAISE EXCEPTION 'a hand-over keeps its mailbox' USING ERRCODE = '42501';
-    END IF;
+    v_mailbox := pg_catalog.substr(NEW.key, 10); -- after 'handover:'
     FOR v_org IN
         SELECT f.org_id FROM kypost_native_authority.mailboxes AS l
         JOIN kypost_tenancy.subject_orgs AS f ON f.issuer = l.issuer AND f.subject = l.subject
@@ -511,7 +516,7 @@ BEGIN
     ) THEN
         RAISE EXCEPTION 'this mailbox is part of a signed erasure and changes no hands' USING ERRCODE = '42501';
     END IF;
-    RETURN v_row;
+    RETURN NEW;
 END
 $fn$;
 CREATE OR REPLACE TRIGGER forbid_signed_handover_insert BEFORE INSERT ON kypost_native_authority.meta
@@ -525,7 +530,8 @@ CREATE OR REPLACE TRIGGER forbid_signed_handover_delete BEFORE DELETE ON kypost_
     EXECUTE FUNCTION kypost_native_authority.forbid_signed_handover();
 
 -- #8: erases one mailbox's kypost_mail rows under a signed, live purge. Under a member's, only
--- while the ledger has that member as its owner; once the ledger is scrubbed there is no row to ask.
+-- while the ledger has that member as its founder and no hand-over; once the ledger is scrubbed
+-- there is no row to ask.
 -- S3 objects become body_tombstones (at = 0, due at once) before any row goes.
 CREATE OR REPLACE FUNCTION kypost_mail.sys_purge_mailbox(p_org_id TEXT, p_mailbox_id TEXT)
 RETURNS BIGINT
@@ -552,10 +558,10 @@ BEGIN
         LEFT JOIN kypost_native_authority.meta AS h ON l.kind = 'extra' AND h.key = 'handover:' || l.id
         WHERE p.org_id = p_org_id AND p.state = 'admission_blocked' AND p.auth_order_hash IS NOT NULL
           AND m.kind = 'mailbox' AND m.id = p_mailbox_id
-          AND (p.subject = '' OR l.id IS NULL OR EXISTS (
+          AND (p.subject = '' OR l.id IS NULL OR h.key IS NULL AND EXISTS (
               SELECT 1 FROM kypost_tenancy.org_purge_members AS s
               WHERE s.org_id = p.org_id AND s.subject = p.subject AND s.kind = 'subject'
-                AND s.issuer = COALESCE(h.value::JSONB ->> 0, l.issuer) AND s.id = COALESCE(h.value::JSONB ->> 1, l.subject)))
+                AND s.issuer = l.issuer AND s.id = l.subject))
     ) THEN
         RAISE EXCEPTION 'this mailbox is not that member''s' USING ERRCODE = '42501';
     END IF;

@@ -18,8 +18,8 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/sso/ssotest"
 )
 
-// A hand-over row must name an extra mailbox of the ledger and an account besides the founder.
-// Anything else refuses the whole ledger, and the mailbox itself on every read.
+// A hand-over row must name an extra mailbox of the ledger and an account: also the founder's,
+// once a mailbox came back on the shared_v2 layout. Anything else refuses the whole ledger, and the mailbox itself on every read.
 func TestHandOverRows(t *testing.T) {
 	ctx := context.Background()
 	row := func(id, value string) string {
@@ -28,15 +28,15 @@ func TestHandOverRows(t *testing.T) {
 	to := func(subject string) string { return `["` + nativeIssuer + `","` + subject + `"]` }
 	for name, tc := range map[string]struct {
 		id, value string
-		readable  bool
+		owner     string // none: the row is damaged
 	}{
-		"another account": {"BOX", to("two"), true},
-		"the founder":     {"BOX", to("one"), false},
-		"no account":      {"BOX", to("nobody"), false},
-		"not a pair":      {"BOX", `["one"]`, false},
-		"not JSON":        {"BOX", `two`, false},
-		"no mailbox":      {"mbx-none", to("two"), false},
-		"a primary":       {"PRIMARY", to("two"), false},
+		"another account": {"BOX", to("two"), "two"},
+		"the founder":     {"BOX", to("one"), "one"},
+		"no account":      {"BOX", to("nobody"), ""},
+		"not a pair":      {"BOX", `["one"]`, ""},
+		"not JSON":        {"BOX", `two`, ""},
+		"no mailbox":      {"mbx-none", to("two"), ""},
+		"a primary":       {"PRIMARY", to("two"), ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newAddressFixture(t, "one", "two")
@@ -48,18 +48,26 @@ func TestHandOverRows(t *testing.T) {
 			if err := ssotest.DamageAuthority(f.config, row(id, tc.value)); err != nil {
 				t.Fatal(err)
 			}
-			if _, _, _, err := f.life.historicalAuthority(); (err == nil) != tc.readable {
+			if _, _, _, err := f.life.historicalAuthority(); (err == nil) != (tc.owner != "") {
 				t.Fatal("the whole ledger", err)
 			}
 			a, ok, err := f.life.NativeMailboxAssignment(box.ID)
-			if tc.readable {
-				if err != nil || !ok || a.UserID() != f.ids["two"] || a.Owner.Subject != "one" || a.Address != "box@example.test" {
+			if tc.owner != "" {
+				if err != nil || !ok || a.UserID() != f.ids[tc.owner] || a.Owner.Subject != "one" || a.Address != "box@example.test" {
 					t.Fatalf("the handed-over mailbox: %+v %v", a, err)
 				}
-				// It counts for its new owner and no longer for its founder.
-				for subject, want := range map[string]int{"one": 1, "two": 2} {
+				// It counts for its owner alone, and for nobody where only one that never passed
+				// on does.
+				for _, subject := range []string{"one", "two"} {
+					want := 1
+					if subject == tc.owner {
+						want = 2
+					}
 					if got, err := f.life.NativePurgeMailboxes(ctx, []PurgeOwner{{Issuer: nativeIssuer, Subject: subject}}); err != nil || len(got) != want {
 						t.Fatalf("%s owns %v: %v", subject, got, err)
+					}
+					if got, err := f.life.NativePurgeMailboxes(ctx, []PurgeOwner{{nativeIssuer, subject, true}}); err != nil || !slices.Equal(got, []string{f.ids[subject]}) {
+						t.Fatalf("%s founded %v: %v", subject, got, err)
 					}
 				}
 			} else if tc.id == "BOX" && ok && err == nil {

@@ -252,15 +252,16 @@ func TestPurgeList(t *testing.T) {
 	// userC: another subject's user. userD: a user scope without an account or a mailbox, so of
 	// no member. early: a primary mailbox and its scope whose account was never made.
 	// shared: founded by A's subject, and passed on to subjectC. given: the other way round.
+	// returned: passed on, and back with its founder. All three go with their org only.
 	if _, err := e.super.Exec(ctx, `
 		INSERT INTO kypost_user_state.scopes (org_id, scope_id, scope_kind, status, created_at)
 		VALUES ('orgA', 'userC', 'user', 'active', 1), ('orgA', 'userD', 'user', 'active', 1), ('orgA', 'shared', 'mailbox', 'active', 1), ('orgA', 'early', 'user', 'active', 1);
 		INSERT INTO kypost_volumes.accounts (id, username, issuer, subject, record) VALUES ('userC', 'userC', 'iss', 'subjectC', '\x00');
 		INSERT INTO kypost_tenancy.subject_orgs (issuer, subject, org_id) VALUES ('iss', 'subjectC', 'orgA');
-		INSERT INTO kypost_native_authority.meta (key, value) VALUES ('handover:shared', '["iss","subjectC"]'), ('handover:given', '["iss","subjectA"]')`); err != nil {
+		INSERT INTO kypost_native_authority.meta (key, value) VALUES ('handover:shared', '["iss","subjectC"]'), ('handover:given', '["iss","subjectA"]'), ('handover:returned', '["iss","subjectA"]')`); err != nil {
 		t.Fatal(err)
 	}
-	for id, founder := range map[string]string{"shared": "subjectA", "given": "subjectC", "kept": "subjectC", "early": "subjectC", "crossed": "subjectA"} {
+	for id, founder := range map[string]string{"shared": "subjectA", "returned": "subjectA", "given": "subjectC", "kept": "subjectC", "early": "subjectC", "crossed": "subjectA"} {
 		if _, err := e.super.Exec(ctx, insertMailbox, "orgA", id, founder); err != nil {
 			t.Fatal(err)
 		}
@@ -274,13 +275,13 @@ func TestPurgeList(t *testing.T) {
 	if _, err := e.super.Exec(ctx, `INSERT INTO kypost_native_authority.meta (key, value) VALUES ('handover:mbxA', '["iss","subjectC"]'), ('handover:crossed', '["iss","subjectB"]'), ('handover:crossing', '["iss","subjectB"]')`); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := list("orgA", "iss", "subjectA"), entry("mailbox", "", "given")+tenant("A"); got != want {
+	if got, want := list("orgA", "iss", "subjectA"), tenant("A"); got != want {
 		t.Errorf("the member after two mailboxes passed on: %q, want %q", got, want)
 	}
-	if got, want := list("orgA", "iss", "subjectC"), entry("mailbox", "", "early")+entry("mailbox", "", "kept")+entry("mailbox", "", "shared")+entry("subject", "iss", "subjectC")+entry("user", "", "early")+entry("user", "", "userC"); got != want {
+	if got, want := list("orgA", "iss", "subjectC"), entry("mailbox", "", "early")+entry("mailbox", "", "kept")+entry("subject", "iss", "subjectC")+entry("user", "", "early")+entry("user", "", "userC"); got != want {
 		t.Errorf("the other member: %q, want %q", got, want)
 	}
-	if got, want := list("orgA", "", ""), entry("mailbox", "", "crossed")+entry("mailbox", "", "crossing")+entry("mailbox", "", "early")+entry("mailbox", "", "given")+entry("mailbox", "", "kept")+entry("mailbox", "", "mbxA")+entry("mailbox", "", "shared")+
+	if got, want := list("orgA", "", ""), entry("mailbox", "", "crossed")+entry("mailbox", "", "crossing")+entry("mailbox", "", "early")+entry("mailbox", "", "given")+entry("mailbox", "", "kept")+entry("mailbox", "", "mbxA")+entry("mailbox", "", "returned")+entry("mailbox", "", "shared")+
 		entry("subject", "iss", "subjectA")+entry("subject", "iss", "subjectC")+entry("user", "", "early")+entry("user", "", "userA")+entry("user", "", "userC")+entry("user", "", "userD"); got != want {
 		t.Errorf("the org: %q, want %q", got, want)
 	}
@@ -308,11 +309,11 @@ func TestPurgeList(t *testing.T) {
 	if got, want := list("orgB", "iss", "subjectU"), entry("subject", "iss", "subjectU")+entry("user", "", "unbound"); got != want {
 		t.Errorf("a member whose account no org names: %q, want %q", got, want)
 	}
-	mailboxes, subject := entry("mailbox", "", "ledger")+entry("mailbox", "", "ledgerGiven")+entry("mailbox", "", "mbxB"), entry("subject", "iss", "subjectB")
-	if got, want := list("orgB", "iss", "subjectB"), mailboxes+subject+entry("user", "", "userB"); got != want {
+	subject := entry("subject", "iss", "subjectB")
+	if got, want := list("orgB", "iss", "subjectB"), entry("mailbox", "", "ledger")+entry("mailbox", "", "mbxB")+subject+entry("user", "", "userB"); got != want {
 		t.Errorf("a member with ledger mailboxes: %q, want %q", got, want)
 	}
-	if got, want := list("orgB", "", ""), mailboxes+subject+entry("subject", "iss", "subjectU")+entry("subject", "iss", "subjectV")+
+	if got, want := list("orgB", "", ""), entry("mailbox", "", "ledger")+entry("mailbox", "", "ledgerGiven")+entry("mailbox", "", "mbxB")+subject+entry("subject", "iss", "subjectU")+entry("subject", "iss", "subjectV")+
 		entry("user", "", "noaccount")+entry("user", "", "unbound")+entry("user", "", "userB"); got != want {
 		t.Errorf("a half-provisioned org: %q, want %q", got, want)
 	}
@@ -845,9 +846,8 @@ func TestSignedPurgeIsFixedAndAdvances(t *testing.T) {
 const insertMailbox = `INSERT INTO kypost_mail.mailboxes (org_id, mailbox_id, issuer, subject, status, message_bytes_limit, payload_bytes_limit, records_limit, namespace_token, ref_gen_token, created_at)
 	VALUES ($1, $2, 'iss', $3, 'active', 1, 1, 1, 'ns', 'rg', 1)`
 
-// Erasure is final: once a purge is recorded, no runtime capability may
-// re-insert the parent row it covers, and an insert racing an authorization
-// of the same org cannot slip past it in either order.
+// A member's erasure takes the shared mailboxes that the member founded and that never passed
+// on, and no row that kypost_system writes adds another one.
 func TestSignedErasureKeepsItsMailboxes(t *testing.T) {
 	e := setup(t)
 	ctx := t.Context()
@@ -865,7 +865,7 @@ func TestSignedErasureKeepsItsMailboxes(t *testing.T) {
 		erase = `SELECT kypost_mail.sys_purge_mailbox($1, $2)`
 	)
 	must(e.super.Exec(ctx, `INSERT INTO kypost_tenancy.subject_orgs (issuer, subject, org_id) VALUES ('iss', 'subjectC', 'orgA')`))
-	for id, founder := range map[string]string{"shared": "subjectA", "racing": "subjectA", "given": "subjectC", "forB": "subjectB"} {
+	for id, founder := range map[string]string{"shared": "subjectA", "racing": "subjectA", "given": "subjectC", "late": "subjectC", "open": "subjectC", "forB": "subjectB"} {
 		org := "orgA"
 		if id == "forB" {
 			org = "orgB"
@@ -874,6 +874,7 @@ func TestSignedErasureKeepsItsMailboxes(t *testing.T) {
 		e.extra(t, id, founder)
 	}
 	must(system.Exec(ctx, give, "given", "subjectA"))
+	must(system.Exec(ctx, give, "forB", "subjectB"))
 
 	// A hand-over that began first: the order waits for it, and then its list is out of date.
 	racing, err := system.Begin(ctx)
@@ -895,7 +896,11 @@ func TestSignedErasureKeepsItsMailboxes(t *testing.T) {
 	if err := <-done; err == nil || !strings.Contains(err.Error(), "another list") {
 		t.Fatalf("an order beside a hand-over: %v", err)
 	}
-	if err := authorize(p, e.memberPurge(t, "A")); err != nil {
+	// Neither does a hand-over to that member, new or changed, put a mailbox on the list.
+	order = e.memberPurge(t, "A")
+	must(system.Exec(ctx, give, "late", "subjectA"))
+	must(system.Exec(ctx, pass, "racing", "subjectA"))
+	if err := authorize(p, order); err != nil {
 		t.Fatal(err)
 	}
 
@@ -904,8 +909,8 @@ func TestSignedErasureKeepsItsMailboxes(t *testing.T) {
 		args []any
 	}{
 		{give, []any{"shared", "subjectC"}},
-		{pass, []any{"given", "subjectC"}},
 		{take, []any{"given"}},
+		{take, []any{"forB"}}, // of no erasure
 		{`UPDATE kypost_native_authority.meta SET key = 'other' WHERE key = 'handover:' || $1`, []any{"racing"}},
 		{`UPDATE kypost_native_authority.meta SET key = 'handover:shared' WHERE key = 'handover:' || $1`, []any{"racing"}},
 	} {
@@ -918,13 +923,16 @@ func TestSignedErasureKeepsItsMailboxes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := old.Exec(ctx, pass, "racing", "subjectC"); sqlState(err) != "42501" {
+	if _, err := old.Exec(ctx, give, "open", "subjectB"); sqlState(err) != "42501" {
 		t.Errorf("a hand-over at REPEATABLE READ: %v", err)
 	}
 	_ = old.Rollback(ctx)
-	must(system.Exec(ctx, pass, "racing", "subjectC")) // a colleague's by now
+	for _, id := range []string{"racing", "given", "late"} { // they change hands as before
+		must(system.Exec(ctx, pass, id, "subjectC"))
+		must(system.Exec(ctx, pass, id, "subjectA"))
+	}
 
-	// Were one to change hands all the same, its mail stays.
+	// Were a signed one to pass on all the same, its mail stays.
 	around := func(sql string, args ...any) {
 		t.Helper()
 		tx, err := e.super.Begin(ctx)
@@ -938,15 +946,13 @@ func TestSignedErasureKeepsItsMailboxes(t *testing.T) {
 		}
 	}
 	around(give, "shared", "subjectC")
-	around(take, "given")
-	for _, id := range []string{"shared", "given", "racing"} {
+	for _, id := range []string{"shared", "given", "late", "racing"} {
 		if _, err := p.Exec(ctx, erase, "orgA", id); sqlState(err) != "42501" {
-			t.Errorf("the mail of %s, somebody else's: %v", id, err)
+			t.Errorf("the mail of %s, which passed on: %v", id, err)
 		}
 	}
 	around(take, "shared")
-	around(give, "given", "subjectA")
-	for _, id := range []string{"shared", "given", "mbxA"} {
+	for _, id := range []string{"shared", "mbxA"} {
 		must(p.Exec(ctx, erase, "orgA", id))
 	}
 	around(`DELETE FROM kypost_native_authority.mailboxes WHERE id = $1`, "shared")
@@ -956,10 +962,12 @@ func TestSignedErasureKeepsItsMailboxes(t *testing.T) {
 	if err := authorize(p, sharedv2test.NewPurgeOrder(t, e.super, "orgB", "", "")); err != nil {
 		t.Fatal(err)
 	}
-	must(system.Exec(ctx, give, "forB", "subjectB"))
 	must(p.Exec(ctx, erase, "orgB", "forB"))
 }
 
+// Erasure is final: once a purge is recorded, no runtime capability may
+// re-insert the parent row it covers, and an insert racing an authorization
+// of the same org cannot slip past it in either order.
 func TestPurgedParentCannotBeReadmitted(t *testing.T) {
 	e := setup(t)
 	ctx := context.Background()

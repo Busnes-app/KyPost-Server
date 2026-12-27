@@ -226,16 +226,20 @@ func (s *Server) purgeSnapshot(ctx context.Context, scope tenancy.PurgeScope) (t
 	}
 	slices.Sort(snap.Users)
 	snap.Subjects = subjects
-	if snap.Mailboxes, err = s.ssoLifecycle.NativePurgeMailboxes(ctx, purgeOwners(subjects)); errors.Is(err, sso.ErrNoNativeLedger) {
+	shared, err := dbbackend.ServesShared(ctx)
+	if err != nil {
+		return snap, err
+	}
+	if snap.Mailboxes, err = s.ssoLifecycle.NativePurgeMailboxes(ctx, purgeOwners(subjects, shared && scope.Subject != "")); errors.Is(err, sso.ErrNoNativeLedger) {
 		err = nil
 	}
 	return snap, err
 }
 
-func purgeOwners(subjects []tenancy.Subject) []sso.PurgeOwner {
+func purgeOwners(subjects []tenancy.Subject, founded bool) []sso.PurgeOwner {
 	out := make([]sso.PurgeOwner, len(subjects))
 	for i, s := range subjects {
-		out[i] = sso.PurgeOwner{Issuer: s.Issuer, Subject: s.Subject}
+		out[i] = sso.PurgeOwner{Issuer: s.Issuer, Subject: s.Subject, Founded: founded}
 	}
 	return out
 }
@@ -684,7 +688,7 @@ func (s *Server) purgeLedger(ctx context.Context, scope tenancy.PurgeScope, snap
 		only = nil
 	}
 	if len(snap.Subjects) > 0 && !shared {
-		err := s.ssoLifecycle.PurgeNative(ctx, purgeOwners(snap.Subjects),
+		err := s.ssoLifecycle.PurgeNative(ctx, purgeOwners(snap.Subjects, false),
 			func() error { return tenancy.PurgeLive(ctx, s.tenancy, scope) },
 			func(addresses []string) error {
 				if only != nil { // added, not set: a repeated transaction may find none left
@@ -802,7 +806,7 @@ func (s *Server) purgeLeft(ctx context.Context, snap tenancy.PurgeSnapshot, addr
 	}
 	n, err := tenancy.UserOrgRows(ctx, s.tenancy, snap.Users)
 	note("user_orgs", n, err)
-	n, err = tenancy.DocumentRows(ctx, s.stateDir, snap.Users)
+	n, err = tenancy.DocumentRows(ctx, s.stateDir, snap.Users, snap.Mailboxes)
 	note("documents", n, err)
 	for _, scope := range scopes {
 		if scope.Subject == "" {
@@ -834,7 +838,8 @@ func (s *Server) purgeLeft(ctx context.Context, snap tenancy.PurgeSnapshot, addr
 		}
 	}
 	// On the shared_v2 layout sys_advance_purge counted the mail and the state instead.
-	if shared, err := dbbackend.ServesShared(ctx); err != nil {
+	shared, err := dbbackend.ServesShared(ctx)
+	if err != nil {
 		note("schemas", 0, err)
 	} else if dbbackend.Postgres() && !shared {
 		stores, err := dbbackend.Stores(ctx)
@@ -883,7 +888,8 @@ func (s *Server) purgeLeft(ctx context.Context, snap tenancy.PurgeSnapshot, addr
 	n, err = tenancy.ImportRows(ctx, s.tenancy, snap.Mailboxes)
 	note("ingress", n, err)
 	if len(snap.Subjects) > 0 {
-		n, err = s.ssoLifecycle.NativePurgeLeft(ctx, purgeOwners(snap.Subjects), snap.Mailboxes)
+		member := slices.ContainsFunc(scopes, func(scope tenancy.PurgeScope) bool { return scope.Subject != "" })
+		n, err = s.ssoLifecycle.NativePurgeLeft(ctx, purgeOwners(snap.Subjects, shared && member), snap.Mailboxes)
 		if errors.Is(err, sso.ErrNoNativeLedger) {
 			err = nil
 		}

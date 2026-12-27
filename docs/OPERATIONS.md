@@ -128,8 +128,13 @@ daemon, and only with an order that KyIdentity signed for exactly that erasure:
   checks both signatures, that the order is for this database and cell, is not older than
   five minutes and was not used before, and that it covers exactly its own list.
 - The daemon erases the rows, then the web server looks at the bucket itself and
-  removes the accounts, and at last the daemon looks at the bucket once more. If a
-  write brought an object late, it goes too and `storage_erasure_due_at` moves with it.
+  removes the accounts. The daemon goes on looking at the bucket: every minute for
+  another hour, then once a day, and a last time before it records that the backups
+  have expired. If a write brought an object late, it goes too and
+  `storage_erasure_due_at` moves with it.
+- A member's erasure takes the shared mailboxes that this member founded, unless
+  one has ever passed to somebody else. Such a mailbox stays, without an owner and
+  closed if nobody can take it over, and goes with the whole organisation.
 - An erasure stops with an error if any record gives one of its accounts or
   mailboxes to another organisation. Find out which record is wrong before you
   change anything.

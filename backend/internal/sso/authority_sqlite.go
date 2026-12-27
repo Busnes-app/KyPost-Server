@@ -1011,8 +1011,9 @@ func (t *sqliteTx) Change() (int64, error) {
 
 // ownedMailboxes is the condition, on mailboxes, that issuer and subject's account owns the
 // row now: those handed to it, and those it founded and nobody took over. Every caller has
-// the few hand-overs in the meta rows it already read.
-func (t *sqliteTx) ownedMailboxes(issuer, subject string) (string, []any, error) {
+// the few hand-overs in the meta rows it already read. founded leaves out every mailbox that
+// ever passed on (PurgeOwner.Founded).
+func (t *sqliteTx) ownedMailboxes(issuer, subject string, founded bool) (string, []any, error) {
 	rows, err := handovers(t.meta["meta"])
 	if err != nil {
 		return "", nil, err
@@ -1020,7 +1021,7 @@ func (t *sqliteTx) ownedMailboxes(issuer, subject string) (string, []any, error)
 	where, args := "issuer = ? AND subject = ?", []any{issuer, subject}
 	var to []any
 	for _, id := range slices.Sorted(maps.Keys(rows.handed)) {
-		if rows.handed[id] == directoryKey(issuer, subject) {
+		if !founded && rows.handed[id] == directoryKey(issuer, subject) {
 			to = append(to, id)
 		} else {
 			where, args = where+" AND id <> ?", append(args, id)
@@ -1049,7 +1050,11 @@ func (t *sqliteTx) OwnerMailboxes(userID string) (nativeAssignments, error) {
 	}
 	key := directoryKey(issuer, subject)
 	f.Accounts[key], f.stored.Accounts[key] = a, account
-	owned, args, err := t.ownedMailboxes(issuer, subject)
+	owned, args, err := t.ownedMailboxes(issuer, subject, false)
+	if err != nil {
+		return f, err
+	}
+	passed, err := handovers(t.meta["meta"])
 	if err != nil {
 		return f, err
 	}
@@ -1063,9 +1068,7 @@ func (t *sqliteTx) OwnerMailboxes(userID string) (nativeAssignments, error) {
 	for _, row := range r["mailboxes"] {
 		m := nativeLedgerMailbox{Kind: d.str(row[3]), State: d.str(row[4]), StateRoot: d.str(row[5]), Limits: mailbox.Limits{MessageBytes: d.int(row[6]), PayloadBytes: d.int(row[7]), Records: int(d.int(row[8]))}, Source: d.str(row[9])}
 		m.Owner.Issuer, m.Owner.Subject = d.str(row[1]), d.str(row[2])
-		if m.account() != key {
-			m.HandedTo = key
-		}
+		m.HandedTo = passed.handed[d.str(row[0])]
 		f.stored.Mailboxes[d.str(row[0])] = m
 	}
 	for _, row := range r["addresses"] {

@@ -32,7 +32,9 @@ import (
 // KyIdentity signs its hash, and the database makes the list again and compares. Then the
 // daemon erases the rows, the ledger's addresses and the bucket's objects. The purge runner
 // looks at the bucket itself, goes on with the rest and the final check and marks the purge
-// done; then the daemon looks at the bucket a last time and forgets the objects' names.
+// done; then the daemon looks at the bucket for another hour and forgets the objects' names.
+// It looks again every day until the backups have expired: no lock holds back an upload, and a
+// process that stops right after one can't take the object back.
 //
 // Every step is safe to repeat, and org_purges.state says how far it got, so an erasure
 // interrupted anywhere goes on at the next pass. An order that ran out before the database
@@ -50,6 +52,7 @@ type Eraser struct {
 
 	refused map[tenancy.PurgeScope]refusedErasure
 	noted   map[tenancy.PurgeScope]bool // whose recorded order this process has audited
+	looked  map[tenancy.PurgeScope]time.Time
 }
 
 // refusedErasure is the last failure to get an order for a scope.
@@ -63,6 +66,10 @@ const (
 	// refusalInterval: KyIdentity audits every refusal and alerts its staff, and only a person
 	// can settle one.
 	refusalInterval = time.Hour
+	// settleTime is how long after the runner finished an upload may still end: far longer than
+	// the object client's time limit. lookInterval catches what a stopped process sends later.
+	settleTime   = time.Hour
+	lookInterval = 24 * time.Hour
 )
 
 // Run erases what is due until ctx ends. It returns on today's layout.
@@ -97,27 +104,72 @@ func (e *Eraser) pass(ctx context.Context, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	expired, err := tenancy.ExpiredPurges(ctx, e.DB, now)
-	if err != nil || len(live)+len(expired) == 0 {
-		return err
-	}
-	conn, err := dbbackend.PurgeConn(ctx)
+	expired, err := tenancy.UnexpiredPurges(ctx, e.DB, now, true)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = conn.Close(context.WithoutCancel(ctx)) }()
+	waiting, err := tenancy.UnexpiredPurges(ctx, e.DB, now, false)
+	if err != nil {
+		return err
+	}
 	var errs []error
+	for _, scope := range waiting {
+		if now.Sub(e.looked[scope]) >= lookInterval {
+			_, err := e.lookAgain(ctx, scope, now)
+			errs = append(errs, err)
+		}
+	}
+	if len(live)+len(expired) == 0 {
+		return errors.Join(errs...)
+	}
+	conn, err := dbbackend.PurgeConn(ctx)
+	if err != nil {
+		return errors.Join(append(errs, err)...)
+	}
+	defer func() { _ = conn.Close(context.WithoutCancel(ctx)) }()
 	for _, scope := range live {
 		errs = append(errs, e.erase(ctx, conn, scope, now))
 	}
 	for _, scope := range expired {
-		errs = append(errs, advancePurge(ctx, conn, scope, tenancy.BackupsExpired))
+		late, err := e.lookAgain(ctx, scope, now)
+		if err == nil && !late {
+			err = advancePurge(ctx, conn, scope, tenancy.BackupsExpired)
+		}
+		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
 }
 
+// lookAgain deletes the objects of a finished purge that came since. If there were any, late,
+// its backups expire later, and the next pass looks once more.
+func (e *Eraser) lookAgain(ctx context.Context, scope tenancy.PurgeScope, now time.Time) (late bool, err error) {
+	snap, err := tenancy.PurgeMembers(ctx, e.DB, scope)
+	if err == nil {
+		late, err = e.sweepLate(ctx, scope, snap, now)
+	}
+	if err == nil && !late {
+		if e.looked == nil {
+			e.looked = map[tenancy.PurgeScope]time.Time{}
+		}
+		e.looked[scope] = now
+	}
+	return late, err
+}
+
+// sweepLate is sweepObjects for a purge that the runner has finished.
+func (e *Eraser) sweepLate(ctx context.Context, scope tenancy.PurgeScope, snap tenancy.PurgeSnapshot, now time.Time) (late bool, err error) {
+	err = sweepObjects(ctx, e.Objects, e.Cells, scope, snap, func() error {
+		if late {
+			return nil
+		}
+		late = true
+		return tenancy.ObjectsFoundLate(ctx, e.DB, scope, now)
+	})
+	return late, err
+}
+
 // erase does the daemon's part of one purge. It looks at the bucket again at every pass until
-// the runner has finished, and once after: a write that was under way can bring an object.
+// settleTime after the runner has finished: a write that was under way can bring an object.
 func (e *Eraser) erase(ctx context.Context, conn *pgx.Conn, scope tenancy.PurgeScope, now time.Time) error {
 	at, err := tenancy.ReadSharedPurge(ctx, e.DB, scope)
 	if err != nil || at.Step < 2 {
@@ -161,15 +213,11 @@ func (e *Eraser) erase(ctx context.Context, conn *pgx.Conn, scope tenancy.PurgeS
 			return err
 		}
 	}
-	late := false
-	err = sweepObjects(ctx, e.Objects, e.Cells, scope, snap, func() error {
-		if !at.Done || late {
-			return nil
-		}
-		late = true
-		return tenancy.ObjectsFoundLate(ctx, e.DB, scope, now)
-	})
-	if err != nil || !at.Done || late {
+	if at.DoneAt == 0 {
+		return sweepObjects(ctx, e.Objects, e.Cells, scope, snap, nil)
+	}
+	late, err := e.sweepLate(ctx, scope, snap, now)
+	if err != nil || late || now.Before(time.Unix(at.DoneAt, 0).Add(settleTime)) {
 		return err // after a late object, the next pass looks once more
 	}
 	if err := e.Audit("tenancy.purge_storage", "system", "org:"+scope.Org, "verified", purgeDetails(scope, snap, at.Order, nil)); err != nil {
@@ -225,7 +273,7 @@ func (e *Eraser) eraseLedger(ctx context.Context, conn *pgx.Conn, scope tenancy.
 	if err != nil {
 		return 0, err
 	}
-	err = e.Ledger.PurgeNative(ctx, purgeOwners(snap.Subjects),
+	err = e.Ledger.PurgeNative(ctx, purgeOwners(snap.Subjects, scope.Subject != ""),
 		func() error { return tenancy.PurgeLive(ctx, e.DB, scope) },
 		func(addresses []string) error { return tombstoneAddresses(ctx, e.DB, key, addresses) },
 		func() error {
