@@ -64,11 +64,6 @@ func (s *Store) PurgeUsers(ctx context.Context, ids []string) error {
 				return err
 			}
 		}
-		if domains := domainPausesOf(id); domains != "" {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM ses_pauses WHERE user_id LIKE ?`, domains); err != nil {
-				return err
-			}
-		}
 	}
 	return tx.Commit()
 }
@@ -92,12 +87,6 @@ func (s *Store) UserRows(ctx context.Context, ids []string) (int, error) {
 			return 0, err
 		}
 		total += n
-		if domains := domainPausesOf(id); domains != "" {
-			if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM ses_pauses WHERE user_id LIKE ?`, domains).Scan(&n); err != nil {
-				return 0, err
-			}
-			total += n
-		}
 	}
 	return total, nil
 }

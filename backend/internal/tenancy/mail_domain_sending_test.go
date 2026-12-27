@@ -335,8 +335,8 @@ func TestStaffHoldSurvivesNewBinding(t *testing.T) {
 		t.Errorf("staff do not see the hold: %+v, %v", all, err)
 	}
 	hold(2, false)
-	if g, err := f.grant(); err != nil || g.Binding != bindID(2) || !slices.Equal(g.Earlier, []EarlierBinding{{orgOne, bindID(1)}}) {
-		t.Fatal("after the release:", g.Binding, g.Earlier, err)
+	if g, err := f.grant(); err != nil || g.Binding != bindID(2) {
+		t.Fatal("after the release:", g.Binding, err)
 	}
 	move(2, orgOne, 3, orgOne)
 	if held(3) {

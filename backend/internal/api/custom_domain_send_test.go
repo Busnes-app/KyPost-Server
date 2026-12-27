@@ -3,18 +3,22 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/processor"
@@ -142,7 +146,7 @@ func TestSendFromOwnDomain(t *testing.T) {
 	// Another member's mail did it, and the organisation as a whole is far below its limit.
 	check(fx.orgFixture, fx.srv.globalStore.RecordSESMessage(t.Context(), "m", "a colleague", orgA, 100, now))
 	check(fx.orgFixture, fx.srv.globalStore.RecordSESMessage(t.Context(), "platform", "a colleague", orgA, 10000, now))
-	check(fx.orgFixture, fx.srv.globalStore.BindDomainMessage(t.Context(), "m", acmeBinding))
+	check(fx.orgFixture, fx.srv.globalStore.BindDomainMessage(t.Context(), "m", "acme.example"))
 	for _, x := range []string{"x@example.org", "y@example.org"} {
 		must1(fx.srv.globalStore.RecordSESEvent(t.Context(), "c:"+x, "a colleague", "m", state.SESComplaint, x, now))
 	}
@@ -164,28 +168,18 @@ func TestSendFromOwnDomain(t *testing.T) {
 		t.Errorf("from the platform's address: %d %s", w.Code, w.Body)
 	}
 	fx.from = "info@acme.example"
-	check(fx.orgFixture, fx.srv.globalStore.LiftSendPause(t.Context(), state.DomainPauseKey(orgA, acmeBinding), "staff", now))
+	check(fx.orgFixture, fx.srv.globalStore.LiftSendPause(t.Context(), state.DomainPauseKey("acme.example"), "staff", now))
 	if w := fx.sendOut(fx.from); !fx.stored(w) {
 		t.Errorf("after the lift: %d %s", w.Code, w.Body)
 	}
-	// Another organisation had the domain before, and its breaker is still open.
-	fx.exec(`INSERT INTO mail_domains(id, org_id, domain, state, revision, proof_name, proof, lapsed_at, release_at) VALUES('earlier', ?, 'acme.example', 'removed', 1, '', '', 0, 0)`, orgB)
+	// Another organisation had the domain before, and its mail opened the breaker.
 	check(fx.orgFixture, fx.srv.globalStore.RecordSESMessage(t.Context(), "old", "a stranger", orgB, 100, now))
-	check(fx.orgFixture, fx.srv.globalStore.BindDomainMessage(t.Context(), "old", "earlier"))
-	if w := fx.sendOut(fx.from); !fx.stored(w) {
-		t.Errorf("an earlier binding without a pause: %d %s", w.Code, w.Body)
-	}
+	check(fx.orgFixture, fx.srv.globalStore.BindDomainMessage(t.Context(), "old", "acme.example"))
 	for _, x := range []string{"x@example.org", "y@example.org"} {
 		must1(fx.srv.globalStore.RecordSESEvent(t.Context(), "old:"+x, "a stranger", "old", state.SESComplaint, x, now))
 	}
-	if scope, _, err := fx.srv.globalStore.EvaluateSESPause(t.Context(), "a stranger", orgB, now); err != nil || scope != state.DomainPauseKey(orgB, "earlier") {
-		t.Fatalf("the earlier binding's breaker: %q %v", scope, err)
-	}
-	refused("an earlier binding's pause", "own domain can't send right now")
-	check(fx.orgFixture, fx.srv.globalStore.LiftSendPause(t.Context(), state.DomainPauseKey(orgB, "earlier"), "staff", now))
-	if w := fx.sendOut(fx.from); !fx.stored(w) {
-		t.Errorf("after the earlier pause's lift: %d %s", w.Code, w.Body)
-	}
+	refused("paused under an earlier holder", "own domain can't send right now")
+	check(fx.orgFixture, fx.srv.globalStore.LiftSendPause(t.Context(), state.DomainPauseKey("acme.example"), "staff", now))
 	if w := fx.sendPGP(clientEncryptedSendRequest{From: "other@acme.example", Deliveries: []clientEncryptedDelivery{to(outsider, fx.readable(outsider))}}); fx.stored(w) || w.Code != http.StatusForbidden {
 		t.Errorf("an address nobody holds: %d %s", w.Code, w.Body)
 	}
@@ -354,5 +348,53 @@ func TestCustomerDomainSendingRoutes(t *testing.T) {
 		if !holds && a.Action != "admin.release_domain_sending" || a.Target != "mail-domain:b1" || a.Actor != staff.ID || holds != strings.Contains(raw, "KR-1042") || strings.Contains(raw, "acme") || strings.Contains(raw, orgA) {
 			t.Errorf("audit entry %s", raw)
 		}
+	}
+}
+
+// A notice pauses the domain; staff see its name and lift it by its binding, with step-up. The
+// log names the binding alone.
+func TestCustomerDomainPauseRoutes(t *testing.T) {
+	fx, _, staff := staffFixture(t)
+	srv, ctx := fx.srv, t.Context()
+	sns := enableSESFeedback(t, srv)
+	srv.SetDomainKey(make([]byte, 32))
+	t.Setenv(config.DKIMSuffixEnv, "dkim.mail.example")
+	t.Setenv(config.DomainResolverEnv, "127.0.0.1:1")
+	var logs bytes.Buffer
+	srv.logger = must1(logging.NewWithOutput(&logs))
+	for id, domain := range map[string]string{"b1": "acme.example", "b2": "beta.example"} {
+		must1(srv.tenancy.Exec(`INSERT INTO mail_domains(id, org_id, domain, state, revision, proof_name, proof, lapsed_at, release_at) VALUES(?, ?, ?, 'verified', 1, 'x', 'x', 0, 0)`, id, orgA, domain))
+		must1(srv.tenancy.Exec(`INSERT INTO mail_domain_labels(binding_id, org_id, label, suffix, created_at, told, held, put_at, cleared_at, checked_at, proof_ok_at, proof_missed_at, report_seq) VALUES(?, ?, ?, 'dkim.mail.example', 0, 0, '', 0, 0, 0, 0, 0, 0)`, id, orgA, "l-"+id))
+	}
+	check(fx, srv.globalStore.RecordSESMessage(ctx, "m", "someone", orgA, 100, time.Now().Unix()))
+	check(fx, srv.globalStore.BindDomainMessage(ctx, "m", "acme.example"))
+	for i, x := range []string{"x@example.org", "y@example.org", "z@example.org"} {
+		if rec := sns.post(t, srv, sesNotification("n-"+strconv.Itoa(i), sesBounce("m", "Permanent", x))); rec.Code != http.StatusOK {
+			t.Fatal(rec.Code, rec.Body)
+		}
+	}
+	if list, err := srv.globalStore.SendPauses(ctx); err != nil || !slices.ContainsFunc(list, func(p state.SendPause) bool { return p.Scope == "domain" && p.Domain == "acme.example" }) {
+		t.Fatalf("not paused: %+v %v", list, err)
+	}
+	const path = "/api/admin/send-pauses/lift"
+	lift := func(id string) int {
+		return fx.staffCall(staff, http.MethodPost, path, `{"scope":"domain","domainId":"`+id+`"}`, "").Code
+	}
+	if c := fx.staffCallGrant(staff, http.MethodPost, path, `{"scope":"domain","domainId":"b1"}`, "", func(g *ssoStepUp) { g.Verified = false }).Code; c == http.StatusOK {
+		t.Error("no step-up:", c)
+	}
+	for _, c := range []struct {
+		id   string
+		want int
+	}{{"b2", http.StatusNotFound}, {"acme.example", http.StatusNotFound}, {"b1", http.StatusOK}, {"b1", http.StatusNotFound}} {
+		if got := lift(c.id); got != c.want {
+			t.Errorf("lift of %s: %d, want %d", c.id, got, c.want)
+		}
+	}
+	if err := srv.globalStore.DomainRefusal(ctx, "acme.example", time.Now()); err != nil {
+		t.Error("after the lift:", err)
+	}
+	if s := logs.String(); !strings.Contains(s, "sending paused for review") || !strings.Contains(s, "mail-domain:b1") || strings.Contains(s, "acme") {
+		t.Errorf("the log: %s", s)
 	}
 }

@@ -522,7 +522,7 @@ func TestCustomDomainFeedback(t *testing.T) {
 			paused := func() bool {
 				t.Helper()
 				// 50 recipients, 2 of them bounced: only what is bound to the domain is over 2 %.
-				err := f.SendLedger.DomainRefusal(ctx, heldOrg, "b1", nil, time.Now())
+				err := f.SendLedger.DomainRefusal(ctx, "acme.example", time.Now())
 				if err != nil && !errors.Is(err, state.ErrSendPaused) {
 					t.Fatal(err)
 				}
@@ -532,7 +532,7 @@ func TestCustomDomainFeedback(t *testing.T) {
 			if err := f.SendLedger.RecordSESMessage(ctx, "earlier", f.u.ID, heldOrg, 49, now); err != nil {
 				t.Fatal(err)
 			}
-			if err := f.SendLedger.BindDomainMessage(ctx, "earlier", "b1"); err != nil {
+			if err := f.SendLedger.BindDomainMessage(ctx, "earlier", "acme.example"); err != nil {
 				t.Fatal(err)
 			}
 			for _, a := range []string{"x@example.org", "y@example.org"} {
@@ -571,11 +571,11 @@ type unboundOnce struct {
 	fails, calls int
 }
 
-func (f *unboundOnce) BindDomainMessage(ctx context.Context, messageID, binding string) error {
+func (f *unboundOnce) BindDomainMessage(ctx context.Context, messageID, domain string) error {
 	f.calls++
 	if f.fails > 0 {
 		f.fails--
 		return errors.New("transient")
 	}
-	return f.Store.BindDomainMessage(ctx, messageID, binding)
+	return f.Store.BindDomainMessage(ctx, messageID, domain)
 }

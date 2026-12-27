@@ -518,10 +518,9 @@ domain belongs to; the platform's own domain set above never holds one.
   more than 2% hard bounces, or 0.1% complaints from at least two people, over at least 50
   recipients in 30 days. Above them the domain stops sending, like a hold by staff, until platform
   staff lift the pause with [`/api/admin/send-pauses/lift`](API.md). Receiving goes on. The same
-  mail also counts for the account and the organization, which have their own pauses. A
-  domain that is added again or moves to another organization counts from zero, but a pause that is
-  still open goes with it, listed under the binding it began with, until staff lift it or the
-  organization that had that binding is deleted.
+  mail also counts for the account and the organization, which have their own pauses. The
+  count and an open pause belong to the domain's name: they stay when the domain is added again,
+  moves to another organization, or its organization is deleted.
 - **Mail to them** from accounts on the same server is encrypted or not sent, like all mail between
   members.
 - **The ledger's key.** A domain can pass to another organization and a ledger address never can.

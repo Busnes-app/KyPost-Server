@@ -201,6 +201,18 @@ func (k DomainKeeper) Known(ctx context.Context, id string) (bool, error) {
 	return len(rows) != 0, err
 }
 
+// Name is the domain of a binding with a label that is not removed, else ErrDomainBinding.
+func (k DomainKeeper) Name(ctx context.Context, id string) (string, error) {
+	rows, err := k.labels(ctx, `WHERE d.id = ? AND d.state <> 'removed'`, id)
+	if err != nil {
+		return "", err
+	}
+	if len(rows) != 1 {
+		return "", ErrDomainBinding
+	}
+	return rows[0].Domain, nil
+}
+
 // Reset destroys every private key of a binding at once, for a key that is lost, may be known
 // to others or came from a backup, and ends a hold after a restore. The records follow, then a
 // new key, which signs only after its own wait: until then the domain sends nothing.

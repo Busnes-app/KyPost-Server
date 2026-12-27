@@ -104,8 +104,8 @@ User management (admin only). Every non-GET route needs a step-up bound to the e
 - `PUT /api/users/{id}/send-quota` (body `{"sendQuota":{"messagesPerHour","recipientsPerDay"}}` overrides the account's sending quota; `{"sendQuota":null}` returns it to the install-wide one; in multi-tenant mode an override can only lower the hosted 20 messages an hour and 100 recipients a day)
 - `POST /api/users/{id}/send-pause/lift` (lifts an automatic sending pause after review; rates restart from the lift; audited; 404 when the account is not paused)
 - `POST /api/users/{id}/suppressions/remove` (body `{"address"}` removes one suppression entry, a complaint included; audited)
-- `GET /api/admin/send-pauses` (platform admin: `{"pauses":[{scope,userId,orgId,domainId,pausedAt,reason}]}`; `scope` is `account`, `org`, `domain` or `cell`; `domainId` is the ID of a customer domain's binding, which can be an earlier one: an open pause also stops the domain's later bindings)
-- `POST /api/admin/send-pauses/lift` (platform admin, step-up: body `{"scope":"org","orgId"}`, `{"scope":"domain","orgId","domainId"}` or `{"scope":"cell"}` lifts the breaker of an org, of a customer domain or of the cell; that breaker's rates restart from the lift; audited; 404 when not paused)
+- `GET /api/admin/send-pauses` (platform admin: `{"pauses":[{scope,userId,orgId,domain,pausedAt,reason}]}`; `scope` is `account`, `org`, `domain` or `cell`; `domain` is a customer domain's name, and its pause holds whichever organization has the domain)
+- `POST /api/admin/send-pauses/lift` (platform admin, step-up: body `{"scope":"org","orgId"}`, `{"scope":"domain","domainId"}` or `{"scope":"cell"}` lifts the breaker of an org, of a customer domain or of the cell; `domainId` is the domain's current ID in `GET /api/admin/customer-domains`; that breaker's rates restart from the lift; audited; 404 when not paused or the domain is unknown)
 
 Outbound feedback policy is always enabled with the shared ledger, independent of SES. Historical records and the existing staff authorization/step-up rules are retained. Intake transports are optional:
 

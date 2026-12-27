@@ -158,11 +158,11 @@ Native outbound scanning trusts an operator-controlled private Rspamd with plain
    so a later holder never sends from the first one's address. Mail between accounts stays encrypted
    or unsent, these addresses included; a domain not confirmed since a restore counts as "can't
    tell", never as outside. Too many bounces or complaints about one domain's mail stop that domain
-   until platform staff lift the pause (`backend/internal/state/domain_breaker.go`); they are
-   counted by the domain's binding, so its next holder starts with none, but a pause that is still
-   open holds for the next binding too, in any organization. A direct delivery that can't be counted
+   until platform staff lift the pause (`backend/internal/state/domain_breaker.go`); the
+   count and the pause go by the domain's name, so a new binding, another organization or the
+   deletion of the first one ends neither. A direct delivery that can't be counted
    isn't made, and a breaker that can't be read refuses the message. `TestDomainBreaker*`,
-   `TestDomainMessages`, `TestPurgeCoversDomainBreakers`, `TestCustomDomainFeedback`,
+   `TestDomainMessages`, `TestDomainBreakerOutlivesOrganisation`, `TestCustomerDomainPauseRoutes`, `TestCustomDomainFeedback`,
    `TestSendGrant`, `TestNewDomainFirstWeek`, `TestStaffHoldSurvivesNewBinding`,
    `TestNewDomainCap*`, `TestNewDomainRefusedRetryRenewsNothing`, `TestAdmitFromNewDomain`,
    `TestDomainKeeperDMARC`, `TestTakenOverLabelWaitsForStaff`, `TestCustomDomain*` in
