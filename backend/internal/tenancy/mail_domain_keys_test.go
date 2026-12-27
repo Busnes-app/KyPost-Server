@@ -41,6 +41,7 @@ type fakeZone struct {
 	onPut    func()
 	until    time.Time // the deadline of the last write
 	onDelete func()
+	onTXT    func() // before the answer comes
 }
 
 func (z *fakeZone) Get(_ context.Context, name string) ([]string, error) {
@@ -87,6 +88,9 @@ func (z *fakeZone) Delete(ctx context.Context, name string, ours func(string) bo
 }
 
 func (z *fakeZone) TXT(_ context.Context, name string) dnscheck.Answer {
+	if z.onTXT != nil {
+		z.onTXT()
+	}
 	z.mu.Lock()
 	defer z.mu.Unlock()
 	if a, ok := z.public[name]; ok {
@@ -179,7 +183,7 @@ func newKeeper(t *testing.T) *keeperFixture {
 	}))
 	t.Cleanup(srv.Close)
 	f.k = DomainKeeper{DB: f.g.DB, Dir: suitedir.Client{Issuer: srv.URL, ClientID: "kypost", ClientSecret: "suite-secret"},
-		Wrap: bytes.Repeat([]byte{7}, 32), Suffix: testSuffix, DNS: f.zone, Publisher: f.zone, Now: func() time.Time { return f.now }}
+		Wrap: bytes.Repeat([]byte{7}, 32), Suffix: testSuffix, DNS: f.zone, Publisher: f.zone, now: func() time.Time { return f.now }}
 	f.org("active", 1, true)
 	return f
 }
@@ -587,7 +591,7 @@ func TestDomainKeeperPutDeadline(t *testing.T) {
 	f := newKeeper(t)
 	f.domain(DomainVerified, 1)
 	var checked time.Time
-	f.k.Now = func() time.Time { checked = time.Now(); return f.now }
+	f.k.now = func() time.Time { checked = time.Now(); return f.now }
 	f.zone.onPut = func() {
 		if f.zone.until.IsZero() || f.zone.until.After(checked.Add(publishTimeout)) {
 			t.Error("the write's time began after the check", f.zone.until, checked)
@@ -659,7 +663,7 @@ func TestDomainKeeperSameSecond(t *testing.T) {
 					t.Fatal("wrong", wrong, err)
 				}
 			}
-			now := f.k.Now().Unix()
+			now := f.k.now().Unix()
 			if wrongFirst {
 				if f.num("k.ok_at") != now || f.num("k.seen_at") != now || f.num("k.ready_at") < now+int64(40*time.Hour/time.Second) {
 					t.Error("the wait did not start again", f.slot("k1"))
@@ -1054,6 +1058,12 @@ func TestDomainKeeperEndsWhatItBegan(t *testing.T) {
 	applyDomains(t, f.g, f.now, all...)
 	slow := &slowPublisher{f.k.Publisher, 40 * time.Millisecond, make(chan struct{}, 1)}
 	f.k.Publisher, f.k.step = slow, 200*time.Millisecond
+	// KyIdentity's fake may still be answering a request that a step gave up on.
+	wait := func(d time.Duration) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.now = f.now.Add(d)
+	}
 	passes := func(what string, done func() bool) {
 		t.Helper()
 		for range 60 {
@@ -1068,17 +1078,19 @@ func TestDomainKeeperEndsWhatItBegan(t *testing.T) {
 			if !errors.Is(err, errStepOver) || strings.Contains(err.Error(), "deadline") {
 				t.Fatal(what, err)
 			}
-			f.now = f.now.Add(domainCheckEvery)
+			wait(domainCheckEvery)
 		}
 		t.Fatal(what, "never done")
 	}
 	passes("publishing", func() bool {
 		return f.one(`SELECT count(*) FROM mail_domain_keys WHERE published_at > 0`) == fmt.Sprint(n)
 	})
-	f.now = f.now.Add(publishSettled)
+	wait(publishSettled)
+	f.mu.Lock()
 	for i := range all {
 		all[i].State, all[i].Revision, all[i].Label = DomainRemoved, 2, f.labels[all[i].ID]
 	}
+	f.mu.Unlock()
 	applyDomains(t, f.g, f.now, all...)
 	f.k.step = 500 * time.Millisecond
 	passes("removal", func() bool { return f.one(`SELECT count(*) FROM mail_domain_labels WHERE cleared_at = 0`) == "0" })
@@ -1191,11 +1203,16 @@ func TestForgetRestoredHoldsDomainKeys(t *testing.T) {
 	f.pass()
 	f.point()
 	f.pass()
+	f.exec(`UPDATE mail_domain_labels SET send_since = 5, dmarc_at = 5, dmarc_ok_at = 5`)
 	if err := ForgetRestored(t.Context(), f.g.DB); err != nil {
 		t.Fatal(err)
 	}
 	if f.one(`SELECT held FROM mail_domain_labels`) != holdRestored || f.num("l.put_at") == 0 || f.num("l.proof_ok_at")+f.num("k.ok_at")+f.num("k.ready_at")+f.num("k.seen_at") != 0 {
 		t.Error("not fenced")
+	}
+	// What staff decided after the backup is unknown, so they release sending again.
+	if f.one(`SELECT domain FROM mail_domain_holds`) != "acme.example" || f.num("l.send_since") != 5 || f.num("l.dmarc_at")+f.num("l.dmarc_ok_at") != 0 {
+		t.Error("it may still send")
 	}
 	if f.one(`SELECT count(*) FROM mail_domain_keys WHERE sealed <> ''`) != "1" {
 		t.Error("the key is gone")
@@ -1224,6 +1241,7 @@ func TestLoadDomainKey(t *testing.T) {
 	t.Setenv("KYPOST_STAFF_ORG_ID", staffA)
 	t.Setenv("KY_CELLS", oneCell)
 	t.Setenv(config.CustomDomainsEnv, "true")
+	t.Setenv(config.InternalEncryptionEnv, config.EncryptionEnforce)
 	if _, err := LoadDomainKey(dir); err == nil || !strings.Contains(err.Error(), DomainKeyFile) {
 		t.Error("no key file:", err)
 	}

@@ -3,11 +3,13 @@ package sso
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
@@ -50,6 +52,33 @@ type CustomDomains interface {
 	// SubjectOrg is the organisation a mailbox's owner belongs to, "" when unknown.
 	SubjectOrg(ctx context.Context, issuer, subject string) (string, error)
 }
+
+// CustomerSending says whether an organisation may send from its own mail domain now, and with
+// which key. tenancy answers it.
+type CustomerSending interface {
+	// SendGrant fails with ErrCustomerDomainWaits, then with the Scope alone if there is one,
+	// or with ErrCustomerDomainGone. Any other error says nothing about the domain.
+	SendGrant(ctx context.Context, domain, org string) (CustomerGrant, error)
+}
+
+// CustomerGrant is the authority for one message from a customer's domain.
+type CustomerGrant struct {
+	Binding, Scope string
+	Key            mailmsg.DKIMKey
+	Until          time.Time // no delivery begins after it; one that began may take tenancy's sendTime
+	NewDomain      string    // the name a new domain's cap counts under, "" where none applies
+}
+
+var (
+	// ErrCustomerDomainWaits: the domain can't send now, by its DNS, its policy, a payment or
+	// staff. Queued mail waits customerDomainWait.
+	ErrCustomerDomainWaits = fmt.Errorf("the organisation's own domain can't send now: %w", ErrNativeOutboundHeld)
+	// ErrCustomerDomainGone: the domain isn't the sender's organisation's any more.
+	ErrCustomerDomainGone = fmt.Errorf("the domain is not the organisation's any more: %w", ErrNativeOutboundStale)
+	// errCustomerUnknown: whether the domain may send could not be asked. Queued mail is tried
+	// again, no longer than for ErrCustomerDomainWaits.
+	errCustomerUnknown = errors.New("can't tell whether the organisation's own domain can send")
+)
 
 // AccountHolder is who gives out addresses on their organisation's own domains.
 type AccountHolder struct{ Org, Issuer, Subject string }

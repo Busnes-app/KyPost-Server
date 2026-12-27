@@ -332,6 +332,9 @@ func TestHolderKeyStands(t *testing.T) {
 		if x, _, err := f.life.NativeAddressFor(address); x.Address != "" || !errors.Is(err, errHolderUnknown) {
 			t.Errorf("%s while the holder is not known: %+v %v", address, x, err)
 		}
+		if x, err := f.life.NativeKeyAddress(t.Context(), address); !errors.Is(err, errHolderUnknown) {
+			t.Errorf("the key of %s while the holder is not known: %+v %v", address, x, err)
+		}
 	}
 	if x, _, err := f.life.NativeAddressFor("nobody@acme.example"); x.Address != "" || err != nil {
 		t.Errorf("another address has nothing to do with the holder: %+v %v", x, err)

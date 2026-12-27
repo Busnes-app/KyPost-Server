@@ -28,6 +28,7 @@ func ownDomains(t *testing.T, fx *orgFixture) {
 	t.Setenv("KYPOST_STAFF_ORG_ID", staffOrg)
 	t.Setenv("KY_CELLS", testCell)
 	t.Setenv(config.CustomDomainsEnv, "true")
+	t.Setenv(config.InternalEncryptionEnv, config.EncryptionEnforce)
 	srv, listed := fx.srv, []tenancy.MailDomain{}
 	for i, o := range []struct{ org, domain, holder string }{{orgA, "acme.example", fx.a.SSOSub}, {orgB, "beta.example", fx.b.SSOSub}} {
 		listed = append(listed, tenancy.MailDomain{ID: "00000000-0000-4000-8000-00000000000" + strconv.Itoa(i+1), Org: o.org, HomeRegion: testCell, Domain: o.domain,
@@ -296,36 +297,45 @@ func TestDomainAddressesOfAFormerHolder(t *testing.T) {
 	}
 }
 
-// Until sending from customers' domains exists, an address there only receives: it is no
-// From choice and no From.
-func TestDomainAddressesDoNotSend(t *testing.T) {
+// An address on the organisation's own domain is a From like the mailbox's others. What only
+// reaches the account holder because nobody has it is not, nor is the ledger's key, nor any of
+// it where customers' domains are off.
+func TestDomainAddressesAreFromChoices(t *testing.T) {
 	fx, _ := newOrgFixture(t)
 	ownDomains(t, fx)
-	a, err := fx.srv.ssoLifecycle.AdmitNativeMailbox(t.Context(), fx.srv.stateDir, fx.srv.ssoStore.Load().IssuerURL, fx.a.ID, fx.a.extra, fx.srv.users)
+	a, err := fx.srv.ssoLifecycle.AdmitNativeMailbox(t.Context(), fx.srv.stateDir, fx.srv.ssoStore.Load().IssuerURL, fx.a.ID, fx.a.ID, fx.srv.users)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, address := range []string{"info@acme.example", "second@example.test"} {
-		if _, err := fx.srv.ssoLifecycle.AddNativeAlias(fx.domainHolder(t.Context(), address), fx.srv.stateDir, fx.a.extra, address); err != nil {
+		if _, err := fx.srv.ssoLifecycle.AddNativeAlias(fx.domainHolder(t.Context(), address), fx.srv.stateDir, fx.a.ID, address); err != nil {
 			t.Fatal(err)
-		}
-	}
-	for from, want := range map[string]bool{"info@acme.example": false, "info+tag@acme.example": false, "second@example.test": true} {
-		if _, ok, err := fx.srv.nativeFrom(a, from); ok != want || err != nil {
-			t.Errorf("From %s: %t, %v", from, ok, err)
 		}
 	}
 	x, err := fx.srv.ssoLifecycle.NativeAddress("info@acme.example")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, _ := fx.srv.nativeFrom(a, x.Key()); ok {
-		t.Error("a ledger key passed as From")
+	if held, _, err := fx.srv.ssoLifecycle.NativeAddressFor("abuse@acme.example"); err != nil || held.Mailbox != fx.a.ID {
+		t.Fatalf("abuse@ does not reach the holder: %+v %v", held, err)
 	}
-	w := fx.call(fx.a, "GET", "/api/mailboxes", "", nil)
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "second@example.test") || strings.Contains(w.Body.String(), "acme.example") {
-		t.Errorf("mailboxes: %d %s", w.Code, w.Body)
+	check := func(what string, want map[string]bool) {
+		t.Helper()
+		for from, want := range want {
+			if got, ok, err := fx.srv.nativeFrom(a, from); ok != want || ok && (err != nil || got != from) {
+				t.Errorf("%s: From %s: %q %t, %v", what, from, got, ok, err)
+			}
+		}
+		w := fx.call(fx.a, "GET", "/api/mailboxes", "", nil)
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "second@example.test") || strings.Contains(w.Body.String(), `"info@acme.example"`) != want["info@acme.example"] ||
+			strings.Contains(w.Body.String(), ".invalid") || strings.Contains(w.Body.String(), "abuse@") {
+			t.Errorf("%s: mailboxes: %d %s", what, w.Code, w.Body)
+		}
 	}
+	check("on", map[string]bool{"info@acme.example": true, "info+tag@acme.example": true, "second@example.test": true,
+		"abuse@acme.example": false, "postmaster@acme.example": false, "abuse+x@acme.example": false, "nobody@acme.example": false, "info@beta.example": false, x.Key(): false})
+	fx.srv.ssoLifecycle.Custom = nil
+	check("off", map[string]bool{"info@acme.example": false, "info+tag@acme.example": false, "second@example.test": true, x.Key(): false})
 }
 
 // A domain the organisation let go is no longer on the page, and its addresses are out of

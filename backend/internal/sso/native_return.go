@@ -27,10 +27,12 @@ const (
 	returnedStopped                         // this server stopped it for good (quarantined)
 	returnedRefused                         // the recipients' servers refused it
 	returnedUnconfirmed                     // nobody confirmed it: it may have arrived
+	returnedDomain                          // the organisation's own domain couldn't send for too long
+	returnedDomainGone                      // that domain isn't the organisation's any more
 )
 
 // logged names each reason in the log.
-var logged = [...]string{returnedUnsealed: "encryption_required", returnedUnread: "keys_unreadable", returnedStopped: "stopped", returnedRefused: "refused", returnedUnconfirmed: "unconfirmed"}
+var logged = [...]string{returnedUnsealed: "encryption_required", returnedUnread: "keys_unreadable", returnedStopped: "stopped", returnedRefused: "refused", returnedUnconfirmed: "unconfirmed", returnedDomain: "domain_waited", returnedDomainGone: "domain_gone"}
 
 // Mail whose recipients' keys can't be read ends keysUnreadLimit after it was queued: the
 // owner's rule is that an outage of a day costs nobody a message, and nothing waits for ever
@@ -40,6 +42,9 @@ const (
 	keysUnreadLimit   = 24 * time.Hour
 	keysUnreadAtLeast = time.Hour
 )
+
+// customerDomainWait is how long queued mail waits for its organisation's own domain.
+const customerDomainWait = 5 * 24 * time.Hour
 
 // unreadKeys are the deliveries whose last reading of keys failed: since when, and when last.
 var unreadKeys = struct {
@@ -78,13 +83,21 @@ func (s NativeOutbound) keysOverdue(ctx context.Context, mailboxID, id string, s
 	if !ok || at[1].Sub(at[0]) < keysUnreadAtLeast {
 		return false
 	}
+	return s.queuedFor(ctx, mailboxID, id, at[1]) >= keysUnreadLimit
+}
+
+// queuedFor is how long a message had been queued at now, 0 when nobody can tell.
+func (s NativeOutbound) queuedFor(ctx context.Context, mailboxID, id string, now time.Time) time.Duration {
 	box, _, err := s.openStorage(mailboxID)
 	if err != nil {
-		return false
+		return 0
 	}
 	defer box.Close()
 	queued, err := box.OutboundQueuedAt(ctx, id)
-	return err == nil && at[1].Sub(queued) >= keysUnreadLimit
+	if err != nil {
+		return 0
+	}
+	return now.Sub(queued)
 }
 
 // returnUnsealed ends the refused deliveries of a stored message and tells the sender who
@@ -221,6 +234,8 @@ var reasons = [...]string{
 	returnedStopped:     "This server stopped the message to these people, because something about your account, your address or the server changed after you sent it. If the server was restored from a backup, they may have it already:",
 	returnedRefused:     "The mail servers of these people refused the message:",
 	returnedUnconfirmed: "Nobody confirmed in time that these people got the message. It may have arrived. Ask them before you send it again:",
+	returnedDomain:      "Your organisation's own mail domain couldn't send for five days, so the message didn't go to these people. Ask who manages the domain, or send it from your other address:",
+	returnedDomainGone:  "The address you sent this from is on a mail domain that isn't your organisation's any more, so the message didn't go to these people:",
 }
 
 // sentAt is the date of the sender's own copy, as " of 2 January 2006, 15:04 -0700", or "".

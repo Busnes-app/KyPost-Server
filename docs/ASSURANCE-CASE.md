@@ -133,7 +133,37 @@ Native outbound scanning trusts an operator-controlled private Rspamd with plain
    `TestForgetRestoredHoldsDomainKeys`, `TestPurgeRestoredWithoutPublisher`,
    `TestDomainKeysNeedTheirKeyInTheCapsule`,
    `TestPurgeMailDomainKeys`, the `TestDomainRotation*` tests, `TestDomainKeysReset`,
-   `TestDomainReport` and `TestCustomerDomainRoutes` test this. Nothing signs with these keys yet.
+   `TestDomainReport` and `TestCustomerDomainRoutes` test this.
+3e. **An organization's own domain → outside.** Mail leaves as a customer's domain only while the
+   sender's organization holds it. The grant (`DomainKeeper.SendGrant`,
+   `backend/internal/tenancy/mail_domain_sending.go`) is asked for by domain and organization,
+   before a message is stored, at each delivery attempt, and once more right before the message is
+   handed over, when no lock is held any more. It needs the ownership proof, all three key records
+   and the published key seen within the last 5 minutes, a DMARC policy of `quarantine` or `reject`
+   for all mail within the last 24 hours, a settled payment and no hold by staff. It runs out 100
+   seconds before the oldest of these does, the longest a handover takes. A message already being
+   handed over is not called back. The database's clock decides on the first week, on PostgreSQL the
+   same one for all replicas. While it and a replica's own differ by more than 5 minutes, that
+   replica sends nothing for these domains, and a day's count is dropped only when both say it is over. No review comes first: in its first 7 days a domain reaches at most
+   200 outside recipients a day, all its members together (`state.NewDomainRecipientsPerDay`). That
+   count shares the transaction of the member's own limits and is kept under the registrable name
+   alone, so another member, organization, binding or subdomain doesn't bring a new one. A retry
+   that another limit refuses doesn't renew its place there. A hold by staff is
+   stored under the domain's name alone, so neither a new binding, in any organization, nor the
+   deletion of an organization ends it. After a restore every domain waits for staff. The
+   relay signs with that key only and refuses without one, so no mail goes out unsigned, under a
+   retired key or with the platform's signature in place of the domain's. Mail a cell delivers
+   directly also carries the cell's own signature, for complaint reports ([direct
+   delivery](DIRECT_DELIVERY.md)). Customers' domains need `KYPOST_INTERNAL_ENCRYPTION=enforce`;
+   KyPost refuses to start otherwise. The ledger key of the From address carries the domain's scope,
+   so a later holder never sends from the first one's address. Mail between accounts stays encrypted
+   or unsent, these addresses included; a domain not confirmed since a restore counts as "can't
+   tell", never as outside. `TestSendGrant`, `TestNewDomainFirstWeek`,
+   `TestStaffHoldSurvivesNewBinding`, `TestNewDomainCap*`, `TestNewDomainRefusedRetryRenewsNothing`,
+   `TestAdmitFromNewDomain`, `TestDomainKeeperDMARC`, `TestTakenOverLabelWaitsForStaff`,
+   `TestCustomDomain*` in `backend/internal/sso`, `TestDomainSendingAnswers`,
+   `TestSendFromOwnDomain`, `TestScheduledMailWaitsForOwnDomain`, `TestMailToOwnDomainIsEncrypted`
+   and `TestCustomerDomainSendingRoutes` test this.
 4. **KyPost → its volumes.** Secrets are encrypted with AES-256-GCM under master keys that live
    in `/kypost/private`, separate from the data they protect.
 4a. **Hosted KyPost → object storage.** `backend/internal/vol/object.go` validates cell and

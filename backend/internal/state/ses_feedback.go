@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
@@ -135,12 +136,20 @@ func (s *Store) RecordSESMessage(ctx context.Context, messageID, userID, orgID s
 
 // SweepSES enforces every SES table's retention for all accounts, quiet ones
 // included: messages and events after 30 days, bounce entries after 365, held
-// events after an hour. Each is an indexed range delete, run at most once a
-// minute per process by the elected API sweeper or when recording a send.
+// events after an hour, new domains' counts after a day. Each is an indexed
+// range delete, run at most once a minute per process by the elected API
+// sweeper or when recording a send.
 func (s *Store) SweepSES(ctx context.Context, now int64) error {
 	last := s.sesSwept.Load()
 	if now-last < sesSweepEvery || !s.sesSwept.CompareAndSwap(last, now) {
 		return nil
+	}
+	// Sends are counted by the store's clock. A count is over when that one and this process's
+	// both say so: a jump of either ends none.
+	counted, err := s.SendNow(ctx, time.Unix(now, 0))
+	if err != nil {
+		s.sesSwept.Store(last)
+		return err
 	}
 	for _, d := range []struct {
 		q     string
@@ -150,6 +159,7 @@ func (s *Store) SweepSES(ctx context.Context, now int64) error {
 		{`DELETE FROM ses_events WHERE at<=?`, now - sesWindow},
 		{`DELETE FROM ses_suppressions WHERE at<=? AND reason<>'complaint'`, now - sesBounceRetention},
 		{`DELETE FROM ses_pending WHERE at<=?`, now - sesPendingHold},
+		{`DELETE FROM domain_send_ledger WHERE at<=?`, min(counted.Unix(), now) - sendDay},
 	} {
 		if _, err := s.db.ExecContext(ctx, d.q, d.until); err != nil {
 			s.sesSwept.Store(last) // retry on the next pass

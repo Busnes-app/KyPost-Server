@@ -67,6 +67,9 @@ type OrgSendLimit struct {
 	// apply only when outside recipients are present; zero then refuses sending.
 	ExternalRecipients                                int
 	ExternalMessagesPerHour, ExternalRecipientsPerDay int
+	// NewDomain is the customer's new domain the message comes from: its outside recipients
+	// also count against NewDomainRecipientsPerDay, in the same transaction. "" has no cap.
+	NewDomain string
 }
 
 // AdmitSend charges one message with recipients to userID unless that takes
@@ -86,11 +89,15 @@ func (s *Store) AdmitSend(ctx context.Context, id, userID string, recipients, me
 // for non-hosted sends).
 func (s *Store) AdmitOrgSend(ctx context.Context, id, userID string, recipients, messagesPerHour, recipientsPerDay int, org OrgSendLimit, now int64) (time.Duration, error) {
 	var db interface {
+		rowQuerier
 		ExecContext(context.Context, string, ...any) (sql.Result, error)
 	} = s.db
 	var tx *sql.Tx
 	nativeRetry := org.OrgID != "" && strings.HasPrefix(id, "native:")
-	if org.OrgID != "" && (dbbackend.Postgres() || nativeRetry) {
+	if org.NewDomain != "" && org.OrgID == "" {
+		return 0, errors.New("a new domain's mail needs its organisation")
+	}
+	if org.OrgID != "" && (dbbackend.Postgres() || nativeRetry || org.NewDomain != "") {
 		var err error
 		write := ctx
 		if dbbackend.Postgres() {
@@ -169,64 +176,27 @@ func (s *Store) AdmitOrgSend(ctx context.Context, id, userID string, recipients,
 	if refreshed && n != 1 {
 		return time.Hour, ErrSendQuota
 	}
+	admitted := n == 1
+	if !admitted {
+		if admitted, err = chargedSend(ctx, db, id, userID, recipients, messagesPerHour, recipientsPerDay, org, now); err != nil {
+			if errors.Is(err, ErrSendQuota) {
+				return time.Hour, err
+			}
+			return 0, err
+		}
+	}
+	if admitted && org.NewDomain != "" && org.ExternalRecipients > 0 {
+		// Only a message its member may send now counts for the domain; a full domain undoes both.
+		if wait, err := chargeNewDomain(ctx, tx, id, org.NewDomain, org.ExternalRecipients, now); err != nil {
+			return wait, err
+		}
+	}
 	if tx != nil {
 		if err := tx.Commit(); err != nil {
 			return 0, err
 		}
 	}
-	if n == 1 {
-		return 0, nil
-	}
-	var chargedUser string
-	var chargedRecipients, chargedExternal int
-	lookupErr := s.db.QueryRowContext(ctx, `SELECT user_id,recipients,external_recipients FROM send_ledger WHERE id=?`, id).Scan(&chargedUser, &chargedRecipients, &chargedExternal)
-	if lookupErr != nil && !errors.Is(lookupErr, sql.ErrNoRows) {
-		return 0, lookupErr
-	}
-	if lookupErr == nil {
-		if org.OrgID == "" {
-			if !hasOrgLimit {
-				return 0, nil
-			}
-			m, r, err := s.orgSendUsage(ctx, org, userID, now)
-			if err == nil && (m > org.MessagesPerHour || r > org.RecipientsPerDay) {
-				return time.Hour, ErrSendQuota
-			}
-			return 0, err
-		}
-		if chargedUser != userID || chargedRecipients != recipients {
-			return 0, errors.New("sending quota message ID changed")
-		}
-		// A changed domain policy cannot turn an old internal charge into free
-		// outside mail. Wait for its prior window to expire and charge it afresh.
-		if chargedExternal < org.ExternalRecipients {
-			return time.Hour, ErrSendQuota
-		}
-		m, r, err := s.OrgSendUsage(ctx, []string{userID}, now)
-		if err != nil {
-			return 0, err
-		}
-		if m > messagesPerHour || r > recipientsPerDay {
-			return time.Hour, ErrSendQuota
-		}
-		if org.ExternalRecipients > 0 {
-			var outsideMessages, outsideRecipients int
-			if err := s.db.QueryRowContext(ctx, `SELECT coalesce(sum(CASE WHEN external_recipients>0 AND at>? AND `+notCalendar+` THEN 1 ELSE 0 END),0),coalesce(sum(external_recipients),0) FROM send_ledger WHERE user_id=? AND at>?`, now-sendHour, userID, now-sendDay).Scan(&outsideMessages, &outsideRecipients); err != nil {
-				return 0, err
-			}
-			if outsideMessages > org.ExternalMessagesPerHour || outsideRecipients > org.ExternalRecipientsPerDay {
-				return time.Hour, ErrSendQuota
-			}
-		}
-		if hasOrgLimit {
-			m, r, err = s.orgSendUsage(ctx, org, userID, now)
-			if err != nil {
-				return 0, err
-			}
-			if m > org.MessagesPerHour || r > org.RecipientsPerDay {
-				return time.Hour, ErrSendQuota
-			}
-		}
+	if admitted {
 		return 0, nil
 	}
 	if recipients > recipientsPerDay || hasOrgLimit && recipients > org.RecipientsPerDay || outsideLimited && org.ExternalRecipients > org.ExternalRecipientsPerDay {
@@ -250,6 +220,59 @@ func (s *Store) AdmitOrgSend(ctx context.Context, id, userID string, recipients,
 		wait = time.Hour // the org's ceiling refused it; ponytail: its exact wait is not computed
 	}
 	return wait, ErrSendQuota
+}
+
+type rowQuerier interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+// chargedSend reports whether id is already charged as this same message, and is an
+// ErrSendQuota if that charge no longer fits today's limits. It changes nothing.
+func chargedSend(ctx context.Context, db rowQuerier, id, userID string, recipients, messagesPerHour, recipientsPerDay int, org OrgSendLimit, now int64) (bool, error) {
+	var chargedUser string
+	var chargedRecipients, chargedExternal int
+	err := db.QueryRowContext(ctx, `SELECT user_id,recipients,external_recipients FROM send_ledger WHERE id=?`, id).Scan(&chargedUser, &chargedRecipients, &chargedExternal)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	if org.OrgID != "" {
+		if chargedUser != userID || chargedRecipients != recipients {
+			return false, errors.New("sending quota message ID changed")
+		}
+		// A changed domain policy cannot turn an old internal charge into free
+		// outside mail. Wait for its prior window to expire and charge it afresh.
+		if chargedExternal < org.ExternalRecipients {
+			return false, ErrSendQuota
+		}
+		m, r, err := orgSendUsage(ctx, db, OrgSendLimit{Members: []string{userID}}, "", now)
+		if err != nil {
+			return false, err
+		}
+		if m > messagesPerHour || r > recipientsPerDay {
+			return false, ErrSendQuota
+		}
+		if org.ExternalRecipients > 0 {
+			var outsideMessages, outsideRecipients int
+			if err := db.QueryRowContext(ctx, `SELECT coalesce(sum(CASE WHEN external_recipients>0 AND at>? AND `+notCalendar+` THEN 1 ELSE 0 END),0),coalesce(sum(external_recipients),0) FROM send_ledger WHERE user_id=? AND at>?`, now-sendHour, userID, now-sendDay).Scan(&outsideMessages, &outsideRecipients); err != nil {
+				return false, err
+			}
+			if outsideMessages > org.ExternalMessagesPerHour || outsideRecipients > org.ExternalRecipientsPerDay {
+				return false, ErrSendQuota
+			}
+		}
+	}
+	if len(org.Members) > 0 || org.MembershipSchema != "" {
+		m, r, err := orgSendUsage(ctx, db, org, userID, now)
+		if err != nil {
+			return false, err
+		}
+		if m > org.MessagesPerHour || r > org.RecipientsPerDay {
+			return false, ErrSendQuota
+		}
+	}
+	return true, nil
 }
 
 // sendQuotaWait finds when enough earlier sends age out of both windows.
@@ -306,17 +329,17 @@ func (s *Store) OrgSendUsage(ctx context.Context, members []string, now int64) (
 	if len(members) == 0 {
 		return 0, 0, nil
 	}
-	return s.orgSendUsage(ctx, OrgSendLimit{Members: members}, "", now)
+	return orgSendUsage(ctx, s.db, OrgSendLimit{Members: members}, "", now)
 }
 
-func (s *Store) orgSendUsage(ctx context.Context, org OrgSendLimit, sender string, now int64) (messages, recipients int, err error) {
+func orgSendUsage(ctx context.Context, db rowQuerier, org OrgSendLimit, sender string, now int64) (messages, recipients int, err error) {
 	args := []any{now - sendHour, now - sendDay}
 	if org.MembershipSchema != "" {
 		args = append(args, sender)
 	}
 	in, members := org.membersSQL("?3", len(args))
 	args = append(args, members...)
-	err = s.db.QueryRowContext(ctx, `SELECT coalesce(sum(CASE WHEN at > ?1 AND `+notCalendar+` THEN 1 ELSE 0 END),0), coalesce(sum(recipients),0)
+	err = db.QueryRowContext(ctx, `SELECT coalesce(sum(CASE WHEN at > ?1 AND `+notCalendar+` THEN 1 ELSE 0 END),0), coalesce(sum(recipients),0)
 		FROM send_ledger WHERE at > ?2 AND user_id IN (`+in+`)`, args...).Scan(&messages, &recipients)
 	return messages, recipients, err
 }

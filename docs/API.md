@@ -14,6 +14,15 @@ Native `/api/mail/send` and `/api/mail/send-pgp` safety refusals (spam, files to
   week. Step-up confirmed and audited with the binding ID and the reason. 400 for another reason,
   404 for an unknown or removed domain, 409 while the server is held after a restore or when
   KyIdentity holds another label (`conflict`), 503 without the audit log.
+  `POST …/{id}/hold-sending` stops a domain's sending, with the reason `abuse`, `new_domain`,
+  `customer_request` or `review`; `POST …/{id}/release-sending` ends that hold, with
+  `reviewed`, `restored` or `customer_request`. `sendSince` in the list is when the domain could
+  first send (Unix seconds, 0 until then): its [first week](NATIVE_PROVISIONING.md#addresses-on-customers-own-domains)
+  counts from there. Both take an optional
+  `case` (a support case's number: up to 40 letters, digits and hyphens), need step-up, are
+  audited and give the same errors. Receiving and stored mail stay as they are. A hold belongs to
+  the domain: when it is removed and added again, by the same organization or another, its new
+  entry is held too until staff release it.
 - Hosted platform staff: `GET /api/admin/tenancy/purge-status?org=<org_id>` reads one
   committed purge record; pass `subject=<KyIdentity subject>` for a member erasure.
   A missing record returns 404. While an unfinished hand-over of a shared mailbox keeps a

@@ -49,6 +49,12 @@ type DomainRelay struct {
 	// compareDKIM order. A profile that Signs signs with each domain's active
 	// key; any other relay profile keeps keys for a switch back.
 	DKIM []DKIMKey
+	// NewDomain is the name under which the cap on a customer's new domain counts this one
+	// message, "" where none applies. It is never stored.
+	NewDomain string
+	// Binding names the customer's domain this one message is from, "" for the platform's. It is
+	// never stored.
+	Binding string
 }
 
 // Signs reports whether KyPost signs this profile's mail: always in direct
@@ -61,6 +67,15 @@ func (c DomainRelay) Sends(domain string) bool { return slices.Contains(c.Domain
 // Historical reports whether a stored job's From domain was ever in the set.
 func (c DomainRelay) Historical(domain string) bool {
 	return c.Sends(domain) || slices.Contains(c.RetiredDomains, domain)
+}
+
+// ForCustomer is the profile for one message from an organisation's own domain: this server's
+// transport with that domain and its active key alone, always signed. It can't send as, or sign
+// with the key of, any other domain. It is never stored.
+func (c DomainRelay) ForCustomer(k DKIMKey) DomainRelay {
+	c.Domains, c.RetiredDomains, c.DKIM = []string{k.Domain}, nil, []DKIMKey{k}
+	c.SignRelay = c.Mode != "direct" // direct mode always signs
+	return c
 }
 
 func (c DomainRelay) Equal(o DomainRelay) bool {

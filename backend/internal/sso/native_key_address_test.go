@@ -88,7 +88,7 @@ func twoReads(t *testing.T, life *LifecycleStore, address string) {
 	reads := 0
 	if err := life.v3(context.Background(), false, func(tx *sqliteTx) error {
 		tx.c = countingConn{tx.c, &reads}
-		_, err := tx.keyAddress(address)
+		_, err := tx.keyAddress(address, PlusBase(address))
 		return err
 	}); err != nil || reads != 2 {
 		t.Errorf("%s: %d statements, %v", address, reads, err)
@@ -103,7 +103,7 @@ func TestNativeKeyAddressUnknownState(t *testing.T) {
 		if _, err := tx.c.ExecContext(context.Background(), "CREATE TEMP TABLE addresses AS SELECT address, mailbox, kind, 'paused' AS state, generation FROM main.addresses"); err != nil {
 			return err
 		}
-		x, err := tx.keyAddress("one@example.test")
+		x, err := tx.keyAddress("one@example.test", "one@example.test")
 		if err == nil {
 			t.Errorf("%+v", x)
 		}

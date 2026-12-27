@@ -497,7 +497,27 @@ domain belongs to; the platform's own domain set above never holds one.
 - **What they are.** An extra address of a mailbox whose owner belongs to that organization, at most
   20 for each mailbox, released ones and those of a domain that may still come back included. Never a
   mailbox's own address: that one stays KyIdentity's, on the platform's
-  domain. They receive only; they are not offered as `From` and sending from them is refused.
+  domain.
+- **Sending from them** works once the domain may send: its proof, its three DKIM records and its
+  key were seen in public DNS within 5 minutes, its DMARC policy is `p=quarantine` or `p=reject`
+  for all mail, the organization has paid, and platform staff do not hold
+  it. Otherwise a new message is refused and nothing is stored.
+  Mail already queued waits up to 5 days and then goes back to its sender with the reason; if the
+  domain no longer belongs to the organization, it goes back at once. A scheduled message waits a
+  while too, then returns to Drafts. A suspended or unpaid organization comes first: its mail waits
+  like any other. Calendar invitations go from the platform's address only. While
+  `KYPOST_CUSTOM_DOMAINS` is off, or the server can't tell whether the domain may send, queued mail
+  from these addresses waits the same 5 days. Keep the clocks of the servers and the database in
+  step: more than 5 minutes apart, these domains send nothing.
+- **The first week.** In the 7 days after a domain could first send, it reaches at most 200 outside
+  recipients a day, all its members together, beside each member's own limits. Mail over that waits
+  like mail over any other limit. The count belongs to the registered domain: a subdomain, removing
+  and adding the domain again, or moving it to another organization doesn't start a new one, and a
+  binding made anew has its own first week. A hold by staff doesn't make the week longer. It isn't
+  ended by removing and adding the domain or by moving it to another organization either: staff
+  release it. It is forgotten only when the organization that had the domain is deleted.
+- **Mail to them** from accounts on the same server is encrypted or not sent, like all mail between
+  members.
 - **The ledger's key.** A domain can pass to another organization and a ledger address never can.
   So the ledger, the ingress routes and the frozen bindings hold
   `<address>.<scope>.invalid`, where the scope is the ID of the domain's binding in KyIdentity.
@@ -519,7 +539,11 @@ domain belongs to; the platform's own domain set above never holds one.
   again.
 - **Forwarding** to an address on a customer's domain is refused, whether or not it exists.
 - **After a restore** the domains wait until KyIdentity lists them again. Their scopes come back
-  with the backup, so the addresses do too.
+  with the backup, so the addresses do too. No domain sends until staff release it, because a hold
+  set after the backup is not in it.
+- **A hold by staff** belongs to the domain, not to an organization. KyPost keeps the held domain's
+  name, and nothing else about it, until staff release it, also when the organization that had the
+  domain is erased.
 - **Erasing a member** leaves a tombstone for each address they have here, released ones included.
   One that a colleague has now stays the colleague's, without a tombstone, and another colleague can
   still get one that is free. The record of an ended delivery holds a hash in place of such an

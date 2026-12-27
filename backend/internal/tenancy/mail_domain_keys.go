@@ -125,7 +125,11 @@ func applyLabels(ctx context.Context, tx *sql.Tx, listed []MailDomain, at time.T
 		var err error
 		switch {
 		case !ok && d.Label != "":
-			// The records may still be there from before: put_at makes a deletion look.
+			// The records may still be there from before: put_at makes a deletion look. Nobody
+			// knows here whether staff had stopped its sending, so staff release it.
+			if _, err = tx.ExecContext(ctx, `INSERT INTO mail_domain_holds(domain) VALUES(?) ON CONFLICT(domain) DO NOTHING`, d.Domain); err != nil {
+				return err
+			}
 			_, err = tx.ExecContext(ctx, `INSERT INTO mail_domain_labels(binding_id, org_id, label, suffix, created_at, told, held, put_at, cleared_at, checked_at, proof_ok_at, proof_missed_at, report_seq)
  VALUES(?, ?, ?, '', ?, 1, 'restored', ?, 0, 0, 0, 0, 0) ON CONFLICT DO NOTHING`, d.ID, d.Org, d.Label, at.Unix(), at.Unix())
 		case !ok:
@@ -204,17 +208,61 @@ type DomainKeeper struct {
 		TXT(context.Context, string) dnscheck.Answer
 	}
 	Publisher DKIMPublisher // nil: keys are made and nothing is published
-	Now       func() time.Time
-	Settings  error // why Suffix and DNS cannot be used, nil when both are set
+	Settings  error         // why Suffix and DNS cannot be used, nil when both are set
 
-	step time.Duration // domainStepTime, shorter in tests
+	step time.Duration    // domainStepTime, shorter in tests
+	now  func() time.Time // the store's clock (onStoreClock); tests set their own
+	skew time.Duration    // how far that is ahead of this process's clock
+}
+
+// clockSlack is how long a look at the store's clock may take, and so how far in the future a
+// time in the store can be without being wrong.
+const clockSlack = 5 * time.Second
+
+// clocksApart is how far the store's clock and this process's may differ. More means that one of
+// them jumped, and nobody can tell which: a day that never passed would end a new domain's count.
+const clocksApart = 5 * time.Minute
+
+var (
+	errSlowClock   = errors.New("the store's clock took too long to read")
+	errClocksApart = errors.New("the store's clock and this server's differ too much")
+)
+
+// onStoreClock is k with the store's clock. What one replica saw counts for another only until
+// a time, so all of them measure by that clock and none by its own. From the one look at it on,
+// this process's monotonic clock goes on, which no change of the system's time moves.
+func (k DomainKeeper) onStoreClock(ctx context.Context) (DomainKeeper, error) {
+	if k.now != nil {
+		return k, nil
+	}
+	began := time.Now()
+	at, err := storeNow(ctx, k.DB, began)
+	if err != nil {
+		return k, err
+	}
+	if time.Since(began) > clockSlack {
+		return k, errSlowClock
+	}
+	return k.follow(began, at)
+}
+
+// follow is k with a clock that said at when this process's said began.
+func (k DomainKeeper) follow(began, at time.Time) (DomainKeeper, error) {
+	skew := at.Sub(began)
+	if skew.Abs() > clocksApart {
+		return k, errClocksApart
+	}
+	k.skew, k.now = skew, func() time.Time { return began.Add(skew + time.Since(began)) }
+	return k, nil
 }
 
 type domainLabel struct {
 	MailDomain
 	label, suffix, held, cell string
-	told                      bool
+	told, sendHeld            bool
 	putAt, proofOK, checkedAt int64
+
+	createdAt, sendSince, dmarcAt, dmarcOK int64
 }
 
 func (l domainLabel) target(selector string) string {
@@ -234,6 +282,10 @@ const (
 // Run makes one pass: first keys for new domains, checks of those due, and the removal of
 // the records of ended keys and of removed domains. Its errors name bindings, never a domain.
 func (k DomainKeeper) Run(ctx context.Context) error {
+	k, err := k.onStoreClock(ctx)
+	if err != nil {
+		return err
+	}
 	fresh, err := k.unlabelled(ctx)
 	if err != nil {
 		return err
@@ -244,8 +296,8 @@ func (k DomainKeeper) Run(ctx context.Context) error {
 			errs = append(errs, bindingError(d.ID, "first DKIM key", err))
 		}
 	}
-	due, err := k.labels(ctx, `WHERE d.state IN ('verified','lapsed') AND o.status = 'active' AND o.enabled = 1 AND l.checked_at <= ? ORDER BY l.checked_at, l.binding_id LIMIT ?`,
-		k.Now().Add(-domainCheckEvery).Unix(), domainCheckBatch)
+	due, err := k.labels(ctx, `WHERE d.state IN ('verified','lapsed') AND o.status = 'active' AND o.enabled = 1 AND (l.checked_at <= ? OR l.checked_at > ?) ORDER BY l.checked_at, l.binding_id LIMIT ?`,
+		k.now().Add(-domainCheckEvery).Unix(), k.now().Add(clockSlack).Unix(), domainCheckBatch) // a time in the future is wrong and holds nothing up
 	if err != nil {
 		return errors.Join(append(errs, err)...)
 	}
@@ -325,14 +377,15 @@ func (k DomainKeeper) each(workers int, rows []domainLabel, do func(domainLabel)
 }
 
 func (k DomainKeeper) unlabelled(ctx context.Context) ([]domainLabel, error) {
-	return k.scan(ctx, `SELECT d.id, d.org_id, d.domain, d.revision, d.state, d.lapsed_at, d.proof_name, d.proof, o.home_region, '', '', '', 0, 0, 0, 0
+	return k.scan(ctx, `SELECT d.id, d.org_id, d.domain, d.revision, d.state, d.lapsed_at, d.proof_name, d.proof, o.home_region, '', '', '', 0, 0, 0, 0, d.scope, 0, 0, 0, 0, 0
  FROM mail_domains d JOIN orgs o ON o.id = d.org_id LEFT JOIN mail_domain_labels l ON l.binding_id = d.id
  WHERE d.state = 'verified' AND o.status = 'active' AND o.enabled = 1 AND o.home_region <> '' AND l.binding_id IS NULL
  ORDER BY d.id LIMIT 50`)
 }
 
 func (k DomainKeeper) labels(ctx context.Context, where string, args ...any) ([]domainLabel, error) {
-	return k.scan(ctx, `SELECT d.id, d.org_id, d.domain, d.revision, d.state, d.lapsed_at, d.proof_name, d.proof, COALESCE(o.home_region, ''), l.label, l.suffix, l.held, l.told, l.put_at, l.proof_ok_at, l.checked_at
+	return k.scan(ctx, `SELECT d.id, d.org_id, d.domain, d.revision, d.state, d.lapsed_at, d.proof_name, d.proof, COALESCE(o.home_region, ''), l.label, l.suffix, l.held, l.told, l.put_at, l.proof_ok_at, l.checked_at,
+ d.scope, l.created_at, CASE WHEN EXISTS(SELECT 1 FROM mail_domain_holds h WHERE h.domain = d.domain) THEN 1 ELSE 0 END, l.send_since, l.dmarc_at, l.dmarc_ok_at
  FROM mail_domain_labels l JOIN mail_domains d ON d.id = l.binding_id LEFT JOIN orgs o ON o.id = d.org_id `+where, args...)
 }
 
@@ -345,11 +398,12 @@ func (k DomainKeeper) scan(ctx context.Context, query string, args ...any) ([]do
 	var out []domainLabel
 	for rows.Next() {
 		var l domainLabel
-		var told int
-		if err := rows.Scan(&l.ID, &l.Org, &l.Domain, &l.Revision, &l.State, &l.LapsedAt, &l.ProofName, &l.Proof, &l.cell, &l.label, &l.suffix, &l.held, &told, &l.putAt, &l.proofOK, &l.checkedAt); err != nil {
+		var told, held int
+		if err := rows.Scan(&l.ID, &l.Org, &l.Domain, &l.Revision, &l.State, &l.LapsedAt, &l.ProofName, &l.Proof, &l.cell, &l.label, &l.suffix, &l.held, &told, &l.putAt, &l.proofOK, &l.checkedAt,
+			&l.scope, &l.createdAt, &held, &l.sendSince, &l.dmarcAt, &l.dmarcOK); err != nil {
 			return nil, err
 		}
-		l.told = told != 0
+		l.told, l.sendHeld = told != 0, held != 0
 		if l.suffix == "" { // taken over from the feed, which does not name it
 			l.suffix = k.Suffix
 		}
@@ -371,7 +425,7 @@ func (k DomainKeeper) start(ctx context.Context, l domainLabel) error {
 		return err
 	}
 	l.label, l.suffix = label, k.Suffix
-	now := k.Now()
+	now := k.now()
 	_, sealed, err := mailmsg.NewHostedDKIM(k.owner(l, domainSelectors[0], 1, mailmsg.DKIMActive), k.Wrap, now)
 	if err != nil {
 		return err
@@ -383,7 +437,8 @@ func (k DomainKeeper) start(ctx context.Context, l domainLabel) error {
 	defer func() { _ = tx.Rollback() }()
 	// SELECT ... WHERE: PostgreSQL and SQLite both take a fenced INSERT this way.
 	res, err := tx.ExecContext(ctx, `INSERT INTO mail_domain_labels(binding_id, org_id, label, suffix, created_at, told, held, put_at, cleared_at, checked_at, proof_ok_at, proof_missed_at, report_seq)
- SELECT d.id, d.org_id, ?, ?, ?, 0, '', 0, 0, 0, 0, 0, 0 FROM mail_domains d WHERE d.id = ? AND `+servedBinding+`
+ SELECT d.id, d.org_id, ?, ?, ?, 0, '', 0, 0, 0, 0, 0, 0
+ FROM mail_domains d WHERE d.id = ? AND `+servedBinding+`
  ON CONFLICT(binding_id) DO NOTHING`, l.label, l.suffix, now.Unix(), l.ID, l.ID, l.Revision, l.cell)
 	if err := oneRow(res, err); err != nil {
 		return err
@@ -430,7 +485,7 @@ func slot(keys []domainKey, state string) *domainKey {
 // check looks at one binding. While it is verified and not held: its live proof, label,
 // records and rotation. A lapsed one is only looked at. KyIdentity then gets what was found.
 func (k DomainKeeper) check(ctx context.Context, l domainLabel) error {
-	if _, err := k.DB.ExecContext(ctx, `UPDATE mail_domain_labels SET checked_at = ? WHERE binding_id = ?`, k.Now().Unix(), l.ID); err != nil {
+	if _, err := k.DB.ExecContext(ctx, `UPDATE mail_domain_labels SET checked_at = ? WHERE binding_id = ?`, k.now().Unix(), l.ID); err != nil {
 		return err
 	}
 	var errs []error
@@ -441,6 +496,7 @@ func (k DomainKeeper) check(ctx context.Context, l domainLabel) error {
 	}
 	if l.State == DomainVerified {
 		fail("ownership proof", k.checkProof(ctx, l))
+		fail("DMARC policy", k.checkDMARC(ctx, l))
 	}
 	opened := map[int64]mailmsg.DKIMKey{}
 	switch {
@@ -461,6 +517,9 @@ func (k DomainKeeper) check(ctx context.Context, l domainLabel) error {
 		fallthrough
 	case l.told:
 		k.tend(ctx, l, opened, fail)
+		if l.State == DomainVerified {
+			fail("first week", k.noteFirstSend(ctx, l))
+		}
 	}
 	if l.told || l.held != "" {
 		fail("mail status", k.report(ctx, l.ID, opened))
@@ -484,7 +543,7 @@ func (k DomainKeeper) tend(ctx context.Context, l domainLabel, opened map[int64]
 		var private mailmsg.DKIMKey
 		if key.state != mailmsg.DKIMRemovable {
 			if private, err = mailmsg.OpenHostedDKIM(key.sealed, k.owner(l, key.selector, key.generation, key.state), k.Wrap); err != nil {
-				fail("DKIM key "+key.selector, errors.Join(err, k.save(ctx, l, key, checkNone, checkInvalid, dnscheck.Answer{Result: dnscheck.Bogus})))
+				fail("DKIM key "+key.selector, errors.Join(err, k.save(ctx, l, key, k.now().Unix(), checkNone, checkInvalid, dnscheck.Answer{Result: dnscheck.Bogus})))
 				continue
 			}
 			opened[key.generation] = private
@@ -494,7 +553,7 @@ func (k DomainKeeper) tend(ctx context.Context, l domainLabel, opened map[int64]
 				err := k.publish(ctx, l, key, private)
 				fail("DKIM record "+key.selector, err)
 				if err == nil {
-					key.published = k.Now().Unix()
+					key.published = k.now().Unix()
 				}
 			}
 		}
@@ -509,11 +568,11 @@ func (k DomainKeeper) tend(ctx context.Context, l domainLabel, opened map[int64]
 // the domain may send for a while. Surely gone: sending stops at once and KyIdentity is told.
 // No usable answer changes nothing, and the last proof runs out by itself.
 func (k DomainKeeper) checkProof(ctx context.Context, l domainLabel) error {
+	now := k.now().Unix() // before the question: the answer is no younger than that
 	a := k.DNS.TXT(ctx, l.ProofName)
 	if a.Result == dnscheck.Temporary {
 		return nil
 	}
-	now := k.Now().Unix()
 	okAt, missedAt := now, int64(0)
 	if !slices.ContainsFunc(a.TXT, func(v string) bool { return strings.TrimSpace(v) == l.Proof }) {
 		okAt, missedAt = 0, now
@@ -606,7 +665,7 @@ func (k DomainKeeper) publish(ctx context.Context, l domainLabel, key domainKey,
 		defer cancel()
 		res, err := k.DB.ExecContext(ctx, `UPDATE mail_domain_labels SET put_at = ? WHERE binding_id = ? AND label = ? AND held = '' AND told = 1 AND cleared_at = 0
  AND `+servedBinding+` AND EXISTS(SELECT 1 FROM mail_domain_keys WHERE binding_id = ? AND selector = ? AND sealed = ?)`,
-			k.Now().Unix(), l.ID, l.label, l.ID, l.Revision, l.cell, l.ID, key.selector, key.sealed)
+			k.now().Unix(), l.ID, l.label, l.ID, l.Revision, l.cell, l.ID, key.selector, key.sealed)
 		if err := oneRow(res, err); err != nil {
 			return err
 		}
@@ -620,7 +679,7 @@ func (k DomainKeeper) publish(ctx context.Context, l domainLabel, key domainKey,
 	if len(held) != 1 || held[0] != want {
 		return errForeignRecord
 	}
-	res, err := k.DB.ExecContext(ctx, `UPDATE mail_domain_keys SET published_at = ? WHERE binding_id = ? AND selector = ? AND sealed = ?`, k.Now().Unix(), l.ID, key.selector, key.sealed)
+	res, err := k.DB.ExecContext(ctx, `UPDATE mail_domain_keys SET published_at = ? WHERE binding_id = ? AND selector = ? AND sealed = ?`, k.now().Unix(), l.ID, key.selector, key.sealed)
 	return oneRow(res, err)
 }
 
@@ -633,6 +692,7 @@ func (k DomainKeeper) published(ctx context.Context, target string) ([]string, e
 // observe asks the public DNS for the customer's name of one slot, once: the answer shows the
 // CNAME and what is at its end.
 func (k DomainKeeper) observe(ctx context.Context, l domainLabel, key domainKey, private mailmsg.DKIMKey) error {
+	asked := k.now().Unix()
 	a := k.DNS.TXT(ctx, key.selector+"._domainkey."+l.Domain)
 	delegation, record := judgeDelegation(a, l.target(key.selector)), checkNone
 	switch {
@@ -646,7 +706,7 @@ func (k DomainKeeper) observe(ctx context.Context, l domainLabel, key domainKey,
 	case delegation == checkOK:
 		record = judgeRecord(a, private)
 	}
-	return k.save(ctx, l, key, delegation, record, a)
+	return k.save(ctx, l, key, asked, delegation, record, a)
 }
 
 func judgeDelegation(a dnscheck.Answer, target string) string {
@@ -688,14 +748,15 @@ func judgeRecord(a dnscheck.Answer, private mailmsg.DKIMKey) string {
 // binding moved, its organisation is not served or its label is held, or once another replica
 // stored a newer check, whose failure this one would undo. Which of two checks in one second
 // is the newer one is not known: the later writer adds its own to what the other one stored.
-func (k DomainKeeper) save(ctx context.Context, l domainLabel, key domainKey, delegation, record string, a dnscheck.Answer) error {
-	now, was := k.Now().Unix(), key
+// What was found counts from asked, when the question began; a wait begins with the answer.
+func (k DomainKeeper) save(ctx context.Context, l domainLabel, key domainKey, asked int64, delegation, record string, a dnscheck.Answer) error {
+	now, was := k.now().Unix(), key
 	seconds := int64(min(a.TTL, longestCache) / time.Second)
 	switch {
 	case a.Result == dnscheck.Temporary:
 	case delegation == checkOK && record == checkOK && key.published == 0: // the next pass confirms the record first
 	case delegation == checkOK && record == checkOK:
-		key.okAt = now
+		key.okAt = asked
 		if key.seen == 0 {
 			key.seen = now
 			if key.cache == 0 { // never seen wrong, so nothing said how long that is kept
@@ -730,7 +791,7 @@ func (k DomainKeeper) save(ctx context.Context, l domainLabel, key domainKey, de
  published_at = CASE published_at WHEN 0 THEN ? ELSE published_at END
  WHERE binding_id = ? AND selector = ? AND generation = ? AND state = ? AND sealed = ? AND checked_at = ? AND seen_at = ? AND cache_seconds = ?
  AND EXISTS(SELECT 1 FROM mail_domain_labels WHERE binding_id = ? AND held = '') AND `+seenBinding,
-		delegation, record, now, key.okAt, key.seen, key.cache, key.ready, back, l.ID, key.selector, key.generation, key.state, key.sealed, was.checked, was.seen, was.cache, l.ID, l.ID, l.Revision, l.cell)
+		delegation, record, asked, key.okAt, key.seen, key.cache, key.ready, back, l.ID, key.selector, key.generation, key.state, key.sealed, was.checked, was.seen, was.cache, l.ID, l.ID, l.Revision, l.cell)
 	if err = oneRow(res, err); !errors.Is(err, errBindingMoved) {
 		return err
 	}
@@ -740,10 +801,10 @@ func (k DomainKeeper) save(ctx context.Context, l domainLabel, key domainKey, de
 		Scan(&last.published, &last.checked, &last.okAt, &last.seen, &last.cache, &last.ready); scan != nil && !errors.Is(scan, sql.ErrNoRows) {
 		return scan
 	}
-	if last.checked != now || last.checked == was.checked && last.seen == was.seen && last.cache == was.cache {
+	if last.checked != asked || last.checked == was.checked && last.seen == was.seen && last.cache == was.cache {
 		return err
 	}
-	return k.save(ctx, l, last, delegation, record, a)
+	return k.save(ctx, l, last, asked, delegation, record, a)
 }
 
 // clear removes a binding's records from DNS and returns nil only when none is left and no
@@ -785,7 +846,7 @@ func (k DomainKeeper) clear(ctx context.Context, l domainLabel) error {
 
 // settled is true once no write begun earlier can still arrive.
 func (k DomainKeeper) settled(l domainLabel) bool {
-	return k.Now().Unix() >= l.putAt+int64(publishSettled/time.Second)
+	return k.now().Unix() >= l.putAt+int64(publishSettled/time.Second)
 }
 
 // remove deletes the record at target, a name of a random label that only this deployment
@@ -814,7 +875,7 @@ func (k DomainKeeper) forget(ctx context.Context, l domainLabel) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 	res, err := tx.ExecContext(ctx, `UPDATE mail_domain_labels SET cleared_at = ? WHERE binding_id = ? AND put_at = ?
- AND EXISTS(SELECT 1 FROM mail_domains d WHERE d.id = ? AND d.state = 'removed')`, k.Now().Unix(), l.ID, l.putAt, l.ID)
+ AND EXISTS(SELECT 1 FROM mail_domains d WHERE d.id = ? AND d.state = 'removed')`, k.now().Unix(), l.ID, l.putAt, l.ID)
 	if err := oneRow(res, err); err != nil {
 		return err
 	}
@@ -827,8 +888,12 @@ func (k DomainKeeper) forget(ctx context.Context, l domainLabel) error {
 // PurgeOrg removes the DNS records of an organisation that is erased, then its keys and
 // labels. An error leaves both, and the purge comes back.
 func (k DomainKeeper) PurgeOrg(ctx context.Context, org string) error {
+	k, err := k.onStoreClock(ctx)
+	if err != nil {
+		return err
+	}
 	// Not through mail_domains: the deletion of the organisation dropped its bindings.
-	rows, err := k.scan(ctx, `SELECT binding_id, org_id, '', 0, '', 0, '', '', '', label, suffix, held, told, put_at, proof_ok_at, checked_at FROM mail_domain_labels WHERE org_id = ?`, org)
+	rows, err := k.scan(ctx, `SELECT binding_id, org_id, '', 0, '', 0, '', '', '', label, suffix, held, told, put_at, proof_ok_at, checked_at, '', created_at, 0, send_since, dmarc_at, dmarc_ok_at FROM mail_domain_labels WHERE org_id = ?`, org)
 	if err != nil {
 		return err
 	}

@@ -90,8 +90,11 @@ func forgetRestored(ctx context.Context, db *sql.DB, pg bool) error {
 		{`UPDATE mail_domains SET state = 'pending', revision = 0, proof_name = '', proof = '', lapsed_at = 0, release_at = 0`, nil},
 		{`DELETE FROM mail_domain_poll`, nil},
 		// DNS may hold a newer key than the backup, or none: nothing signs or is written until
-		// the two are compared. The time says that a record may still be on its way.
-		{`UPDATE mail_domain_labels SET held = CASE held WHEN '' THEN 'restored' ELSE held END, told = 0, cleared_at = 0, checked_at = 0, proof_ok_at = 0, proof_missed_at = 0, put_at = ?`, []any{now.Unix()}},
+		// the two are compared. The time says that a record may still be on its way. Staff may
+		// have stopped a domain's sending since the backup, so they release each one.
+		{`UPDATE mail_domain_labels SET held = CASE held WHEN '' THEN 'restored' ELSE held END, told = 0, cleared_at = 0, checked_at = 0, proof_ok_at = 0, proof_missed_at = 0, put_at = ?,
+ dmarc_at = 0, dmarc_ok_at = 0`, []any{now.Unix()}},
+		{`INSERT INTO mail_domain_holds(domain) SELECT DISTINCT d.domain FROM mail_domain_labels l JOIN mail_domains d ON d.id = l.binding_id WHERE true ON CONFLICT(domain) DO NOTHING`, nil},
 		{`UPDATE mail_domain_keys SET ok_at = 0, seen_at = 0, ready_at = 0`, nil},
 		{finished, nil},
 		{`DELETE FROM restore_reads`, nil},

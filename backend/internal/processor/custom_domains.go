@@ -3,6 +3,8 @@ package processor
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"fmt"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
@@ -51,4 +53,40 @@ func (l ledgerDomains) Dormant(ctx context.Context) (map[string]bool, error) {
 
 func (l ledgerDomains) SubjectOrg(ctx context.Context, issuer, subject string) (string, error) {
 	return tenancy.SubjectOrg(ctx, l.db, issuer, subject)
+}
+
+// DomainSending tells the outbox whether an organisation may send from its own domain now, and
+// lends it the key. nil where customers' domains are off: the outbox then refuses each.
+func DomainSending(db *sql.DB, settings *sso.Store, cells []string) sso.CustomerSending {
+	if on, err := config.CustomDomainsEnabled(); err != nil || !on || db == nil {
+		return nil
+	}
+	return domainSending{db: db, settings: settings, cells: cells}
+}
+
+type domainSending struct {
+	db       *sql.DB
+	settings *sso.Store
+	cells    []string
+}
+
+func (d domainSending) SendGrant(ctx context.Context, domain, org string) (sso.CustomerGrant, error) {
+	key, err := tenancy.LoadDomainKey(config.SecretDir())
+	if err != nil {
+		return sso.CustomerGrant{}, err
+	}
+	suffix, _, err := config.CustomDomainDNS()
+	if err != nil {
+		return sso.CustomerGrant{}, err
+	}
+	dir, _ := d.settings.Load().SuiteDirectory()
+	g, err := tenancy.DomainKeeper{DB: d.db, Dir: dir, Wrap: key, Suffix: suffix}.SendGrant(ctx, domain, org, d.cells)
+	out := sso.CustomerGrant{Binding: g.Binding, Scope: g.Scope, Key: g.Key, Until: g.Until, NewDomain: g.NewDomain}
+	switch {
+	case errors.Is(err, tenancy.ErrDomainWaits):
+		err = fmt.Errorf("%w (%w)", sso.ErrCustomerDomainWaits, err)
+	case errors.Is(err, tenancy.ErrDomainGone):
+		err = fmt.Errorf("%w (%w)", sso.ErrCustomerDomainGone, err)
+	}
+	return out, err
 }

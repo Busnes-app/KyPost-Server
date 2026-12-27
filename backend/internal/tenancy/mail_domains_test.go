@@ -294,6 +294,32 @@ func TestForgetRestoredDoubtsMailDomains(t *testing.T) {
 	wantScope(t, g, "listed again", "acme.example", bindID(1))
 }
 
+// Who a recipient's domain belongs to: an organisation, nobody here, or not to be told yet.
+func TestRecipientDomainScope(t *testing.T) {
+	g, now := openCache(t), time.Now()
+	want := func(what, scope string, known bool) {
+		t.Helper()
+		if s, k, err := MailDomainScope(context.Background(), g.DB, "acme.example"); err != nil || s != scope || k != known {
+			t.Errorf("%s: %q %t %v, want %q %t", what, s, k, err, scope, known)
+		}
+	}
+	want("never listed", "", true)
+	applyDomains(t, g, now, binding(1, orgOne, "acme.example", DomainPending, 1))
+	want("not proven yet", "", true)
+	applyDomains(t, g, now, binding(1, orgOne, "acme.example", DomainVerified, 2))
+	want("verified", bindID(1), true)
+	applyDomains(t, g, now, binding(1, orgOne, "acme.example", DomainLapsed, 3))
+	want("lapsed", bindID(1), true)
+	if err := ForgetRestored(context.Background(), g.DB); err != nil {
+		t.Fatal(err)
+	}
+	want("restored", bindID(1), false)
+	applyDomains(t, g, now, binding(1, orgOne, "acme.example", DomainReleasing, 4))
+	want("releasing", "", true)
+	applyDomains(t, g, now, binding(1, orgOne, "acme.example", DomainRemoved, 5))
+	want("removed", "", true)
+}
+
 // wantScope compares the scope a live domain's addresses are found by, "" for a domain that
 // has none.
 func wantScope(t *testing.T, g *Gate, what, domain, want string) {
@@ -459,13 +485,21 @@ func TestMailDomainMigration(t *testing.T) {
 		t.Fatalf("cursor %d before the upgrade, %v", at, err)
 	}
 	if _, err := g.DB.Exec(`ALTER TABLE mail_domains DROP COLUMN scope; ALTER TABLE mail_domains DROP COLUMN removed_at;
-		ALTER TABLE orgs DROP COLUMN holder; ALTER TABLE orgs DROP COLUMN holder_revision`); err != nil {
+		ALTER TABLE orgs DROP COLUMN holder; ALTER TABLE orgs DROP COLUMN holder_revision;
+		DROP TABLE mail_domain_holds; ALTER TABLE mail_domain_labels DROP COLUMN send_since;
+		ALTER TABLE mail_domain_labels DROP COLUMN dmarc_at; ALTER TABLE mail_domain_labels DROP COLUMN dmarc_ok_at`); err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {
 		if err := migrateSQLiteMailDomains(g.DB); err != nil {
 			t.Fatal(err)
 		}
+		if err := migrateSQLiteMailDomainSending(g.DB); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := g.DB.Exec(`UPDATE mail_domain_labels SET send_since = 0, dmarc_at = 0, dmarc_ok_at = 0`); err != nil {
+		t.Error(err)
 	}
 	applyDomains(t, g, time.Now(), binding(1, orgOne, "acme.example", DomainVerified, 1))
 	wantScope(t, g, "migrated", "acme.example", bindID(1))

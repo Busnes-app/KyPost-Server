@@ -67,7 +67,9 @@ type DNSRecord struct {
 	RecordValue           string    `json:"recordValue,omitempty"`
 }
 
-var dkimSelector = regexp.MustCompile(`^kypost-[0-9a-f]{8}$`)
+// k1 to k3 are the slots of a customer's domain (hosted_dkim.go), seen only in a profile that
+// ForCustomer made.
+var dkimSelector = regexp.MustCompile(`^(kypost-[0-9a-f]{8}|k[1-3])$`)
 
 // Signed (RFC 6376 section 5.4.1) and oversigned: each is listed in h= once
 // more than it occurs, so a relay hop that adds or replaces any of them, even

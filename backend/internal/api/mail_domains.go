@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
@@ -92,7 +94,7 @@ func (s *Server) domainKeeper() tenancy.DomainKeeper {
 	dir, _ := s.ssoStore.Load().SuiteDirectory()
 	suffix, resolver, err := config.CustomDomainDNS() // startup refused a bad value where they are on
 	k := tenancy.DomainKeeper{DB: s.tenancy, Dir: dir, Wrap: s.domainKey, Suffix: suffix,
-		DNS: dnscheck.Resolver{Addr: resolver}, Publisher: s.dkimPublisher, Now: time.Now, Settings: err}
+		DNS: dnscheck.Resolver{Addr: resolver}, Publisher: s.dkimPublisher, Settings: err}
 	if sso.RequireNativeRestoreReleased(s.stateDir) != nil {
 		k.Publisher = nil
 	}
@@ -123,16 +125,43 @@ func (s *Server) handleCustomerDomains(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleCustomerDomainReset destroys a domain's DKIM keys and lets the keeper make a new one.
-// It is the answer to a known, lost or restored key. Step-up confirmed and audited.
+// It is the answer to a known, lost or restored key.
 func (s *Server) handleCustomerDomainReset(w http.ResponseWriter, r *http.Request) {
+	s.changeCustomerDomain(w, r, "admin.reset_domain_keys", []string{"compromised", "lost", "restored"}, tenancy.DomainKeeper.Reset)
+}
+
+// handleCustomerDomainHold stops a domain's sending until staff release it. Receiving and
+// stored mail stay as they are; mail that waits goes back to its sender after five days.
+func (s *Server) handleCustomerDomainHold(w http.ResponseWriter, r *http.Request) {
+	s.changeCustomerDomain(w, r, "admin.hold_domain_sending", []string{"abuse", "new_domain", "customer_request", "review"},
+		func(k tenancy.DomainKeeper, ctx context.Context, id string) error {
+			return k.HoldSending(ctx, id, true)
+		})
+}
+
+// handleCustomerDomainRelease ends that hold, and the wait of a domain that is new here.
+func (s *Server) handleCustomerDomainRelease(w http.ResponseWriter, r *http.Request) {
+	s.changeCustomerDomain(w, r, "admin.release_domain_sending", []string{"reviewed", "restored", "customer_request"},
+		func(k tenancy.DomainKeeper, ctx context.Context, id string) error {
+			return k.HoldSending(ctx, id, false)
+		})
+}
+
+// caseReference is a support case's number or ID: too narrow for a name or an address.
+var caseReference = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,39}$`)
+
+// changeCustomerDomain is one staff action on a binding: step-up confirmed, audited before and
+// after, with a reason from reasons and, if there is one, a case reference.
+func (s *Server) changeCustomerDomain(w http.ResponseWriter, r *http.Request, action string, reasons []string, change func(tenancy.DomainKeeper, context.Context, string) error) {
 	if s.customDomainsOff(w) {
 		return
 	}
 	var body struct {
 		Reason string `json:"reason"`
+		Case   string `json:"case"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || !slices.Contains([]string{"compromised", "lost", "restored"}, body.Reason) { // bounded by withActionDigest
-		http.Error(w, "invalid request: reason must be compromised, lost or restored", http.StatusBadRequest)
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || !slices.Contains(reasons, body.Reason) || body.Case != "" && !caseReference.MatchString(body.Case) { // bounded by withActionDigest
+		http.Error(w, "invalid request: reason must be one of "+strings.Join(reasons, ", ")+"; case is letters, digits and hyphens", http.StatusBadRequest)
 		return
 	}
 	if sso.RequireNativeRestoreReleased(s.stateDir) != nil {
@@ -143,7 +172,6 @@ func (s *Server) handleCustomerDomainReset(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "the audit log is unavailable; nothing was changed"})
 		return
 	}
-	const action = "admin.reset_domain_keys"
 	ac, _ := authFromContext(r)
 	id := r.PathValue("id")
 	if exists, err := s.domainKeeper().Known(r.Context(), id); err != nil {
@@ -154,10 +182,13 @@ func (s *Server) handleCustomerDomainReset(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	target, details := "mail-domain:"+id, map[string]any{"reason": body.Reason}
+	if body.Case != "" {
+		details["case"] = body.Case
+	}
 	if !s.auditOrRefuse(w, action, ac.UserID, target, details) {
 		return
 	}
-	err := s.domainKeeper().Reset(r.Context(), id)
+	err := change(s.domainKeeper(), r.Context(), id)
 	result := "success"
 	if err != nil {
 		result = "failed"
@@ -173,6 +204,6 @@ func (s *Server) handleCustomerDomainReset(w http.ResponseWriter, r *http.Reques
 	case errors.Is(err, tenancy.ErrDomainLabel):
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 	default:
-		http.Error(w, "the keys were not reset", http.StatusServiceUnavailable)
+		http.Error(w, "nothing was changed", http.StatusServiceUnavailable)
 	}
 }

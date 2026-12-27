@@ -71,6 +71,7 @@ func TestMailDomainPoller(t *testing.T) {
 	t.Setenv("KYPOST_STAFF_ORG_ID", staffOrg)
 	t.Setenv("KY_CELLS", testCell)
 	t.Setenv(config.CustomDomainsEnv, "true")
+	t.Setenv(config.InternalEncryptionEnv, config.EncryptionEnforce)
 	run(func() bool { return rows() == 1 })
 
 	down.Store(1)
@@ -174,6 +175,9 @@ func TestCustomerDomainRoutes(t *testing.T) {
 		t.Fatal("feature off:", a, b)
 	}
 	srv.SetDomainKey(make([]byte, 32))
+	if got := fx.staffCall(staff, http.MethodGet, list, "", "").Body.String(); !strings.Contains(got, `"sendSince":0,`) {
+		t.Error("the first week:", got)
+	}
 	t.Setenv(config.DKIMSuffixEnv, "dkim.mail.example")
 	t.Setenv(config.DomainResolverEnv, "127.0.0.1:1")
 	if w := fx.staffCall(staff, http.MethodGet, list, "", ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"acme.example"`) || !strings.Contains(w.Body.String(), `"restored"`) || w.Header().Get("Cache-Control") != "no-store" {

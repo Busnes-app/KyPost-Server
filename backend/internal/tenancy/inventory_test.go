@@ -46,7 +46,7 @@ var tableClass = map[string]map[string]string{
 		"spam_report_cancel_fences": derived,
 		"spam_report_intents":       derived,
 		"meta":                      platform, "backup_audit": platform,
-		"agent_tokens": derived, "scheduled_sends": derived, "send_ledger": derived, "external_cell_send_ledger": platform,
+		"agent_tokens": derived, "scheduled_sends": derived, "send_ledger": derived, "external_cell_send_ledger": platform, "domain_send_ledger": platform,
 		"ses_messages": derived, "ses_events": derived, "ses_suppressions": derived, "ses_pauses": derived, "direct_deliveries": derived, "ses_message_aliases": derived,
 		"ses_pending": platform, // unmapped feedback, no account yet; expires within an hour
 		"processed":   derived, "decisions": derived, "notifications": derived, "native_devices": derived,
@@ -94,7 +94,7 @@ var tableClass = map[string]map[string]string{
 		// A copy of KyIdentity's bindings; the names are public in DNS.
 		"mail_domains": derived, "mail_domain_poll": platform,
 		// The binding's label, and its DKIM keys sealed under DomainKeyFile.
-		"mail_domain_labels": derived, "mail_domain_keys": derived,
+		"mail_domain_labels": derived, "mail_domain_keys": derived, "mail_domain_holds": platform,
 		"org_purges": platform, "org_purge_members": platform, "address_tombstones": platform, "restore_reads": platform, "purged_mailboxes": platform,
 		"import_leases": derived, "retired_bindings": derived, "mailbox_members": derived,
 		// Byte counts per org, like the orgs cache.

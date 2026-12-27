@@ -223,8 +223,9 @@ kypost_state.send_ledger SELECT, INSERT, UPDATE, DELETE
 	state.Store.AdmitOrgSend
 	state.Store.ExternalCellUsage
 	state.Store.SendCharged
-	state.Store.orgSendUsage
 	state.Store.sendQuotaWait
+	state.chargedSend
+	state.orgSendUsage
 	state.pgExternalCellSchema
 	state.purgeCount
 	state.purgeDeletes
@@ -626,6 +627,7 @@ kypost_tenancy.mail_domains SELECT, INSERT, UPDATE, DELETE
 	tenancy.ApplyForeignOrg
 	tenancy.ApplyMailDomains
 	tenancy.DomainKeeper.Reset
+	tenancy.DomainKeeper.SendGrant
 	tenancy.DomainKeeper.checkProof
 	tenancy.DomainKeeper.forget
 	tenancy.DomainKeeper.labels
@@ -634,6 +636,7 @@ kypost_tenancy.mail_domains SELECT, INSERT, UPDATE, DELETE
 	tenancy.LiveMailDomains
 	tenancy.LookupMailDomain
 	tenancy.MailDomainRows
+	tenancy.MailDomainScope
 	tenancy.PurgeMailDomains
 	tenancy.bindingAt
 	tenancy.forgetRestored
@@ -642,14 +645,21 @@ kypost_tenancy.mail_domain_poll SELECT, INSERT, UPDATE, DELETE
 	tenancy.ApplyMailDomains
 	tenancy.LookupMailDomain
 	tenancy.forgetRestored
+kypost_tenancy.mail_domain_holds SELECT, INSERT, UPDATE, DELETE
+	tenancy.DomainKeeper.HoldSending
+	tenancy.DomainKeeper.labels
+	tenancy.applyLabels
+	tenancy.forgetRestored
 kypost_tenancy.mail_domain_labels SELECT, INSERT, UPDATE, DELETE
 	backup.restoredProbes
 	tenancy.DomainKeeper.PurgeOrg
 	tenancy.DomainKeeper.Reset
 	tenancy.DomainKeeper.check
+	tenancy.DomainKeeper.checkDMARC
 	tenancy.DomainKeeper.checkProof
 	tenancy.DomainKeeper.forget
 	tenancy.DomainKeeper.labels
+	tenancy.DomainKeeper.noteFirstSend
 	tenancy.DomainKeeper.publish
 	tenancy.DomainKeeper.report
 	tenancy.DomainKeeper.save
@@ -925,6 +935,10 @@ kypost_state.external_cell_send_ledger SELECT, INSERT, UPDATE, DELETE
 	state.pgExternalCellSchema
 	state.seedExternalCell
 	state.sqliteExternalCellSchema
+kypost_state.domain_send_ledger SELECT, INSERT, UPDATE, DELETE
+	state.Store.SpendExternalCell
+	state.Store.SweepSES
+	state.chargeNewDomain
 kypost_state.ses_pending SELECT, INSERT, UPDATE, DELETE
 	state.Store.HoldSESEvent
 	state.Store.SweepSES

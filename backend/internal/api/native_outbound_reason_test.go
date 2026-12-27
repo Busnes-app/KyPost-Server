@@ -18,6 +18,8 @@ func TestNativeSendErrorReasonBounded(t *testing.T) {
 		{mailmsg.ErrDomainRelay, "domain_relay"},
 		{sso.ErrNativeDomain, "domain_proof"},
 		{sso.ErrNativeRestoreHold, "restore_hold"},
+		{sso.ErrCustomerDomainWaits, "customer_domain_waits"},
+		{sso.ErrCustomerDomainGone, "customer_domain_gone"},
 		{sso.ErrNativeOutboundStale, "stale_authority"},
 		{sso.ErrNativeProvisioning, "provisioning"},
 		{sso.ErrNativeOutboundHeld, "held"},

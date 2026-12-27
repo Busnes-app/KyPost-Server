@@ -1,6 +1,7 @@
 package sso
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -51,11 +52,13 @@ type NativeOutbound struct {
 	Logger                          *logging.Logger
 	Accounts                        *users.Store
 	SendLedger                      *state.Store
-	Admission                       func(context.Context, string, users.User, []string, config.SendQuota, time.Time) (time.Duration, error)
+	Admission                       func(ctx context.Context, id string, u users.User, recipients []string, newDomain string, install config.SendQuota, now time.Time) (time.Duration, error)
 	Install                         config.SendQuota // install quota handed to Admission; hosted mode applies KYPOST_SEND_* caps itself
 	Now                             func() time.Time // ordinary budget clock; PostgreSQL uses its shared clock
 	Domains                         *NativeDomainStore
 	Settings                        *Store
+	// Customers grants a send from an organisation's own domain; nil refuses each.
+	Customers CustomerSending
 	// Orgs gates an org-bound (multi-tenant) owner's sends (tenancy.Gate); nil holds
 	// every one.
 	Orgs interface {
@@ -157,11 +160,20 @@ func (s NativeOutbound) withAuthority(ctx context.Context, mailboxID, from strin
 		return err
 	}
 	// Unconfigured or retired never comes back: end the job. A lapsed or
-	// changed proof on a configured domain is retried.
-	if _, configured := current.Domains[domain]; !configured {
+	// changed proof on a configured domain is retried. Any other domain is a customer's or
+	// nobody's: that needs the sender's organisation, below.
+	_, configured := current.Domains[domain]
+	custom := !configured && s.Customers != nil && !current.Known(domain)
+	if !configured && !custom {
+		if config.HostedCell() && !current.Known(domain) {
+			// Customers' domains are switched off here. Their mail waits for the switch.
+			return ErrCustomerDomainWaits
+		}
 		return ErrNativeOutboundStale
 	}
-	if unproven == nil && !current.CurrentProof(proof) {
+	if custom {
+		unproven = nil
+	} else if unproven == nil && !current.CurrentProof(proof) {
 		return ErrNativeDomain
 	}
 	return s.Settings.WithCurrentSettings(ctx, func(ctx context.Context, settings SSOSettings) error {
@@ -186,6 +198,22 @@ func (s NativeOutbound) withAuthority(ctx context.Context, mailboxID, from strin
 				if len(localCheck) > 0 {
 					localSet = make(map[string]bool, len(localCheck))
 				}
+				ledgerKey := func(address string) string { return address }
+				var grant CustomerGrant
+				if custom {
+					// A read of this server's own store: the network's part is done.
+					grant, err = s.customerGrant(ctx, domain, u.OrgID)
+					if errors.Is(err, ErrCustomerDomainWaits) {
+						unproven = err
+					} else if err != nil {
+						return err
+					} else {
+						var expire context.CancelFunc
+						ctx, expire = context.WithDeadline(ctx, grant.Until)
+						defer expire()
+					}
+					ledgerKey = func(address string) string { return customKey(address, grant.Scope) }
+				}
 				err := life.authority().View(ctx, func(r authorityReader) error {
 					var err error
 					if a, err = life.admitNativeMailbox(ctx, r, s.StateRoot, current.Issuer, u, mailboxID, nil); err != nil {
@@ -193,15 +221,15 @@ func (s NativeOutbound) withAuthority(ctx context.Context, mailboxID, from strin
 					}
 					// A plus-tagged From sends as its base address's record,
 					// unless the ledger holds the full address (NativeAddressFor).
-					x, ok, err := r.Address(from)
+					x, ok, err := r.Address(ledgerKey(from))
 					if err == nil && !ok && PlusBase(from) != from {
-						x, ok, err = r.Address(PlusBase(from))
+						x, ok, err = r.Address(ledgerKey(PlusBase(from)))
 					}
 					if err != nil {
 						return err
 					}
 					if ok {
-						fromAddress = x.public(from)
+						fromAddress = x.public(ledgerKey(from))
 					}
 					if u.MustChangePassword {
 						return ErrNativeOutboundStale
@@ -252,7 +280,7 @@ func (s NativeOutbound) withAuthority(ctx context.Context, mailboxID, from strin
 				case !exists || relay.Issuer != current.Issuer:
 					relay = mailmsg.DomainRelay{}
 					relayErr = mailmsg.ErrDomainRelay
-				case !relay.Sends(domain):
+				case !custom && !relay.Sends(domain):
 					relay = mailmsg.DomainRelay{}
 					relayErr = ErrNativeOutboundStale
 				case !relay.Signs() && config.HostedCell():
@@ -261,7 +289,11 @@ func (s NativeOutbound) withAuthority(ctx context.Context, mailboxID, from strin
 					// it is saved again, which turns signing on.
 					relay = mailmsg.DomainRelay{}
 					relayErr = mailmsg.ErrDomainRelay
+				case custom:
+					relay = relay.ForCustomer(grant.Key)
+					relay.NewDomain = grant.NewDomain
 				}
+				relay.Binding = grant.Binding // also where only the relay is unusable: local mail still goes
 				key, err := cryptutil.LoadKey(s.keyPath())
 				if errors.Is(err, os.ErrNotExist) && !exists {
 					key, err = cryptutil.LoadOrCreateKey(s.keyPath())
@@ -495,7 +527,7 @@ func (s NativeOutbound) queue(ctx context.Context, mailboxID, id string, job mai
 		job.FromGeneration = x.Generation
 		job.PGPFingerprint = u.PGPFingerprint
 		return s.withJobAuthority(ctx, u, a, x, d, relay, job, unproven, func(ctx context.Context) error {
-			if err := s.admitHostedJob(ctx, u, id, job.CalendarKind, allRecipients); err != nil {
+			if err := s.admitHostedJob(ctx, u, id, job.CalendarKind, allRecipients, relay.NewDomain); err != nil {
 				return err
 			}
 			claim.stored = true
@@ -566,7 +598,7 @@ func (s NativeOutbound) payGate(ctx context.Context, org string, recipients []st
 
 // Every hosted retry re-admits the entire immutable message. An expired quota
 // ID is charged again in the current window; within a window it counts once.
-func (s NativeOutbound) admitHostedJob(ctx context.Context, u users.User, id, calendar string, recipients []string) error {
+func (s NativeOutbound) admitHostedJob(ctx context.Context, u users.User, id, calendar string, recipients []string, newDomain string) error {
 	if u.OrgID == "" {
 		return nil
 	}
@@ -588,7 +620,7 @@ func (s NativeOutbound) admitHostedJob(ctx context.Context, u users.User, id, ca
 	default:
 		prefix = state.CalendarSendID
 	}
-	wait, err := s.Admission(ctx, prefix+id, u, recipients, s.Install, now)
+	wait, err := s.Admission(ctx, prefix+id, u, recipients, newDomain, s.Install, now)
 	if err != nil {
 		return &state.SendAdmissionError{Cause: err, Wait: wait}
 	}
@@ -761,7 +793,7 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 			for _, delivery := range job.Deliveries {
 				recipients = append(recipients, delivery.Recipients...)
 			}
-			if err := s.admitHostedJob(ctx, u, id, job.CalendarKind, recipients); err != nil {
+			if err := s.admitHostedJob(ctx, u, id, job.CalendarKind, recipients, relay.NewDomain); err != nil {
 				return err
 			}
 			if !job.Deliveries[sequence].Local {
@@ -782,7 +814,39 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 	return s.deliver(ctx, claim)
 }
 
+// customerGrant is SendGrant whose other errors are errCustomerUnknown.
+func (s NativeOutbound) customerGrant(ctx context.Context, domain, org string) (CustomerGrant, error) {
+	g, err := s.Customers.SendGrant(ctx, domain, org)
+	if err != nil && !errors.Is(err, ErrCustomerDomainWaits) && !errors.Is(err, ErrCustomerDomainGone) {
+		err = fmt.Errorf("%w: %w", errCustomerUnknown, err)
+	}
+	return g, err
+}
+
+// checkCustomer asks again, after the fences, whether the claim's customer domain may send: the
+// answer it was claimed under is older by then, and staff, a payment or DNS may have ended it.
+// What changes after this no longer recalls the message.
+func (s NativeOutbound) checkCustomer(ctx context.Context, c nativeOutboundClaim) error {
+	if c.relay.Binding == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	g, err := s.customerGrant(ctx, AddressDomain(c.from), c.orgID)
+	if err != nil {
+		return err
+	}
+	if g.Binding != c.relay.Binding || len(c.relay.DKIM) > 0 && !bytes.Equal(g.Key.Private, c.relay.DKIM[0].Private) || !time.Now().Before(g.Until) {
+		return ErrNativeOutboundHeld // the next attempt takes the new binding or key
+	}
+	return nil
+}
+
 func (s NativeOutbound) deliver(ctx context.Context, c nativeOutboundClaim) (NativeOutboundResult, error) {
+	if err := s.checkCustomer(ctx, c); err != nil {
+		s.giveBack(c)
+		return NativeOutboundResult{Independent: c.independent, Deliveries: c.deliveries}, err
+	}
 	// All authority/device locks are released before TLS/AUTH/DATA. Record the
 	// real outcome even if the HTTP caller disconnected after the durable claim.
 	messageID, directID, submission := s.submitDelivery(ctx, c)
@@ -1168,6 +1232,19 @@ func (s NativeOutbound) recoverDeliveries(ctx context.Context, mailboxID, id str
 				return refused, err
 			}
 			refused[status.Sequence] = returnedUnsealed
+			return refused, failed
+		}
+		if gone := errors.Is(submitErr, ErrCustomerDomainGone); gone || (errors.Is(submitErr, ErrCustomerDomainWaits) || errors.Is(submitErr, errCustomerUnknown)) && s.queuedFor(ctx, mailboxID, id, s.now()) >= customerDomainWait {
+			// The whole message is from that domain, so nothing else of it goes out either.
+			why := returnedDomain
+			if gone {
+				why = returnedDomainGone
+			}
+			for _, status := range statuses {
+				if status.State == "queued" || status.State == "retryable" {
+					refused[status.Sequence] = why
+				}
+			}
 			return refused, failed
 		}
 		overdue := unread && job.Calendar == "" && s.keysOverdue(ctx, mailboxID, id, status.Sequence)
