@@ -577,6 +577,7 @@ kypost_tenancy.restore_reads SELECT, INSERT, UPDATE, DELETE
 	tenancy.forgetRestored
 kypost_tenancy.orgs SELECT, INSERT, UPDATE, DELETE
 	tenancy.ApplyForeignOrg
+	tenancy.ApplyMailDomains
 	tenancy.ApplyOrg
 	tenancy.BindUserAccount
 	tenancy.DeletedOrgsToPurge
@@ -595,6 +596,7 @@ kypost_tenancy.org_poll SELECT, INSERT, UPDATE, DELETE
 	tenancy.forgetRestored
 kypost_tenancy.foreign_orgs SELECT, INSERT, UPDATE, DELETE
 	tenancy.ApplyForeignOrg
+	tenancy.ApplyMailDomains
 	tenancy.ApplyOrg
 	tenancy.Foreign
 	tenancy.OrgCursor
@@ -613,6 +615,16 @@ kypost_tenancy.send_domains SELECT, INSERT, UPDATE, DELETE
 	tenancy.ExternalRecipients
 	tenancy.SendDomains
 	tenancy.SetSendDomains
+	tenancy.forgetRestored
+kypost_tenancy.mail_domains SELECT, INSERT, UPDATE, DELETE
+	tenancy.ApplyForeignOrg
+	tenancy.ApplyMailDomains
+	tenancy.MailDomainRows
+	tenancy.PurgeMailDomains
+	tenancy.forgetRestored
+kypost_tenancy.mail_domain_poll SELECT, INSERT, UPDATE, DELETE
+	backup.restoredProbes
+	tenancy.ApplyMailDomains
 	tenancy.forgetRestored
 kypost_tenancy.org_storage SELECT, INSERT, UPDATE, DELETE
 	tenancy.MarkOverrun

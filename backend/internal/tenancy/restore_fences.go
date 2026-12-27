@@ -45,8 +45,8 @@ func FenceRestored(stateDir string) (err error) {
 }
 
 // ForgetRestored drops, in one transaction, what this database can no longer vouch for
-// after a restore. The orgs cache (other cells' orgs, send domains and the poll watermark
-// too) is emptied, so every org is unserved until a poll after the restore. Finished purges
+// after a restore. The orgs cache (other cells' orgs, send domains, customers' mail
+// domains and the poll watermarks too) is emptied, so every org is unserved until a poll after the restore. Finished purges
 // are forgotten, so each deleted org and erased subject is purged again once KyIdentity
 // lists it; live purges keep their snapshot and resume. Shared mailboxes lose their members
 // and live gateway pins go, because a removal after the backup is not in it: RestoredLosses
@@ -84,6 +84,8 @@ func forgetRestored(ctx context.Context, db *sql.DB, pg bool) error {
 		{`DELETE FROM foreign_orgs`, nil},
 		{`DELETE FROM org_poll`, nil},
 		{`DELETE FROM send_domains`, nil},
+		{`DELETE FROM mail_domains`, nil},
+		{`DELETE FROM mail_domain_poll`, nil},
 		{finished, nil},
 		{`DELETE FROM restore_reads`, nil},
 		{`DELETE FROM import_leases`, nil},
