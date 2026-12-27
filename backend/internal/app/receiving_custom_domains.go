@@ -29,8 +29,6 @@ const (
 	// domainRefusalAge is the age up to which a copy refuses a domain for good. Its stamp may be
 	// another replica's, so the copy is at most MailDomainClockSkew older than that.
 	domainRefusalAge = 5 * time.Second
-	// lapsedReceives is how long a domain whose proof is gone still receives.
-	lapsedReceives = 7 * 24 * time.Hour
 
 	customDomainCodes = `
             code 17 reject 451 4.4.0 "Domain information unavailable; try again later"
@@ -129,7 +127,7 @@ func (c *customDomains) answer(ctx context.Context, domain string) error {
 	case tenancy.DomainVerified:
 		return nil
 	case tenancy.DomainLapsed:
-		if c.now().Sub(time.Unix(d.LapsedAt, 0)) <= lapsedReceives {
+		if c.now().Sub(time.Unix(d.LapsedAt, 0)) <= tenancy.LapsedReceives {
 			return nil
 		}
 	case tenancy.DomainPending:

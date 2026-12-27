@@ -590,9 +590,9 @@ kypost_tenancy.orgs SELECT, INSERT, UPDATE, DELETE
 	tenancy.OrgCursor
 	tenancy.StartPurge
 	tenancy.StorageReportOrgs
+	tenancy.bindingAt
 	tenancy.forgetRestored
 	tenancy.lookupOrg
-	tenancy.servedBinding
 kypost_tenancy.org_poll SELECT, INSERT, UPDATE, DELETE
 	tenancy.LastPoll
 	tenancy.MarkPolled
@@ -622,6 +622,7 @@ kypost_tenancy.send_domains SELECT, INSERT, UPDATE, DELETE
 kypost_tenancy.mail_domains SELECT, INSERT, UPDATE, DELETE
 	tenancy.ApplyForeignOrg
 	tenancy.ApplyMailDomains
+	tenancy.DomainKeeper.Reset
 	tenancy.DomainKeeper.checkProof
 	tenancy.DomainKeeper.forget
 	tenancy.DomainKeeper.labels
@@ -630,8 +631,8 @@ kypost_tenancy.mail_domains SELECT, INSERT, UPDATE, DELETE
 	tenancy.LookupMailDomain
 	tenancy.MailDomainRows
 	tenancy.PurgeMailDomains
+	tenancy.bindingAt
 	tenancy.forgetRestored
-	tenancy.servedBinding
 kypost_tenancy.mail_domain_poll SELECT, INSERT, UPDATE, DELETE
 	backup.restoredProbes
 	tenancy.ApplyMailDomains
@@ -640,25 +641,36 @@ kypost_tenancy.mail_domain_poll SELECT, INSERT, UPDATE, DELETE
 kypost_tenancy.mail_domain_labels SELECT, INSERT, UPDATE, DELETE
 	backup.restoredProbes
 	tenancy.DomainKeeper.PurgeOrg
+	tenancy.DomainKeeper.Reset
 	tenancy.DomainKeeper.check
 	tenancy.DomainKeeper.checkProof
 	tenancy.DomainKeeper.forget
 	tenancy.DomainKeeper.labels
 	tenancy.DomainKeeper.publish
+	tenancy.DomainKeeper.report
 	tenancy.DomainKeeper.save
+	tenancy.DomainKeeper.stage
 	tenancy.DomainKeeper.start
+	tenancy.DomainKeeper.switchKeys
 	tenancy.DomainKeeper.tell
 	tenancy.DomainKeeper.unlabelled
+	tenancy.DomainKeeper.withdraw
 	tenancy.MailDomainKeyRows
 	tenancy.applyLabels
 	tenancy.forgetRestored
 kypost_tenancy.mail_domain_keys SELECT, INSERT, UPDATE, DELETE
 	tenancy.DomainKeeper.PurgeOrg
+	tenancy.DomainKeeper.Reset
+	tenancy.DomainKeeper.Run
+	tenancy.DomainKeeper.advance
 	tenancy.DomainKeeper.forget
 	tenancy.DomainKeeper.keys
 	tenancy.DomainKeeper.publish
 	tenancy.DomainKeeper.save
+	tenancy.DomainKeeper.stage
 	tenancy.DomainKeeper.start
+	tenancy.DomainKeeper.switchKeys
+	tenancy.DomainKeeper.withdraw
 	tenancy.DomainKeysOpen
 	tenancy.MailDomainKeyRows
 	tenancy.forgetRestored

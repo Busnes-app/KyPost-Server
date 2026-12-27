@@ -28,17 +28,19 @@ const testSuffix = "dkim.mail.example"
 // fakeZone is the provider's zone and, through TXT, the public DNS: names below a customer's
 // domain answer from public, and a CNAME there ends at what the zone holds.
 type fakeZone struct {
-	mu      sync.Mutex
-	records map[string][]string
-	public  map[string]dnscheck.Answer // "<name>": given answers
-	cname   map[string]string
-	puts    int
-	ttl     time.Duration
-	getErr  error
-	putErr  error
-	delErr  error
-	keeps   bool // a deletion is accepted and does nothing
-	onPut   func()
+	mu       sync.Mutex
+	records  map[string][]string
+	public   map[string]dnscheck.Answer // "<name>": given answers
+	cname    map[string]string
+	puts     int
+	ttl      time.Duration
+	getErr   error
+	putErr   error
+	delErr   error
+	keeps    bool // a deletion is accepted and does nothing
+	onPut    func()
+	until    time.Time // the deadline of the last write
+	onDelete func()
 }
 
 func (z *fakeZone) Get(_ context.Context, name string) ([]string, error) {
@@ -47,7 +49,8 @@ func (z *fakeZone) Get(_ context.Context, name string) ([]string, error) {
 	return slices.Clone(z.records[name]), z.getErr
 }
 
-func (z *fakeZone) Put(_ context.Context, name, value string, ttl time.Duration) error {
+func (z *fakeZone) Put(ctx context.Context, name, value string, ttl time.Duration) error {
+	z.until, _ = ctx.Deadline()
 	if z.onPut != nil {
 		z.onPut()
 	}
@@ -61,7 +64,11 @@ func (z *fakeZone) Put(_ context.Context, name, value string, ttl time.Duration)
 	return nil
 }
 
-func (z *fakeZone) Delete(_ context.Context, name string) error {
+func (z *fakeZone) Delete(ctx context.Context, name string) error {
+	z.until, _ = ctx.Deadline()
+	if z.onDelete != nil {
+		z.onDelete()
+	}
 	z.mu.Lock()
 	defer z.mu.Unlock()
 	if z.delErr == nil && !z.keeps {
@@ -101,11 +108,17 @@ type keeperFixture struct {
 	labels map[string]string // KyIdentity's, by binding
 	misses int
 	answer func(w http.ResponseWriter) bool // true: it answered the label PUT
+
+	reports   map[string]mailStatus // the last one KyIdentity took, by binding
+	reportErr func(w http.ResponseWriter) bool
+	requests  []rotationRequest
+	outcomes  map[string]string
 }
 
 func newKeeper(t *testing.T) *keeperFixture {
 	t.Helper()
 	f := &keeperFixture{T: t, g: openCache(t), now: time.Unix(1790000000, 0), labels: map[string]string{},
+		reports: map[string]mailStatus{}, outcomes: map[string]string{},
 		zone: &fakeZone{records: map[string][]string{}, public: map[string]dnscheck.Answer{}, cname: map[string]string{}}}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if id, secret, ok := r.BasicAuth(); !ok || id != "kypost" || secret != "suite-secret" {
@@ -131,6 +144,25 @@ func newKeeper(t *testing.T) *keeperFixture {
 				t.Errorf("label request %+v, %v", in, err)
 			}
 			f.labels[parts[0]] = in.Label
+			w.WriteHeader(http.StatusNoContent)
+		case len(parts) == 2 && parts[1] == "mail-status" && r.Method == http.MethodPut:
+			f.takeReport(w, r, parts[0])
+		case len(parts) == 1 && parts[0] == "rotations" && r.Method == http.MethodGet && r.URL.RawQuery == "cell="+oneCell:
+			_ = json.NewEncoder(w).Encode(map[string]any{"rotations": append([]rotationRequest{}, f.requests...)})
+		case r.URL.Path == "/api/suite/v1/org-domains/rotations" && r.URL.RawQuery == "cell=down":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case r.URL.Path == "/api/suite/v1/org-domains/rotations" && r.URL.RawQuery == "cell=malformed":
+			_, _ = w.Write([]byte(`{}`))
+		case len(parts) == 2 && parts[1] == "rotation" && r.Method == http.MethodPost:
+			var in struct {
+				ID      string `json:"request_id"`
+				Outcome string `json:"outcome"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+				t.Error(err)
+			}
+			f.outcomes[in.ID] = in.Outcome
+			f.requests = slices.DeleteFunc(f.requests, func(q rotationRequest) bool { return q.ID == in.ID })
 			w.WriteHeader(http.StatusNoContent)
 		default:
 			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
@@ -522,10 +554,60 @@ func TestDomainKeeperChecks(t *testing.T) {
 			t.Errorf("%s: ok_at says %v", c.what, ok)
 		}
 	}
-	f.zone.records["k2."+f.label()+"."+testSuffix] = []string{record}
-	f.pass()
-	if got := f.slot("k2"); got != "ok wrong" {
+	// A record at an empty slot, whoever wrote it, is taken away again.
+	empty := "k2." + f.label() + "." + testSuffix
+	f.zone.records[empty] = []string{record}
+	f.zone.keeps = true
+	f.now = f.now.Add(domainCheckEvery)
+	if err := f.run(); err == nil {
+		t.Error("a record that can't be removed is not reported")
+	}
+	if got := f.slot("k2"); got != "ok wrong" || f.one(`SELECT published_at FROM mail_domain_keys WHERE selector = 'k2'`) == "0" {
 		t.Errorf("a record at an empty slot: %q", got)
+	}
+	f.zone.keeps = false
+	f.pass()
+	if len(f.zone.records[empty]) != 0 {
+		t.Error("the record stayed")
+	}
+}
+
+// The time a write may take includes the check before it: a process that stood still in
+// between writes nothing late.
+func TestDomainKeeperPutDeadline(t *testing.T) {
+	f := newKeeper(t)
+	f.domain(DomainVerified, 1)
+	var checked time.Time
+	f.k.Now = func() time.Time { checked = time.Now(); return f.now }
+	f.zone.onPut = func() {
+		if f.zone.until.IsZero() || f.zone.until.After(checked.Add(publishTimeout)) {
+			t.Error("the write's time began after the check", f.zone.until, checked)
+		}
+	}
+	f.pass()
+	if f.zone.puts == 0 {
+		t.Fatal("no write")
+	}
+}
+
+// A slow check must not undo the failure another replica stored meanwhile.
+func TestDomainKeeperOlderCheck(t *testing.T) {
+	f := newKeeper(t)
+	f.signs()
+	l, name := f.due(), "k1._domainkey.acme.example"
+	keys, err := f.k.keys(t.Context(), l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	private, err := mailmsg.OpenHostedDKIM(keys[0].sealed, f.k.owner(l, "k1", keys[0].generation, keys[0].state), f.k.Wrap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.zone.public[name] = dnscheck.Answer{Result: dnscheck.Absent}
+	f.pass()
+	delete(f.zone.public, name)
+	if err := f.k.observe(t.Context(), l, keys[0], private); !errors.Is(err, errBindingMoved) || f.num("k.ready_at")+f.num("k.ok_at") != 0 {
+		t.Error("the older check counted", err, f.slot("k1"))
 	}
 }
 
@@ -662,9 +744,13 @@ func TestDomainKeeperPublishing(t *testing.T) {
 		f.k.Publisher = f.zone
 		target := "k1." + f.label() + "." + testSuffix
 		f.zone.records[target] = []string{"foreign"}
+		f.point()
 		f.now = f.now.Add(domainCheckEvery)
 		if err := f.run(); !errors.Is(err, errForeignRecord) || f.zone.puts != 0 || f.zone.records[target][0] != "foreign" {
 			t.Error(err, f.zone.puts)
+		}
+		if f.slot("k1") != "ok wrong" || f.num("k.published_at") != 0 {
+			t.Error("taken for a published key:", f.slot("k1"))
 		}
 	})
 	t.Run("another suffix stops", func(t *testing.T) {

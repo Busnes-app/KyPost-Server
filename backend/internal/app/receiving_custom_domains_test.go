@@ -58,8 +58,8 @@ func TestHostedBindCustomDomainStates(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	listed := []tenancy.MailDomain{
 		domainBinding(1, "verified.example", tenancy.DomainVerified, now),
-		domainBinding(2, "lapsed.example", tenancy.DomainLapsed, now.Add(-lapsedReceives)),
-		domainBinding(3, "lapsed-long.example", tenancy.DomainLapsed, now.Add(-lapsedReceives-time.Second)),
+		domainBinding(2, "lapsed.example", tenancy.DomainLapsed, now.Add(-tenancy.LapsedReceives)),
+		domainBinding(3, "lapsed-long.example", tenancy.DomainLapsed, now.Add(-tenancy.LapsedReceives-time.Second)),
 		domainBinding(4, "releasing.example", tenancy.DomainReleasing, now),
 		domainBinding(5, "removed.example", tenancy.DomainRemoved, now),
 		domainBinding(6, "pending.example", tenancy.DomainPending, now),
