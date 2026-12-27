@@ -157,6 +157,8 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
   const [composeFromRequired, setComposeFromRequired] = useState(false);
   // A masked address was chosen, and the text may still hold a signature.
   const [composeCheckText, setComposeCheckText] = useState(false);
+  // The text came from a saved draft, perhaps written elsewhere: checked if its From is a masked address.
+  const draftUnchecked = useRef(false);
   // The From a message came with, while the mailbox list that can confirm it is not here yet.
   const awaitedFrom = useRef<string | null>(null);
   const [sendAsOptions, setSendAsOptions] = useState<SendAsAlias[]>([]);
@@ -360,6 +362,7 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
     setComposeFrom("");
     setComposeFromRequired(false);
     setComposeCheckText(false);
+    draftUnchecked.current = false;
     setComposeTo({ tokens: [], draft: "" });
     setComposeCc({ tokens: [], draft: "" });
     setComposeBcc({ tokens: [], draft: "" });
@@ -488,7 +491,7 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
       // One still to be chosen is asked for again after a restore, not lost to the default.
       from: composeFrom || wantedAlias || awaitedFrom.current || "",
       encrypt: composeEncrypt,
-      checkText: composeCheckText
+      checkText: composeCheckText || draftUnchecked.current
     });
     if (run !== autosaveRun.current) return "skipped";
     if (status !== "skipped") setComposeAutosaveFailed(status === "failed");
@@ -623,12 +626,9 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
   // Sends from its default (From "") or a send-as alias.
   const accountOnly = mailboxesKnown && mailboxes.length === 0;
 
-  /** Whether the text may hold a signature this window can't take out: an edited one, or any in a draft. */
-  function mayHoldSignature(): boolean {
-    const body = quillInstanceRef.current?.root.innerHTML ?? composeHtmlBody;
-    const placed = signatureRef.current;
-    if (placed && body.includes(placed.block)) return false;
-    const own = new DOMParser().parseFromString(body, "text/html").body;
+  /** Whether a body has text above or below its quotes, other than the signature this window can take out: it may name the user. */
+  function hasOwnText(body: string): boolean {
+    const own = new DOMParser().parseFromString(withoutInsertedSignature(body), "text/html").body;
     own.querySelectorAll("blockquote").forEach((quote) => quote.remove());
     return Boolean(own.textContent?.trim());
   }
@@ -637,7 +637,7 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
   function chooseFrom(address: string) {
     setWantedAlias("");
     if (address === "") setComposeFromRequired(false); // the default is an answer too
-    setComposeCheckText(isMasked(address) && (composeCheckText || (!composeFromMasked && mayHoldSignature())));
+    setComposeCheckText(isMasked(address) && (composeCheckText || (!composeFromMasked && hasOwnText(quillInstanceRef.current?.root.innerHTML ?? composeHtmlBody))));
     setComposeFrom(address);
   }
 
@@ -662,6 +662,7 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
     if (!usable && !mailboxesKnown) awaitedFrom.current = from;
     setComposeFrom(usable ? from : "");
     setComposeFromRequired(!usable);
+    if (usable && draftUnchecked.current && isMasked(from)) setComposeCheckText(true);
   }
 
   // Compose opened before the list arrived has no From yet. Only the list's arrival fills it.
@@ -775,6 +776,7 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
       // The snapshot's body carries whatever signature it was written with.
       stopSignature();
       pinComposeMailbox(snapshot.mailbox);
+      draftUnchecked.current = snapshot.checkText === true;
       keepFrom(snapshot.mailbox, snapshot.from);
       setComposeTo(parseField(snapshot.to));
       setComposeCc(parseField(snapshot.cc));
@@ -782,7 +784,6 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
       setComposeSubject(snapshot.subject);
       setComposeHtmlBody(snapshot.body);
       if (snapshot.encrypt) setComposeEncrypt(true);
-      setComposeCheckText(snapshot.checkText === true);
       composeSafe.current = { text: contentText({ ...snapshot, attachments: [] }), encrypt: snapshot.encrypt === true };
       setComposeNotice(snapshot.mailbox === selectedMailboxId() || !box ? restoreNotice(snapshot) : `${restoreNotice(snapshot)} It was written in ${mailboxName(box)} and sends from there.`);
     }
@@ -802,6 +803,7 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
     awaitedFrom.current = null;
     setComposeFromRequired(false);
     setComposeCheckText(false);
+    draftUnchecked.current = !payload.intent && Boolean(payload.from) && hasOwnText(payload.body ?? "");
     // "" and none keep the default; null is an address nobody could tell.
     if (payload.from || payload.from === null) keepFrom(payload.mailbox ?? selectedMailboxId(), payload.from ?? "");
     setComposeTo(parseField(payload.sentTo ?? ""));
@@ -1801,7 +1803,7 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
 
   return {
     composeOpen, composeSending, composeSavingDraft, composeError, composeEncryptBlocked: composeEncrypt ? composeEncryptBlocked : "", turnOffComposeEncrypt, composeBillingURL, composeCloseBlocked, composeSuccess, composeNotice, setComposeNotice, composeAutosaveFailed,
-    composeFrom, setComposeFrom: chooseFrom, composeFromChoices, composeFromRequired, composeCheckText, textChecked: () => { setComposeCheckText(false); setComposeError(""); }, composeAccountOnly: accountOnly, sendAsOptions,
+    composeFrom, setComposeFrom: chooseFrom, composeFromChoices, composeFromRequired, composeCheckText, textChecked: () => { draftUnchecked.current = false; setComposeCheckText(false); setComposeError(""); }, composeAccountOnly: accountOnly, sendAsOptions,
     composeTo, setComposeTo, composeCc, setComposeCc, composeBcc, setComposeBcc, addTokenToField,
     composeSubject, setComposeSubject, composeAttachments, removeComposeAttachment, handleAttachmentPick, composeFilesBlocked,
     composeEncrypt, setComposeEncrypt, setComposeEncryptOverridden, composeSign: signing, composeFromMasked, setComposeSign, composeSignOverridden,

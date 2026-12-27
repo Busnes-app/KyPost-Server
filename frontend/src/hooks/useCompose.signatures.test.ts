@@ -218,7 +218,44 @@ describe("compose signatures", () => {
       expect(question()).toBeNull();
     });
 
-    it("asks nothing when the signature could be taken out, or a draft came from that address", async () => {
+    it("has other text checked too when the signature could be taken out", async () => {
+      const result = compose(masked);
+      act(() => result.current.openComposeWindow());
+      await waitFor(() => expect(body()).toContain("Alice"));
+      await setBody(`<p>Write to alice@example.com</p>${MAIN}`);
+      act(() => result.current.addTokenToField("to", { email: "bob@example.net", isCustom: true }));
+      act(() => result.current.setComposeFrom(quiet));
+      await waitFor(() => expect(body()).not.toContain("CEO"));
+      expect(question()).not.toBeNull();
+      await act(() => result.current.sendComposeEmail());
+      expect(postJSON).not.toHaveBeenCalled();
+      act(() => question()!.click());
+      act(() => result.current.setComposeFrom(quiet));
+      expect(question()).toBeNull();
+    });
+
+    it("has the text of a draft from that address checked, also once the list arrives or after a restore", async () => {
+      const result = compose(masked);
+      act(() => result.current.openDraftInCompose({ body: "<p>Hi</p><p>Alice</p>", from: quiet }));
+      expect(question()).not.toBeNull();
+      act(() => question()!.click());
+      expect(question()).toBeNull();
+
+      await act(() => result.current.closeComposeWindow());
+      await act(async () => reload([], false));
+      act(() => result.current.openDraftInCompose({ sentTo: "bob@example.net", body: "<p>Hi</p><p>Alice</p>", from: quiet }));
+      expect(question()).toBeNull();
+      await setBody("<p>Hi you</p><p>Alice</p>");
+      await act(() => result.current.closeComposeWindow());
+      act(() => result.current.openComposeWindow());
+      await act(() => result.current.restoreComposeSnapshot());
+      await waitFor(() => expect(body()).toContain("Hi you"));
+      await act(async () => reload(masked, true));
+      expect(result.current.composeFrom).toBe(quiet);
+      expect(question()).not.toBeNull();
+    });
+
+    it("asks nothing when only the signature was there, or in a reply or an empty draft from that address", async () => {
       const result = compose(masked);
       act(() => result.current.openComposeWindow());
       await waitFor(() => expect(body()).toContain("Alice"));
@@ -227,7 +264,12 @@ describe("compose signatures", () => {
       expect(question()).toBeNull();
 
       await act(() => result.current.closeComposeWindow());
-      act(() => result.current.openDraftInCompose({ body: "<p>Hi</p>", from: quiet }));
+      act(() => result.current.openDraftInCompose({ intent: "reply", body: REPLY, from: quiet }));
+      expect(result.current.composeFrom).toBe(quiet);
+      expect(question()).toBeNull();
+
+      await act(() => result.current.closeComposeWindow());
+      act(() => result.current.openDraftInCompose({ body: "<blockquote>Alice</blockquote>", from: quiet }));
       expect(result.current.composeFrom).toBe(quiet);
       expect(question()).toBeNull();
     });

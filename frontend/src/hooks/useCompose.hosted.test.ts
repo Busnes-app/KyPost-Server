@@ -261,12 +261,14 @@ describe("hosted compose", () => {
   it.each([["without a signature", { sign: false }, "turn on Sign"], ["from a masked address", { from: masked }, "masked address"]])("%s never mixes readable and encrypted copies", async (_name, options, why) => {
     keyless.add("out@far.test");
     const mixed = await compose({ to: ["bob@example.com", "out@far.test"], ...options });
+    act(() => mixed.current.textChecked());
     await act(() => mixed.current.sendComposeEmail());
     expect(mixed.current.composeError).toContain(why);
     expect(sendClientEncryptedMail).not.toHaveBeenCalled();
     expect(postJSON).not.toHaveBeenCalled();
     cleanup();
     const outside = await compose({ to: ["out@far.test"], ...options });
+    act(() => outside.current.textChecked());
     await act(() => outside.current.sendComposeEmail());
     expect(postJSON).toHaveBeenCalledWith("/api/mail/send", expect.objectContaining({ encrypt: false, sign: false, allowPickupFallback: false }));
   });

@@ -193,7 +193,7 @@ export function ComposeWindow({ compose, mailboxes, calendarOrigin = "" }: { com
             {composeNotice ? <p className="notice notice-warning">{composeNotice}</p> : null}
             {composeCheckText === true ? (
               <div className="notice notice-warning" role="alert">
-                <p style={{ margin: 0 }}>This message now comes from a {MASKED.one}. Take out anything that names you, such as a signature.</p>
+                <p style={{ margin: 0 }}>This message comes from a {MASKED.one}. Take out anything that names you, such as a signature.</p>
                 <button type="button" onClick={textChecked}>I've checked the text</button>
               </div>
             ) : null}

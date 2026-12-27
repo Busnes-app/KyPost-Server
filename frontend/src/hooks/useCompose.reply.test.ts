@@ -256,6 +256,7 @@ describe("mail from a masked address", () => {
     act(() => result.current.setComposeFrom("alice@example.com"));
     expect(result.current.composeSign).toBe(true);
     act(() => result.current.setComposeFrom(from));
+    act(() => result.current.textChecked());
     await act(() => result.current.sendComposeEmail());
     expect(buildEncryptedDeliveries).toHaveBeenCalledWith(expect.objectContaining({ from }), false);
     expect(sendClientEncryptedMail).toHaveBeenCalledWith(expect.objectContaining({ from, signed: false }));
