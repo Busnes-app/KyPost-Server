@@ -1,6 +1,7 @@
 package tenancy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -212,6 +213,21 @@ func TestDomainRotationCycles(t *testing.T) {
 	}
 }
 
+// lostRecord is the record of a key that no row knows.
+func lostRecord(t *testing.T) string {
+	t.Helper()
+	key, _, err := mailmsg.NewHostedDKIM(mailmsg.HostedDKIMOwner{Issuer: "https://id.example", Cell: oneCell, Org: orgOne, Binding: bindID(1), Domain: "acme.example",
+		Label: strings.Repeat("a", 52), Suffix: testSuffix, Selector: "k3", Generation: 7, State: mailmsg.DKIMActive}, bytes.Repeat([]byte{7}, 32), time.Unix(1790000000, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := key.PublicRecord()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return record
+}
+
 // A slot is used again only when its record is gone, from the caches too.
 func TestDomainRotationSlotRests(t *testing.T) {
 	f := newKeeper(t)
@@ -219,7 +235,7 @@ func TestDomainRotationSlotRests(t *testing.T) {
 	// Only k2 can be the next one: k3 looks wrong.
 	f.zone.public["k3._domainkey.acme.example"] = dnscheck.Answer{Result: dnscheck.Absent}
 	f.exec(`UPDATE mail_domain_keys SET generation = 9, created_at = 1, published_at = 1 WHERE selector = 'k2'`)
-	f.zone.records[f.target("k2")] = []string{"old"}
+	f.zone.records[f.target("k2")] = []string{lostRecord(t)}
 	stage := func() bool {
 		t.Helper()
 		l := f.due()
@@ -650,14 +666,15 @@ func TestDomainKeysReset(t *testing.T) {
 		f.org("active", 1, true)
 		f.domain(DomainVerified, 1)
 		f.exec(`UPDATE mail_domain_labels SET put_at = ?`, f.now.Unix()) // the restore's clock is the real one
-		f.zone.records[f.target("k3")] = []string{"newer than the backup"}
+		newer := lostRecord(t)
+		f.zone.records[f.target("k3")] = []string{newer}
 		f.now = f.now.Add(domainCheckEvery)
 		if err := f.run(); err == nil || f.reports[bindID(1)].Signing != "held" || f.published() != "k1k3" {
 			t.Fatal("not held", err, f.reports[bindID(1)].Signing, f.published())
 		}
 		reset(f)
 		f.jump(publishSettled)
-		if f.zone.records[f.target("k3")] != nil && f.zone.records[f.target("k3")][0] == "newer than the backup" {
+		if f.zone.records[f.target("k3")] != nil && f.zone.records[f.target("k3")][0] == newer {
 			t.Fatal("a record the backup does not know stayed")
 		}
 		f.jump(dkimRecordTTL)

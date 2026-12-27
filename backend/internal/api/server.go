@@ -92,7 +92,7 @@ type Server struct {
 	beforeClaimMove func()
 	feedbackSigner  mailmsg.FeedbackSigner
 	domainKey       []byte                // tenancy.DomainKeyFile, nil where customers' domains are off
-	dkimPublisher   tenancy.DKIMPublisher // nil until a DNS provider is chosen: nothing is published
+	dkimPublisher   tenancy.DKIMPublisher // nil without a DNS zone: nothing is published
 	// backupDrainMu is innermost: never acquire another Server mutex while held.
 	backupDrainMu   sync.Mutex
 	backupRuns      sync.WaitGroup
@@ -2093,3 +2093,8 @@ func (s *Server) SetFeedbackSigner(signer mailmsg.FeedbackSigner) { s.feedbackSi
 
 // SetDomainKey hands over the key of customers' DKIM keys before the sweepers start.
 func (s *Server) SetDomainKey(key []byte) { s.domainKey = key }
+
+// SetDKIMPublisher hands over the writer of customers' DKIM records before the sweepers start.
+// It is set where customers' domains are off too, because the erasure of an organization
+// removes its records.
+func (s *Server) SetDKIMPublisher(p tenancy.DKIMPublisher) { s.dkimPublisher = p }
