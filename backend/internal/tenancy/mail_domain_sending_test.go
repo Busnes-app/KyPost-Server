@@ -141,6 +141,82 @@ func TestSendGrant(t *testing.T) {
 	}
 }
 
+// Every replica judges by the store's clock: one that is hours off neither takes old evidence
+// nor refuses fresh one, and the grant ends at the right moment of its own time.
+func TestSendGrantStoreClock(t *testing.T) {
+	for _, skew := range []time.Duration{0, -2 * time.Hour, 2 * time.Hour} {
+		f := newKeeper(t)
+		f.maySend()
+		began := time.Now()
+		seen := func(ago time.Duration) {
+			at := began.Add(skew - ago).Unix()
+			f.exec(`UPDATE orgs SET polled_at = ?, external_send = 'plan'`, at)
+			f.exec(`UPDATE mail_domain_labels SET proof_ok_at = ?, dmarc_ok_at = ?`, at, at)
+			f.exec(`UPDATE mail_domain_keys SET checked_at = ?, ready_at = 1`, at)
+			f.exec(`UPDATE mail_domain_keys SET ok_at = ? WHERE state = 'active'`, at)
+		}
+		f.k = f.k.follow(began, began.Add(skew))
+		seen(time.Minute)
+		g, err := f.grant()
+		if err != nil {
+			t.Fatal(skew, err)
+		}
+		if left, want := time.Until(g.Until), checkCounts-time.Minute-sendTime; left > want || left < want-20*time.Second {
+			t.Errorf("%v: %v left, want about %v", skew, left, want)
+		}
+		// Printed with m=, so a step of the system's time doesn't move it.
+		if skew == 0 && !strings.Contains(g.Until.String(), "m=") {
+			t.Error("not on the monotonic clock:", g.Until)
+		}
+		for what, ago := range map[string]time.Duration{"old": checkCounts, "from the future": -clockSlack - 15*time.Second} {
+			seen(ago)
+			if _, err := f.grant(); !errors.Is(err, ErrDomainWaits) {
+				t.Errorf("%v: evidence %s: %v", skew, what, err)
+			}
+		}
+	}
+	for _, column := range []string{"mail_domain_labels SET proof_ok_at", "mail_domain_labels SET dmarc_ok_at", "mail_domain_keys SET ok_at", "mail_domain_keys SET checked_at"} {
+		f := newKeeper(t)
+		f.maySend()
+		f.exec(`UPDATE `+column+` = ? WHERE org_id = ?`, f.now.Add(time.Hour).Unix(), orgOne)
+		if _, err := f.grant(); !errors.Is(err, ErrDomainWaits) {
+			t.Errorf("%s in the future: %v", column, err)
+		}
+		// It holds the next check up no longer than an old one would.
+		f.exec(`UPDATE mail_domain_labels SET checked_at = ?, dmarc_at = ?`, f.now.Add(time.Hour).Unix(), f.now.Add(time.Hour).Unix())
+		f.pass()
+		if _, err := f.grant(); err != nil {
+			t.Errorf("%s: not looked at again: %v", column, err)
+		}
+	}
+	// The clock itself, as the server uses it.
+	k, err := DomainKeeper{DB: newKeeper(t).g.DB}.onStoreClock(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Until(k.now()); d.Abs() > 2*time.Second || k.skew.Abs() > 2*time.Second || !dbbackend.Postgres() && k.skew != 0 {
+		t.Errorf("the store's clock is off by %v, skew %v", d, k.skew)
+	}
+}
+
+// What DNS said is as old as the question, however long the process stood still after it.
+func TestDomainKeeperEvidenceAge(t *testing.T) {
+	f := newKeeper(t)
+	f.maySend()
+	f.now = f.now.Add(dmarcEvery)
+	asked := f.now
+	f.zone.onTXT = func() { f.now = f.now.Add(time.Minute) }
+	if err := f.k.check(t.Context(), f.due()); err != nil {
+		t.Fatal(err)
+	}
+	if proof, policy := f.num("l.proof_ok_at"), f.num("l.dmarc_ok_at"); proof != asked.Unix() || policy != asked.Add(time.Minute).Unix() {
+		t.Errorf("proof %d, policy %d, asked from %d on", proof, policy, asked.Unix())
+	}
+	if ok, checked := f.num("k.ok_at"), f.num("k.checked_at"); ok != asked.Add(2*time.Minute).Unix() || checked != ok {
+		t.Errorf("key %d, delegation %d, asked at %d", ok, checked, asked.Add(2*time.Minute).Unix())
+	}
+}
+
 // A domain sends as soon as it is ready. Its first week starts then, once, and nothing staff
 // do, nor a lapse, moves it.
 func TestNewDomainFirstWeek(t *testing.T) {
@@ -165,13 +241,8 @@ func TestNewDomainFirstWeek(t *testing.T) {
 	capped("before the week is stored", "acme.example")
 	f.pass()
 	start := f.num("l.send_since")
-	started := f.now // PostgreSQL's own clock counts the week, for all replicas
-	if dbbackend.Postgres() {
-		started = time.Now()
-	}
-	if d := started.Unix() - start; d < -1 || d > 60 || // PostgreSQL rounds to the nearest second
-		!dbbackend.Postgres() && d != 0 {
-		t.Fatalf("the week starts at %d, not at %d", start, started.Unix())
+	if start != f.now.Unix() {
+		t.Fatalf("the week starts at %d, not at %d", start, f.now.Unix())
 	}
 	since(start)
 	for _, hold := range []bool{true, false} {
@@ -196,21 +267,9 @@ func TestNewDomainFirstWeek(t *testing.T) {
 		f.exec(`UPDATE orgs SET external_send = 'plan'`)
 	}
 	const week = int64(newDomainWeek / time.Second)
-	if dbbackend.Postgres() {
-		at(start + week)
-		capped("a replica whose clock is ahead", "acme.example")
-		left := func(seconds int64) {
-			f.exec(`UPDATE mail_domain_labels SET send_since = CAST(extract(epoch FROM clock_timestamp()) AS bigint) - ?`, week-seconds)
-		}
-		left(30)
-		capped("the week's last seconds", "acme.example")
-		left(0)
-		at(start)
-	} else {
-		at(start + week - 1)
-		capped("the week's last second", "acme.example")
-		at(start + week)
-	}
+	at(start + week - 1)
+	capped("the week's last second", "acme.example")
+	at(start + week)
 	capped("after the week", "")
 
 	if err := f.k.HoldSending(t.Context(), bindID(1), true); err != nil {

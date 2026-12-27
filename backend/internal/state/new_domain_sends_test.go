@@ -6,6 +6,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 )
 
 // newDomainSend charges one message of user in org to outside recipients from domain.
@@ -193,15 +195,23 @@ func TestNewDomainLedgerCleanUp(t *testing.T) {
 	if got := newDomainUsed(t, s, "acme.example"); got != 7 {
 		t.Errorf("%d recipients kept, want 7", got)
 	}
-	// A cell that sends nothing outside any more forgets them too, an hour later.
+	// A cell that sends nothing outside any more forgets them too, by the store's clock: on
+	// PostgreSQL a replica that is hours ahead forgets nothing early.
 	if _, err := newDomainSend(t, s, "native:quiet", "u", "org1", "quiet.example", 7, now.Unix()); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct {
 		after int64
 		want  int
-	}{{sendDay + sendHour - sesSweepEvery, 7}, {sendDay + sendHour, 0}} {
-		if err := s.SweepSES(t.Context(), now.Unix()+c.after); err != nil {
+	}{{sendDay - sesSweepEvery, 7}, {sendDay, 0}} {
+		clock := now.Unix() + c.after
+		if dbbackend.Postgres() { // its clock stands, so the count gets older instead
+			if _, err := s.db.Exec(`UPDATE domain_send_ledger SET at=? WHERE id='native:quiet'`, now.Unix()-c.after); err != nil {
+				t.Fatal(err)
+			}
+			clock += 2 * sendHour
+		}
+		if err := s.SweepSES(t.Context(), clock); err != nil {
 			t.Fatal(err)
 		}
 		if got := newDomainUsed(t, s, "quiet.example"); got != c.want {

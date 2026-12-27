@@ -25,9 +25,14 @@ const (
 	oldKeyKept = 7*24*time.Hour + time.Hour
 )
 
-func (k DomainKeeper) fresh(at int64) bool {
-	return at > 0 && k.Now().Unix()-at <= int64(checkCounts/time.Second)
+// recent is true of something seen at at, no longer than age ago. A time in the future is a
+// wrong clock's: how old that is nobody knows, so it counts for nothing.
+func (k DomainKeeper) recent(at int64, age time.Duration) bool {
+	old := k.now().Unix() - at
+	return at > 0 && old >= -int64(clockSlack/time.Second) && old <= int64(age/time.Second)
 }
+
+func (k DomainKeeper) fresh(at int64) bool { return k.recent(at, checkCounts) }
 
 // advance ends a retired key whose time is over and makes the next key when the active one is
 // old, or when there is none after a reset. A key that does not open is not replaced here.
@@ -36,7 +41,7 @@ func (k DomainKeeper) advance(ctx context.Context, l domainLabel) error {
 	if err != nil {
 		return err
 	}
-	now := k.Now()
+	now := k.now()
 	if old := slot(keys, mailmsg.DKIMRetiring); old != nil && now.Unix() >= old.keep {
 		res, err := k.DB.ExecContext(ctx, `UPDATE mail_domain_keys SET state = 'removable', sealed = '', key_check = 'not_checked', ok_at = 0, seen_at = 0, ready_at = 0
  WHERE binding_id = ? AND selector = ? AND generation = ? AND state = 'retiring'`, l.ID, old.selector, old.generation)
@@ -58,7 +63,7 @@ func (k DomainKeeper) stage(ctx context.Context, l domainLabel, keys []domainKey
 	if k.Publisher == nil || slot(keys, mailmsg.DKIMNext) != nil || slot(keys, mailmsg.DKIMRetiring) != nil {
 		return false, nil
 	}
-	now := k.Now()
+	now := k.now()
 	var free *domainKey
 	var last int64
 	for i, d := range keys {
@@ -93,7 +98,7 @@ func (k DomainKeeper) switchKeys(ctx context.Context, l domainLabel, opened map[
 	if err != nil {
 		return err
 	}
-	now := k.Now()
+	now := k.now()
 	next, active := slot(keys, mailmsg.DKIMNext), slot(keys, mailmsg.DKIMActive)
 	if next == nil || slot(keys, mailmsg.DKIMRetiring) != nil || next.ready == 0 || now.Unix() < next.ready || next.keyCheck != checkOK || !k.fresh(next.okAt) || !k.delegated(keys) {
 		return nil
@@ -124,7 +129,7 @@ func (k DomainKeeper) switchKeys(ctx context.Context, l domainLabel, opened map[
 		}
 	}
 	// Another replica may have seen a failure since the keys were read, so the write asks again.
-	oldest := k.Now().Add(-checkCounts).Unix()
+	oldest := k.now().Add(-checkCounts).Unix()
 	sealed, err := mailmsg.ActivateHostedDKIM(key, k.owner(l, next.selector, next.generation, next.state), k.Wrap, now)
 	if err != nil {
 		return err
@@ -179,7 +184,7 @@ func (k DomainKeeper) withdraw(ctx context.Context, l domainLabel) error {
 		}
 		res, err := k.DB.ExecContext(ctx, `UPDATE mail_domain_keys SET published_at = 0, idle_from = ?, key_check = 'not_checked' WHERE binding_id = ? AND selector = ? AND generation = ? AND state = 'removable'
  AND EXISTS(SELECT 1 FROM mail_domain_labels WHERE binding_id = ? AND put_at = ? AND held = '')`,
-			k.Now().Add(dkimRecordTTL).Unix(), l.ID, d.selector, d.generation, l.ID, l.putAt)
+			k.now().Add(dkimRecordTTL).Unix(), l.ID, d.selector, d.generation, l.ID, l.putAt)
 		if err := oneRow(res, err); err != nil {
 			return err
 		}
@@ -217,6 +222,10 @@ func (k DomainKeeper) Name(ctx context.Context, id string) (string, error) {
 // to others or came from a backup, and ends a hold after a restore. The records follow, then a
 // new key, which signs only after its own wait: until then the domain sends nothing.
 func (k DomainKeeper) Reset(ctx context.Context, id string) error {
+	k, err := k.onStoreClock(ctx)
+	if err != nil {
+		return err
+	}
 	tx, err := k.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -232,7 +241,7 @@ func (k DomainKeeper) Reset(ctx context.Context, id string) error {
 	case held == holdConflict:
 		return ErrDomainLabel
 	}
-	now := k.Now().Unix()
+	now := k.now().Unix()
 	for _, selector := range domainSelectors { // a missing row says nothing about its record
 		if _, err := tx.ExecContext(ctx, `INSERT INTO mail_domain_keys(binding_id, selector, org_id, generation, state, sealed, published_at, delegation, key_check, checked_at, ok_at, seen_at, cache_seconds, ready_at,
  created_at, activated_at, keep_until, idle_from, request_id)
@@ -311,6 +320,10 @@ type rotationRequest struct {
 
 // Rotations answers the holders' requests for a new key of these cells' domains.
 func (k DomainKeeper) Rotations(ctx context.Context, cells []string) error {
+	k, err := k.onStoreClock(ctx)
+	if err != nil {
+		return err
+	}
 	feed, err := newSuiteFeed(k.Dir)
 	if err != nil {
 		return err

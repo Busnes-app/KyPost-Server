@@ -89,6 +89,10 @@ func (k DomainKeeper) SendGrant(ctx context.Context, domain, org string, cells [
 	if domain == "" || org == "" {
 		return SendGrant{}, ErrDomainGone
 	}
+	k, err := k.onStoreClock(ctx)
+	if err != nil {
+		return SendGrant{}, err
+	}
 	rows, err := k.labels(ctx, `WHERE d.domain = ? AND d.org_id = ? AND d.state = 'verified' AND d.scope <> ''`, domain, org)
 	if err != nil {
 		return SendGrant{}, err
@@ -104,21 +108,21 @@ func (k DomainKeeper) SendGrant(ctx context.Context, domain, org string, cells [
 		}
 		return waits("not verified now")
 	}
-	l, now := rows[0], k.Now()
+	l := rows[0]
 	scope = l.scope
 	switch {
 	case !slices.Contains(cells, l.cell):
 		return waits("another cell's organisation")
 	case l.sendHeld:
 		return waits("held by staff")
-	case l.dmarcOK == 0 || now.Unix()-l.dmarcOK >= int64(dmarcCounts/time.Second):
+	case !k.recent(l.dmarcOK, dmarcCounts):
 		return waits("no enforced DMARC policy")
 	}
 	o, err := LookupOrg(ctx, k.DB, org)
 	if err != nil {
 		return SendGrant{}, err
 	}
-	if allowed, _ := o.ExternalAllowed(now); !allowed {
+	if allowed, _ := o.ExternalAllowed(k.now()); !allowed {
 		return waits("no settled payment")
 	}
 	keys, err := k.keys(ctx, l)
@@ -143,15 +147,14 @@ func (k DomainKeeper) SendGrant(ctx context.Context, domain, org string, cells [
 		seen = min(seen, d.checked)
 	}
 	until := min(seen+int64(checkCounts/time.Second), l.dmarcOK+int64(dmarcCounts/time.Second)) - int64(sendTime/time.Second)
+	now := k.now()
 	if now.Unix() >= until {
 		return waits("its evidence is about to run out")
 	}
-	g := SendGrant{Binding: l.ID, Scope: l.scope, Key: private, Until: time.Unix(until, 0)}
-	// The week is counted on the store's clock, by which it was started: a replica whose clock is
-	// ahead must not end it early.
-	if now, err = storeNow(ctx, k.DB, now); err != nil {
-		return SendGrant{}, err
-	}
+	// Until in this process's time, on its monotonic clock: a change of the system's time moves
+	// it neither way.
+	end := now.Add(time.Unix(until, 0).Sub(now)).Add(-k.skew)
+	g := SendGrant{Binding: l.ID, Scope: l.scope, Key: private, Until: end}
 	if l.sendSince == 0 || now.Unix() < l.sendSince+int64(newDomainWeek/time.Second) {
 		g.NewDomain = registrable(l.Domain)
 	}
@@ -178,22 +181,18 @@ func (k DomainKeeper) noteFirstSend(ctx context.Context, l domainLabel) error {
 	} else if err != nil {
 		return err
 	}
-	now, err := storeNow(ctx, k.DB, k.Now())
-	if err != nil {
-		return err
-	}
-	_, err = k.DB.ExecContext(ctx, `UPDATE mail_domain_labels SET send_since = ? WHERE binding_id = ? AND send_since = 0`, now.Unix(), l.ID)
+	_, err := k.DB.ExecContext(ctx, `UPDATE mail_domain_labels SET send_since = ? WHERE binding_id = ? AND send_since = 0`, k.now().Unix(), l.ID)
 	return err
 }
 
 // checkDMARC looks at the domain's DMARC policy now and then. A domain that lets everybody
 // forge its mail sends nothing; no usable answer changes nothing.
 func (k DomainKeeper) checkDMARC(ctx context.Context, l domainLabel) error {
-	now, every := k.Now().Unix(), dmarcEvery
+	now, every := k.now().Unix(), dmarcEvery
 	if l.dmarcOK == 0 {
 		every = dmarcEveryOpen
 	}
-	if now-l.dmarcAt < int64(every/time.Second) {
+	if k.recent(l.dmarcAt, every-time.Second) {
 		return nil
 	}
 	enforced, err := mailmsg.DMARCEnforced(ctx, l.Domain, func(ctx context.Context, name string) ([]string, error) {
