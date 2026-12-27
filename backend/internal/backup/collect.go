@@ -2,6 +2,7 @@ package backup
 
 import (
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -281,7 +283,7 @@ func (s *Service) collect(ctx context.Context) (recoveryclient.Payload, error) {
 	if err := tombstoneKeyCollected(ctx, s.dirs.State, have); err != nil {
 		return empty, err
 	}
-	if err := domainKeyCollected(ctx, s.dirs.State, have); err != nil {
+	if err := domainKeyCollected(ctx, files, scratch); err != nil {
 		return empty, err
 	}
 	if len(imaps) > 0 {
@@ -369,20 +371,40 @@ func tombstoneKeyCollected(ctx context.Context, stateDir string, have map[string
 	return nil
 }
 
-// domainKeyCollected refuses a capsule with customers' DKIM keys that nothing could open.
-func domainKeyCollected(ctx context.Context, stateDir string, have map[string]bool) error {
-	if !have["state/"+tenancy.File] || have["private/"+tenancy.DomainKeyFile] {
+// domainKeyCollected refuses a capsule with customers' DKIM keys that its own key file does
+// not open. It reads the collected copies: the live rows may have changed since.
+func domainKeyCollected(ctx context.Context, files []recoveryclient.File, scratch string) error {
+	dir, err := os.MkdirTemp(scratch, "domain-keys-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	found := false
+	for _, f := range files {
+		if f.Path == "state/"+tenancy.File || f.Path == "private/"+tenancy.DomainKeyFile {
+			found = found || f.Path == "state/"+tenancy.File
+			if err := os.WriteFile(filepath.Join(dir, filepath.Base(f.Path)), f.Data, 0600); err != nil {
+				return err
+			}
+		}
+	}
+	if !found {
 		return nil
 	}
-	db, err := tenancy.Open(stateDir, false)
+	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: filepath.Join(dir, tenancy.File)}).String()+"?mode=ro")
 	if err != nil {
 		return err
 	}
 	defer db.Close()
-	if n, err := tenancy.SealedDomainKeys(ctx, db); err != nil || n > 0 {
-		return errors.Join(err, fmt.Errorf("refusing to seal customers' DKIM keys without private/%s", tenancy.DomainKeyFile))
+	var tables int // none in a copy taken before the first start of this version
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='mail_domain_keys'`).Scan(&tables); err != nil || tables == 0 {
+		return err
 	}
-	return nil
+	key, keyErr := cryptutil.LoadKey(filepath.Join(dir, tenancy.DomainKeyFile))
+	if ok, err := tenancy.DomainKeysOpen(ctx, db, key); err != nil || ok {
+		return err
+	}
+	return errors.Join(fmt.Errorf("refusing to seal customers' DKIM keys that private/%s does not open", tenancy.DomainKeyFile), keyErr)
 }
 
 // validateDependencies refuses a capsule whose stored identities cannot be

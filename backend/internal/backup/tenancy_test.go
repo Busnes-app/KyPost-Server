@@ -1,8 +1,10 @@
 package backup
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,8 +12,10 @@ import (
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/capsule"
+	"github.com/Busnes-app/ky-primitives/recoveryclient"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/volumes"
@@ -202,17 +206,48 @@ func TestDomainKeysNeedTheirKeyInTheCapsule(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	wrap := bytes.Repeat([]byte{7}, 32)
+	_, sealed, err := mailmsg.NewHostedDKIM(mailmsg.HostedDKIMOwner{Domain: "acme.example", Selector: "k1", State: mailmsg.DKIMActive}, wrap, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := db.Exec(`INSERT INTO mail_domain_keys(binding_id, selector, org_id, generation, state, sealed, published_at, delegation, key_check, checked_at, ok_at, seen_at, cache_seconds, ready_at, created_at, activated_at, keep_until, idle_from, request_id)
- VALUES('b1', 'k1', '` + keptOrg + `', 1, 'active', 'sealed', 0, '', '', 0, 0, 0, 0, 0, 1, 1, 0, 0, '')`); err != nil {
+ VALUES('b1', 'k1', '`+keptOrg+`', 1, 'active', ?, 0, '', '', 0, 0, 0, 0, 0, 1, 1, 0, 0, '')`, sealed); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Run(context.Background()); err == nil || !strings.Contains(err.Error(), tenancy.DomainKeyFile) {
 		t.Fatal("sealed customers' DKIM keys without their key:", err)
 	}
-	if err := os.WriteFile(filepath.Join(s.dirs.Secret, tenancy.DomainKeyFile), []byte(strings.Repeat("A", 43)+"=\n"), 0o600); err != nil {
-		t.Fatal(err)
+	write := func(key []byte) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(s.dirs.Secret, tenancy.DomainKeyFile), []byte(base64.StdEncoding.EncodeToString(key)+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(bytes.Repeat([]byte{8}, 32))
+	if _, err := s.Run(context.Background()); err == nil || !strings.Contains(err.Error(), tenancy.DomainKeyFile) {
+		t.Fatal("sealed customers' DKIM keys with another key:", err)
+	}
+	write(wrap)
+	// One damaged row must not stop every backup.
+	for _, q := range []string{`CREATE TEMP TABLE k2 AS SELECT * FROM mail_domain_keys`, `UPDATE k2 SET selector = 'k2', generation = 2, state = 'next'`,
+		`INSERT INTO mail_domain_keys SELECT * FROM k2`, `UPDATE mail_domain_keys SET sealed = 'x' WHERE selector = 'k1'`} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, err := s.Run(context.Background()); err != nil {
 		t.Fatal("refused with the key:", err)
+	}
+	// The copy decides, not the live rows, which a purge may have removed since.
+	raw, err := state.SnapshotDB(t.Context(), filepath.Join(s.dirs.State, tenancy.File), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`DELETE FROM mail_domain_keys`); err != nil {
+		t.Fatal(err)
+	}
+	if err := domainKeyCollected(t.Context(), []recoveryclient.File{{Path: "state/" + tenancy.File, Data: raw}}, t.TempDir()); err == nil {
+		t.Error("the copy's keys were not noticed")
 	}
 }

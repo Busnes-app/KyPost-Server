@@ -73,15 +73,29 @@ func NewHostedDKIM(o HostedDKIMOwner, wrap []byte, now time.Time) (DKIMKey, stri
 	return k, string(sealed), err
 }
 
-// OpenHostedDKIM opens a sealed key only if it is exactly o's.
-func OpenHostedDKIM(sealed string, o HostedDKIMOwner, wrap []byte) (DKIMKey, error) {
+func openHostedDKIM(sealed string, wrap []byte) ([]byte, error) {
 	env, ok := cryptutil.ParseEnvelope([]byte(sealed))
 	if !ok {
-		return DKIMKey{}, ErrHostedDKIM
+		return nil, ErrHostedDKIM
 	}
 	raw, err := cryptutil.OpenAssociated(env, wrap, []byte(hostedDKIMContext))
 	if err != nil {
-		return DKIMKey{}, ErrHostedDKIM
+		return nil, ErrHostedDKIM
+	}
+	return raw, nil
+}
+
+// HostedDKIMOpens reports whether wrap opens a sealed key, whoever's it is.
+func HostedDKIMOpens(sealed string, wrap []byte) bool {
+	_, err := openHostedDKIM(sealed, wrap)
+	return err == nil
+}
+
+// OpenHostedDKIM opens a sealed key only if it is exactly o's.
+func OpenHostedDKIM(sealed string, o HostedDKIMOwner, wrap []byte) (DKIMKey, error) {
+	raw, err := openHostedDKIM(sealed, wrap)
+	if err != nil {
+		return DKIMKey{}, err
 	}
 	var r hostedDKIMRecord
 	if json.Unmarshal(raw, &r) != nil || r.Version != hostedDKIMVersion || r.Owner != o ||

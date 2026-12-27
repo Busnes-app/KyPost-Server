@@ -312,6 +312,40 @@ func TestDomainKeeperFence(t *testing.T) {
 			}
 		})
 	}
+	ends["held"] = func(f *keeperFixture) {
+		if _, err := f.g.DB.Exec(`UPDATE mail_domain_labels SET held = 'conflict'`); err != nil {
+			f.Fatal(err)
+		}
+	}
+	for name, end := range ends {
+		t.Run("what was seen/"+name, func(t *testing.T) {
+			f := newKeeper(t)
+			f.domain(DomainVerified, 1)
+			f.pass()
+			f.point()
+			due, err := f.k.labels(t.Context(), ``)
+			if err != nil || len(due) != 1 {
+				t.Fatal(due, err)
+			}
+			keys, err := f.k.keys(t.Context(), due[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			private, err := mailmsg.OpenHostedDKIM(keys[0].sealed, f.k.owner(due[0], "k1", 1, mailmsg.DKIMActive), f.k.Wrap)
+			if err != nil {
+				t.Fatal(err)
+			}
+			keys[0].published = f.now.Unix()
+			end(f)
+			f.now = f.now.Add(time.Second)
+			if err := f.k.observe(t.Context(), due[0], keys[0], private); !errors.Is(err, errBindingMoved) || f.num("k.ok_at")+f.num("k.ready_at") != 0 {
+				t.Error("a key counts as right:", err)
+			}
+			if err := f.k.checkProof(t.Context(), due[0]); name != "held" && (!errors.Is(err, errBindingMoved) || f.num("l.proof_ok_at") == f.now.Unix()) {
+				t.Error("a proof counts:", err)
+			}
+		})
+	}
 }
 
 func TestDomainKeeperTwoAtOnce(t *testing.T) {
@@ -524,10 +558,14 @@ func TestDomainKeeperCacheWait(t *testing.T) {
 		wait   time.Duration
 	}{
 		"never seen wrong":     {nil, 24 * time.Hour},
-		"wrong for two hours":  {&dnscheck.Answer{Result: dnscheck.Absent, TTL: 2 * time.Hour}, 2 * time.Hour},
+		"absent for two hours": {&dnscheck.Answer{Result: dnscheck.Absent, TTL: 2 * time.Hour}, 3 * time.Hour},
+		"absent for five":      {&dnscheck.Answer{Result: dnscheck.Absent, TTL: 5 * time.Hour}, 5 * time.Hour},
+		"a record, 1 s left":   {&dnscheck.Answer{Result: dnscheck.Found, TXT: []string{"x"}, TTL: time.Second}, 24 * time.Hour},
+		"a record, two days":   {&dnscheck.Answer{Result: dnscheck.Found, TXT: []string{"x"}, TTL: 48 * time.Hour}, 48 * time.Hour},
+		"a wrong CNAME":        {&dnscheck.Answer{Result: dnscheck.Absent, Aliases: []string{"x.example"}, TTL: time.Second}, 24 * time.Hour},
 		"wrong, time unknown":  {&dnscheck.Answer{Result: dnscheck.Absent}, 24 * time.Hour},
 		"wrong for a month":    {&dnscheck.Answer{Result: dnscheck.Absent, TTL: 30 * 24 * time.Hour}, 7 * 24 * time.Hour},
-		"short, record's own":  {&dnscheck.Answer{Result: dnscheck.Absent, TTL: time.Second}, 10 * time.Minute},
+		"absent, 1 s left":     {&dnscheck.Answer{Result: dnscheck.Absent, TTL: time.Second}, 3 * time.Hour},
 		"resolver kept a fail": {&dnscheck.Answer{Result: dnscheck.Bogus}, 10 * time.Minute},
 	} {
 		t.Run(what, func(t *testing.T) {
@@ -551,7 +589,7 @@ func TestDomainKeeperCacheWait(t *testing.T) {
 			}
 			delete(f.zone.public, name)
 			f.pass()
-			if got := f.num("k.ready_at") - f.now.Unix(); got != max(int64(c.wait/time.Second), 600) {
+			if got := f.num("k.ready_at") - f.now.Unix(); got != max(int64(c.wait/time.Second), int64(absentCache/time.Second)) {
 				t.Errorf("waits %d s after the failure", got)
 			}
 		})
@@ -564,8 +602,8 @@ func TestDomainKeeperCacheWait(t *testing.T) {
 		f.pass()
 		delete(f.zone.public, name)
 		f.pass()
-		if got := f.num("k.ready_at") - f.now.Unix(); got != 3600 {
-			t.Errorf("waits %d s, want an hour", got)
+		if got := f.num("k.ready_at") - f.now.Unix(); got != int64(absentCache/time.Second) {
+			t.Errorf("waits %d s, want three hours", got)
 		}
 	})
 }
@@ -769,6 +807,16 @@ func TestPurgeRestoredWithoutPublisher(t *testing.T) {
 		t.Fatal("purged with a record in DNS:", err)
 	}
 	delete(f.zone.records, target)
+	// A label taken over from the feed has no suffix of its own, so without the setting the
+	// wrong names would be looked up, and be absent.
+	if _, err := f.g.DB.Exec(`UPDATE mail_domain_labels SET suffix = ''`); err != nil {
+		t.Fatal(err)
+	}
+	unset := f.k
+	unset.Suffix, unset.Settings = "", errors.New("the settings are gone")
+	if err := unset.PurgeOrg(t.Context(), orgOne); !errors.Is(err, unset.Settings) {
+		t.Fatal("purged without the settings:", err)
+	}
 	if err := f.k.PurgeOrg(t.Context(), orgOne); err != nil {
 		t.Fatal(err)
 	}
@@ -795,8 +843,8 @@ func TestDomainKeeperPurge(t *testing.T) {
 		}
 		return n
 	}
-	if n, err := SealedDomainKeys(t.Context(), f.g.DB); err != nil || n != 2 || rows(orgOne) != 4 {
-		t.Fatal(n, err, rows(orgOne))
+	if rows(orgOne) != 4 {
+		t.Fatal(rows(orgOne))
 	}
 	f.org("deleted", 9, true)
 	if err := f.k.PurgeOrg(t.Context(), orgOne); !errors.Is(err, errStillPublishing) || rows(orgOne) != 4 {
