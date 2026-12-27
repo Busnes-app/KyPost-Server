@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -497,5 +498,77 @@ func TestArchivedMultiRecipientReplay(t *testing.T) {
 	}
 	if err := s.Acknowledge(ctx, "maddy", "multi", "lost", strings.Repeat("0", 64)); !errors.Is(err, ErrLease) {
 		t.Fatalf("wrong-digest ACK replay: %v", err)
+	}
+}
+
+// The tombstone of a delivery to an organisation's own domain knows its recipients again without
+// naming them, whoever has those addresses now.
+func TestArchivedOwnDomainRecipients(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(filepath.Join(t.TempDir(), "holding"), proofLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	const scope = ".aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	own, holder, other := "info@acme.example"+scope+".invalid", "alice@example.test"+scope+".holder.invalid", "else@acme.example"+scope+".invalid"
+	bind := func(id, address string) error { return s.Bind(ctx, "maddy", id, "sender@outside.test", address) }
+	for _, address := range []string{own, holder, other} {
+		if err := s.SetRoute(ctx, proofRoute(address, "alice", 1)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []string{"mixed", "only"} {
+		if err := errors.Join(bind(id, own), bind(id, holder)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	createImport(t, s, "mixed")
+	if err := s.Accept(ctx, "maddy", "only", "sender@outside.test", bytes.NewReader(importRaw)); err != nil {
+		t.Fatal(err)
+	}
+	for id, plain := range map[string][]string{"mixed": {"alias@example.test", "alice@example.test", "hidden@example.test"}, "only": nil} {
+		d, err := s.Claim(ctx, "maddy", id, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Acknowledge(ctx, "maddy", id, d.Lease, d.Digest); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.ScrubArchived(ctx, nil, func(a string) bool {
+			if strings.HasSuffix(a, ".invalid") {
+				t.Errorf("%s: the tombstone names %q", id, a)
+			}
+			return false
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var recipients string
+		if err := s.db.QueryRow("SELECT recipients FROM archived WHERE id=?", id).Scan(&recipients); err != nil {
+			t.Fatal(err)
+		}
+		var named []string
+		tokens := 0
+		for r := range strings.SplitSeq(recipients, "\n") {
+			if strings.Contains(r, "@") {
+				named = append(named, r)
+			} else {
+				tokens++
+			}
+		}
+		slices.Sort(named)
+		if !slices.Equal(named, plain) || tokens != 2 {
+			t.Errorf("%s: recipients %q", id, recipients)
+		}
+		if err := errors.Join(bind(id, own), bind(id, holder)); err != nil {
+			t.Errorf("%s: its own recipients again: %v", id, err)
+		}
+		if err := bind(id, other); !errors.Is(err, ErrConflict) {
+			t.Errorf("%s: another recipient: %v", id, err)
+		}
+	}
+	var left int
+	if err := s.db.QueryRow("SELECT count(*) FROM mail_block_rcpts").Scan(&left); err != nil || left != 0 {
+		t.Errorf("%d tokens left, %v", left, err)
 	}
 }

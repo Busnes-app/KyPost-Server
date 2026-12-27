@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
 // Addresses on an organisation's own mail domain (KyIdentity-server
@@ -88,6 +90,24 @@ func WithAccountHolder(ctx context.Context, h AccountHolder) context.Context {
 // of the organisation that holds the domain.
 var ErrAccountHolder = errors.New("only your organization's account holder can change addresses on its own domains")
 
+// ErrCustomDomainsOff is mail for a customer's domain in a store that was not told about those.
+var ErrCustomDomainsOff = errors.New("customers' own mail domains are off here")
+
+// HoldDomains takes the native-domains fence alone. Whoever gives a customer's domain or an
+// organisation to another account holder commits under it: a ledger change holds it too, from its check
+// of both to its commit, and receiving shares it until the mail is written.
+func HoldDomains(configDir string) func(context.Context) (context.Context, func(), error) {
+	return func(ctx context.Context) (context.Context, func(), error) {
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		held, release, err := vol.Lock(ctx, filepath.Join(configDir, NativeDomainsFile), vol.FenceNativeDomains, vol.Gated)
+		if err != nil {
+			cancel()
+			return nil, nil, err
+		}
+		return held, func() { release(); cancel() }, nil
+	}
+}
+
 // admitHolder decides on the change under ctx of an address on d, the zero one for a domain
 // that is not a customer's.
 func admitHolder(ctx context.Context, d CustomDomain) error {
@@ -104,9 +124,37 @@ func admitHolder(ctx context.Context, d CustomDomain) error {
 // customKey is the ledger key of address on the domain bound with scope.
 func customKey(address, scope string) string { return address + "." + scope + customSuffix }
 
-// splitCustomKey reads a ledger key of an address on a customer's domain.
+// holderSuffix ends the key of mail for an organisation's postmaster@ or abuse@, which goes to
+// its account holder's own address: "one@platform.<scope>.holder.invalid". Routes and bindings
+// hold it, the ledger never does: the row behind it is the address's own (LedgerKey). It keeps
+// the domain the mail was for, and the row's generation keeps the holder's.
+const holderSuffix = ".holder" + customSuffix
+
+func holderKey(address, scope string) string { return address + "." + scope + holderSuffix }
+
+// HolderScope is the scope of the domain a holder's key names, "" for any other key.
+func HolderScope(key string) string {
+	if !strings.HasSuffix(key, holderSuffix) {
+		return ""
+	}
+	_, scope, _ := splitCustomKey(key)
+	return scope
+}
+
+// LedgerKey is the key of the ledger row behind key.
+func LedgerKey(key string) string {
+	if HolderScope(key) != "" {
+		return VisibleAddress(key)
+	}
+	return key
+}
+
+// splitCustomKey reads a key of mail for a customer's domain: a ledger key or a holder's.
 func splitCustomKey(key string) (address, scope string, ok bool) {
-	rest, ok := strings.CutSuffix(key, customSuffix)
+	rest, ok := strings.CutSuffix(key, holderSuffix)
+	if !ok {
+		rest, ok = strings.CutSuffix(key, customSuffix)
+	}
 	dot := strings.LastIndexByte(rest, '.')
 	if !ok || dot < 0 || !config.ValidOrgID(rest[dot+1:]) {
 		return key, "", false
@@ -124,7 +172,7 @@ func VisibleAddress(key string) string {
 // validCustomKey reports whether key is one the ledger may hold.
 func validCustomKey(key string) bool {
 	address, _, ok := splitCustomKey(key)
-	if !ok {
+	if !ok || HolderScope(key) != "" {
 		return false
 	}
 	canonical, err := CanonicalNativeAddress(address)
@@ -204,12 +252,31 @@ func (s *LifecycleStore) OwnsCustomDomain(ctx context.Context, address, issuer, 
 // CustomKeyStands reports whether mail bound to a ledger key may still go to its owner: the
 // key's domain is bound with the key's scope, to the owner's organisation. A binding is as old
 // as the RCPT it was made for, and the ledger's row follows the domain only within a minute.
-// Always true for an address that is not on a customer's domain, and for a store that was not
-// told about those: it cannot know.
+// Mail for postmaster@ or abuse@ also needs the owner to be the account holder still, as far as
+// KyIdentity names one. Always true for an address that is not on a customer's domain. A store
+// that was not told about those cannot know, which is an error: the mail waits.
+//
+// Callers hold the native-domains fence, which HoldDomains takes before a domain or its holder
+// passes to somebody else, so the answer stands until they let go.
 func (s *LifecycleStore) CustomKeyStands(ctx context.Context, key, issuer, subject string) (bool, error) {
 	address, scope, custom := splitCustomKey(key)
-	if !custom || s.Custom == nil {
+	switch {
+	case !custom:
 		return true, nil
+	case s.Custom == nil:
+		return false, ErrCustomDomainsOff
+	case HolderScope(key) != "":
+		live, err := s.live(ctx, "")
+		if err != nil {
+			return false, err
+		}
+		for _, d := range live {
+			if d.Scope == scope && (d.HolderSubject == "" || d.HolderIssuer == issuer && d.HolderSubject == subject) {
+				org, err := s.Custom.SubjectOrg(ctx, issuer, subject)
+				return err == nil && org != "" && org == d.Org, err
+			}
+		}
+		return false, nil
 	}
 	return s.holdsDomain(ctx, address, scope, issuer, subject)
 }
@@ -246,7 +313,7 @@ func (s *LifecycleStore) addressOrHolder(ctx context.Context, address string) (N
 
 // holderAddress is the account holder's own address, which gets the mail for an
 // organisation's postmaster@ and abuse@ while it has no active address of that name
-// (RFC 5321, 4.5.1; RFC 2142).
+// (RFC 5321, 4.5.1; RFC 2142). Its key names the domain's scope (holderSuffix).
 func (s *LifecycleStore) holderAddress(ctx context.Context, address string, d CustomDomain) (x NativeAddress, err error) {
 	local, _, _ := strings.Cut(strings.ToLower(address), "@")
 	if local != "postmaster" && local != "abuse" || d.HolderSubject == "" {
@@ -259,7 +326,7 @@ func (s *LifecycleStore) holderAddress(ctx context.Context, address string, d Cu
 		}
 		row, ok, err := r.Address(a.Address)
 		if ok {
-			x = row.public(a.Address)
+			x = row.public(holderKey(a.Address, d.Scope))
 		}
 		return err
 	})

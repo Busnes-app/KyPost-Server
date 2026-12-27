@@ -89,7 +89,7 @@ func (s *LifecycleStore) nativeAddress(ctx context.Context, address string) (Nat
 // ledgerAddress reads one address by its key.
 func (s *LifecycleStore) ledgerAddress(ctx context.Context, address string) (a NativeAddress, err error) {
 	err = s.authority().View(ctx, func(r authorityReader) error {
-		x, ok, err := r.Address(address)
+		x, ok, err := r.Address(LedgerKey(address))
 		if ok {
 			a = x.public(address)
 		}
@@ -104,6 +104,7 @@ func (s *LifecycleStore) ledgerAddress(ctx context.Context, address string) (a N
 // NativeAddressMailboxes lists every mailbox that has held address, oldest first;
 // none when the ledger has no such address. It takes a key too, as a frozen binding holds.
 func (s *LifecycleStore) NativeAddressMailboxes(address string) (held []string, err error) {
+	address = LedgerKey(address)
 	if !validCustomKey(address) {
 		if address, err = CanonicalNativeAddress(address); err != nil {
 			return nil, err

@@ -791,7 +791,7 @@ func (r *receivingRuntime) bindingsRetired(ctx context.Context, bindings []ingre
 
 func retiredBinding(addresses map[string]sso.NativeAddress, bindings []ingress.Binding) bool {
 	return slices.ContainsFunc(bindings, func(b ingress.Binding) bool {
-		x := addresses[b.Address]
+		x := addresses[sso.LedgerKey(b.Address)]
 		return x.Mailbox != b.Mailbox || x.State != "active" || x.Generation != b.Generation
 	})
 }
