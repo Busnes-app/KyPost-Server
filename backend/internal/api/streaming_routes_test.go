@@ -17,6 +17,7 @@ var streamingFuncs = map[string]string{
 	"detachedBackup":       "/api/admin/backup/run",
 	"handleContactsExport": "/api/contacts/export",
 	"handleExportDownload": "/api/export/t",
+	"handleExportMessages": "/api/export/t/messages",
 	"receiveImport":        "/api/import/t",
 }
 

@@ -16,13 +16,15 @@ import (
 )
 
 // ExportMessage is one stored message as an export writes it: the exact raw
-// bytes plus the envelope sender (empty when no delivery receipt holds one)
-// and the stored date.
+// bytes plus the envelope sender (empty when no delivery receipt holds one),
+// the stored date and the SHA-256 of the message as it came, which the raw bytes
+// no longer have once this server encrypted them.
 type ExportMessage struct {
 	ID     int64
 	Folder string
 	Sender string
 	At     time.Time
+	Digest string
 	Raw    []byte
 }
 
@@ -71,43 +73,89 @@ func (c *Client) ExportCount(ctx context.Context, folders []string) (int, error)
 	return total, nil
 }
 
+// ExportLeft is how many live messages with an ID above after each folder holds now; only
+// folder, unless it is "".
+func (c *Client) ExportLeft(ctx context.Context, folder string, after int64) (map[string]int, error) {
+	defer runtime.KeepAlive(c)
+	if err := c.checkAccess(ctx); err != nil {
+		return nil, err
+	}
+	if c.store.shared != nil {
+		return c.store.exportLeftShared(ctx, folder, after)
+	}
+	rows, err := c.store.db.QueryContext(ctx, "SELECT folder, count(*) FROM messages WHERE id>? AND raw IS NOT NULL AND (?='' OR folder=?) GROUP BY folder", after, folder, folder)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	left := map[string]int{}
+	for rows.Next() {
+		var name string
+		var n int
+		if err := rows.Scan(&name, &n); err != nil {
+			return nil, err
+		}
+		left[name] = n
+	}
+	return left, rows.Err()
+}
+
 // Export calls fn for every live message in folders, oldest first, holding
 // one message in memory at a time. A message moved or deleted mid-export is
 // skipped. Admission is rechecked on every page.
 func (c *Client) Export(ctx context.Context, folders []string, fn func(ExportMessage) error) error {
-	defer runtime.KeepAlive(c)
 	for _, folder := range folders {
-		for after := int64(0); ; {
-			if err := c.checkAccess(ctx); err != nil {
-				return err
-			}
-			page, err := c.store.exportPage(ctx, folder, after)
-			if err != nil {
-				return err
-			}
-			for _, m := range page {
-				after = m.ID
-				if m.Raw, err = c.store.Raw(ctx, folder, m.ID); errors.Is(err, ErrNotFound) {
-					continue
-				} else if err != nil {
-					return err
-				}
-				if err = fn(m); err != nil {
-					return err
-				}
-			}
-			if len(page) < exportPage {
-				break
-			}
+		if err := c.ExportAfter(ctx, folder, 0, fn); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// exportRow is one exported message's ID, stored date and receipt envelope.
+// ExportAfter is Export for one folder, or "" for the whole mailbox in the order of its IDs,
+// from the first message with an ID above after. A message keeps its ID when it is moved, so
+// going through the whole mailbox by ID neither skips nor repeats one.
+func (c *Client) ExportAfter(ctx context.Context, folder string, after int64, fn func(ExportMessage) error) error {
+	defer runtime.KeepAlive(c)
+	var missed ExportMessage
+pages:
+	for {
+		if err := c.checkAccess(ctx); err != nil {
+			return err
+		}
+		page, err := c.store.exportPage(ctx, folder, after)
+		if err != nil {
+			return err
+		}
+		for _, m := range page {
+			m.Raw, err = c.store.Raw(ctx, m.Folder, m.ID)
+			gone := errors.Is(err, ErrNotFound)
+			if gone && folder == "" && (m.ID != missed.ID || m.Folder != missed.Folder) {
+				// Deleted, or moved since the page was read: look again from here.
+				missed = m
+				continue pages
+			}
+			after = m.ID
+			if gone {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if err = fn(m); err != nil {
+				return err
+			}
+		}
+		if len(page) < exportPage {
+			return nil
+		}
+	}
+}
+
+// exportRow is one exported message's ID, stored date, receipt envelope and digest.
 type exportRow struct {
-	id           int64
-	at, envelope string
+	id                           int64
+	folder, at, envelope, digest string
 }
 
 func (s *Store) exportPage(ctx context.Context, folder string, after int64) ([]ExportMessage, error) {
@@ -123,7 +171,7 @@ func (s *Store) exportPage(ctx context.Context, folder string, after int64) ([]E
 	}
 	out := []ExportMessage{}
 	for _, row := range page {
-		m := ExportMessage{ID: row.id, Folder: folder}
+		m := ExportMessage{ID: row.id, Folder: row.folder, Digest: row.digest}
 		m.At, _ = time.Parse(time.RFC3339, row.at)
 		if row.envelope != "" {
 			var r Receipt
@@ -138,7 +186,11 @@ func (s *Store) exportPage(ctx context.Context, folder string, after int64) ([]E
 }
 
 func (s *Store) exportRows(ctx context.Context, folder string, after int64) ([]exportRow, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT m.id,m.at_utc,coalesce((SELECT envelope FROM receipts WHERE message_id=m.id LIMIT 1),'') FROM messages m WHERE m.folder=? AND m.raw IS NOT NULL AND m.id>? ORDER BY m.id LIMIT ?`, folder, after, exportPage)
+	where, args := "", []any{after, exportPage}
+	if folder != "" {
+		where, args = "m.folder=? AND ", append([]any{folder}, args...)
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT m.id,m.folder,m.at_utc,coalesce((SELECT envelope FROM receipts WHERE message_id=m.id LIMIT 1),''),coalesce((SELECT source_hash FROM incoming_replacements WHERE replacement_id=m.id),m.digest) FROM messages m WHERE `+where+`m.raw IS NOT NULL AND m.id>? ORDER BY m.id LIMIT ?`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -146,7 +198,7 @@ func (s *Store) exportRows(ctx context.Context, folder string, after int64) ([]e
 	var out []exportRow
 	for rows.Next() {
 		var r exportRow
-		if err = rows.Scan(&r.id, &r.at, &r.envelope); err != nil {
+		if err = rows.Scan(&r.id, &r.folder, &r.at, &r.envelope, &r.digest); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -192,6 +244,20 @@ func WriteMboxrd(w io.Writer, m ExportMessage) error {
 		end = "\n\n"
 	}
 	_, err := io.WriteString(w, end)
+	return err
+}
+
+// WriteFramed writes one message for a reader that decrypts it: a JSON line with its ID, folder,
+// sender, date, size and digest, then exactly that many raw bytes.
+func WriteFramed(w io.Writer, m ExportMessage) error {
+	head, err := json.Marshal(map[string]any{"id": m.ID, "folder": m.Folder, "sender": m.Sender, "at": m.At.UTC().Format(time.RFC3339), "size": len(m.Raw), "digest": m.Digest})
+	if err != nil {
+		return err
+	}
+	if _, err = w.Write(append(head, '\n')); err != nil {
+		return err
+	}
+	_, err = w.Write(m.Raw)
 	return err
 }
 

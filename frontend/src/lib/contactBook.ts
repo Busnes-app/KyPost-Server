@@ -434,14 +434,17 @@ export async function localRecipients(addresses: string[], sending: boolean, sig
 export async function localSigners(sender: string) {
   const address = sender.trim().toLowerCase();
   if (!address) return [];
-  return withBook(async rows => {
-    const keys = new Map<string, import("../api/pgp").BoundSignerKey>();
-    for (const row of rows) {
-      if (!row.emails?.some(e => e.value.trim().toLowerCase() === address)) continue;
-      for (const { publicKey, info } of await confirmedKeys(row)) {
-        keys.set(info.fingerprint, { publicKey, verified: true, addresses: [address] });
-      }
+  return withBook(rows => signersIn(rows, address), false);
+}
+
+/** The keys a person confirmed for address, a bare lower-case one. */
+export async function signersIn(rows: Contact[], address: string) {
+  const keys = new Map<string, import("../api/pgp").BoundSignerKey>();
+  for (const row of rows) {
+    if (!row.emails?.some(e => e.value.trim().toLowerCase() === address)) continue;
+    for (const { publicKey, info } of await confirmedKeys(row)) {
+      keys.set(info.fingerprint, { publicKey, verified: true, addresses: [address] });
     }
-    return [...keys.values()];
-  }, false);
+  }
+  return [...keys.values()];
 }

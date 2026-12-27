@@ -113,7 +113,7 @@ func TestOneTimeAuthorityIsSpentOnceAcrossReplicas(t *testing.T) {
 			t.Fatal(err)
 		}
 		if n := race(func(srv *Server) bool {
-			g, refusal := srv.claimExportGrant(token, "user-1", true, sessionHash("tok"), true)
+			g, refusal := srv.claimExportGrant(token, "user-1", true, sessionHash("tok"), true, false)
 			if refusal == "" {
 				srv.endExport(g.User)
 			}

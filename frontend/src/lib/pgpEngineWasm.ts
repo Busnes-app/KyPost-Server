@@ -97,6 +97,10 @@ export const wasmEngine: PgpEngine = {
     });
     return { data: dec.decode(r.data as Uint8Array), signatures: r.signatures as SignatureCheck[], quantumSafe: r.quantumSafe === true };
   },
+  decryptBytes: async ({ armoredMessage, decryptionKeys, verificationKeys, maxBytes }) => {
+    const r = await call("decrypt", { message: bytes(armoredMessage), decryptionKeys: decryptionKeys.map(bytes), verificationKeys: verificationKeys.map(bytes), maxBytes, exact: true });
+    return { data: r.data as Uint8Array, signatures: r.signatures as SignatureCheck[] };
+  },
   reencrypt: async ({ armoredMessage, decryptionKeys, encryptionKey, maxBytes }) => {
     const r = await call("reencrypt", {
       message: bytes(armoredMessage),
