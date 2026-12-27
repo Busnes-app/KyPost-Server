@@ -187,3 +187,30 @@ func TestCustomDomainsEnabled(t *testing.T) {
 		}
 	}
 }
+
+func TestCustomDomainDNS(t *testing.T) {
+	const suffix, resolver = "dkim.mail.example", "[2001:db8::53]:53"
+	for _, c := range []struct {
+		suffix, resolver string
+		ok               bool
+	}{
+		{suffix, resolver, true},
+		{suffix, "unbound:53", true},
+		{"", resolver, false},
+		{suffix + ".", resolver, false},
+		{"DKIM.mail.example", resolver, false},
+		{"example", resolver, false},
+		{strings.Repeat("a.", 95) + "example", resolver, false},
+		{suffix, "", false},
+		{suffix, "unbound", false},
+		{suffix, ":53", false},
+		{suffix, "unbound:0", false},
+		{suffix, "unbound:dns", false},
+	} {
+		t.Setenv(DKIMSuffixEnv, c.suffix)
+		t.Setenv(DomainResolverEnv, c.resolver)
+		if s, r, err := CustomDomainDNS(); (err == nil) != c.ok || c.ok && (s != c.suffix || r != c.resolver) {
+			t.Errorf("%q and %q: %q %q %v", c.suffix, c.resolver, s, r, err)
+		}
+	}
+}

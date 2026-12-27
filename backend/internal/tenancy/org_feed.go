@@ -1,6 +1,7 @@
 package tenancy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -96,31 +97,64 @@ func newSuiteFeed(dir suitedir.Client) (suiteFeed, error) {
 
 // get returns one page, at most 4 MiB. Its errors name the feed, never a URL.
 func (f suiteFeed) get(ctx context.Context, feed string, q url.Values, path ...string) ([]byte, error) {
-	u := f.base.JoinPath(path...)
-	u.RawQuery = q.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	status, raw, err := f.do(ctx, http.MethodGet, feed, q, nil, path...)
 	if err != nil {
 		return nil, err
 	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("tenancy: %s unavailable or oversized", feed)
+	}
+	return raw, nil
+}
+
+// send writes body (nil: none). It returns the status and, for a refusal, KyIdentity's code.
+func (f suiteFeed) send(ctx context.Context, method, feed string, body any, path ...string) (status int, code string, err error) {
+	var in []byte
+	if body != nil {
+		if in, err = json.Marshal(body); err != nil {
+			return 0, "", err
+		}
+	}
+	status, raw, err := f.do(ctx, method, feed, nil, in, path...)
+	if err != nil || status < 300 {
+		return status, "", err
+	}
+	var refusal struct {
+		Error string `json:"error"`
+	}
+	_ = json.Unmarshal(raw, &refusal) // a proxy's page has no code
+	return status, refusal.Error, nil
+}
+
+func (f suiteFeed) do(ctx context.Context, method, feed string, q url.Values, body []byte, path ...string) (int, []byte, error) {
+	u := f.base.JoinPath(path...)
+	u.RawQuery = q.Encode()
+	req, err := http.NewRequestWithContext(ctx, method, u.String(), bytes.NewReader(body))
+	if err != nil {
+		return 0, nil, err
+	}
 	req.SetBasicAuth(f.dir.ClientID, f.dir.ClientSecret)
 	req.Header.Set("Accept", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	resp, err := f.http.Do(req)
 	if err != nil {
 		var uerr *url.Error
 		if errors.As(err, &uerr) {
 			err = uerr.Err
 		}
-		return nil, fmt.Errorf("tenancy: %s: %w", feed, err)
+		return 0, nil, fmt.Errorf("tenancy: %s: %w", feed, err)
 	}
 	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
 	_ = resp.Body.Close()
 	if resp.StatusCode == http.StatusUnauthorized {
-		return nil, suitedir.ErrUnauthorized
+		return 0, nil, suitedir.ErrUnauthorized
 	}
-	if readErr != nil || resp.StatusCode != http.StatusOK || len(raw) > 4<<20 {
-		return nil, fmt.Errorf("tenancy: %s unavailable or oversized", feed)
+	if readErr != nil || len(raw) > 4<<20 {
+		return 0, nil, fmt.Errorf("tenancy: %s unavailable or oversized", feed)
 	}
-	return raw, nil
+	return resp.StatusCode, raw, nil
 }
 
 // validCell reports whether cell is one home region slug.

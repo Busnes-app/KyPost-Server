@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
 // The poller runs only where the switch is on in multi mode, writes this cell's bindings and
@@ -80,6 +82,68 @@ func TestMailDomainPoller(t *testing.T) {
 		t.Error("a malformed answer changed the copy")
 	}
 	if strings.Contains(l, "acme.example") || strings.Contains(l, orgA) || strings.Contains(l, idp.URL) {
+		t.Errorf("the log names a customer or the URL: %s", l)
+	}
+}
+
+// The keeper runs only with the key, stands still during a restore hold, and its log names no
+// customer.
+func TestDomainKeeperWiring(t *testing.T) {
+	fx, logs := newOrgFixture(t)
+	srv := fx.srv
+	setOrg(t, srv.tenancy, orgA, "active", true, `{}`)
+	if _, err := srv.tenancy.Exec(`UPDATE orgs SET home_region = ? WHERE id = ?`, testCell, orgA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.tenancy.Exec(`INSERT INTO mail_domains(id, org_id, domain, state, revision, proof_name, proof, lapsed_at, release_at) VALUES('b1', ?, 'acme.example', 'verified', 1, '_kcdx.acme.example', 'x', 0, 0)`, orgA); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		http.Error(w, "acme.example", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(idp.Close)
+	if err := srv.ssoStore.Save(sso.SSOSettings{Enabled: true, IssuerURL: idp.URL, ClientID: "kypost", ClientSecret: "suite-secret"}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(config.DKIMSuffixEnv, "dkim.mail.example")
+	t.Setenv(config.DomainResolverEnv, "127.0.0.1:1")
+	labels := func() (n int) {
+		if err := srv.tenancy.QueryRow(`SELECT count(*) FROM mail_domain_labels`).Scan(&n); err != nil {
+			t.Error(err)
+		}
+		return n
+	}
+	srv.StartDomainKeeper(context.Background()) // no key: returns at once
+	if labels() != 0 {
+		t.Fatal("it ran without the key")
+	}
+	srv.SetDomainKey(make([]byte, 32))
+	hold := filepath.Join(srv.stateDir, sso.NativeRestoreHoldFile)
+	if err := vol.OpenDocument(hold).Write([]byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.keepDomains(t.Context()); err != nil || labels() != 0 || calls.Load() != 0 {
+		t.Fatal("it ran during a restore hold", err)
+	}
+	if err := vol.RemoveFile(hold); err != nil {
+		t.Fatal(err)
+	}
+	logs.take()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); srv.StartDomainKeeper(ctx) }()
+	var l string
+	for deadline := time.Now().Add(20 * time.Second); !strings.Contains(l, "need attention") && time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		l += logs.take()
+	}
+	cancel()
+	<-done
+	if labels() != 1 || calls.Load() == 0 || !strings.Contains(l, "b1") {
+		t.Errorf("%d labels, %d calls, log %s", labels(), calls.Load(), l)
+	}
+	if strings.Contains(l, "acme") || strings.Contains(l, orgA) || strings.Contains(l, idp.URL) {
 		t.Errorf("the log names a customer or the URL: %s", l)
 	}
 }

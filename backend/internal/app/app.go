@@ -219,8 +219,14 @@ func Run(args []string) (err error) {
 	if tmode, _, _ := config.Tenancy(); tmode == config.TenancyMulti && !nativeMail {
 		return errors.New("KYPOST_TENANCY=multi requires KYPOST_NATIVE_MAIL=true")
 	}
-	if _, err := config.CustomDomainsEnabled(); err != nil {
+	domainKey, err := tenancy.LoadDomainKey(config.SecretDir())
+	if err != nil {
 		return err
+	}
+	if domainKey != nil {
+		if _, _, err := config.CustomDomainDNS(); err != nil {
+			return err
+		}
 	}
 	nativeReceiving, err := config.NativeReceivingEnabled()
 	if err != nil {
@@ -396,6 +402,7 @@ func Run(args []string) (err error) {
 	deps := runDeps{
 		nativeMail:        nativeMail,
 		feedbackSigner:    feedbackSigner,
+		domainKey:         domainKey,
 		nativeReceiving:   nativeReceiving,
 		aiSortingOffCause: aiSortingOffCause,
 		storedCopies:      storedCopies,
@@ -465,6 +472,7 @@ func Run(args []string) (err error) {
 
 type runDeps struct {
 	feedbackSigner    mailmsg.FeedbackSigner
+	domainKey         []byte // tenancy.DomainKeyFile, nil where customers' domains are off
 	nativeMail        bool
 	nativeReceiving   bool
 	aiSortingOffCause string // config.AISortingOff: "" while AI sorting is on
@@ -760,6 +768,7 @@ func startBackgroundSweepers(ctx context.Context, srv *api.Server, d runDeps) (w
 			srv.StartFeedbackSweeper,
 			srv.StartOrgPoller,
 			srv.StartMailDomainPoller,
+			srv.StartDomainKeeper,
 			func(ctx context.Context) {
 				cleanCoordination(ctx, d.store, func(err error) {
 					d.logger.Error("expired shared rows not cleaned", "error", err.Error())
@@ -871,6 +880,7 @@ func newAPIServer(d runDeps, onConfigUpdated func(config.Config)) *api.Server {
 	srv := api.NewServer(d.cfg, d.logger, d.health, d.users, onConfigUpdated, d.wkdStore)
 	srv.SetKyCalendar(d.kycal)
 	srv.SetFeedbackSigner(d.feedbackSigner)
+	srv.SetDomainKey(d.domainKey)
 	srv.SetSealedKeys(d.sealedKeys)
 	srv.SetLocalReplies(d.localReplies)
 	srv.SetKyDrive(d.kydrive)

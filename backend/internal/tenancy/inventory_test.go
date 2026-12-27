@@ -93,6 +93,8 @@ var tableClass = map[string]map[string]string{
 		"sender_blocks": platform, "sender_evidence": platform, "send_domains": platform,
 		// A copy of KyIdentity's bindings; the names are public in DNS.
 		"mail_domains": derived, "mail_domain_poll": platform,
+		// The binding's label, and its DKIM keys sealed under DomainKeyFile.
+		"mail_domain_labels": derived, "mail_domain_keys": derived,
 		"org_purges": platform, "org_purge_members": platform, "address_tombstones": platform, "restore_reads": platform, "purged_mailboxes": platform,
 		"import_leases": derived, "retired_bindings": derived, "mailbox_members": derived,
 		// Byte counts per org, like the orgs cache.
@@ -140,7 +142,7 @@ var fileClass = map[string]string{
 	"relay-identity.key": platform, "scheduled-send.key": platform, "calendar-hash.key": platform, "push_relay_key": platform,
 	"apns_relay_key": platform, "notifications-vapid-private.pem": platform, "cloudflare-receiving.json": platform,
 	"cloudflare-receiving.host.json": platform, "bulk-backup.key": platform, "bulk-backup.repo": platform,
-	"imap-import.key": platform, "receiving-tls.key": platform, "rls-scope.key": platform, TombstoneKeyFile: platform, FeedbackDKIMKeyFile: platform,
+	"imap-import.key": platform, "receiving-tls.key": platform, "rls-scope.key": platform, TombstoneKeyFile: platform, FeedbackDKIMKeyFile: platform, DomainKeyFile: platform,
 	"forwarding.json": absent, // operator-provisioned dedicated-install relay and keys
 	"local.key":       absent, "receipt-signer": platform,
 	// The databases, classified table by table above.

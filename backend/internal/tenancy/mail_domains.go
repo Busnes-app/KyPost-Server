@@ -54,6 +54,9 @@ type MailDomain struct {
 	Revision   int64  `json:"revision"`
 	LapsedAt   int64  `json:"lapsed_at"`
 	ReleaseAt  int64  `json:"release_at"`
+	// Label is the DKIM label KyIdentity holds for the binding, only while it is verified or
+	// lapsed. mail_domain_labels stores it; a cached binding has none.
+	Label string `json:"dkim_label"`
 }
 
 func (d MailDomain) bound() bool {
@@ -67,7 +70,8 @@ var proofLabel = regexp.MustCompile(`^_[a-z0-9]([a-z0-9-]{0,60}[a-z0-9])?$`)
 
 func (d MailDomain) valid() bool {
 	if !config.ValidOrgID(d.ID) || !config.ValidOrgID(d.Org) || !validCell(d.HomeRegion) ||
-		len(d.Domain) > 253 || !mailDomain.MatchString(d.Domain) || d.Revision <= 0 || d.LapsedAt < 0 || d.ReleaseAt < 0 {
+		len(d.Domain) > 253 || !mailDomain.MatchString(d.Domain) || d.Revision <= 0 || d.LapsedAt < 0 || d.ReleaseAt < 0 ||
+		d.Label != "" && !dkimLabel.MatchString(d.Label) {
 		return false
 	}
 	switch d.State {
@@ -137,6 +141,8 @@ const MailDomainClockSkew = 5 * time.Second
 //   - Any other binding the read lacks stays as it is. KyIdentity drops one only with its
 //     whole org, whose deletion ends it here, so an empty answer never ends a customer's mail.
 //   - Of two that hold one domain, the higher revision has it and the other is removed.
+//   - The DKIM labels follow in the same transaction (applyLabels), so no label is made for a
+//     binding that already has one.
 //   - A read that began before the one the copy comes from changes nothing: it lacks what was
 //     added since. A copy stamped in the future is a wrong clock's and is replaced.
 func ApplyMailDomains(ctx context.Context, db *sql.DB, cells []string, listed []MailDomain, at time.Time) error {
@@ -171,6 +177,7 @@ func ApplyMailDomains(ctx context.Context, db *sql.DB, cells []string, listed []
 		return err
 	}
 
+	var labelled []MailDomain
 	next, seen := map[string]MailDomain{}, map[string]bool{}
 	for _, d := range listed {
 		if !slices.Contains(cells, d.HomeRegion) {
@@ -178,7 +185,10 @@ func ApplyMailDomains(ctx context.Context, db *sql.DB, cells []string, listed []
 			continue
 		}
 		seen[d.ID] = true
-		d.HomeRegion = "" // not stored: it is one of ours
+		if d.State == DomainVerified || d.State == DomainLapsed {
+			labelled = append(labelled, d)
+		}
+		d.HomeRegion, d.Label = "", "" // not stored here: it is one of ours, and see applyLabels
 		if old, ok := cached[d.ID]; ok && old.Revision > d.Revision {
 			d = old
 		}
@@ -232,6 +242,9 @@ WHERE excluded.revision >= mail_domains.revision`,
 			d.ID, d.Org, d.Domain, d.State, d.Revision, d.ProofName, d.Proof, d.LapsedAt, d.ReleaseAt); err != nil {
 			return err
 		}
+	}
+	if err := applyLabels(ctx, tx, slices.DeleteFunc(labelled, func(d MailDomain) bool { return gone[d.Org] }), at); err != nil {
+		return err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO mail_domain_poll(id, polled_at) VALUES(1, ?)
 ON CONFLICT(id) DO UPDATE SET polled_at = excluded.polled_at`, at.Unix()); err != nil {

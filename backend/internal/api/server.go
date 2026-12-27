@@ -53,6 +53,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/suitepair"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 	"github.com/Busnes-app/kypost-server/backend/internal/wkdpublish"
@@ -90,6 +91,8 @@ type Server struct {
 	// beforeClaimMove is a test hook between claimSend's look at an earlier claim and taking it up.
 	beforeClaimMove func()
 	feedbackSigner  mailmsg.FeedbackSigner
+	domainKey       []byte                // tenancy.DomainKeyFile, nil where customers' domains are off
+	dkimPublisher   tenancy.DKIMPublisher // nil until a DNS provider is chosen: nothing is published
 	// backupDrainMu is innermost: never acquire another Server mutex while held.
 	backupDrainMu   sync.Mutex
 	backupRuns      sync.WaitGroup
@@ -2081,3 +2084,6 @@ func (s *Server) handleInstallerNetwork(w http.ResponseWriter, r *http.Request) 
 
 // SetFeedbackSigner configures the native outbox before listeners start.
 func (s *Server) SetFeedbackSigner(signer mailmsg.FeedbackSigner) { s.feedbackSigner = signer }
+
+// SetDomainKey hands over the key of customers' DKIM keys before the sweepers start.
+func (s *Server) SetDomainKey(key []byte) { s.domainKey = key }

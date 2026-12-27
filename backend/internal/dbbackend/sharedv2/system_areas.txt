@@ -581,6 +581,8 @@ kypost_tenancy.orgs SELECT, INSERT, UPDATE, DELETE
 	tenancy.ApplyOrg
 	tenancy.BindUserAccount
 	tenancy.DeletedOrgsToPurge
+	tenancy.DomainKeeper.labels
+	tenancy.DomainKeeper.unlabelled
 	tenancy.Gate.AdmitMaskedCreation
 	tenancy.Gate.FilesAllowed
 	tenancy.KnownOrg
@@ -590,6 +592,7 @@ kypost_tenancy.orgs SELECT, INSERT, UPDATE, DELETE
 	tenancy.StorageReportOrgs
 	tenancy.forgetRestored
 	tenancy.lookupOrg
+	tenancy.servedBinding
 kypost_tenancy.org_poll SELECT, INSERT, UPDATE, DELETE
 	tenancy.LastPoll
 	tenancy.MarkPolled
@@ -619,14 +622,45 @@ kypost_tenancy.send_domains SELECT, INSERT, UPDATE, DELETE
 kypost_tenancy.mail_domains SELECT, INSERT, UPDATE, DELETE
 	tenancy.ApplyForeignOrg
 	tenancy.ApplyMailDomains
+	tenancy.DomainKeeper.checkProof
+	tenancy.DomainKeeper.forget
+	tenancy.DomainKeeper.labels
+	tenancy.DomainKeeper.start
+	tenancy.DomainKeeper.unlabelled
 	tenancy.LookupMailDomain
 	tenancy.MailDomainRows
 	tenancy.PurgeMailDomains
 	tenancy.forgetRestored
+	tenancy.servedBinding
 kypost_tenancy.mail_domain_poll SELECT, INSERT, UPDATE, DELETE
 	backup.restoredProbes
 	tenancy.ApplyMailDomains
 	tenancy.LookupMailDomain
+	tenancy.forgetRestored
+kypost_tenancy.mail_domain_labels SELECT, INSERT, UPDATE, DELETE
+	backup.restoredProbes
+	tenancy.DomainKeeper.PurgeOrg
+	tenancy.DomainKeeper.check
+	tenancy.DomainKeeper.checkProof
+	tenancy.DomainKeeper.forget
+	tenancy.DomainKeeper.labels
+	tenancy.DomainKeeper.publish
+	tenancy.DomainKeeper.save
+	tenancy.DomainKeeper.start
+	tenancy.DomainKeeper.tell
+	tenancy.DomainKeeper.unlabelled
+	tenancy.MailDomainKeyRows
+	tenancy.applyLabels
+	tenancy.forgetRestored
+kypost_tenancy.mail_domain_keys SELECT, INSERT, UPDATE, DELETE
+	tenancy.DomainKeeper.PurgeOrg
+	tenancy.DomainKeeper.forget
+	tenancy.DomainKeeper.keys
+	tenancy.DomainKeeper.publish
+	tenancy.DomainKeeper.save
+	tenancy.DomainKeeper.start
+	tenancy.DomainKeysOpen
+	tenancy.MailDomainKeyRows
 	tenancy.forgetRestored
 kypost_tenancy.org_storage SELECT, INSERT, UPDATE, DELETE
 	tenancy.MarkOverrun

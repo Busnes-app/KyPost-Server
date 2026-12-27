@@ -238,6 +238,9 @@ func runAcceptReplicaConfig(args []string, stdout io.Writer) (result error) {
 	if _, err := tenancy.LoadFeedbackSigner(config.SecretDir()); err != nil {
 		return err
 	}
+	if _, err := tenancy.LoadDomainKey(config.SecretDir()); err != nil {
+		return err
+	}
 	changed, err := replica.Accept(ctx, st, config.SecretFile("TOTP_SECRET_KEY_FILE", "totp-secret.key"), keys)
 	if err != nil {
 		return err
@@ -293,6 +296,9 @@ func replicaSignerFiles(secretDir string, shared bool) map[string]string {
 	keys := provisionedKeys(secretDir)
 	if strings.TrimSpace(os.Getenv(tenancy.FeedbackDKIMSelectorEnv)) != "" {
 		keys[tenancy.FeedbackDKIMKeyFile] = filepath.Join(secretDir, tenancy.FeedbackDKIMKeyFile)
+	}
+	if on, err := config.CustomDomainsEnabled(); err == nil && on {
+		keys[tenancy.DomainKeyFile] = filepath.Join(secretDir, tenancy.DomainKeyFile)
 	}
 	p := filepath.Join(secretDir, dbbackend.ScopeKeyFile)
 	if _, err := os.Stat(p); err == nil || shared {
