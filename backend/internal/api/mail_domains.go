@@ -94,7 +94,7 @@ func (s *Server) domainKeeper() tenancy.DomainKeeper {
 	dir, _ := s.ssoStore.Load().SuiteDirectory()
 	suffix, resolver, err := config.CustomDomainDNS() // startup refused a bad value where they are on
 	k := tenancy.DomainKeeper{DB: s.tenancy, Dir: dir, Wrap: s.domainKey, Suffix: suffix,
-		DNS: dnscheck.Resolver{Addr: resolver}, Publisher: s.dkimPublisher, Now: time.Now, Settings: err}
+		DNS: dnscheck.Resolver{Addr: resolver}, Publisher: s.dkimPublisher, Settings: err}
 	if sso.RequireNativeRestoreReleased(s.stateDir) != nil {
 		k.Publisher = nil
 	}

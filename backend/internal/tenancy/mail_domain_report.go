@@ -121,7 +121,7 @@ func (k DomainKeeper) report(ctx context.Context, id string, opened map[int64]ma
 }
 
 func (k DomainKeeper) mailStatus(l domainLabel, keys []domainKey, opened map[int64]mailmsg.DKIMKey, seq int64) (mailStatus, error) {
-	now := k.Now().Unix()
+	now := k.now().Unix()
 	m := mailStatus{Version: 2, Revision: l.Revision, Seq: seq, CheckedAt: now, Signing: k.signing(l, keys, opened),
 		Receiving: l.State == DomainVerified || now-l.LapsedAt <= int64(LapsedReceives/time.Second)}
 	for _, d := range keys {
@@ -168,7 +168,7 @@ func (k DomainKeeper) signing(l domainLabel, keys []domainKey, opened map[int64]
 	switch {
 	case active.published == 0:
 		return "preparing"
-	case l.State == DomainVerified && k.fresh(l.proofOK) && active.ready != 0 && k.Now().Unix() >= active.ready && active.keyCheck == checkOK && k.fresh(active.okAt) && k.delegated(keys):
+	case l.State == DomainVerified && k.fresh(l.proofOK) && active.ready != 0 && k.now().Unix() >= active.ready && active.keyCheck == checkOK && k.fresh(active.okAt) && k.delegated(keys):
 		return "ready"
 	}
 	return "awaiting_dns"

@@ -41,6 +41,7 @@ type fakeZone struct {
 	onPut    func()
 	until    time.Time // the deadline of the last write
 	onDelete func()
+	onTXT    func() // before the answer comes
 }
 
 func (z *fakeZone) Get(_ context.Context, name string) ([]string, error) {
@@ -87,6 +88,9 @@ func (z *fakeZone) Delete(ctx context.Context, name string, ours func(string) bo
 }
 
 func (z *fakeZone) TXT(_ context.Context, name string) dnscheck.Answer {
+	if z.onTXT != nil {
+		z.onTXT()
+	}
 	z.mu.Lock()
 	defer z.mu.Unlock()
 	if a, ok := z.public[name]; ok {
@@ -179,7 +183,7 @@ func newKeeper(t *testing.T) *keeperFixture {
 	}))
 	t.Cleanup(srv.Close)
 	f.k = DomainKeeper{DB: f.g.DB, Dir: suitedir.Client{Issuer: srv.URL, ClientID: "kypost", ClientSecret: "suite-secret"},
-		Wrap: bytes.Repeat([]byte{7}, 32), Suffix: testSuffix, DNS: f.zone, Publisher: f.zone, Now: func() time.Time { return f.now }}
+		Wrap: bytes.Repeat([]byte{7}, 32), Suffix: testSuffix, DNS: f.zone, Publisher: f.zone, now: func() time.Time { return f.now }}
 	f.org("active", 1, true)
 	return f
 }
@@ -587,7 +591,7 @@ func TestDomainKeeperPutDeadline(t *testing.T) {
 	f := newKeeper(t)
 	f.domain(DomainVerified, 1)
 	var checked time.Time
-	f.k.Now = func() time.Time { checked = time.Now(); return f.now }
+	f.k.now = func() time.Time { checked = time.Now(); return f.now }
 	f.zone.onPut = func() {
 		if f.zone.until.IsZero() || f.zone.until.After(checked.Add(publishTimeout)) {
 			t.Error("the write's time began after the check", f.zone.until, checked)
@@ -659,7 +663,7 @@ func TestDomainKeeperSameSecond(t *testing.T) {
 					t.Fatal("wrong", wrong, err)
 				}
 			}
-			now := f.k.Now().Unix()
+			now := f.k.now().Unix()
 			if wrongFirst {
 				if f.num("k.ok_at") != now || f.num("k.seen_at") != now || f.num("k.ready_at") < now+int64(40*time.Hour/time.Second) {
 					t.Error("the wait did not start again", f.slot("k1"))
