@@ -609,6 +609,14 @@ func TestDomainKeeperOlderCheck(t *testing.T) {
 	if err := f.k.observe(t.Context(), l, keys[0], private); !errors.Is(err, errBindingMoved) || f.num("k.ready_at")+f.num("k.ok_at") != 0 {
 		t.Error("the older check counted", err, f.slot("k1"))
 	}
+	// Two checks in one second: a longer cache time stored by the other one stays.
+	if keys, err = f.k.keys(t.Context(), l); err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`UPDATE mail_domain_keys SET cache_seconds = cache_seconds + 1 WHERE selector = 'k1'`)
+	if err := f.k.observe(t.Context(), l, keys[0], private); !errors.Is(err, errBindingMoved) {
+		t.Error("the shorter cache time counted", err)
+	}
 }
 
 // A key signs only once no cache can still hold what was there before.
