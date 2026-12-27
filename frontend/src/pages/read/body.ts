@@ -2,6 +2,14 @@ import { resolveBodyMode } from "../../lib/emailHtml";
 import type { DecryptedView, InboxEmail } from "./types";
 
 /**
+ * The subject to show and quote: the one inside the ciphertext once this browser
+ * has opened it, since the outer one of encrypted mail is a placeholder.
+ */
+export function displaySubject(email: InboxEmail, decrypted?: DecryptedView): string {
+  return decrypted?.subject ?? email.subject ?? "";
+}
+
+/**
  * The text to render for a message and the mode that goes with it. The two must
  * be chosen together, which is why this exists.
  *

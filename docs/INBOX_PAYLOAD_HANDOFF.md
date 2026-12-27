@@ -84,6 +84,10 @@ message is nothing under either protection mode — the server decrypts for
 nobody now (`backend/internal/api/pgp_receive.go:54`). That is not a
 regression: the inbox list carried nothing for those messages either.
 
+Its `pgpEncrypted`, `pgpSigned` and `hasAttachments` say what the message is; a
+row from search or from below the list's window may not. An empty body with
+`pgpEncrypted: true` is not an empty message.
+
 The trap is the **signed-but-not-encrypted** case. A signed message whose
 verification fails must fall back to the server's copy rather than costing the
 reader the message — so fetch the body even for PGP mail, and keep it as the

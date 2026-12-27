@@ -464,7 +464,7 @@ func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if before := strings.TrimSpace(r.URL.Query().Get("before")); before != "" {
-		s.serveInboxBefore(w, r.Context(), ac.UserID, mailClient, mailbox, before, limit)
+		s.serveInboxBefore(w, r.Context(), ac.UserID, mailClient, cache, mailbox, before, limit)
 		return
 	}
 
@@ -508,11 +508,32 @@ func (s *Server) serveInboxPresent(w http.ResponseWriter, ctx context.Context, m
 	writeJSON(w, http.StatusOK, map[string]any{"present": present})
 }
 
+// withCachedFlags adds the attachment and PGP flags the cache window already holds to a row
+// built from an overview alone, which has none. A row it does not know stays without them:
+// absent means "not known", and GET /api/mail/body says it when the message is opened.
+// The sender and time guard is mailcache's own, against a reused UID.
+func withCachedFlags(known map[int]mailcache.Entry, ov imapadapter.Overview, row inboxEmail) inboxEmail {
+	if e, ok := known[ov.UID]; ok && e.Sender == ov.Sender && e.AtUTC == ov.AtUTC {
+		row.HasAttachments, row.PGPEncrypted, row.PGPSigned = e.HasAttachments, e.PGPEncrypted, e.PGPSigned
+	}
+	return row
+}
+
+// knownFlags reads that window; a failed read only leaves the flags off.
+func (s *Server) knownFlags(cache *mailcache.Store, mailbox string) map[int]mailcache.Entry {
+	known, err := cache.ByUID(inboxCacheMailboxKey(mailbox))
+	if err != nil {
+		s.logger.Error("could not read cached message flags", "error", err.Error())
+	}
+	return known
+}
+
 // serveInboxBefore answers `before=<messageId>`: the next page of mail older
 // than that message, newest first. It never touches the cache window or the
-// cursor, and carries metadata only (like search): bodies, attachment and PGP
-// flags come from /api/mail/body when the message is opened.
-func (s *Server) serveInboxBefore(w http.ResponseWriter, ctx context.Context, userID string, mailClient imapadapter.Client, mailbox, before string, limit int) {
+// cursor, and carries metadata only (like search): bodies come from
+// /api/mail/body when the message is opened, and so do the attachment and PGP
+// flags of a message the cache window does not hold.
+func (s *Server) serveInboxBefore(w http.ResponseWriter, ctx context.Context, userID string, mailClient imapadapter.Client, cache *mailcache.Store, mailbox, before string, limit int) {
 	internalID, err := imapadapter.ResolveMessageReference(mailClient, before)
 	uid, convErr := strconv.Atoi(internalID)
 	if err != nil || convErr != nil || uid <= 0 || strconv.Itoa(uid) != internalID {
@@ -531,13 +552,14 @@ func (s *Server) serveInboxBefore(w http.ResponseWriter, ctx context.Context, us
 	allowedKeywords := collectAllowedKeywords(s.userLabels(userID))
 	tabs, byTab := buildInboxTabScaffold(allowedKeywords)
 	pins, _ := s.wokenPins(ctx, userID, mailbox)
+	known := s.knownFlags(cache, mailbox)
 	for _, ov := range overviews {
 		tab := inboxTab(mailClient, ov.Keywords, allowedKeywords)
 		if _, ok := byTab[tab]; !ok {
 			byTab[tab] = []inboxEmail{}
 			tabs = append(tabs, tab)
 		}
-		byTab[tab] = append(byTab[tab], inboxEmail{
+		byTab[tab] = append(byTab[tab], withCachedFlags(known, ov, inboxEmail{
 			MessageID: imapadapter.MessageReference(mailClient, ov.MessageID),
 			Sender:    ov.Sender,
 			SentTo:    ov.SentTo,
@@ -551,7 +573,7 @@ func (s *Server) serveInboxBefore(w http.ResponseWriter, ctx context.Context, us
 			WokenAt:   pinnedAt(pins, ov.UID),
 
 			ReturnedDraft: returnedDraft(mailClient, ov.Keywords),
-		})
+		}))
 	}
 	resp := map[string]any{"tabs": append(tabs, inboxUncategorizedTab), "byTab": byTab, "hasMore": hasMore}
 	if len(overviews) > 0 {
@@ -959,7 +981,8 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 			_ = pinStore.DropSnooze(z.MessageID) // left INBOX
 			continue
 		}
-		// Native answers full snapshots, so this is listed afresh every time.
+		// Native answers full snapshots, so this is listed afresh every time. Without
+		// attachment and PGP flags: /api/mail/body says them when it is opened.
 		bucket(ov.Keywords, inboxEmail{
 			MessageID:  imapadapter.MessageReference(mailClient, ov.MessageID),
 			Sender:     ov.Sender,
@@ -1509,21 +1532,24 @@ func (s *Server) handleMailSearch(w http.ResponseWriter, r *http.Request) {
 
 	// Convert Overview to inboxEmail wire format, mirroring handleInbox's label-bucketing
 	out := make([]any, 0, len(results))
+	var known map[int]mailcache.Entry
+	if cache, err := s.mailCacheFor(r); err == nil {
+		known = s.knownFlags(cache, mailbox)
+	}
 	for _, overview := range results {
-		out = append(out, inboxEmail{
-			MessageID:      imapadapter.MessageReference(mailClient, overview.MessageID),
-			Subject:        overview.Subject,
-			Sender:         overview.Sender,
-			SentTo:         overview.SentTo,
-			CC:             overview.CC,
-			BCC:            overview.BCC,
-			Label:          inboxTab(mailClient, overview.Keywords, allowedKeywords),
-			Keywords:       imapadapter.ShownKeywords(overview.Keywords),
-			ReturnedDraft:  returnedDraft(mailClient, overview.Keywords),
-			Status:         overview.Status,
-			AtUTC:          overview.AtUTC,
-			HasAttachments: false,
-		})
+		out = append(out, withCachedFlags(known, overview, inboxEmail{
+			MessageID:     imapadapter.MessageReference(mailClient, overview.MessageID),
+			Subject:       overview.Subject,
+			Sender:        overview.Sender,
+			SentTo:        overview.SentTo,
+			CC:            overview.CC,
+			BCC:           overview.BCC,
+			Label:         inboxTab(mailClient, overview.Keywords, allowedKeywords),
+			Keywords:      imapadapter.ShownKeywords(overview.Keywords),
+			ReturnedDraft: returnedDraft(mailClient, overview.Keywords),
+			Status:        overview.Status,
+			AtUTC:         overview.AtUTC,
+		}))
 	}
 
 	answer := map[string]any{"results": out}

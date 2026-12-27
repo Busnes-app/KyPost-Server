@@ -49,7 +49,9 @@ has no explicit From):
    signature.
 2. `byAddress[lowercase(from)]` exists: that signature, where `""` means none
    (it does not fall back to the default).
-3. Otherwise `defaultId`, where `""` means none.
+3. Otherwise `defaultId`, where `""` means none. A masked From, or one the user
+   still has to choose, never uses the default: only a signature set for that
+   address in `byAddress`.
 
 Insert it once, when the compose window opens: below the line the user types
 on, and above any quoted message, with one blank line before it and one

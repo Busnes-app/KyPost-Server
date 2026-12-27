@@ -138,8 +138,26 @@ func TestApplyMailDomains(t *testing.T) {
 		if err := ApplyForeignOrg(context.Background(), g.DB, suitedir.Org{ID: orgTwo, Status: "active", Revision: 5, Enabled: true, Quotas: json.RawMessage(`{}`), HomeRegion: "ca"}); err != nil {
 			t.Fatal(err)
 		}
+		wantDomains(t, g, "recorded as foreign, before any domain poll")
 		applyDomains(t, g, now, binding(2, orgTwo, "two.example", DomainVerified, 2))
 		wantDomains(t, g, "known as foreign")
+	})
+	t.Run("an old answer about another cell ends nothing", func(t *testing.T) {
+		g := openCache(t)
+		if err := apply(t, g, "active", 5, true, `{}`, now); err != nil {
+			t.Fatal(err)
+		}
+		applyDomains(t, g, now, binding(1, orgOne, "acme.example", DomainVerified, 1))
+		if err := ApplyForeignOrg(context.Background(), g.DB, suitedir.Org{ID: orgOne, Status: "active", Revision: 4, Enabled: true, HomeRegion: "ca"}); err != nil {
+			t.Fatal(err)
+		}
+		wantDomains(t, g, "a newer answer says it is ours", "1 verified 1")
+		// Nor does the next domain poll: no marker says the org is another cell's.
+		if is, err := Foreign(context.Background(), g.DB, orgOne); err != nil || is {
+			t.Errorf("Foreign = %v %v", is, err)
+		}
+		applyDomains(t, g, now)
+		wantDomains(t, g, "after the next domain poll", "1 verified 1")
 	})
 	t.Run("the poll stamp only moves on", func(t *testing.T) {
 		g := openCache(t)
@@ -191,6 +209,35 @@ func TestOrgDeletedDuringADomainPoll(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantDomains(t, g, "after the deletion")
+}
+
+// A move that fails at its last step leaves the org as it was, for the next poll to repeat.
+func TestForeignOrgIsRecordedAsAWhole(t *testing.T) {
+	if dbbackend.Postgres() {
+		t.Skip("SQLite trigger; the transaction is the same")
+	}
+	g, now := openCache(t), time.Now()
+	if err := apply(t, g, "active", 1, true, `{}`, now); err != nil {
+		t.Fatal(err)
+	}
+	applyDomains(t, g, now, binding(1, orgOne, "acme.example", DomainVerified, 1))
+	if _, err := g.DB.Exec(`CREATE TRIGGER stop BEFORE DELETE ON mail_domains BEGIN SELECT RAISE(ABORT, 'stop'); END`); err != nil {
+		t.Fatal(err)
+	}
+	moved := suitedir.Org{ID: orgOne, Status: "active", Revision: 2, Enabled: true, HomeRegion: "ca"}
+	if err := ApplyForeignOrg(context.Background(), g.DB, moved); err == nil {
+		t.Fatal("the failed step was not reported")
+	}
+	if is, err := Foreign(context.Background(), g.DB, orgOne); err != nil || is || !lookup1(t, g).Known {
+		t.Errorf("half a move is left: Foreign = %v %v, %+v", is, err, lookup1(t, g))
+	}
+	if _, err := g.DB.Exec(`DROP TRIGGER stop`); err != nil {
+		t.Fatal(err)
+	}
+	if err := ApplyForeignOrg(context.Background(), g.DB, moved); err != nil {
+		t.Fatal(err)
+	}
+	wantDomains(t, g, "after the next poll")
 }
 
 // A restored copy grants nothing until KyIdentity lists the binding again, whatever its
@@ -464,6 +511,10 @@ func TestListMailDomainsRefusesTheWholeAnswer(t *testing.T) {
 		"no proof":           with(func(d *MailDomain) { d.Proof = "" }),
 		"proof elsewhere":    with(func(d *MailDomain) { d.ProofName = "_kcdx.evil.example" }),
 		"proof at the apex":  with(func(d *MailDomain) { d.ProofName = "b.example" }),
+		"proof with a slash": with(func(d *MailDomain) { d.ProofName = "_bad/name.b.example" }),
+		"proof with a space": with(func(d *MailDomain) { d.ProofName = "_bad name.b.example" }),
+		"empty proof label":  with(func(d *MailDomain) { d.ProofName = "_.b.example" }),
+		"long proof label":   with(func(d *MailDomain) { d.ProofName = "_" + strings.Repeat("a", 63) + ".b.example" }),
 		"proof below a host": with(func(d *MailDomain) { d.ProofName = "_kcdx.www.b.example" }),
 		"proof on removed":   with(func(d *MailDomain) { d.State = DomainRemoved }),
 		"lapsed, no date":    with(func(d *MailDomain) { *d = binding(2, orgOne, "b.example", DomainLapsed, 2); d.LapsedAt = 0 }),

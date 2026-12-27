@@ -93,9 +93,12 @@ GRANT UPDATE (records, payload_bytes) ON kypost_mail.mailboxes TO kypost_sysfn;
 GRANT INSERT, UPDATE ON kypost_mail.mailbox_dirty TO kypost_sysfn;
 GRANT USAGE ON SEQUENCE kypost_mail.mailbox_dirty_seq TO kypost_sysfn;
 -- sys_retire_mailbox_rows keeps a retired message's receipt as its bare
--- delivery key and its change events without the folder.
+-- delivery key and its change events without the folder; sys_forget_messages
+-- leaves its sorting history and queued notifications without who and what.
 GRANT UPDATE (envelope, digest, message_id) ON kypost_mail.receipts TO kypost_sysfn;
 GRANT UPDATE (folder) ON kypost_mail.changes TO kypost_sysfn;
+GRANT UPDATE (sender, sent_to, subject, detail) ON kypost_user_state.decisions TO kypost_sysfn;
+GRANT UPDATE (title, body, data) ON kypost_user_state.pull_notifications TO kypost_sysfn;
 -- sys_expire_decisions sweeps the default partition by inserted_at.
 GRANT SELECT, DELETE ON kypost_user_state.decisions_default TO kypost_sysfn;
 -- The bootstrap resolvers (#13, #14) read only the columns that map a key to
@@ -133,6 +136,7 @@ GRANT EXECUTE ON FUNCTION
     kypost_mail.sys_unfinished_outbox_mailboxes(BIGINT, TEXT, TEXT, INTEGER),
     kypost_user_state.sys_sealed_push_auth(),
     kypost_mail.sys_retire_mailbox_rows(INTEGER),
+    kypost_mail.sys_forget_messages(BIGINT[]),
     kypost_user_state.sys_due_snoozes(BIGINT, TEXT, TEXT, INTEGER),
     kypost_user_state.sys_lookup_routing_owner(TEXT, TEXT),
     kypost_user_state.sys_rotate_decision_partitions(),
@@ -142,7 +146,10 @@ GRANT EXECUTE ON FUNCTION
     kypost_native_authority.sys_resolve_address(TEXT, TEXT),
     kypost_state.sys_resolve_relay_message(TEXT),
     kypost_mail.sys_thread_backfill_mailboxes(TEXT, TEXT, INTEGER),
-    kypost_mail.sys_unsettled_mailboxes(BIGINT, TEXT, TEXT, INTEGER)
+    kypost_mail.sys_unsettled_mailboxes(BIGINT, TEXT, TEXT, INTEGER),
+    kypost_mail.sys_restored_mailboxes(),
+    kypost_user_state.sys_restored_left(TEXT),
+    kypost_catalog.current_rights()
 TO kypost;
 -- The ingress prunes run from whichever workload drives receiving.
 GRANT EXECUTE ON FUNCTION

@@ -247,18 +247,27 @@ func MissingRestoredBodies(ctx context.Context, db *sql.DB) (mailbox string, mis
 	if err := rows.Err(); err != nil || len(named) == 0 {
 		return s.owner.Mailbox, 0, err
 	}
-	if err := s.placeBodies(); err != nil {
+	if missing, err = missingBodies(ctx, s.owner, named); err != nil {
 		return "", 0, err
 	}
+	return s.owner.Mailbox, missing, nil
+}
+
+// missingBodies counts the objects in named, which it changes, that the bucket does not hold.
+func missingBodies(ctx context.Context, owner Owner, named map[string]bool) (int, error) {
+	s := &Store{owner: owner}
+	if err := s.placeBodies(); err != nil {
+		return 0, err
+	}
 	if s.objects == nil {
-		return "", 0, errors.New("mailbox object storage is not configured")
+		return 0, errors.New("mailbox object storage is not configured")
 	}
 	keys, err := s.objects.List(ctx, s.bodyPrefix)
 	if err != nil {
-		return "", 0, err
+		return 0, err
 	}
 	for _, key := range keys {
 		delete(named, strings.TrimPrefix(key, s.bodyPrefix))
 	}
-	return s.owner.Mailbox, len(named), nil
+	return len(named), nil
 }

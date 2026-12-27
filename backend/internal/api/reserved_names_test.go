@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -87,7 +88,7 @@ func TestHostedNativeAliasNamePolicy(t *testing.T) {
 			return
 		}
 		switch check.Claims[0].Value {
-		case "blocked@example.test", "retired@example.test":
+		case "blocked@example.test", "calm.otter.qabcdef@example.test", "retired@example.test":
 			w.WriteHeader(http.StatusConflict)
 		case "ordinary@example.test", "reassigned@example.test", "occupied@example.test":
 			allowTestName(w, check)
@@ -133,14 +134,21 @@ func TestHostedNativeAliasNamePolicy(t *testing.T) {
 	if w := add("Ordinary+tag@EXAMPLE.TEST"); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "bare ASCII dot-atom") {
 		t.Errorf("hosted plus alias must be rejected before calling the checker: %d %s", w.Code, w.Body)
 	}
-	for _, address := range []string{"Blocked@EXAMPLE.TEST", "occupied@example.test"} {
+	// Only generated addresses skip the check: one typed on a masked address domain is asked
+	// about as any other, also in their form.
+	if domains := must1(srv.maskedDomains()); !slices.Contains(domains, "example.test") {
+		t.Fatalf("masked address domains %v, want example.test among them", domains)
+	}
+	for _, address := range []string{"Blocked@EXAMPLE.TEST", "calm.otter.qabcdef@example.test", "occupied@example.test"} {
 		w := add(address)
 		if w.Code != http.StatusConflict || w.Body.String() != neutralNameError {
 			t.Errorf("refused alias: %d %s", w.Code, w.Body)
 		}
 	}
-	if got := read("blocked@example.test"); got != "" {
-		t.Errorf("blocked alias was written: %q", got)
+	for _, address := range []string{"blocked@example.test", "calm.otter.qabcdef@example.test"} {
+		if got := read(address); got != "" {
+			t.Errorf("blocked alias %s was written: %q", address, got)
+		}
 	}
 	if w := add("Ordinary@EXAMPLE.TEST"); w.Code != http.StatusOK || read("ordinary@example.test") != "active" {
 		t.Errorf("allowed alias not active: %d %s", w.Code, w.Body)
@@ -152,8 +160,8 @@ func TestHostedNativeAliasNamePolicy(t *testing.T) {
 		t.Errorf("allowed reassignment not active: %d %s", w.Code, w.Body)
 	}
 	mu.Lock()
-	if len(checks) < 5 || len(checks) > 5+repeats { // a check that ran out of time may have been counted
-		t.Errorf("got %d policy calls, want five and at most %d repeats", len(checks), repeats)
+	if len(checks) < 6 || len(checks) > 6+repeats { // a check that ran out of time may have been counted
+		t.Errorf("got %d policy calls, want six and at most %d repeats", len(checks), repeats)
 	}
 	mu.Unlock()
 	idp.Close()

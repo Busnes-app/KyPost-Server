@@ -95,6 +95,7 @@ type PurgeStatus struct {
 	StartedAt           time.Time  `json:"started_at"`
 	DoneAt              *time.Time `json:"done_at,omitempty"`
 	StorageErasureDueAt *time.Time `json:"storage_erasure_due_at,omitempty"`
+	WaitingFor          string     `json:"waiting_for,omitempty"` // what an unfinished purge cannot go on without
 }
 
 func ReadPurgeStatus(ctx context.Context, db *sql.DB, scope PurgeScope) (PurgeStatus, error) {
