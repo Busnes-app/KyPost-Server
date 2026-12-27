@@ -1,6 +1,7 @@
 package tenancy
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -154,8 +155,9 @@ type DKIMPublisher interface {
 	Get(ctx context.Context, name string) ([]string, error)
 	// Put creates the one TXT record at name.
 	Put(ctx context.Context, name, value string, ttl time.Duration) error
-	// Delete removes the TXT record at name; one that is not there is no error.
-	Delete(ctx context.Context, name string) error
+	// Delete removes the TXT record at name if it has one value and ours is true of it, and
+	// is an error for another; one that is not there is no error.
+	Delete(ctx context.Context, name string, ours func(value string) bool) error
 }
 
 const (
@@ -165,6 +167,9 @@ const (
 	domainCheckers   = 8
 	dkimRecordTTL    = 5 * time.Minute
 	publishTimeout   = 30 * time.Second
+	// domainStepTime is how long a pass begins checks, and then removals. The provider takes
+	// few requests a second, and neither may keep the other or a rotation waiting.
+	domainStepTime = time.Minute
 	// publishSettled is how long after a write began it can no longer reach the provider,
 	// from another replica too. A deletion counts only after it.
 	publishSettled  = 5 * time.Minute
@@ -198,6 +203,8 @@ type DomainKeeper struct {
 	Publisher DKIMPublisher // nil: keys are made and nothing is published
 	Now       func() time.Time
 	Settings  error // why Suffix and DNS cannot be used, nil when both are set
+
+	step time.Duration // domainStepTime, shorter in tests
 }
 
 type domainLabel struct {
@@ -239,24 +246,25 @@ func (k DomainKeeper) Run(ctx context.Context) error {
 	if err != nil {
 		return errors.Join(append(errs, err)...)
 	}
-	errs = append(errs, k.each(due, func(l domainLabel) error { return k.check(ctx, l) }))
-	// An ended key's record goes whatever became of the domain or its organisation.
+	errs = append(errs, k.begin(due, func(l domainLabel) error { return k.check(ctx, l) }))
+	// An ended key's record goes whatever became of the domain or its organisation. In no fixed
+	// order, so those that fail or fill the time each pass don't keep the others waiting.
 	ended, err := k.labels(ctx, `WHERE d.state <> 'removed' AND l.held = '' AND EXISTS(SELECT 1 FROM mail_domain_keys e WHERE e.binding_id = l.binding_id AND e.state = 'removable' AND e.published_at > 0)
- ORDER BY l.binding_id LIMIT ?`, domainCheckBatch)
+ ORDER BY random() LIMIT ?`, domainCheckBatch)
 	if err != nil {
 		return errors.Join(append(errs, err)...)
 	}
-	errs = append(errs, k.each(ended, func(l domainLabel) error {
+	errs = append(errs, k.begin(ended, func(l domainLabel) error {
 		if err := k.withdraw(ctx, l); err != nil && !errors.Is(err, errStillPublishing) && !errors.Is(err, errBindingMoved) {
 			return bindingError(l.ID, "removal of an ended key's DNS record", err)
 		}
 		return nil
 	}))
-	removed, err := k.labels(ctx, `WHERE d.state = 'removed' AND l.cleared_at = 0 ORDER BY l.binding_id LIMIT ?`, domainCheckBatch)
+	removed, err := k.labels(ctx, `WHERE d.state = 'removed' AND l.cleared_at = 0 ORDER BY random() LIMIT ?`, domainCheckBatch)
 	if err != nil {
 		return errors.Join(append(errs, err)...)
 	}
-	return errors.Join(append(errs, k.each(removed, func(l domainLabel) error {
+	return errors.Join(append(errs, k.begin(removed, func(l domainLabel) error {
 		if err := k.clear(ctx, l); err != nil {
 			if errors.Is(err, errStillPublishing) {
 				return nil // the next pass confirms it
@@ -269,6 +277,17 @@ func (k DomainKeeper) Run(ctx context.Context) error {
 
 func bindingError(id, what string, err error) error {
 	return fmt.Errorf("customer domain binding %s: %s: %w", id, what, err)
+}
+
+// begin is each for a pass: what it does not get to within the step's time stays due.
+func (k DomainKeeper) begin(rows []domainLabel, do func(domainLabel) error) error {
+	end := time.Now().Add(cmp.Or(k.step, domainStepTime))
+	return k.each(rows, func(l domainLabel) error {
+		if time.Now().After(end) {
+			return nil
+		}
+		return do(l)
+	})
 }
 
 func (k DomainKeeper) each(rows []domainLabel, do func(domainLabel) error) error {
@@ -731,10 +750,13 @@ func (k DomainKeeper) settled(l domainLabel) bool {
 	return k.Now().Unix() >= l.putAt+int64(publishSettled/time.Second)
 }
 
+// remove deletes the record at target, a name of a random label that only this deployment
+// ever had. Which key it is for doesn't matter: after a restore, or a late write, it can be one
+// that no row knows. A record of another form is somebody else's: it stays, and so do the rows.
 func (k DomainKeeper) remove(ctx context.Context, target string) error {
 	del, cancel := context.WithTimeout(ctx, publishTimeout)
 	defer cancel()
-	if err := k.Publisher.Delete(del, target); err != nil {
+	if err := k.Publisher.Delete(del, target, mailmsg.IsHostedDKIMRecord); err != nil {
 		return err
 	}
 	if left, err := k.published(ctx, target); err != nil {

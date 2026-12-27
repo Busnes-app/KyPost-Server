@@ -20,7 +20,7 @@ const DKIMCredentialsFile = "dkim-dns.credentials"
 // names none. It does not ask whether customers' domains are on: the erasure of an
 // organization has to remove its records where they are off too. Nothing is sent here.
 func LoadDKIMPublisher(secretDir string) (DKIMPublisher, error) {
-	zone := strings.TrimSpace(os.Getenv(config.DKIMZoneEnv))
+	zone := os.Getenv(config.DKIMZoneEnv) // blanks alone are a mistake, not "none"
 	if zone == "" {
 		return nil, nil
 	}
@@ -46,18 +46,15 @@ func LoadDKIMPublisher(secretDir string) (DKIMPublisher, error) {
 	return c, nil
 }
 
+// accessKey reads the two lines of the file. route53.New refuses an empty value.
 func accessKey(file string) (id, secret string, ok bool) {
+	values := map[string]string{}
 	for line := range strings.Lines(file) {
 		name, value, _ := strings.Cut(strings.TrimRight(line, "\r\n"), "=")
-		switch {
-		case name == "" && value == "":
-		case name == "AWS_ACCESS_KEY_ID" && id == "":
-			id = value
-		case name == "AWS_SECRET_ACCESS_KEY" && secret == "":
-			secret = value
-		default:
+		if _, twice := values[name]; twice {
 			return "", "", false
 		}
+		values[name] = value
 	}
-	return id, secret, id != "" && secret != ""
+	return values["AWS_ACCESS_KEY_ID"], values["AWS_SECRET_ACCESS_KEY"], len(values) == 2
 }

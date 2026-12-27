@@ -2,6 +2,11 @@ package mailmsg
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
 	"errors"
 	"strings"
 	"testing"
@@ -18,6 +23,23 @@ func TestHostedDKIM(t *testing.T) {
 	record, err := k.PublicRecord()
 	if err != nil || !k.Verifies(record) {
 		t.Fatalf("record %q does not verify, %v", record, err)
+	}
+	if !IsHostedDKIMRecord(record) {
+		t.Error("its own record is taken for another's")
+	}
+	ec, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spki, err := x509.MarshalPKIXPublicKey(&ec.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, other := range []string{"", "v=spf1 -all", dkimRecordStart, dkimRecordStart + "AAAA", record + " ", record + "\n", strings.Replace(record, "k=rsa", "t=y", 1),
+		strings.TrimPrefix(record, dkimRecordStart), record[:len(record)-8], dkimRecordStart + base64.StdEncoding.EncodeToString(spki)} {
+		if IsHostedDKIMRecord(other) {
+			t.Errorf("%.60q is taken for ours", other)
+		}
 	}
 	for _, leak := range []string{o.Issuer, o.Domain, o.Suffix} { // dots: never in base64
 		if strings.Contains(sealed, leak) {

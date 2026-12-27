@@ -4,8 +4,10 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
@@ -128,6 +130,25 @@ func OpenHostedDKIM(sealed string, o HostedDKIMOwner, wrap []byte) (DKIMKey, err
 
 // PublicRecord is the TXT value receivers fetch for k.
 func (k DKIMKey) PublicRecord() (string, error) { return k.publicRecord() }
+
+// IsHostedDKIMRecord is true of every PublicRecord, of this server's or a lost key, and of no
+// other text.
+func IsHostedDKIMRecord(value string) bool {
+	spki, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(value, dkimRecordStart))
+	if err != nil {
+		return false
+	}
+	key, err := x509.ParsePKIXPublicKey(spki)
+	if err != nil {
+		return false
+	}
+	public, ok := key.(*rsa.PublicKey)
+	if !ok {
+		return false
+	}
+	again, err := dkimRecord(public)
+	return err == nil && again == value
+}
 
 // Verifies reports whether a message k signs here verifies against record. Nothing is sent.
 func (k DKIMKey) Verifies(record string) bool { return dkimSelfTest(k, record) }

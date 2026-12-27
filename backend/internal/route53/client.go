@@ -38,6 +38,8 @@ var (
 	errorCode = regexp.MustCompile(`^[A-Za-z]{1,64}$`)
 )
 
+var errUnreadable = errors.New("the Route 53 API gave no readable answer")
+
 // Client works on the one zone whose name is suffix. It sends one request at a time, because
 // Route 53 refuses a second one to a zone that still works on the first.
 type Client struct {
@@ -76,8 +78,33 @@ type record struct {
 type recordSet struct {
 	Name    string   `xml:"Name"`
 	Type    string   `xml:"Type"`
+	Routing string   `xml:"SetIdentifier,omitempty"` // one of several at the name, by a routing policy
 	TTL     int64    `xml:"TTL"`
 	Records []record `xml:"ResourceRecords>ResourceRecord"`
+}
+
+// listAnswer is asked for one record set. The three fields besides Sets are in every answer.
+type listAnswer struct {
+	XMLName   xml.Name    `xml:"ListResourceRecordSetsResponse"`
+	Sets      []recordSet `xml:"ResourceRecordSets>ResourceRecordSet"`
+	Truncated string      `xml:"IsTruncated"`
+	Max       string      `xml:"MaxItems"`
+}
+
+// set is the one record set of the answer, nil at the end of the zone. An answer that is not
+// whole is an error, as "no record" lets a caller destroy keys.
+func (a listAnswer) set() (*recordSet, error) {
+	more := a.Truncated == "true"
+	if a.Max != "1" || !more && a.Truncated != "false" || len(a.Sets) > 1 || len(a.Sets) == 0 && more {
+		return nil, errUnreadable
+	}
+	if len(a.Sets) == 0 {
+		return nil, nil
+	}
+	if a.Sets[0].Name == "" || a.Sets[0].Type == "" {
+		return nil, errUnreadable
+	}
+	return &a.Sets[0], nil
 }
 
 type changeRequest struct {
@@ -111,12 +138,16 @@ func (c *Client) Put(ctx context.Context, name, value string, ttl time.Duration)
 	return c.change(ctx, "CREATE", recordSet{Name: name + ".", Type: "TXT", TTL: int64(ttl / time.Second), Records: []record{{quoted(value)}}})
 }
 
-// Delete removes the TXT record at name; one that is not there is no error. Route 53 wants
-// the stored values and TTL, so a record that changes in between is refused and stays.
-func (c *Client) Delete(ctx context.Context, name string) error {
+// Delete removes the TXT record at name if it has one value and ours is true of it; one that
+// is not there is no error. Route 53 wants the stored value and TTL, so a record that changes
+// in between is refused and stays.
+func (c *Client) Delete(ctx context.Context, name string, ours func(value string) bool) error {
 	set, err := c.find(ctx, name)
 	if err != nil || set == nil {
 		return err
+	}
+	if len(set.Records) != 1 || !ours(joined(set.Records[0].Value)) {
+		return errors.New("the zone holds a TXT record that is not KyPost's")
 	}
 	return c.change(ctx, "DELETE", *set)
 }
@@ -130,8 +161,8 @@ func (c *Client) find(ctx context.Context, name string) (*recordSet, error) {
 	if err != nil || set == nil {
 		return nil, err
 	}
-	if len(set.Records) == 0 { // an alias record
-		return nil, errors.New("the zone holds a TXT record without values")
+	if len(set.Records) == 0 || set.Routing != "" {
+		return nil, errors.New("the zone holds a TXT record that is an alias or has a routing policy")
 	}
 	return set, nil
 }
@@ -146,18 +177,16 @@ func (c *Client) inZone(name string) error {
 // first asks for the record set at exactly name and type. Route 53 answers with the first one
 // from there on, which may be another.
 func (c *Client) first(ctx context.Context, name, kind string) (*recordSet, error) {
-	var list struct {
-		XMLName xml.Name    `xml:"ListResourceRecordSetsResponse"`
-		Sets    []recordSet `xml:"ResourceRecordSets>ResourceRecordSet"`
-	}
+	var list listAnswer
 	q := url.Values{"name": {name}, "type": {kind}, "maxitems": {"1"}}
 	if err := c.send(ctx, http.MethodGet, "/rrset?"+q.Encode(), nil, &list); err != nil {
 		return nil, err
 	}
-	if len(list.Sets) == 0 || list.Sets[0].Name != name+"." || list.Sets[0].Type != kind {
-		return nil, nil
+	set, err := list.set()
+	if err != nil || set == nil || set.Name != name+"." || set.Type != kind {
+		return nil, err
 	}
-	return &list.Sets[0], nil
+	return set, nil
 }
 
 func (c *Client) change(ctx context.Context, action string, set recordSet) error {
@@ -167,8 +196,16 @@ func (c *Client) change(ctx context.Context, action string, set recordSet) error
 	}
 	var done struct {
 		XMLName xml.Name `xml:"ChangeResourceRecordSetsResponse"`
+		ID      string   `xml:"ChangeInfo>Id"`
+		Status  string   `xml:"ChangeInfo>Status"`
 	}
-	return c.send(ctx, http.MethodPost, "/rrset/", append([]byte(xml.Header), body...), &done)
+	if err := c.send(ctx, http.MethodPost, "/rrset/", append([]byte(xml.Header), body...), &done); err != nil {
+		return err
+	}
+	if done.ID == "" || done.Status != "PENDING" && done.Status != "INSYNC" {
+		return errUnreadable
+	}
+	return nil
 }
 
 // send waits for its turn and sends one request. The first one of a process is preceded by a
@@ -181,15 +218,17 @@ func (c *Client) send(ctx context.Context, method, path string, body []byte, ans
 	}
 	defer func() { <-c.turn }()
 	if !c.zoneOK {
-		var list struct {
-			XMLName xml.Name    `xml:"ListResourceRecordSetsResponse"`
-			Sets    []recordSet `xml:"ResourceRecordSets>ResourceRecordSet"`
-		}
-		q := url.Values{"name": {c.suffix}, "type": {"SOA"}, "maxitems": {"1"}}
-		if err := c.roundTrip(ctx, http.MethodGet, "/rrset?"+q.Encode(), nil, &list); err != nil {
+		// A zone's list begins with the records of its own name, of which it always has two.
+		// Asking for the suffix by name would find a record of a zone above it too.
+		var list listAnswer
+		if err := c.roundTrip(ctx, http.MethodGet, "/rrset?maxitems=1", nil, &list); err != nil {
 			return err
 		}
-		if len(list.Sets) != 1 || list.Sets[0].Name != c.suffix+"." || list.Sets[0].Type != "SOA" {
+		top, err := list.set()
+		if err != nil {
+			return err
+		}
+		if top == nil || top.Name != c.suffix+"." {
 			return errors.New("the hosted zone is not the DKIM suffix's")
 		}
 		c.zoneOK = true
@@ -222,12 +261,12 @@ func (c *Client) roundTrip(ctx context.Context, method, path string, body []byte
 		return cmp.Or(ctx.Err(), errors.New("the Route 53 API could not be reached"))
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxAnswer))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxAnswer+1))
 	if resp.StatusCode != http.StatusOK {
 		return refusal(resp.StatusCode, raw)
 	}
-	if err != nil || xml.Unmarshal(raw, answer) != nil {
-		return cmp.Or(ctx.Err(), errors.New("the Route 53 API gave no readable answer"))
+	if err != nil || len(raw) > maxAnswer || xml.Unmarshal(raw, answer) != nil {
+		return cmp.Or(ctx.Err(), errUnreadable)
 	}
 	return nil
 }

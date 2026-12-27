@@ -50,7 +50,9 @@ func (z *fakeZone) Get(_ context.Context, name string) ([]string, error) {
 }
 
 func (z *fakeZone) Put(ctx context.Context, name, value string, ttl time.Duration) error {
+	z.mu.Lock()
 	z.until, _ = ctx.Deadline()
+	z.mu.Unlock()
 	if z.onPut != nil {
 		z.onPut()
 	}
@@ -64,13 +66,20 @@ func (z *fakeZone) Put(ctx context.Context, name, value string, ttl time.Duratio
 	return nil
 }
 
-func (z *fakeZone) Delete(ctx context.Context, name string) error {
+var errNotOurs = errors.New("not ours")
+
+func (z *fakeZone) Delete(ctx context.Context, name string, ours func(string) bool) error {
+	z.mu.Lock()
 	z.until, _ = ctx.Deadline()
+	z.mu.Unlock()
 	if z.onDelete != nil {
 		z.onDelete()
 	}
 	z.mu.Lock()
 	defer z.mu.Unlock()
+	if v := z.records[name]; z.delErr == nil && len(v) != 0 && (len(v) != 1 || !ours(v[0])) {
+		return errNotOurs
+	}
 	if z.delErr == nil && !z.keeps {
 		delete(z.records, name)
 	}
@@ -794,6 +803,23 @@ func TestDomainKeeperRemoval(t *testing.T) {
 			t.Error("the label did not stay as used")
 		}
 	})
+	t.Run("another's record stays, and so do the keys", func(t *testing.T) {
+		f := newKeeper(t)
+		f.domain(DomainVerified, 1)
+		f.pass()
+		target := "k1." + f.label() + "." + testSuffix
+		ours := f.zone.records[target]
+		f.zone.records[target] = []string{"foreign"}
+		f.now = f.now.Add(publishSettled)
+		f.domain(DomainRemoved, 2)
+		if err := f.run(); !errors.Is(err, errNotOurs) || gone(f) || f.zone.records[target][0] != "foreign" {
+			t.Fatal(err, f.zone.records)
+		}
+		f.zone.records[target] = ours
+		if err := f.run(); err != nil || !gone(f) {
+			t.Error(err)
+		}
+	})
 	t.Run("a write under way is waited for", func(t *testing.T) {
 		f := newKeeper(t)
 		f.domain(DomainVerified, 1)
@@ -909,6 +935,68 @@ func TestPurgeRestoredWithoutPublisher(t *testing.T) {
 	if n, err := MailDomainKeyRows(t.Context(), f.g.DB, orgOne); err != nil || n != 0 {
 		t.Error(n, err)
 	}
+}
+
+// Checks that fill their time leave the removals theirs, and what was not reached stays due.
+func TestDomainKeeperSharesItsTime(t *testing.T) {
+	f := newKeeper(t)
+	const n = 40
+	all := []MailDomain{}
+	for i := range n {
+		d := binding(i+1, orgOne, fmt.Sprintf("d%d.example", i), DomainVerified, 1)
+		f.zone.public[d.ProofName] = dnscheck.Answer{Result: dnscheck.Found, TXT: []string{d.Proof}, TTL: time.Minute}
+		all = append(all, d)
+	}
+	applyDomains(t, f.g, f.now, all...)
+	f.pass()
+	if len(f.zone.records) != n {
+		t.Fatal("published", len(f.zone.records))
+	}
+	f.now = f.now.Add(publishSettled)
+	all[0].State, all[0].Revision, all[0].Label = DomainRemoved, 2, f.labels[all[0].ID]
+	applyDomains(t, f.g, f.now, all[0])
+	f.k.DNS, f.k.step = slowDNS{f.zone, 50 * time.Millisecond}, 100*time.Millisecond
+	if err := f.run(); err != nil {
+		t.Fatal(err)
+	}
+	due := func() string {
+		return f.one(`SELECT count(*) FROM mail_domain_labels WHERE checked_at < ? AND cleared_at = 0`, f.now.Unix())
+	}
+	if due() == "0" || due() == fmt.Sprint(n-1) {
+		t.Error("not checked:", due())
+	}
+	if len(f.zone.records) != n-1 {
+		t.Error("the removal waited for the checks")
+	}
+	f.k.step = 0
+	if err := f.run(); err != nil || due() != "0" {
+		t.Error("never checked:", due(), err)
+	}
+	// Removals that fill their time leave the rest for the next pass.
+	all[1].State, all[1].Revision, all[1].Label = DomainRemoved, 2, f.labels[all[1].ID]
+	applyDomains(t, f.g, f.now, all[1])
+	if err := f.k.Reset(t.Context(), all[2].ID); err != nil {
+		t.Fatal(err)
+	}
+	f.k.step = time.Nanosecond
+	if err := f.run(); err != nil || len(f.zone.records) != n-1 {
+		t.Error("removed after the time was over:", err, len(f.zone.records))
+	}
+	// An erasure is all or nothing, whatever time it takes.
+	f.org("deleted", 9, true)
+	if err := f.k.PurgeOrg(t.Context(), orgOne); err != nil || len(f.zone.records) != 0 {
+		t.Error("purged with records left:", err, len(f.zone.records))
+	}
+}
+
+type slowDNS struct {
+	*fakeZone
+	wait time.Duration
+}
+
+func (d slowDNS) TXT(ctx context.Context, name string) dnscheck.Answer {
+	time.Sleep(d.wait)
+	return d.fakeZone.TXT(ctx, name)
 }
 
 func TestDomainKeeperPurge(t *testing.T) {

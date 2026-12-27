@@ -30,8 +30,10 @@ func TestLoadDKIMPublisher(t *testing.T) {
 	if p, err := LoadDKIMPublisher(dir); err != nil || p != nil {
 		t.Error("no zone:", p, err)
 	}
-	t.Setenv(config.DKIMZoneEnv, "Z0123456789TEST")
-	refused("single tenant", "KYPOST_TENANCY")
+	for _, zone := range []string{" ", "Z0123456789TEST"} {
+		t.Setenv(config.DKIMZoneEnv, zone)
+		refused("single tenant", "KYPOST_TENANCY")
+	}
 	t.Setenv("KYPOST_TENANCY", "multi")
 	t.Setenv("KYPOST_STAFF_ORG_ID", staffA)
 	t.Setenv("KY_CELLS", oneCell)
@@ -41,7 +43,7 @@ func TestLoadDKIMPublisher(t *testing.T) {
 	refused("no file", DKIMCredentialsFile)
 	write(good, 0o644)
 	refused("a file others can read", DKIMCredentialsFile)
-	for _, text := range []string{"", "AWS_ACCESS_KEY_ID=AKIDEXAMPLEEXAMPLE\n", good + good, "AWS_ACCESS_KEY_ID=AKIDEXAMPLEOTHER00\n" + good, good + "AWS_SESSION_TOKEN=x\n", strings.ReplaceAll(good, "=A", "= A"), good + strings.Repeat("\n", 1024)} {
+	for _, text := range []string{"", "AWS_ACCESS_KEY_ID=AKIDEXAMPLEEXAMPLE\n", good + good, "AWS_ACCESS_KEY_ID=AKIDEXAMPLEOTHER00\n" + good, good + "AWS_SESSION_TOKEN=x\n", "AWS_ACCESS_KEY_ID=\n" + good, good + "AWS_SECRET_ACCESS_KEY=\n", good + "\n", good + "=\n", strings.ReplaceAll(good, "=A", "= A"), good + strings.Repeat("\n", 1024)} {
 		write(text, 0o600)
 		refused("text "+text[:min(len(text), 20)], DKIMCredentialsFile)
 	}
@@ -49,6 +51,8 @@ func TestLoadDKIMPublisher(t *testing.T) {
 	if p, err := LoadDKIMPublisher(dir); err != nil || p == nil { // customers' domains are off
 		t.Error("not loaded:", p, err)
 	}
-	t.Setenv(config.DKIMZoneEnv, "z/1")
-	refused("malformed zone", config.DKIMZoneEnv)
+	for _, zone := range []string{"z/1", " ", "Z0123456789TEST "} {
+		t.Setenv(config.DKIMZoneEnv, zone)
+		refused("malformed zone", config.DKIMZoneEnv)
+	}
 }

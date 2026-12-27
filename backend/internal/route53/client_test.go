@@ -85,20 +85,27 @@ func (f *fakeAWS) list(w http.ResponseWriter, name, kind string) {
 		return strings.Join(l, ".")
 	}
 	key := func(s recordSet) string { return reversed(s.Name) + " " + s.Type }
+	from := reversed(name) + " " + kind
+	if kind == "" { // from the start of the zone
+		from = ""
+	}
+	left := 0
 	all := append([]recordSet{{Name: f.apex + ".", Type: "NS", TTL: 9, Records: []record{{"ns."}}}, {Name: f.apex + ".", Type: "SOA", TTL: 9, Records: []record{{"soa"}}}}, f.sets...)
 	slices.SortFunc(all, func(a, b recordSet) int { return strings.Compare(key(a), key(b)) })
 	fmt.Fprintf(w, `<?xml version="1.0"?><ListResourceRecordSetsResponse xmlns=%q><ResourceRecordSets>`, xmlns)
 	for _, s := range all {
-		if key(s) >= reversed(name)+" "+kind {
+		if key(s) < from {
+			continue
+		}
+		if left++; left == 1 {
 			raw, _ := xml.Marshal(struct {
 				XMLName xml.Name `xml:"ResourceRecordSet"`
 				recordSet
 			}{recordSet: s})
 			_, _ = w.Write(raw)
-			break
 		}
 	}
-	fmt.Fprint(w, `</ResourceRecordSets><IsTruncated>true</IsTruncated><MaxItems>1</MaxItems></ListResourceRecordSetsResponse>`)
+	fmt.Fprintf(w, `</ResourceRecordSets><IsTruncated>%v</IsTruncated><MaxItems>1</MaxItems></ListResourceRecordSetsResponse>`, left > 1)
 }
 
 func (f *fakeAWS) change(w http.ResponseWriter, body []byte) {
@@ -137,6 +144,8 @@ func newFake(t *testing.T) (*Client, *fakeAWS) {
 	return c, f
 }
 
+func every(string) bool { return true }
+
 // The published example of AWS's Signature Version 4 documentation.
 func TestSignMatchesTheAWSExample(t *testing.T) {
 	req, _ := http.NewRequest(http.MethodGet, "https://iam.amazonaws.com/?Action=ListUsers&Version=2010-05-08", nil)
@@ -171,30 +180,41 @@ func TestPutGetDelete(t *testing.T) {
 	if err := c.Put(ctx, testName, "other", time.Minute); err == nil || !strings.Contains(err.Error(), "400 InvalidChangeBatch") || strings.Contains(err.Error(), "secret detail") {
 		t.Error("wrote over a record:", err)
 	}
-	if err := c.Delete(ctx, "k0"+testName[2:]); err != nil || len(f.sets) != 1 {
+	if err := c.Delete(ctx, testName, func(v string) bool { return v != value }); err == nil || len(f.sets) != 1 {
+		t.Error("deleted a record that is not ours:", err)
+	}
+	if err := c.Delete(ctx, "k0"+testName[2:], every); err != nil || len(f.sets) != 1 {
 		t.Error("deleted a neighbour:", err)
 	}
-	if err := c.Delete(ctx, testName); err != nil || len(f.sets) != 0 {
+	if err := c.Delete(ctx, testName, every); err != nil || len(f.sets) != 0 {
 		t.Error("not deleted:", err, f.sets)
 	}
-	if err := c.Delete(ctx, testName); err != nil {
+	if err := c.Delete(ctx, testName, every); err != nil {
 		t.Error("a second deletion:", err)
 	}
 }
 
-// What somebody else left at the name is shown as it is, and all of it is deleted.
+// What somebody else left at the name is shown as it is, and stays.
 func TestForeignRecords(t *testing.T) {
 	c, f := newFake(t)
 	f.sets = []recordSet{{Name: testName + ".", Type: "TXT", TTL: 7, Records: []record{{`"a" "b"`}, {`"c\"d"`}}}}
 	if got, err := c.Get(t.Context(), testName); err != nil || !slices.Equal(got, []string{"ab", `"c\"d"`}) {
 		t.Error(got, err)
 	}
-	if err := c.Delete(t.Context(), testName); err != nil || len(f.sets) != 0 {
-		t.Error(err, f.sets)
+	if err := c.Delete(t.Context(), testName, every); err == nil || len(f.sets) != 1 {
+		t.Error("deleted two values:", err, f.sets)
 	}
-	f.sets = []recordSet{{Name: testName + ".", Type: "TXT"}}
-	if got, err := c.Get(t.Context(), testName); err == nil {
-		t.Error("an alias record counts as none:", got)
+	for what, set := range map[string]recordSet{
+		"an alias record":           {Name: testName + ".", Type: "TXT"},
+		"one of a routing policy's": {Name: testName + ".", Type: "TXT", Routing: "a", Records: []record{{`"a"`}}},
+	} {
+		f.sets = []recordSet{set}
+		if got, err := c.Get(t.Context(), testName); err == nil {
+			t.Error(what, "counts:", got)
+		}
+		if err := c.Delete(t.Context(), testName, every); err == nil || len(f.sets) != 1 {
+			t.Error(what, "is deleted:", err)
+		}
 	}
 }
 
@@ -203,13 +223,20 @@ func TestAnotherRecordSetIsNotIt(t *testing.T) {
 	c, f := newFake(t)
 	list := func(name, kind string) {
 		f.answer = func(w http.ResponseWriter, _ *http.Request) bool {
-			fmt.Fprintf(w, `<ListResourceRecordSetsResponse><ResourceRecordSets><ResourceRecordSet><Name>%s.</Name><Type>%s</Type><TTL>1</TTL><ResourceRecords><ResourceRecord><Value>"a"</Value></ResourceRecord></ResourceRecords></ResourceRecordSet></ResourceRecordSets></ListResourceRecordSetsResponse>`, name, kind)
+			fmt.Fprintf(w, `<ListResourceRecordSetsResponse><ResourceRecordSets><ResourceRecordSet><Name>%s.</Name><Type>%s</Type><TTL>1</TTL><ResourceRecords><ResourceRecord><Value>"a"</Value></ResourceRecord></ResourceRecords></ResourceRecordSet></ResourceRecordSets><IsTruncated>false</IsTruncated><MaxItems>1</MaxItems></ListResourceRecordSetsResponse>`, name, kind)
 			return true
 		}
 	}
 	list("other.test", "SOA")
 	if _, err := c.Get(t.Context(), testName); err == nil {
 		t.Error("the SOA record of another zone counts")
+	}
+	f.answer = func(w http.ResponseWriter, _ *http.Request) bool {
+		fmt.Fprint(w, `<ListResourceRecordSetsResponse><IsTruncated>false</IsTruncated><MaxItems>1</MaxItems></ListResourceRecordSetsResponse>`)
+		return true
+	}
+	if _, err := c.Get(t.Context(), testName); err == nil {
+		t.Error("a zone without records counts")
 	}
 	c.zoneOK = true
 	list(testName, "URI")
@@ -218,11 +245,54 @@ func TestAnotherRecordSetIsNotIt(t *testing.T) {
 	}
 }
 
+// "No record" lets a purge destroy keys, so only a whole answer says it.
+func TestOddAnswersAreErrors(t *testing.T) {
+	c, f := newFake(t)
+	c.zoneOK = true
+	const set = `<ResourceRecordSet><Name>z.test.</Name><Type>TXT</Type></ResourceRecordSet>`
+	odd := map[string]string{
+		"nothing in it":         ``,
+		"no MaxItems":           `<IsTruncated>false</IsTruncated>`,
+		"another MaxItems":      `<IsTruncated>false</IsTruncated><MaxItems>2</MaxItems>`,
+		"no IsTruncated":        `<MaxItems>1</MaxItems>`,
+		"another IsTruncated":   `<IsTruncated>no</IsTruncated><MaxItems>1</MaxItems>`,
+		"more, but none here":   `<IsTruncated>true</IsTruncated><MaxItems>1</MaxItems>`,
+		"two of at most one":    `<ResourceRecordSets>` + set + set + `</ResourceRecordSets><IsTruncated>false</IsTruncated><MaxItems>1</MaxItems>`,
+		"a record without name": `<ResourceRecordSets><ResourceRecordSet><Type>TXT</Type></ResourceRecordSet></ResourceRecordSets><IsTruncated>false</IsTruncated><MaxItems>1</MaxItems>`,
+		"a record without type": `<ResourceRecordSets><ResourceRecordSet><Name>z.test.</Name></ResourceRecordSet></ResourceRecordSets><IsTruncated>false</IsTruncated><MaxItems>1</MaxItems>`,
+	}
+	var body string
+	f.answer = func(w http.ResponseWriter, _ *http.Request) bool { fmt.Fprint(w, body); return true }
+	for what, inner := range odd {
+		body = `<ListResourceRecordSetsResponse>` + inner + `</ListResourceRecordSetsResponse>`
+		if got, err := c.Get(t.Context(), testName); err == nil {
+			t.Errorf("%s: %v, no error", what, got)
+		}
+		if c.Delete(t.Context(), testName, every) == nil {
+			t.Errorf("%s: counts as deleted", what)
+		}
+	}
+	body = `<ListResourceRecordSetsResponse><IsTruncated>false</IsTruncated><MaxItems>1</MaxItems></ListResourceRecordSetsResponse>`
+	if got, err := c.Get(t.Context(), testName); err != nil || got != nil {
+		t.Error("the end of the zone:", got, err)
+	}
+	for _, inner := range []string{``, `<ChangeInfo><Id>/change/C1</Id></ChangeInfo>`, `<ChangeInfo><Status>PENDING</Status></ChangeInfo>`, `<ChangeInfo><Id>/change/C1</Id><Status>FAILED</Status></ChangeInfo>`} {
+		body = `<ChangeResourceRecordSetsResponse>` + inner + `</ChangeResourceRecordSetsResponse>`
+		if c.Put(t.Context(), testName, "v", time.Minute) == nil {
+			t.Errorf("a change answered with %q counts", inner)
+		}
+	}
+	body = `<ChangeResourceRecordSetsResponse><ChangeInfo><Id>/change/C1</Id><Status>INSYNC</Status></ChangeInfo></ChangeResourceRecordSetsResponse>`
+	if err := c.Put(t.Context(), testName, "v", time.Minute); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestOnlyNamesBelowTheSuffix(t *testing.T) {
 	c, f := newFake(t)
 	for _, name := range []string{"", testSuffix, "x" + testSuffix, "k1.example.test", "*." + testSuffix, "K1." + testSuffix, "a b." + testSuffix, testName + "."} {
 		_, get := c.Get(t.Context(), name)
-		if get == nil || c.Put(t.Context(), name, "v", time.Minute) == nil || c.Delete(t.Context(), name) == nil {
+		if get == nil || c.Put(t.Context(), name, "v", time.Minute) == nil || c.Delete(t.Context(), name, every) == nil {
 			t.Errorf("%q is accepted", name)
 		}
 	}
@@ -239,22 +309,24 @@ func TestOnlyNamesBelowTheSuffix(t *testing.T) {
 // In a zone of another name every record looks deleted, and a purge would believe it.
 func TestAnotherZoneIsRefused(t *testing.T) {
 	c, f := newFake(t)
-	f.apex = "other.test"
+	// The zone above holds an SOA record of the suffix's name too.
+	f.apex = strings.TrimPrefix(testSuffix, "dkim.")
+	f.sets = []recordSet{{Name: testSuffix + ".", Type: "SOA", Records: []record{{"soa"}}}}
 	for range 2 {
 		if _, err := c.Get(t.Context(), testName); err == nil {
 			t.Error("reads another zone")
 		}
-		if c.Delete(t.Context(), testName) == nil {
+		if c.Delete(t.Context(), testName, every) == nil {
 			t.Error("deletes in another zone")
 		}
 	}
-	f.apex, f.calls = testSuffix, nil
+	f.apex, f.sets, f.calls = testSuffix, nil, nil
 	for range 2 {
 		if _, err := c.Get(t.Context(), testName); err != nil {
 			t.Error(err)
 		}
 	}
-	if !slices.Equal(f.calls, []string{"GET SOA", "GET TXT", "GET TXT"}) {
+	if !slices.Equal(f.calls, []string{"GET ", "GET TXT", "GET TXT"}) {
 		t.Error("the zone is looked at once:", f.calls)
 	}
 }
@@ -328,7 +400,7 @@ func TestErrorsHoldNoSecretAndNoDetail(t *testing.T) {
 	answers(func(w http.ResponseWriter) { fmt.Fprint(w, "<html></html>") })
 	check("another document", "no readable answer")
 	answers(func(w http.ResponseWriter) {
-		fmt.Fprint(w, `<ListResourceRecordSetsResponse>`+strings.Repeat(" ", maxAnswer)+`</ListResourceRecordSetsResponse>`)
+		fmt.Fprint(w, `<ListResourceRecordSetsResponse><IsTruncated>false</IsTruncated><MaxItems>1</MaxItems></ListResourceRecordSetsResponse>`+strings.Repeat(" ", maxAnswer))
 	})
 	check("too long", "no readable answer")
 	c.endpoint = "https://127.0.0.1:1"
