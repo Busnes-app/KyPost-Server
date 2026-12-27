@@ -134,9 +134,9 @@ func TestSendFromOwnDomain(t *testing.T) {
 	if w := fx.sendOut(fx.from); !fx.stored(w) {
 		t.Errorf("after the first week: %d %s", w.Code, w.Body)
 	}
-	fx.exec(`UPDATE mail_domain_labels SET send_held = 1`)
+	fx.exec(`INSERT INTO mail_domain_holds(domain) VALUES('acme.example')`)
 	refused("held by staff", "own domain can't send right now")
-	fx.exec(`UPDATE mail_domain_labels SET send_held = 0`)
+	fx.exec(`DELETE FROM mail_domain_holds`)
 	// Its breaker open: the domain alone stops, the same person's platform address doesn't.
 	now := time.Now().Unix()
 	// Another member's mail did it, and the organisation as a whole is far below its limit.
@@ -276,7 +276,7 @@ func TestCustomerDomainSendingRoutes(t *testing.T) {
 	must1(srv.tenancy.Exec(`INSERT INTO mail_domains(id, org_id, domain, state, revision, proof_name, proof, lapsed_at, release_at) VALUES('b1', ?, 'acme.example', 'verified', 1, '_kcdx.acme.example', 'x', 0, 0)`, orgA))
 	must1(srv.tenancy.Exec(`INSERT INTO mail_domain_labels(binding_id, org_id, label, suffix, created_at, told, held, put_at, cleared_at, checked_at, proof_ok_at, proof_missed_at, report_seq) VALUES('b1', ?, 'l1', 'dkim.mail.example', 0, 0, '', 0, 0, 0, 0, 0, 0)`, orgA))
 	held := func() (held, since int64) {
-		if err := srv.tenancy.QueryRow(`SELECT send_held, send_since FROM mail_domain_labels`).Scan(&held, &since); err != nil {
+		if err := srv.tenancy.QueryRow(`SELECT (SELECT count(*) FROM mail_domain_holds WHERE domain = 'acme.example'), send_since FROM mail_domain_labels`).Scan(&held, &since); err != nil {
 			t.Fatal(err)
 		}
 		return held, since

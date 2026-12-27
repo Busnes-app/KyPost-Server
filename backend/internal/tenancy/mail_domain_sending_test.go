@@ -278,7 +278,7 @@ func TestTakenOverLabelWaitsForStaff(t *testing.T) {
 	f := newKeeper(t)
 	f.labels[bindID(1)] = strings.Repeat("a", 52)
 	f.domain(DomainVerified, 1)
-	if f.one(`SELECT held || ' ' || send_held FROM mail_domain_labels`) != "restored 1" {
+	if f.one(`SELECT held || ' ' || (SELECT count(*) FROM mail_domain_holds) FROM mail_domain_labels`) != "restored 1" {
 		t.Error("it is not held")
 	}
 }
@@ -288,9 +288,13 @@ func TestTakenOverLabelWaitsForStaff(t *testing.T) {
 func TestStaffHoldSurvivesNewBinding(t *testing.T) {
 	f := newKeeper(t)
 	f.maySend()
-	held := func(n int) string {
+	held := func(n int) bool {
 		t.Helper()
-		return f.one(`SELECT send_held FROM mail_domain_labels WHERE binding_id = ?`, bindID(n))
+		rows, err := f.k.labels(t.Context(), `WHERE d.id = ?`, bindID(n))
+		if err != nil || len(rows) != 1 {
+			t.Fatal(len(rows), err)
+		}
+		return rows[0].sendHeld
 	}
 	hold := func(n int, on bool) {
 		t.Helper()
@@ -334,12 +338,12 @@ func TestStaffHoldSurvivesNewBinding(t *testing.T) {
 	if g, err := f.grant(); err != nil || g.Binding != bindID(2) || !slices.Equal(g.Earlier, []EarlierBinding{{orgOne, bindID(1)}}) {
 		t.Fatal("after the release:", g.Binding, g.Earlier, err)
 	}
-	// Binding 1 is still held; the last one counts.
 	move(2, orgOne, 3, orgOne)
-	if held(1) != "1" || held(3) != "0" {
+	if held(3) {
 		t.Error("a hold that was released came back")
 	}
 	hold(3, true)
+	hold(3, true) // again changes nothing
 	// A binding that ended before it had a label passes nothing on and hides nothing.
 	list(3, orgOne, "acme.example", DomainRemoved)
 	list(4, orgOne, "acme.example", DomainVerified)
@@ -347,12 +351,35 @@ func TestStaffHoldSurvivesNewBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	move(4, orgOne, 5, orgTwo)
-	if held(5) != "1" {
+	if !held(5) {
 		t.Error("another organization's binding ended the hold")
 	}
+	// Nor does the end of the organization that had it, which takes the binding and its label.
+	if err := ApplyOrg(t.Context(), f.g.DB, suitedir.Org{ID: orgTwo, Status: "deleted", Revision: 2, Quotas: json.RawMessage(`{}`), HomeRegion: oneCell}, f.now); err != nil {
+		t.Fatal(err)
+	}
+	f.now = f.now.Add(publishSettled)
+	if err := f.k.PurgeOrg(t.Context(), orgTwo); err != nil {
+		t.Fatal(err)
+	}
+	if err := PurgeMailDomains(t.Context(), f.g.DB, orgTwo); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.one(`SELECT (SELECT count(*) FROM mail_domains WHERE id = ?) + (SELECT count(*) FROM mail_domain_labels WHERE binding_id = ?)`, bindID(5), bindID(5)); n != "0" {
+		t.Fatal(n, "rows of the deleted organization are left")
+	}
+	list(7, orgOne, "acme.example", DomainVerified)
 	list(6, orgOne, "beta.example", DomainVerified)
 	f.pass()
-	if held(6) != "0" {
+	if !held(7) {
+		t.Error("the deletion of an organization ended the hold")
+	}
+	if held(6) {
 		t.Error("another domain is held")
+	}
+	hold(6, true)
+	hold(7, false)
+	if held(7) || !held(6) {
+		t.Error("a release is not for its own domain alone")
 	}
 }

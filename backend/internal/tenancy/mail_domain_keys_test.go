@@ -1054,6 +1054,12 @@ func TestDomainKeeperEndsWhatItBegan(t *testing.T) {
 	applyDomains(t, f.g, f.now, all...)
 	slow := &slowPublisher{f.k.Publisher, 40 * time.Millisecond, make(chan struct{}, 1)}
 	f.k.Publisher, f.k.step = slow, 200*time.Millisecond
+	// KyIdentity's fake may still be answering a request that a step gave up on.
+	wait := func(d time.Duration) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.now = f.now.Add(d)
+	}
 	passes := func(what string, done func() bool) {
 		t.Helper()
 		for range 60 {
@@ -1068,17 +1074,19 @@ func TestDomainKeeperEndsWhatItBegan(t *testing.T) {
 			if !errors.Is(err, errStepOver) || strings.Contains(err.Error(), "deadline") {
 				t.Fatal(what, err)
 			}
-			f.now = f.now.Add(domainCheckEvery)
+			wait(domainCheckEvery)
 		}
 		t.Fatal(what, "never done")
 	}
 	passes("publishing", func() bool {
 		return f.one(`SELECT count(*) FROM mail_domain_keys WHERE published_at > 0`) == fmt.Sprint(n)
 	})
-	f.now = f.now.Add(publishSettled)
+	wait(publishSettled)
+	f.mu.Lock()
 	for i := range all {
 		all[i].State, all[i].Revision, all[i].Label = DomainRemoved, 2, f.labels[all[i].ID]
 	}
+	f.mu.Unlock()
 	applyDomains(t, f.g, f.now, all...)
 	f.k.step = 500 * time.Millisecond
 	passes("removal", func() bool { return f.one(`SELECT count(*) FROM mail_domain_labels WHERE cleared_at = 0`) == "0" })
@@ -1199,7 +1207,7 @@ func TestForgetRestoredHoldsDomainKeys(t *testing.T) {
 		t.Error("not fenced")
 	}
 	// What staff decided after the backup is unknown, so they release sending again.
-	if f.num("l.send_held") != 1 || f.num("l.send_since") != 5 || f.num("l.dmarc_at")+f.num("l.dmarc_ok_at") != 0 {
+	if f.one(`SELECT domain FROM mail_domain_holds`) != "acme.example" || f.num("l.send_since") != 5 || f.num("l.dmarc_at")+f.num("l.dmarc_ok_at") != 0 {
 		t.Error("it may still send")
 	}
 	if f.one(`SELECT count(*) FROM mail_domain_keys WHERE sealed <> ''`) != "1" {
