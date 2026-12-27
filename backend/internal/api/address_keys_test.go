@@ -150,6 +150,10 @@ func TestMaskedAddressHasItsOwnKey(t *testing.T) {
 		}
 	}
 	shown("published")
+	// Mail reaches it, but it is no person with a calendar.
+	if class, err := s.calendarClass(t.Context(), fx.a.ID, masked); err != nil || class != classKrotriNoKey {
+		t.Errorf("for a calendar: %q %v", class, err)
+	}
 	answer := ask(masked)
 	for _, own := range append(slices.Clone(owner.PGPKeyring.KeyFingerprints), owner.Username, name, hostedAddress(fx.orgFixture, fx.b.User, "")) {
 		if strings.Contains(strings.ToUpper(answer), strings.ToUpper(own)) {

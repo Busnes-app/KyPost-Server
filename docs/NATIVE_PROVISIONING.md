@@ -529,8 +529,25 @@ recorded as `address_conflict`.
   simply omits it, with no fallback to an earlier route). A deleted address is
   never reissued: the ledger never deletes records, and the administrator
   release and reassign routes answer 409 for any address a user's record
-  holds. Limits: 100 not deleted per user, 20 created in any 24 hours. A masked
-  address has no key of its own to look up (`TestMaskedAddressHasNoKeyToLookUp`).
+  holds. Limits: 100 not deleted per user, 20 created in any 24 hours.
+- **Keys of masked addresses** (hosted, with user state in the shared layout). Each
+  masked address can have a v4 and a v6 certificate of its own, which name nothing but
+  the address. The owner's web app calculates them from a secret in the account's ring
+  (ky-primitives `addresskey`) and publishes them when the address is made or resumed,
+  and what is missing after an unlock; the server stores no private half and calculates
+  nothing. Until then, and on every other installation, a masked address has no key to
+  look up (`TestMaskedAddressHasNoKeyToLookUp`), so members can't write to it. Lookups
+  answer with the published certificates of a live address, also for its plus tags, and
+  as for an unknown address when it is paused, expired, deleted or without a key, or
+  when the owner is suspended or has no key of the same kind any more
+  (`TestMaskedAddressHasItsOwnKey`). Only what is sealed to the address's own key is
+  delivered to it. Records are never changed, and are deleted only with the account's key
+  or the account; which one is published can change. The web app compares what is
+  published with its own calculation at most every 12 hours, and always on Settings →
+  Addresses; it puts its own key back and warns the owner when another one was there.
+  Mail from outside is encrypted to the owner's own key as before. Publishing needs every
+  server on a version that knows these keys: an older one drops the ring's
+  `addressSecret` when it writes the account, so don't go back to one afterwards.
 - **Sending as a masked address**: From and the envelope sender are the masked
   address, the Message-ID domain is its domain, DKIM signs `d=` that domain
   with no `i=`, and no Reply-To, Sender or Autocrypt header names the primary
