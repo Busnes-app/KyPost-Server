@@ -16,6 +16,7 @@ import (
 	"mime/multipart"
 	"mime/quotedprintable"
 	"net/textproto"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -285,9 +286,15 @@ func bodyMode(contentType string) string {
 
 // partFileName honours Content-Type name= as well as Content-Disposition, as
 // the browser does; part.FileName alone reads only the latter.
+//
+// Content-Disposition goes through mime.ParseMediaType, not part.FileName: since
+// Go 1.27.5 (internal/mediatype, GO-2026-7037 fix) Part.FileName reads only
+// filename and filename*, so an RFC 2231 continuation (filename*0, filename*1)
+// no longer names the part and Go would show as body what the browser skips.
+// mime.ParseMediaType still reassembles continuations, which is the 1.27.4 reading.
 func partFileName(part *multipart.Part) string {
-	if name := part.FileName(); name != "" {
-		return name
+	if _, params, err := mime.ParseMediaType(part.Header.Get("Content-Disposition")); err == nil && params["filename"] != "" {
+		return filepath.Base(params["filename"])
 	}
 	_, params, err := mime.ParseMediaType(part.Header.Get("Content-Type"))
 	if err != nil {
