@@ -487,7 +487,7 @@ recorded as `address_conflict`.
 
 ## Addresses on customers' own domains
 
-Hosted only, and off unless `KYPOST_CUSTOM_DOMAINS=true`. KyIdentity proves which organization a
+Hosted only, and off unless `KYPOST_CUSTOMER_DOMAINS=true`. KyIdentity proves which organization a
 domain belongs to; the platform's own domain set above never holds one.
 
 - **Who gives them out.** Only the organization's account holder, as KyIdentity names them, through
@@ -506,7 +506,7 @@ domain belongs to; the platform's own domain set above never holds one.
   domain no longer belongs to the organization, it goes back at once. A scheduled message waits a
   while too, then returns to Drafts. A suspended or unpaid organization comes first: its mail waits
   like any other. Calendar invitations go from the platform's address only. While
-  `KYPOST_CUSTOM_DOMAINS` is off, or the server can't tell whether the domain may send, queued mail
+  `KYPOST_CUSTOMER_DOMAINS` is off, or the server can't tell whether the domain may send, queued mail
   from these addresses waits the same 5 days. Keep the clocks of the servers and the database in
   step: more than 5 minutes apart, these domains send nothing, and `/readyz` and the log say so
   ([RUNNING.md](RUNNING.md#drain-and-readiness)).

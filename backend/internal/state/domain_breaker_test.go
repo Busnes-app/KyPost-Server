@@ -3,6 +3,7 @@ package state
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -10,10 +11,7 @@ import (
 // from records a message to n recipients that user of org sent from domain.
 func from(t *testing.T, s *Store, id, user, org, domain string, n int, at int64) {
 	t.Helper()
-	if err := s.RecordSESMessage(context.Background(), id, user, org, n, at); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.BindDomainMessage(context.Background(), id, domain); err != nil {
+	if err := s.RecordDomainMessage(context.Background(), id, user, org, domain, n, at); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -98,6 +96,26 @@ func TestDomainBreakerAtFeedback(t *testing.T) {
 	bounces(t, s, "u", "m", SESComplaint, 2, sesNow+2)
 	if scope, reason, err := s.EvaluateSESPause(ctx, "u", "org-a", sesNow+3); err != nil || scope != DomainPauseKey("b1") || reason == "" {
 		t.Fatalf("two complainants: %q %q %v", scope, reason, err)
+	}
+}
+
+// Relayed mail counts for its domain or isn't recorded at all: a retry then does both.
+func TestDomainMessageIsRecordedWhole(t *testing.T) {
+	s, ctx := newScheduledStore(t), context.Background()
+	for _, q := range []string{`ALTER TABLE domain_messages RENAME TO away`, `ALTER TABLE away RENAME TO domain_messages`} {
+		if _, err := s.db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+		err := s.RecordDomainMessage(ctx, "m", "u", "org-a", "b1", 1, sesNow)
+		user, _, found := s.SESMessageAccount(ctx, "m")
+		var domain string
+		_ = s.db.QueryRow(`SELECT domain FROM domain_messages WHERE message_id='m'`).Scan(&domain)
+		if err != nil && (user != "" || domain != "") || err == nil && (found != nil || user != "u" || domain != "b1") {
+			t.Fatalf("%s: %v, recorded for %q and %q", q, err, user, domain)
+		}
+		if failed := strings.HasSuffix(q, "away"); failed != (err != nil) {
+			t.Fatal(q, err)
+		}
 	}
 }
 

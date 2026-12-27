@@ -104,6 +104,13 @@ type SendPause struct {
 // single-tenant mode) that sent it, then applies any feedback for that ID that
 // arrived first (HoldSESEvent).
 func (s *Store) RecordSESMessage(ctx context.Context, messageID, userID, orgID string, recipients int, now int64) error {
+	return s.RecordDomainMessage(ctx, messageID, userID, orgID, "", recipients, now)
+}
+
+// RecordDomainMessage is RecordSESMessage for a message from the customer domain named ("" for
+// none). It counts for that domain's breaker from the same transaction on, so no crash leaves a
+// message that counts for the account alone, and a lift comes before both or after both.
+func (s *Store) RecordDomainMessage(ctx context.Context, messageID, userID, orgID, domain string, recipients int, now int64) error {
 	if err := s.SweepSES(ctx, now); err != nil {
 		return err
 	}
@@ -128,6 +135,11 @@ func (s *Store) RecordSESMessage(ctx context.Context, messageID, userID, orgID s
 		canonicalID = messageID
 	} else {
 		userID = existingUser
+	}
+	if domain != "" {
+		if err := bindDomain(ctx, tx, canonicalID, domain); err != nil {
+			return err
+		}
 	}
 	if err := drainSESPending(ctx, tx, messageID, canonicalID, userID, now); err != nil {
 		return err
