@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -66,6 +67,25 @@ func checkMemberErasure(t *testing.T, px *purgeFixture, purge func(context.Conte
 		check(px.orgFixture, err)
 		check(px.orgFixture, holding.AcceptSettling(ctx, purgeGateway, id, sender, []byte("From: "+sender+"\r\n\r\nsynthetic mail\r\n"), nil, d.Bindings, map[string]ingress.MailBlockScope{m.ID: scope}, ingress.ScanUnknown))
 	}
+	// An address on the organisation's own domain, with a delivery that already ended.
+	ownDomains(t, px.orgFixture)
+	own, err := srv.ssoLifecycle.AddNativeAlias(ctx, srv.stateDir, px.other.extra, "info@acme.example")
+	check(px.orgFixture, err)
+	ownKey := own.Key()
+	check(px.orgFixture, holding.SetRoute(ctx, ingress.Route{Address: ownKey, Issuer: srv.ssoStore.Load().IssuerURL, Subject: px.other.SSOSub, Mailbox: px.other.extra, Generation: own.Generation, Active: true, ValidUntil: time.Now().Add(time.Hour)}))
+	check(px.orgFixture, holding.Bind(ctx, purgeGateway, "own-domain", "sender@outside.test", ownKey))
+	check(px.orgFixture, holding.Accept(ctx, purgeGateway, "own-domain", "sender@outside.test", strings.NewReader("Subject: own\r\n\r\nown\r\n")))
+	delivery, err := holding.Claim(ctx, purgeGateway, "own-domain", time.Minute)
+	check(px.orgFixture, err)
+	check(px.orgFixture, holding.Acknowledge(ctx, purgeGateway, "own-domain", delivery.Lease, delivery.Digest))
+	archived := func() int {
+		n, err := holding.PurgeLeft(ctx, nil, nil, func(a string) bool { return a == ownKey })
+		check(px.orgFixture, err)
+		return n
+	}
+	if n := archived(); n != 1 {
+		t.Fatalf("the ended delivery names the address %d times", n)
+	}
 	aDigest := px.orgDigest(px.a)
 	cell := objecttest.Cell()
 	objects, client := objecttest.NewFake(t, true, cell)
@@ -106,6 +126,9 @@ func checkMemberErasure(t *testing.T, px *purgeFixture, purge func(context.Conte
 			t.Fatalf("erased %s reissued: %v", a, err)
 		}
 	}
+	if n := archived(); n != 0 {
+		t.Fatal("an ended delivery still names the erased member's address on the organisation's domain")
+	}
 	for i, member := range []orgMember{px.other, px.a} {
 		blocks, days, err := holding.MailBlocks(ctx, blockScope(member))
 		if err != nil || len(blocks) != i || len(days) != 30 || days[29].Count != int64(i) {
@@ -132,6 +155,10 @@ func checkMemberErasure(t *testing.T, px *purgeFixture, purge func(context.Conte
 	}
 	if after := px.orgDigest(px.b); after != px.bDigest {
 		t.Fatalf("org B changed:\n%s", orgDigestDiff(px.bDigest, after))
+	}
+	// The organisation goes on using its address, which no platform address could.
+	if again, err := srv.ssoLifecycle.AddNativeAlias(ctx, srv.stateDir, px.a.extra, "info@acme.example"); err != nil || again.Key() != ownKey || again.State != "active" {
+		t.Fatalf("a colleague takes the organisation's address: %+v %v", again, err)
 	}
 	if addresses, err := srv.ssoLifecycle.NativeAddresses(); err != nil || addresses["member-a@example.test"].Mailbox != px.a.ID {
 		t.Fatal("the other member's address was touched", err)
