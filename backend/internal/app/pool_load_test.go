@@ -229,7 +229,8 @@ func TestPoolLoad(t *testing.T) {
 	}
 	ctx := t.Context()
 	for k, v := range map[string]string{"KYPOST_STAFF_ORG_ID": sharedStaffOrg, "KY_CELLS": "testcell", "KYPOST_TENANCY": "multi", "KYPOST_NATIVE_MAIL": "true", "KYPOST_NATIVE_RECEIVING": "true",
-		"KYPOST_BIND": "127.0.0.1", config.InternalEncryptionEnv: config.EncryptionReport, "LOG_DIR": filepath.Join(t.TempDir(), "log"), "KYPOST_DATABASE_POOL_SIZE": "24"} {
+		"KYPOST_BIND": "127.0.0.1", config.InternalEncryptionEnv: config.EncryptionReport, "LOG_DIR": filepath.Join(t.TempDir(), "log"), "KYPOST_DATABASE_POOL_SIZE": "24",
+		"PUSH_RELAY_URL": "", "APNS_RELAY_URL": ""} { // the servers inherit this environment: never the operator's relays
 		t.Setenv(k, v)
 	}
 
