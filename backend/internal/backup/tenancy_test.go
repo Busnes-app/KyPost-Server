@@ -230,8 +230,10 @@ func TestDomainKeysNeedTheirKeyInTheCapsule(t *testing.T) {
 	}
 	write(wrap)
 	// One damaged row must not stop every backup.
-	for _, q := range []string{`CREATE TEMP TABLE k2 AS SELECT * FROM mail_domain_keys`, `UPDATE k2 SET selector = 'k2', generation = 2, state = 'next'`,
-		`INSERT INTO mail_domain_keys SELECT * FROM k2`, `UPDATE mail_domain_keys SET sealed = 'x' WHERE selector = 'k1'`} {
+	const rest = `sealed, published_at, delegation, key_check, checked_at, ok_at, seen_at, cache_seconds, ready_at, created_at, activated_at, keep_until, idle_from, request_id`
+	for _, q := range []string{`INSERT INTO mail_domain_keys(binding_id, org_id, selector, generation, state, ` + rest + `)
+ SELECT binding_id, org_id, 'k2', 2, 'next', ` + rest + ` FROM mail_domain_keys WHERE selector = 'k1'`,
+		`UPDATE mail_domain_keys SET sealed = 'x' WHERE selector = 'k1'`} {
 		if _, err := db.Exec(q); err != nil {
 			t.Fatal(err)
 		}
