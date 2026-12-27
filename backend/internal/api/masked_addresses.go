@@ -622,7 +622,8 @@ const maskedIdleRecheck = 10 * time.Minute
 
 // sweepMaskedAddresses is the minute pass: an expired disposable address or
 // a record whose ledger address never appeared becomes deleted, and any
-// record not active has its ledger address reserved. It never opens mail.
+// record not active has its ledger address reserved. It also deletes address
+// keys still owed from a deleted OpenPGP key. It never opens mail.
 func (s *Server) sweepMaskedAddresses(ctx context.Context) {
 	all, err := s.users.List()
 	if err != nil {
@@ -632,6 +633,11 @@ func (s *Server) sweepMaskedAddresses(ctx context.Context) {
 	for _, u := range all {
 		if ctx.Err() != nil {
 			return
+		}
+		if u.AddressKeysOwed {
+			if err := s.finishAddressKeyDeletion(ctx, u.ID); err != nil {
+				s.logger.Error("address keys of a deleted key not deleted yet", "user_id", u.ID, "error", err.Error())
+			}
 		}
 		// An account with no records is looked at again only every maskedIdleRecheck: a
 		// record made meanwhile cannot have expired or gone stale yet.

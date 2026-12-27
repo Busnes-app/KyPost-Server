@@ -74,6 +74,14 @@ func (s *Server) handleAddressKeys(w http.ResponseWriter, r *http.Request) {
 		writeUserStoreError(w, err)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
+	if s.nativeMail && u.AddressKeysOwed {
+		if err := s.finishAddressKeyDeletion(r.Context(), ac.UserID); err != nil {
+			s.logger.Error("address keys of a deleted key not deleted yet", "user_id", ac.UserID, "error", err.Error())
+			http.Error(w, "address keys unreadable; try again later", http.StatusServiceUnavailable)
+			return
+		}
+	}
 	secret := ""
 	if u.PGPKeyring != nil {
 		secret = u.PGPKeyring.AddressSecret
@@ -83,7 +91,6 @@ func (s *Server) handleAddressKeys(w http.ResponseWriter, r *http.Request) {
 	if answer["records"] = records; err == nil && r.URL.Query().Get("published") == "1" {
 		answer["published"], err = s.publishedAddressKeys(r.Context(), ac.UserID)
 	}
-	w.Header().Set("Cache-Control", "no-store")
 	if err != nil {
 		s.logger.Error("address keys unreadable", "user_id", ac.UserID, "error", err.Error())
 		http.Error(w, "address keys unreadable; try again later", http.StatusServiceUnavailable)
@@ -203,6 +210,9 @@ func (s *Server) handleAddressKeyPublish(w http.ResponseWriter, r *http.Request)
 		if err != nil {
 			return err
 		}
+		if err := s.deleteOwedAddressKeys(ctx, ac.UserID); err != nil {
+			return err
+		}
 		// Addresses made before they got keys count too, so never fewer than the usual limit.
 		return store.PublishAddressKey(ctx, k, max(caps.perDay, maskedPerDay))
 	})
@@ -234,29 +244,47 @@ func addressKeyOf(address, version, secret string, certificates addressKeyCertif
 		V4Certificate: v4.Certificate, V6Certificate: v6.Certificate}, nil
 }
 
-// clearPGPIdentity deletes the account's OpenPGP key, and before it the keys of its hidden
-// addresses, which are calculated from it. The lock keeps publishing out from between the two.
-// Failing between them leaves the key without published address keys: mail to those addresses is
-// refused, and the owner's client publishes them again.
+// clearPGPIdentity deletes the account's OpenPGP key and then the records of its hidden addresses'
+// keys, which are calculated from it. In that order a refused deletion loses no record. Without the
+// key no sender is given a record; those that can't be deleted now stay owed on the account, and
+// the next list, publishing or sweep deletes them.
 func (s *Server) clearPGPIdentity(ctx context.Context, userID string, expectedRevision *uint64) (users.User, error) {
 	if !s.nativeMail {
 		return s.users.ClearPGPIdentity(userID, expectedRevision)
 	}
 	var cleared users.User
-	err := s.withMaskedSettings(ctx, userID, func(ctx context.Context, _ *config.UserSettings, _ func() error) error {
-		// Checked again with the deletion; here so that a refused one deletes nothing.
-		if err := s.users.CheckPGPRevision(userID, expectedRevision); err != nil {
+	// The lock keeps publishing out from between the two.
+	err := s.withMaskedSettings(ctx, userID, func(ctx context.Context, _ *config.UserSettings, _ func() error) (err error) {
+		if cleared, err = s.users.ClearPGPIdentity(userID, expectedRevision); err != nil {
 			return err
 		}
-		store, err := s.userStore(userID)
-		if err != nil {
-			return err
+		if err := s.deleteOwedAddressKeys(ctx, userID); err != nil {
+			s.logger.Error("address keys of a deleted key not deleted yet; tried again later", "user_id", userID, "error", err.Error())
 		}
-		if err := store.DeleteAddressKeys(ctx); err != nil {
-			return err
-		}
-		cleared, err = s.users.ClearPGPIdentity(userID, expectedRevision)
-		return err
+		return nil
 	})
 	return cleared, err
+}
+
+// deleteOwedAddressKeys deletes the records left from a key the account has deleted, if any. The
+// caller holds the settings lock, so none of a later key are among them.
+func (s *Server) deleteOwedAddressKeys(ctx context.Context, userID string) error {
+	u, err := s.users.Get(userID)
+	if err != nil || !u.AddressKeysOwed {
+		return err
+	}
+	store, err := s.userStore(userID)
+	if err != nil {
+		return err
+	}
+	if err := store.DeleteAddressKeys(ctx); err != nil {
+		return err
+	}
+	return s.users.ClearAddressKeysOwed(userID)
+}
+
+func (s *Server) finishAddressKeyDeletion(ctx context.Context, userID string) error {
+	return s.withMaskedSettings(ctx, userID, func(ctx context.Context, _ *config.UserSettings, _ func() error) error {
+		return s.deleteOwedAddressKeys(ctx, userID)
+	})
 }

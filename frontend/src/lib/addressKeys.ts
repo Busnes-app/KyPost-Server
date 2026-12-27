@@ -103,22 +103,29 @@ function merge(list: unknown): boolean {
 const context = (scope: { orgId: string; userId: string }, kek: CachedKek) =>
   ({ app: "kypost", orgId: scope.orgId, userId: scope.userId, purpose: PURPOSE, keyVersion: kek.key_version });
 
-async function openKept(stillOpen: () => void): Promise<void> {
-  if (readKept) return;
+async function keptList(): Promise<unknown> {
   const session = hostedSession();
-  let list: unknown;
   try {
     const sealed = localStorage.getItem(KEPT);
     const kek = sealed && session ? await session.load() : null;
-    if (sealed && session && kek) {
-      const data = await openEnvelope(kek.kek, context(session.scope, kek), Uint8Array.from(atob(sealed), (c) => c.charCodeAt(0)));
-      list = JSON.parse(new TextDecoder().decode(data));
-    }
-  } catch { /* another account's, another key's or damaged: the server has the list */ }
+    if (!sealed || !session || !kek) return undefined;
+    const data = await openEnvelope(kek.kek, context(session.scope, kek), Uint8Array.from(atob(sealed), (c) => c.charCodeAt(0)));
+    return JSON.parse(new TextDecoder().decode(data));
+  } catch {
+    return undefined; // another account's, another key's or damaged: the server has the list
+  }
+}
+
+async function openKept(stillOpen: () => void): Promise<void> {
+  if (readKept) return;
+  const list = await keptList();
   stillOpen();
   merge(list);
   readKept = true;
 }
+
+const oneTabAtATime = (work: () => Promise<void>): Promise<void> =>
+  globalThis.navigator?.locks ? navigator.locks.request("kypost-address-keys", work) as Promise<void> : work();
 
 async function keep(stillOpen: () => void): Promise<void> {
   const session = hostedSession();
@@ -127,11 +134,17 @@ async function keep(stillOpen: () => void): Promise<void> {
   try {
     const kek = await session.load();
     if (!kek) return;
-    const sealed = await sealEnvelope(kek.kek, context(session.scope, kek), new TextEncoder().encode(JSON.stringify(records)));
-    let raw = "";
-    for (const byte of sealed) raw += String.fromCharCode(byte);
-    stillOpen();
-    if (session === hostedSession()) localStorage.setItem(KEPT, btoa(raw));
+    await oneTabAtATime(async () => {
+      // Another tab may have kept records this one doesn't know.
+      const list = await keptList();
+      stillOpen();
+      merge(list);
+      const sealed = await sealEnvelope(kek.kek, context(session.scope, kek), new TextEncoder().encode(JSON.stringify(records)));
+      let raw = "";
+      for (const byte of sealed) raw += String.fromCharCode(byte);
+      stillOpen();
+      if (session === hostedSession()) localStorage.setItem(KEPT, btoa(raw));
+    });
   } catch { /* no storage, or signed out meanwhile: the list is read from the server again */ }
 }
 
