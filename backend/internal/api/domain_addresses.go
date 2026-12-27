@@ -53,12 +53,20 @@ func (s *Server) withAccountHolder(next http.HandlerFunc) http.HandlerFunc {
 			}
 		}
 		ctx := context.WithValue(r.Context(), staffOrgKey{}, ac.OrgID)
+		// The ledger asks again when it writes: the holder can change in between.
+		ctx = sso.WithAccountHolder(ctx, sso.AccountHolder{Org: ac.OrgID, Issuer: u.SSOIssuer, Subject: u.SSOSub})
 		next(w, r.WithContext(context.WithValue(ctx, holderDomainsKey{}, own)))
 	}
 }
 
+// byHolder reports whether withAccountHolder admitted the request; else it is staff's.
+func byHolder(r *http.Request) bool {
+	_, holder := r.Context().Value(holderDomainsKey{}).(map[string]string)
+	return holder
+}
+
 // holderNames reports whether the request may name address: an account holder's only one on
-// the organisation's own domains, a staff member's any.
+// the organisation's own domains. Staff may name any here; the ledger refuses them those.
 func holderNames(r *http.Request, address string) bool {
 	own, holder := r.Context().Value(holderDomainsKey{}).(map[string]string)
 	canonical, err := sso.CanonicalNativeAddress(address)

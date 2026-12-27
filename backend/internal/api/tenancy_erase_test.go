@@ -69,7 +69,7 @@ func checkMemberErasure(t *testing.T, px *purgeFixture, purge func(context.Conte
 	}
 	// An address on the organisation's own domain, with a delivery that already ended.
 	ownDomains(t, px.orgFixture)
-	own, err := srv.ssoLifecycle.AddNativeAlias(ctx, srv.stateDir, px.other.extra, "info@acme.example")
+	own, err := srv.ssoLifecycle.AddNativeAlias(px.domainHolder(ctx, "info@acme.example"), srv.stateDir, px.other.extra, "info@acme.example")
 	check(px.orgFixture, err)
 	ownKey := own.Key()
 	check(px.orgFixture, holding.SetRoute(ctx, ingress.Route{Address: ownKey, Issuer: srv.ssoStore.Load().IssuerURL, Subject: px.other.SSOSub, Mailbox: px.other.extra, Generation: own.Generation, Active: true, ValidUntil: time.Now().Add(time.Hour)}))
@@ -157,7 +157,7 @@ func checkMemberErasure(t *testing.T, px *purgeFixture, purge func(context.Conte
 		t.Fatalf("org B changed:\n%s", orgDigestDiff(px.bDigest, after))
 	}
 	// The organisation goes on using its address, which no platform address could.
-	if again, err := srv.ssoLifecycle.AddNativeAlias(ctx, srv.stateDir, px.a.extra, "info@acme.example"); err != nil || again.Key() != ownKey || again.State != "active" {
+	if again, err := srv.ssoLifecycle.AddNativeAlias(px.domainHolder(ctx, "info@acme.example"), srv.stateDir, px.a.extra, "info@acme.example"); err != nil || again.Key() != ownKey || again.State != "active" {
 		t.Fatalf("a colleague takes the organisation's address: %+v %v", again, err)
 	}
 	if addresses, err := srv.ssoLifecycle.NativeAddresses(); err != nil || addresses["member-a@example.test"].Mailbox != px.a.ID {

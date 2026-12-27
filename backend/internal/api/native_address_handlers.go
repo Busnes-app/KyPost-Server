@@ -179,6 +179,8 @@ func (s *Server) answerNativeAddress(w http.ResponseWriter, r *http.Request, act
 		return
 	}
 	switch {
+	case errors.Is(err, sso.ErrAccountHolder):
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "account_holder_only"})
 	case errors.Is(err, sso.ErrNativeAddressInvalid):
 		http.Error(w, err.Error(), http.StatusBadRequest)
 	case errors.Is(err, sso.ErrNativeAddressUnknown):

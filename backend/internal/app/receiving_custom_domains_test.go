@@ -64,6 +64,7 @@ func TestHostedBindCustomDomainStates(t *testing.T) {
 		domainBinding(5, "removed.example", tenancy.DomainRemoved, now),
 		domainBinding(6, "pending.example", tenancy.DomainPending, now),
 		domainBinding(8, "xn--mller-kva.example", tenancy.DomainPending, now),
+		domainBinding(9, "ab--cd.example", tenancy.DomainPending, now),
 		// The platform's own domain stays its own, whatever the feed says.
 		domainBinding(7, "example.test", tenancy.DomainRemoved, now),
 	}
@@ -81,7 +82,7 @@ func TestHostedBindCustomDomainStates(t *testing.T) {
 		}
 	}
 	answers("current", map[string]int{"verified.example": 3, "lapsed.example": 3, "lapsed-long.example": 18, "releasing.example": 18,
-		"removed.example": 18, "pending.example": 19, "müller.example": 19, "xn--mller-kva.example": 19, "unknown.example": 18, "example.test": 0})
+		"removed.example": 18, "pending.example": 19, "müller.example": 19, "xn--mller-kva.example": 19, "ab--cd.example": 19, "unknown.example": 18, "example.test": 0})
 	if real := domainRefusalAge + tenancy.MailDomainClockSkew; real > 10*time.Second {
 		t.Errorf("a final refusal may come from a copy %v old", real)
 	}

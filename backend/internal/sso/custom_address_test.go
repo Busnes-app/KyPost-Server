@@ -22,10 +22,13 @@ const (
 
 // fakeDomains answers for customers' domains and their people.
 type fakeDomains struct {
-	live map[string]CustomDomain
-	orgs map[string]string // subject -> org
-	err  error
+	live    map[string]CustomDomain
+	dormant map[string]bool
+	orgs    map[string]string // subject -> org
+	err     error
 }
+
+func (f *fakeDomains) Dormant(context.Context) (map[string]bool, error) { return f.dormant, f.err }
 
 func (f *fakeDomains) Live(_ context.Context, domain string) (map[string]CustomDomain, error) {
 	out := map[string]CustomDomain{}
@@ -59,9 +62,17 @@ func customFixture(t *testing.T) (addressFixture, *fakeDomains) {
 	return f, d
 }
 
+// holder is ctx for the account holder of address's domain, or ctx where it is not a customer's.
+func (f addressFixture) holder(ctx context.Context, address string) context.Context {
+	if d, ok := f.life.Custom.(*fakeDomains).live[AddressDomain(strings.ToLower(address))]; ok {
+		return WithAccountHolder(ctx, AccountHolder{d.Org, d.HolderIssuer, d.HolderSubject})
+	}
+	return ctx
+}
+
 func (f addressFixture) add(t *testing.T, sub, address string) NativeAddress {
 	t.Helper()
-	x, err := f.life.AddNativeAlias(context.Background(), f.root, f.ids[sub], address)
+	x, err := f.life.AddNativeAlias(f.holder(context.Background(), address), f.root, f.ids[sub], address)
 	if err != nil {
 		t.Fatalf("add %s: %v", address, err)
 	}
@@ -121,7 +132,7 @@ func TestCustomAddressResolves(t *testing.T) {
 	if got := f.found(t, "abuse@acme.example"); got != "one active" {
 		t.Errorf("abuse@ given out: %s", got)
 	}
-	if _, err := f.life.ReleaseNativeAlias(t.Context(), f.root, "abuse@acme.example"); err != nil {
+	if _, err := f.life.ReleaseNativeAlias(f.holder(t.Context(), "abuse@acme.example"), f.root, "abuse@acme.example"); err != nil {
 		t.Fatal(err)
 	}
 	if got := f.found(t, "abuse@acme.example"); got != "two active" {
@@ -161,10 +172,11 @@ func TestCustomAddressRules(t *testing.T) {
 		"not ASCII":             {"one", "bücher@acme.example", ErrNativeAddressInvalid},
 		"a key":                 {"one", "info@acme.example." + scopeA + ".invalid", ErrNativeAddressInvalid},
 	} {
-		if _, err := f.life.AddNativeAlias(ctx, f.root, f.ids[tc.sub], tc.address); !errors.Is(err, tc.want) {
+		if _, err := f.life.AddNativeAlias(f.holder(ctx, tc.address), f.root, f.ids[tc.sub], tc.address); !errors.Is(err, tc.want) {
 			t.Errorf("%s: %v, want %v", name, err, tc.want)
 		}
 	}
+	ctx = f.holder(ctx, "x@acme.example")
 	f.add(t, "one", "info@acme.example")
 	if _, err := f.life.AddNativeAlias(ctx, f.root, f.ids["two"], "info@acme.example"); !errors.Is(err, ErrNativeAddressConflict) {
 		t.Error("taken twice", err)
@@ -194,9 +206,90 @@ func TestCustomAddressRules(t *testing.T) {
 	}
 	f.add(t, "one", "platform@example.test")
 	f.add(t, "two", "more@acme.example")
-	// Addresses of a binding that is gone take no room.
+	// Addresses of a binding that may come back take room, those of one that is gone do not.
 	d.bind("acme.example", scopeB, orgA, "two")
+	d.dormant = map[string]bool{scopeA: true}
+	if _, err := f.life.AddNativeAlias(ctx, f.root, f.ids["one"], "more@acme.example"); !errors.Is(err, ErrNativeAddressLimit) {
+		t.Error("over the limit once the first binding is back", err)
+	}
+	d.dormant = nil
 	f.add(t, "one", "more@acme.example")
+}
+
+// The ledger itself asks whether a change of an address on a customer's domain is the present
+// account holder's, and lets such a request change nothing else.
+func TestCustomAddressChangesAreTheHolders(t *testing.T) {
+	f, d := customFixture(t)
+	f.add(t, "one", "info@acme.example")
+	f.add(t, "one", "sales@acme.example")
+	if _, err := f.life.ReleaseNativeAlias(f.holder(t.Context(), "x@acme.example"), f.root, "sales@acme.example"); err != nil {
+		t.Fatal(err)
+	}
+	f.add(t, "one", "alias@example.test")
+	refuse := func(what string, ctx context.Context, want error) {
+		t.Helper()
+		_, add := f.life.AddNativeAlias(ctx, f.root, f.ids["one"], "new@acme.example")
+		_, release := f.life.ReleaseNativeAlias(ctx, f.root, "info@acme.example")
+		_, reassign := f.life.ReassignNativeAddress(ctx, f.root, "sales@acme.example", f.ids["two"])
+		for name, err := range map[string]error{"add": add, "release": release, "reassign": reassign} {
+			if !errors.Is(err, want) {
+				t.Errorf("%s, %s: %v, want %v", what, name, err, want)
+			}
+		}
+		if got := f.found(t, "info@acme.example") + ", " + f.found(t, "sales@acme.example"); got != "one active, one reserved" {
+			t.Errorf("%s: %s", what, got)
+		}
+	}
+	as := func(org, issuer, subject string) context.Context {
+		return WithAccountHolder(t.Context(), AccountHolder{org, issuer, subject})
+	}
+	refuse("staff", t.Context(), ErrNativeAddressDomain)
+	refuse("a colleague", as(orgA, nativeIssuer, "one"), ErrAccountHolder)
+	refuse("another organisation's", as(orgB, nativeIssuer, "two"), ErrAccountHolder)
+	refuse("another issuer's", as(orgA, "https://other.test", "two"), ErrAccountHolder)
+	before := as(orgA, nativeIssuer, "two")
+	d.bind("acme.example", scopeA, orgA, "one")
+	refuse("the former holder", before, ErrAccountHolder)
+	d.bind("acme.example", scopeA, orgA, "")
+	refuse("nobody", as(orgA, nativeIssuer, ""), ErrAccountHolder)
+	d.bind("acme.example", scopeA, orgA, "two")
+	if _, err := f.life.ReleaseNativeAlias(before, f.root, "alias@example.test"); !errors.Is(err, ErrNativeAddressDomain) {
+		t.Error("the holder released a platform address", err)
+	}
+	if _, err := f.life.AddNativeAlias(before, f.root, f.ids["one"], "more@example.test"); !errors.Is(err, ErrNativeAddressDomain) {
+		t.Error("the holder made a platform address", err)
+	}
+}
+
+// Mail bound to a key goes to its owner only while the owner's organisation holds the domain
+// under the key's scope, whatever the ledger's row still says.
+func TestCustomKeyStands(t *testing.T) {
+	f, d := customFixture(t)
+	key := f.add(t, "one", "info@acme.example").Key()
+	stands := func(what, key string, want bool) {
+		t.Helper()
+		if got, err := f.life.CustomKeyStands(t.Context(), key, nativeIssuer, "one"); err != nil || got != want {
+			t.Errorf("%s: %t %v", what, got, err)
+		}
+	}
+	stands("bound", key, true)
+	stands("the platform's", "one@example.test", true)
+	d.bind("acme.example", scopeB, orgB, "rival")
+	stands("another organisation's", key, false)
+	d.bind("acme.example", scopeB, orgA, "two")
+	stands("bound afresh", key, false)
+	d.bind("acme.example", scopeA, orgA, "two")
+	d.orgs["one"] = orgB
+	stands("the owner moved", key, false)
+	d.orgs["one"] = orgA
+	delete(d.live, "acme.example")
+	stands("nobody's", key, false)
+	d.err = errors.New("down")
+	if _, err := f.life.CustomKeyStands(t.Context(), key, nativeIssuer, "one"); err == nil {
+		t.Error("the domains could not be read and nobody was told")
+	}
+	f.life.Custom = nil
+	stands("a store without customers' domains", key, true)
 }
 
 // The coordinator's rule: an address on a customer's domain is never a mailbox's own one.
@@ -303,6 +396,19 @@ func TestCustomAddressFollowsItsDomain(t *testing.T) {
 func TestCustomAddressPurge(t *testing.T) {
 	f, _ := customFixture(t)
 	key := f.add(t, "one", "info@acme.example").Key()
+	// Addresses the member once had: old deliveries name the first one, and it is a colleague's
+	// now. The platform's own keeps its rule: it stays without a tombstone.
+	passed := f.add(t, "one", "sales@acme.example").Key()
+	f.add(t, "one", "alias@example.test")
+	for _, address := range []string{"sales@acme.example", "alias@example.test"} {
+		ctx := f.holder(t.Context(), address)
+		if _, err := f.life.ReleaseNativeAlias(ctx, f.root, address); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.life.ReassignNativeAddress(ctx, f.root, address, f.ids["two"]); err != nil {
+			t.Fatal(err)
+		}
+	}
 	var tombs []string
 	err := f.life.PurgeNative(t.Context(), []PurgeOwner{{Issuer: nativeIssuer, Subject: "one"}}, func() error { return nil }, func(addresses []string) error {
 		tombs = append(tombs, addresses...)
@@ -312,7 +418,7 @@ func TestCustomAddressPurge(t *testing.T) {
 		t.Fatal(err)
 	}
 	slices.Sort(tombs)
-	if !slices.Equal(tombs, []string{key, "one@example.test"}) {
+	if !slices.Equal(tombs, []string{key, "one@example.test", passed}) {
 		t.Error("tombstones", tombs)
 	}
 	if x := f.address(t, key); x.Address != "" {
@@ -321,6 +427,9 @@ func TestCustomAddressPurge(t *testing.T) {
 	f.life.Tombstoned = func(address string) (bool, error) { return slices.Contains(tombs, address), nil }
 	if x := f.add(t, "two", "info@acme.example"); x.Key() != key || x.State != "active" {
 		t.Error("a colleague's", x)
+	}
+	if got := f.found(t, "sales@acme.example"); got != "two active" {
+		t.Error("the colleague's address after the purge", got)
 	}
 }
 

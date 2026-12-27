@@ -323,7 +323,7 @@ func TestRecipientDomainScope(t *testing.T) {
 // has none.
 func wantScope(t *testing.T, g *Gate, what, domain, want string) {
 	t.Helper()
-	live, err := LiveMailDomains(context.Background(), g.DB, domain)
+	live, _, err := LiveMailDomains(context.Background(), g.DB, domain)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -357,6 +357,7 @@ func TestMailDomainScope(t *testing.T) {
 		"another one in between":          {between: []MailDomain{removed(2, orgTwo, 3)}, after: time.Hour, org: orgOne, want: bindID(9)},
 		"another cell's one in between":   {late: []MailDomain{far(removed(2, orgTwo, 3))}, after: time.Hour, org: orgOne, want: bindID(9)},
 		"another one that proved nothing": {between: []MailDomain{binding(2, orgTwo, domain, DomainPending, 3)}, after: time.Hour, org: orgOne, want: bindID(1)},
+		"its own that proved nothing":     {between: []MailDomain{removed(2, orgOne, 3)}, after: time.Hour, org: orgOne, want: bindID(1)},
 		"another one before":              {between: []MailDomain{removed(2, orgTwo, 1)}, after: time.Hour, org: orgOne, want: bindID(1)},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -393,6 +394,41 @@ func TestMailDomainScope(t *testing.T) {
 	})
 }
 
+// A domain that does not work now is dormant for as long as its addresses may come back.
+func TestLiveAndDormantMailDomains(t *testing.T) {
+	g, now := openCache(t), time.Now()
+	const domain = "acme.example"
+	want := func(what string, live, dormant int) {
+		t.Helper()
+		for _, name := range []string{"", domain} {
+			l, d, err := LiveMailDomains(t.Context(), g.DB, name)
+			if err != nil || len(l) != live || len(d) != dormant || dormant == 1 && (d[0].Scope != bindID(1) || d[0].Org != orgOne) {
+				t.Errorf("%s: live %+v, dormant %+v, %v", what, l, d, err)
+			}
+		}
+	}
+	for i, tc := range []struct {
+		state         string
+		live, dormant int
+	}{
+		{DomainPending, 0, 0}, // never proven: no scope yet
+		{DomainVerified, 1, 0},
+		{DomainLapsed, 1, 0},
+		{DomainPending, 0, 1},
+		{DomainReleasing, 0, 1},
+		{DomainRemoved, 0, 1},
+	} {
+		applyDomains(t, g, now, binding(1, orgOne, domain, tc.state, int64(i+1)))
+		want(tc.state, tc.live, tc.dormant)
+	}
+	for dormant, past := range []time.Duration{time.Hour, -time.Hour} {
+		if _, err := g.DB.Exec(`UPDATE mail_domains SET removed_at = ? WHERE state = 'removed'`, now.Add(-RelinkWithin-past).Unix()); err != nil {
+			t.Fatal(err)
+		}
+		want("removed "+(RelinkWithin+past).String()+" ago", 0, dormant)
+	}
+}
+
 // The account holder counts only with the organisation's present revision.
 func TestAccountHolder(t *testing.T) {
 	g, now, ctx := openCache(t), time.Now(), context.Background()
@@ -402,7 +438,7 @@ func TestAccountHolder(t *testing.T) {
 		if err != nil || got != want {
 			t.Errorf("%s: %q %v, want %q", what, got, err, want)
 		}
-		live, err := LiveMailDomains(ctx, g.DB, "acme.example")
+		live, _, err := LiveMailDomains(ctx, g.DB, "acme.example")
 		if err != nil || len(live) != 1 || live[0].Holder != want || live[0].Org != orgOne {
 			t.Errorf("%s: the domain has %+v %v, want the holder %q", what, live, err, want)
 		}

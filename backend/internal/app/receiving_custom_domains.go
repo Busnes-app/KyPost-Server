@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
@@ -73,13 +74,18 @@ func openCustomDomains(configDir string, db *sql.DB) (*customDomains, error) {
 }
 
 // asciiDomain is address with its domain in ASCII. Maddy hands over an xn-- domain in
-// Unicode; the feed, the copy and the ledger hold the ASCII form.
+// Unicode; the feed, the copy and the ledger hold the ASCII form. A name in ASCII is only looked
+// up as it is: idna refuses some that exist, such as ab--cd.example.
 func (r *receivingRuntime) asciiDomain(address string) (string, error) {
 	at := strings.LastIndexByte(address, '@')
 	if r.customDomains == nil || at < 0 {
 		return address, nil
 	}
-	domain, err := idna.Lookup.ToASCII(address[at+1:])
+	domain := strings.ToLower(address[at+1:])
+	if !strings.ContainsFunc(domain, func(c rune) bool { return c > unicode.MaxASCII }) {
+		return address[:at+1] + domain, nil
+	}
+	domain, err := idna.Lookup.ToASCII(domain)
 	if err != nil {
 		return "", errDomainRefused
 	}
