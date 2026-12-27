@@ -107,7 +107,13 @@ Native outbound scanning trusts an operator-controlled private Rspamd with plain
    that destroys all of them. A backup whose own copy of `domain-dkim.key` does not open its own
    copy of the keys is refused. Every write is conditional on the binding as stored then. KyPost
    writes only at `k1`, `k2` and `k3` below a random label under its own suffix and never over a
-   record it did not make. Public DNS is untrusted: only one CNAME to that name and one record
+   record it did not make. The DNS provider, Amazon Route 53, gets public keys and random names
+   only (`backend/internal/route53`). Its access key lies in a private file that no backup takes,
+   and needs no right but to read one zone's records and to create and delete TXT records there.
+   Errors and logs hold the provider's error code, never its text, the key or a record's name. A zone
+   of another name is refused, because every record looks deleted there (`TestAnotherZoneIsRefused`,
+   `TestOnlyNamesBelowTheSuffix`, `TestErrorsHoldNoSecretAndNoDetail`, `TestLoadDKIMPublisher`,
+   `TestCollectSkipsTheDNSCredential`). Public DNS is untrusted: only one CNAME to that name and one record
    equal to the published one count, and only after older answers have left caches, by the
    longest time they can stay there and not by what is left of it at our resolver. A check that
    ends after the binding moved stores nothing. After a

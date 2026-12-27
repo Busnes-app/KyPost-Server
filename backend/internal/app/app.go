@@ -228,6 +228,10 @@ func Run(args []string) (err error) {
 			return err
 		}
 	}
+	dkimPublisher, err := tenancy.LoadDKIMPublisher(config.SecretDir())
+	if err != nil {
+		return err
+	}
 	nativeReceiving, err := config.NativeReceivingEnabled()
 	if err != nil {
 		return err
@@ -403,6 +407,7 @@ func Run(args []string) (err error) {
 		nativeMail:        nativeMail,
 		feedbackSigner:    feedbackSigner,
 		domainKey:         domainKey,
+		dkimPublisher:     dkimPublisher,
 		nativeReceiving:   nativeReceiving,
 		aiSortingOffCause: aiSortingOffCause,
 		storedCopies:      storedCopies,
@@ -472,7 +477,8 @@ func Run(args []string) (err error) {
 
 type runDeps struct {
 	feedbackSigner    mailmsg.FeedbackSigner
-	domainKey         []byte // tenancy.DomainKeyFile, nil where customers' domains are off
+	domainKey         []byte                // tenancy.DomainKeyFile, nil where customers' domains are off
+	dkimPublisher     tenancy.DKIMPublisher // nil without a DNS zone
 	nativeMail        bool
 	nativeReceiving   bool
 	aiSortingOffCause string // config.AISortingOff: "" while AI sorting is on
@@ -881,6 +887,7 @@ func newAPIServer(d runDeps, onConfigUpdated func(config.Config)) *api.Server {
 	srv.SetKyCalendar(d.kycal)
 	srv.SetFeedbackSigner(d.feedbackSigner)
 	srv.SetDomainKey(d.domainKey)
+	srv.SetDKIMPublisher(d.dkimPublisher)
 	srv.SetSealedKeys(d.sealedKeys)
 	srv.SetLocalReplies(d.localReplies)
 	srv.SetKyDrive(d.kydrive)
