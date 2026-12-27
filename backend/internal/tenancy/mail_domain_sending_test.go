@@ -169,7 +169,8 @@ func TestNewDomainFirstWeek(t *testing.T) {
 	if dbbackend.Postgres() {
 		started = time.Now()
 	}
-	if d := started.Unix() - start; d < 0 || d > 60 || !dbbackend.Postgres() && d != 0 {
+	if d := started.Unix() - start; d < -1 || d > 60 || // PostgreSQL rounds to the nearest second
+		!dbbackend.Postgres() && d != 0 {
 		t.Fatalf("the week starts at %d, not at %d", start, started.Unix())
 	}
 	since(start)
