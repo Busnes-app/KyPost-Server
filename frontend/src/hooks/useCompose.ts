@@ -158,6 +158,8 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
   // The From a message came with, while the mailbox list that can confirm it is not here yet.
   const awaitedFrom = useRef<string | null>(null);
   const [sendAsOptions, setSendAsOptions] = useState<SendAsAlias[]>([]);
+  /** The From of an opened message on an account without mailboxes, kept if it is a send-as alias. */
+  const [wantedAlias, setWantedAlias] = useState("");
   const [composeTo, setComposeTo] = useState<RecipientFieldState>({ tokens: [], draft: "" });
   const [composeCc, setComposeCc] = useState<RecipientFieldState>({ tokens: [], draft: "" });
   const [composeBcc, setComposeBcc] = useState<RecipientFieldState>({ tokens: [], draft: "" });
@@ -480,7 +482,8 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
       ...fields,
       body: blank ? "" : body,
       mailbox: composeMailbox,
-      from: composeFrom,
+      // One still to be chosen is asked for again after a restore, not lost to the default.
+      from: composeFrom || wantedAlias || awaitedFrom.current || "",
       encrypt: composeEncrypt
     });
     if (run !== autosaveRun.current) return "skipped";
@@ -613,23 +616,37 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
   function pinComposeMailbox(selected = selectedMailboxId()) {
     const id = writableMailbox(selected);
     setComposeMailbox(id);
+    setWantedAlias("");
     setComposeFrom(mailboxOf(id)?.addresses[0] ?? "");
+  }
+
+  // Sends from its default (From "") or a send-as alias.
+  const accountOnly = mailboxesKnown && mailboxes.length === 0;
+
+  /** The user's own choice of From. */
+  function chooseFrom(address: string) {
+    setWantedAlias("");
+    if (address === "") setComposeFromRequired(false); // the default is an answer too
+    setComposeFrom(address);
   }
 
   /**
    * Puts back the From a message already has ("" when it is unknown). One this
    * mailbox cannot send from (a masked address since paused or deleted) is
-   * chosen again, never replaced by the primary. An account without mailboxes
-   * keeps its default. So does a member answering mail in a shared mailbox,
-   * whose address is not theirs to send from.
+   * chosen again, never replaced by the primary. So is one an account without
+   * mailboxes has no verified send-as alias for: the default is another address.
+   * A member answering mail in a shared mailbox gets their own primary: its
+   * address is not theirs to send from.
    */
   function keepFrom(selected: string, wanted: string) {
     awaitedFrom.current = null;
     const id = writableMailbox(selected);
     const from = wanted.trim().toLowerCase();
     const isAccount = !mailboxesKnown && !id && from !== "" && from === accountAddress().toLowerCase();
-    if (isAccount || (mailboxesKnown && mailboxes.length === 0)) {
-      setComposeFromRequired(false);
+    if (isAccount || accountOnly) {
+      const other = !isAccount && from !== "" && from !== accountAddress().toLowerCase();
+      setComposeFromRequired(other);
+      setWantedAlias(other ? from : "");
       return;
     }
     const addresses = mailboxOf(id)?.addresses ?? [];
@@ -651,6 +668,16 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
   useEffect(() => {
     fillMissingFrom();
   }, [mailboxes, mailboxesKnown]);
+
+  const keepAlias = useEffectEvent(() => {
+    const alias = sendAsOptions.find((a) => a.email.toLowerCase() === wantedAlias);
+    if (!alias) return;
+    setWantedAlias("");
+    if (!composeFrom) setComposeFrom(alias.email);
+  });
+  useEffect(() => {
+    if (wantedAlias) keepAlias();
+  }, [wantedAlias, sendAsOptions]);
 
   function openComposeWindow() {
     composeSnapshotKept.current = false;
@@ -1549,7 +1576,7 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
         return;
       }
       openDraftInCompose(held.draft);
-      setComposeFrom(held.from);
+      chooseFrom(held.from);
       setComposeEncryptOverridden(true);
       setComposeEncrypt(held.encrypt);
       composeSignOverridden.current = true;
@@ -1695,7 +1722,8 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
           body,
           mode: "html",
           attachments: composeAttachments.map(({ name, mimeType, dataBase64 }) => ({ name, mimeType, dataBase64 })),
-          encrypt: composeEncrypt
+          encrypt: composeEncrypt,
+          ...(composeFrom ? { from: composeFrom } : {})
         }, mailboxHeaders(composeMailbox));
       }
       if (moved()) return false;
@@ -1759,7 +1787,7 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
 
   return {
     composeOpen, composeSending, composeSavingDraft, composeError, composeEncryptBlocked: composeEncrypt ? composeEncryptBlocked : "", turnOffComposeEncrypt, composeBillingURL, composeCloseBlocked, composeSuccess, composeNotice, setComposeNotice, composeAutosaveFailed,
-    composeFrom, setComposeFrom, composeFromChoices, composeFromRequired, sendAsOptions,
+    composeFrom, setComposeFrom: chooseFrom, composeFromChoices, composeFromRequired, composeAccountOnly: accountOnly, sendAsOptions,
     composeTo, setComposeTo, composeCc, setComposeCc, composeBcc, setComposeBcc, addTokenToField,
     composeSubject, setComposeSubject, composeAttachments, removeComposeAttachment, handleAttachmentPick, composeFilesBlocked,
     composeEncrypt, setComposeEncrypt, setComposeEncryptOverridden, composeSign: signing, composeFromMasked, setComposeSign, composeSignOverridden,
