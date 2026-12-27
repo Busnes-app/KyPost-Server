@@ -31,6 +31,7 @@ const token = "a".repeat(64);
 const mailboxes = { mailboxes: [
   { id: "user-1", kind: "primary", addresses: [{ address: "me@example.test", kind: "primary" }] },
   { id: "mbx-1", kind: "extra", addresses: [{ address: "sales@example.test", kind: "primary" }] },
+  { id: "mbx-2", kind: "shared", addresses: [{ address: "team@example.test", kind: "primary" }] },
 ] };
 let exportAnswer: () => Response;
 const fetchMock = vi.fn<typeof fetch>();
@@ -497,15 +498,6 @@ it("stops without saving when another tab signs out", async () => {
   expect(asked().signal.reason).not.toBe(STOP_AND_SAVE);
 });
 
-it("offers only mailboxes of one's own", async () => {
-  fetchMock.mockImplementation(async url => url === "/api/mailboxes"
-    ? json({ mailboxes: [{ id: "team", kind: "shared", addresses: [{ address: "team@example.test" }] }, ...mailboxes.mailboxes] }) : json({ folders: ["INBOX", "Work"] }));
-  view(sso);
-  await screen.findByRole("option", { name: "Work" });
-  expect(screen.queryByRole("option", { name: "team@example.test" })).toBeNull();
-  expect((screen.getByRole("combobox", { name: "Mailbox" }) as HTMLSelectElement).value).toBe("user-1");
-});
-
 it("stops and saves when asked, saves a file again, and ends silently with the page", async () => {
   const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
   vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: () => "blob:x", revokeObjectURL: () => {} }));
@@ -528,4 +520,10 @@ it("stops and saves when asked, saves a file again, and ends silently with the p
   cleanup();
   expect(asked().signal.aborted).toBe(true);
   expect(asked().signal.reason).not.toBe(STOP_AND_SAVE);
+});
+
+it("offers only the mailboxes that are the user's own", async () => {
+  view();
+  const choices = await screen.findByLabelText<HTMLSelectElement>("Mailbox");
+  expect(Array.from(choices.options).map((o) => o.textContent)).toEqual(["me@example.test", "sales@example.test"]);
 });
