@@ -108,6 +108,16 @@ func (p *Poller) forwardInvitation(ctx context.Context, uc userCtx, msg imapadap
 	if uc.kycalSub == "" || !msg.HasAttachments || msg.TooLarge || msg.ParseError || msg.PGPEncrypted || imapadapter.CalendarLooked(uc.mail, msg.Keywords) {
 		return
 	}
+	// The account's calendar answers from the account address, so what came to a masked one stays out,
+	// and so does mail without a receipt (an import) when the account has such addresses.
+	settings, err := config.LoadUserSettings(config.UserSettingsPath(p.configDir, uc.id))
+	if err != nil {
+		p.log.Error("invitation not forwarded: settings unreadable", "user_id", uc.id, "message_id", msg.ID)
+		return
+	}
+	if len(settings.MaskedAddresses) > 0 && len(msg.DeliveredTo) == 0 || MaskedReceipt(settings, msg.DeliveredTo) {
+		return
+	}
 	uid, err := strconv.Atoi(strings.TrimSpace(msg.ID))
 	if err != nil {
 		return

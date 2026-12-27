@@ -145,7 +145,7 @@ class SendNeedsUnlock extends Error {}
 type SendResult = { warning?: string; delayed?: boolean; queued?: boolean; message?: string; id?: string; sendAt?: string };
 
 /** Compose state, autosave, PGP send paths and draft saving; rendered by ComposeWindow. */
-export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }: { userId?: string; mailboxes: UserMailbox[]; outboundFiles?: OutboundFiles; hosted?: boolean }) {
+export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundFiles, hosted = false }: { userId?: string; mailboxes: UserMailbox[]; /** False while the list is loading or could not be read. */ mailboxesKnown?: boolean; outboundFiles?: OutboundFiles; hosted?: boolean }) {
   const composeFilesBlocked = outboundFiles && !outboundFiles.allowed ? FILES_WARMUP : "";
   const filesBlockedRef = useRef("");
   filesBlockedRef.current = composeFilesBlocked;
@@ -153,8 +153,10 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
   const [composeMailbox, setComposeMailbox] = useState("");
   const [composeOpen, setComposeOpen] = useState(false);
   const [composeFrom, setComposeFrom] = useState("");
-  // A reply whose receiving address is unknown: the user picks From, never the primary by default.
+  // A message whose own address is unknown or gone: the user picks From, never the primary by default.
   const [composeFromRequired, setComposeFromRequired] = useState(false);
+  // The From a message came with, while the mailbox list that can confirm it is not here yet.
+  const awaitedFrom = useRef<string | null>(null);
   const [sendAsOptions, setSendAsOptions] = useState<SendAsAlias[]>([]);
   const [composeTo, setComposeTo] = useState<RecipientFieldState>({ tokens: [], draft: "" });
   const [composeCc, setComposeCc] = useState<RecipientFieldState>({ tokens: [], draft: "" });
@@ -263,6 +265,10 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
   const signatureSettingsRef = useRef<SignatureSettings | null>(null);
   const signatureLoad = useRef(0);
   const composeFromRef = useRef("");
+  const noDefaultSignature = useRef(false);
+  // Every masked address seen for this account. The list can fail to reload, or lose one
+  // paused elsewhere, while a message from it is open.
+  const knownMasked = useRef(new Set<string>());
   const drive = useComposeDrive({
     composeOpen, quill: quillInstanceRef, attachments: composeAttachments, setAttachments: setComposeAttachments, setError: setComposeError
   });
@@ -346,6 +352,7 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
     setComposeCloseBlocked("");
     stopSignature();
     sendAfterUnlock.current = null;
+    awaitedFrom.current = null;
     setComposeFrom("");
     setComposeFromRequired(false);
     setComposeTo({ tokens: [], draft: "" });
@@ -536,7 +543,7 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
       .then((settings) => {
         if (load !== signatureLoad.current || !signatureRef.current) return;
         signatureSettingsRef.current = settings;
-        const block = signatureBlock(signatureTextFor(settings, composeFromRef.current, kind));
+        const block = signatureBlock(signatureTextFor(settings, composeFromRef.current, kind, !noDefaultSignature.current));
         signatureRef.current = { kind, block };
         if (block) setComposeHtmlBody((body) => insertSignature(body, block));
       })
@@ -551,12 +558,13 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
 
   // Changing From moves to that address's signature, unless the user has
   // edited the inserted one, which then stays exactly as they left it.
-  const followFromSignature = useEffectEvent((from: string) => {
+  const followFromSignature = useEffectEvent((from: string, noDefault: boolean) => {
     composeFromRef.current = from;
+    noDefaultSignature.current = noDefault;
     const current = signatureRef.current;
     const settings = signatureSettingsRef.current;
     if (!composeOpen || !current || !settings) return;
-    const block = signatureBlock(signatureTextFor(settings, from, current.kind));
+    const block = signatureBlock(signatureTextFor(settings, from, current.kind, !noDefault));
     if (block === current.block) return;
     const body = quillInstanceRef.current?.root.innerHTML ?? composeHtmlBody;
     if (current.block && !body.includes(current.block)) {
@@ -566,10 +574,6 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
     signatureRef.current = { kind: current.kind, block };
     setComposeHtmlBody(swapSignature(body, current.block, block));
   });
-  useEffect(() => {
-    followFromSignature(composeFrom);
-  }, [composeFrom]);
-
   // discardComposeDraft clears both the form and the autosaved snapshot. Used
   // wherever the work is finished or deliberately abandoned; closing the
   // window is NOT one of those, so it does not call this.
@@ -590,9 +594,17 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
 
   // A signature names the account's key, so mail from a masked address has none.
   // composeSign keeps the user's choice for when they pick another From.
-  const maskedAddresses = mailboxOf(composeMailbox)?.masked ?? [];
-  const composeFromMasked = maskedAddresses.includes(composeFrom) || maskedAddresses.includes(plusBase(composeFrom));
+  for (const address of mailboxes.flatMap((m) => m.masked ?? [])) knownMasked.current.add(address);
+  const isMasked = (address: string) => knownMasked.current.has(address) || knownMasked.current.has(plusBase(address));
+  const composeFromMasked = isMasked(composeFrom);
   const signing = composeSign && !composeFromMasked;
+
+  // The default signature usually names its author: a masked address, or a From
+  // still to be chosen, gets only one set for that address.
+  const withoutDefaultSignature = composeFromMasked || (composeFromRequired && !composeFrom);
+  useEffect(() => {
+    followFromSignature(composeFrom, withoutDefaultSignature);
+  }, [composeFrom, withoutDefaultSignature]);
 
   /** Pins compose to the selected mailbox, sending from its primary address. */
   function pinComposeMailbox(id = selectedMailboxId()) {
@@ -600,13 +612,36 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
     setComposeFrom(mailboxOf(id)?.addresses[0] ?? "");
   }
 
+  /**
+   * Puts back the From a message already has ("" when it is unknown). One this
+   * mailbox cannot send from (a masked address since paused or deleted) is
+   * chosen again, never replaced by the primary. An account without mailboxes
+   * keeps its default.
+   */
+  function keepFrom(id: string, wanted: string) {
+    awaitedFrom.current = null;
+    const from = wanted.trim().toLowerCase();
+    const isAccount = !mailboxesKnown && !id && from !== "" && from === accountAddress().toLowerCase();
+    if (isAccount || (mailboxesKnown && mailboxes.length === 0)) {
+      setComposeFromRequired(false);
+      return;
+    }
+    const addresses = mailboxOf(id)?.addresses ?? [];
+    const usable = from !== "" && (addresses.includes(from) || addresses.includes(plusBase(from)));
+    if (!usable && !mailboxesKnown) awaitedFrom.current = from;
+    setComposeFrom(usable ? from : "");
+    setComposeFromRequired(!usable);
+  }
+
   // Compose opened before the list arrived has no From yet. Only the list's arrival fills it.
   const fillMissingFrom = useEffectEvent(() => {
-    if (composeOpen && !composeFrom && !composeFromRequired) setComposeFrom(mailboxOf(composeMailbox)?.addresses[0] ?? "");
+    if (!composeOpen || composeFrom) return;
+    if (awaitedFrom.current !== null) keepFrom(composeMailbox, awaitedFrom.current);
+    else if (!composeFromRequired) setComposeFrom(mailboxOf(composeMailbox)?.addresses[0] ?? "");
   });
   useEffect(() => {
     fillMissingFrom();
-  }, [mailboxes]);
+  }, [mailboxes, mailboxesKnown]);
 
   function openComposeWindow() {
     composeSnapshotKept.current = false;
@@ -699,14 +734,7 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
       // The snapshot's body carries whatever signature it was written with.
       stopSignature();
       pinComposeMailbox(snapshot.mailbox);
-      // A saved From that is empty (a reply whose receiving address was
-      // unknown) or no longer this mailbox's (a masked address since paused
-      // or deleted) is chosen again, never replaced by the primary.
-      if (box) {
-        const usable = snapshot.from !== "" && (box.addresses.includes(snapshot.from) || box.addresses.includes(plusBase(snapshot.from)));
-        setComposeFrom(usable ? snapshot.from : "");
-        setComposeFromRequired(!usable);
-      }
+      keepFrom(snapshot.mailbox, snapshot.from);
       setComposeTo(parseField(snapshot.to));
       setComposeCc(parseField(snapshot.cc));
       setComposeBcc(parseField(snapshot.bcc));
@@ -729,10 +757,10 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
     composeSignOverridden.current = false;
     setComposeSign(isClientProtected() && isUnlocked());
     pinComposeMailbox(payload.mailbox);
-    const choices = mailboxOf(payload.mailbox ?? selectedMailboxId())?.addresses ?? [];
-    setComposeFromRequired(payload.from === null);
-    if (payload.from === null) setComposeFrom("");
-    else if (payload.from && (choices.includes(payload.from) || choices.includes(plusBase(payload.from)))) setComposeFrom(payload.from);
+    awaitedFrom.current = null;
+    setComposeFromRequired(false);
+    // "" and none keep the default; null is an address nobody could tell.
+    if (payload.from || payload.from === null) keepFrom(payload.mailbox ?? selectedMailboxId(), payload.from ?? "");
     setComposeTo(parseField(payload.sentTo ?? ""));
     setComposeCc(parseField(payload.cc ?? ""));
     setComposeBcc(parseField(payload.bcc ?? ""));
@@ -772,6 +800,7 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
     clearOtherDraftSnapshots(id);
     if (composeOwner.current === id) return;
     composeOwner.current = id;
+    knownMasked.current.clear();
     holdSession.current = {};
     composeSnapshotPending.current = false;
     setSendAsOptions([]);
@@ -1360,6 +1389,16 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
     setComposeNotice("Encrypt is off. A draft saved now is stored as readable text.");
   }
 
+  /** Whether From is still to be chosen, or a masked one can't be confirmed yet, saying so. */
+  function fromMissing(): boolean {
+    const unconfirmed = !mailboxesKnown && composeFromMasked;
+    if (!unconfirmed && (!composeFromRequired || composeFrom)) return false;
+    setComposeError(mailboxesKnown
+      ? `Choose the address to send from: ${APP_NAME} could not tell which of your addresses this message belongs to.`
+      : "Your addresses are not loaded yet. Try again in a moment.");
+    return true;
+  }
+
   /** Sends now, or at sendAt when given. */
   async function sendComposeEmail(sendAt?: Date, driveChecked = false) {
     if (composeSending) return;
@@ -1369,10 +1408,7 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
       setComposeError("TO is required.");
       return;
     }
-    if (composeFromRequired && !composeFrom) {
-      setComposeError(`Choose the address to reply from: ${APP_NAME} could not tell which of your addresses received this message.`);
-      return;
-    }
+    if (fromMissing()) return;
     setComposeSending(true);
     setComposeError("");
     setComposeEncryptBlocked("");
@@ -1586,6 +1622,8 @@ export function useCompose({ userId, mailboxes, outboundFiles, hosted = false }:
     }
     // Kept in this browser before anything can refuse the save.
     if (autosavePending.current) void autosaveNow();
+    // A stored draft names its From, and would name the account.
+    if (fromMissing()) return false;
     setComposeSavingDraft(true);
     setComposeError("");
     setComposeEncryptBlocked("");

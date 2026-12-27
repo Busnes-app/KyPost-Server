@@ -152,6 +152,12 @@ func TestApplyMailDomains(t *testing.T) {
 			t.Fatal(err)
 		}
 		wantDomains(t, g, "a newer answer says it is ours", "1 verified 1")
+		// Nor does the next domain poll: no marker says the org is another cell's.
+		if is, err := Foreign(context.Background(), g.DB, orgOne); err != nil || is {
+			t.Errorf("Foreign = %v %v", is, err)
+		}
+		applyDomains(t, g, now)
+		wantDomains(t, g, "after the next domain poll", "1 verified 1")
 	})
 	t.Run("the poll stamp only moves on", func(t *testing.T) {
 		g := openCache(t)
@@ -203,6 +209,35 @@ func TestOrgDeletedDuringADomainPoll(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantDomains(t, g, "after the deletion")
+}
+
+// A move that fails at its last step leaves the org as it was, for the next poll to repeat.
+func TestForeignOrgIsRecordedAsAWhole(t *testing.T) {
+	if dbbackend.Postgres() {
+		t.Skip("SQLite trigger; the transaction is the same")
+	}
+	g, now := openCache(t), time.Now()
+	if err := apply(t, g, "active", 1, true, `{}`, now); err != nil {
+		t.Fatal(err)
+	}
+	applyDomains(t, g, now, binding(1, orgOne, "acme.example", DomainVerified, 1))
+	if _, err := g.DB.Exec(`CREATE TRIGGER stop BEFORE DELETE ON mail_domains BEGIN SELECT RAISE(ABORT, 'stop'); END`); err != nil {
+		t.Fatal(err)
+	}
+	moved := suitedir.Org{ID: orgOne, Status: "active", Revision: 2, Enabled: true, HomeRegion: "ca"}
+	if err := ApplyForeignOrg(context.Background(), g.DB, moved); err == nil {
+		t.Fatal("the failed step was not reported")
+	}
+	if is, err := Foreign(context.Background(), g.DB, orgOne); err != nil || is || !lookup1(t, g).Known {
+		t.Errorf("half a move is left: Foreign = %v %v, %+v", is, err, lookup1(t, g))
+	}
+	if _, err := g.DB.Exec(`DROP TRIGGER stop`); err != nil {
+		t.Fatal(err)
+	}
+	if err := ApplyForeignOrg(context.Background(), g.DB, moved); err != nil {
+		t.Fatal(err)
+	}
+	wantDomains(t, g, "after the next poll")
 }
 
 func TestForgetRestoredEmptiesMailDomains(t *testing.T) {
