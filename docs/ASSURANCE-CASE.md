@@ -120,7 +120,10 @@ Native outbound scanning trusts an operator-controlled private Rspamd with plain
    restore every domain is held until staff reset its keys. A new key signs only after it was just
    seen behind all three CNAMEs and its wait is over; the old one's record stays seven days and an
    hour. Reports to KyIdentity hold public keys only. Erasure finishes only when the records are
-   gone; without a DNS publisher, only when public DNS shows none. `TestHostedDKIM`, `TestTXT`, the `TestDomainKeeper*` tests,
+   gone; without a DNS publisher, only when public DNS shows none. An organization's move to
+   another cell leaves its label, sealed keys and records here: KyIdentity refuses every such move
+   today, and removing them by themselves would let a cell missing from `KY_CELLS` by mistake
+   destroy live keys. The later move procedure must remove them. `TestHostedDKIM`, `TestTXT`, the `TestDomainKeeper*` tests,
    `TestForgetRestoredHoldsDomainKeys`, `TestPurgeRestoredWithoutPublisher`,
    `TestDomainKeysNeedTheirKeyInTheCapsule`,
    `TestPurgeMailDomainKeys`, the `TestDomainRotation*` tests, `TestDomainKeysReset`,
