@@ -438,6 +438,9 @@ func (s *LifecycleStore) changeNativeAddress(ctx context.Context, stateRoot, add
 			key, custom = customKey(address, d.Scope), d
 		}
 	}
+	if err := admitHolder(ctx, custom); err != nil {
+		return NativeAddress{}, err
+	}
 	x, exists := f.stored.Addresses[key]
 	// A purge writes its tombstones before its ledger commit: stopped in between, it leaves
 	// a reserved address that must not pass on.

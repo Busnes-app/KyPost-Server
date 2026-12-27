@@ -78,9 +78,9 @@ func customOutboundFixture(t *testing.T) *customOutbound {
 		return raw, nil, func() {}, nil
 	}))
 	f.doms = &fakeDomains{live: map[string]CustomDomain{}, orgs: map[string]string{"two": heldOrg}}
-	f.doms.bind("acme.example", scopeA, heldOrg, "")
+	f.doms.bind("acme.example", scopeA, heldOrg, "holder")
 	f.life.Custom = f.doms
-	if _, err = f.life.AddNativeAlias(ctx, s.StateRoot, f.u.ID, "info@acme.example"); err != nil {
+	if _, err = f.life.AddNativeAlias(addressFixture{life: f.life}.holder(ctx, "info@acme.example"), s.StateRoot, f.u.ID, "info@acme.example"); err != nil {
 		t.Fatal(err)
 	}
 	key, _, err := mailmsg.NewHostedDKIM(mailmsg.HostedDKIMOwner{Issuer: nativeIssuer, Cell: "c1", Org: heldOrg, Binding: "b1", Domain: "acme.example", Label: "l", Suffix: "dkim.test", Selector: "k2", Generation: 1, State: mailmsg.DKIMActive}, make([]byte, 32), time.Now())
@@ -261,7 +261,7 @@ func TestCustomDomainWaitsKeepsStaleChecks(t *testing.T) {
 	if err := f.Queue(ctx, f.u.ID, customID, f.job("info@acme.example")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.life.ReleaseNativeAlias(ctx, f.StateRoot, "info@acme.example"); err != nil {
+	if _, err := f.life.ReleaseNativeAlias(addressFixture{life: f.life}.holder(ctx, "info@acme.example"), f.StateRoot, "info@acme.example"); err != nil {
 		t.Fatal(err)
 	}
 	f.fake.err = ErrCustomerDomainWaits
@@ -333,7 +333,7 @@ func TestNativeKeyAddressCustom(t *testing.T) {
 	f, d := customFixture(t)
 	f.add(t, "one", "info@acme.example")
 	f.add(t, "one", "old@acme.example")
-	if _, err := f.life.ReleaseNativeAlias(t.Context(), f.root, "old@acme.example"); err != nil {
+	if _, err := f.life.ReleaseNativeAlias(f.holder(t.Context(), "old@acme.example"), f.root, "old@acme.example"); err != nil {
 		t.Fatal(err)
 	}
 	one, two := f.ids["one"], f.ids["two"]
@@ -364,7 +364,7 @@ func TestNativeKeyAddressCustom(t *testing.T) {
 	expect(map[string]KeyAddress{
 		"postmaster@acme.example": {State: KeyAddressHeld, Address: "postmaster@acme.example", Mailbox: one, User: one},
 	})
-	if _, err := f.life.ReleaseNativeAlias(t.Context(), f.root, "postmaster@acme.example"); err != nil {
+	if _, err := f.life.ReleaseNativeAlias(f.holder(t.Context(), "postmaster@acme.example"), f.root, "postmaster@acme.example"); err != nil {
 		t.Fatal(err)
 	}
 	expect(map[string]KeyAddress{

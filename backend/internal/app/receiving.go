@@ -753,6 +753,9 @@ func (r *receivingRuntime) verifyDomains(ctx context.Context, addresses []string
 		}
 		seen[domain] = true
 		if custom := sso.VisibleAddress(address); custom != address {
+			if r.customDomains == nil { // bound before they were turned off: nothing knows whose the domain is
+				return nil, errDomainCopyOld
+			}
 			if err := r.customDomainReceives(ctx, sso.AddressDomain(custom)); err != nil {
 				return nil, err
 			}
@@ -1006,6 +1009,12 @@ func (r *receivingRuntime) frozenAuthority(ctx context.Context, shared bool, d i
 				return err
 			}
 			addresses[b.Address] = x
+			// The domain can have passed to another organisation since RCPT TO.
+			if stands, err := r.life.CustomKeyStands(ctx, b.Address, b.Issuer, b.Subject); err != nil {
+				return err
+			} else if !stands {
+				return quarantine()
+			}
 		}
 		for _, b := range d.Bindings {
 			a, x := current[b.Mailbox], addresses[b.Address]
@@ -1139,7 +1148,7 @@ func (r *receivingRuntime) acceptWithRecipients(ctx context.Context, id, sender 
 		observed = peer[0]
 	}
 	provenance := r.receiptProvenance(ctx, raw, scan.Authentication, observed)
-	if err := r.commitAccept(ctx, d, sender, raw, proofs, scan.verdict, provenance); err != nil {
+	if err := r.commitAccept(ctx, d, sender, recipients, raw, proofs, scan.verdict, provenance); err != nil {
 		return err
 	}
 	r.senderEvidence(ctx, d.ID, scan.Authentication, false)
@@ -1190,8 +1199,9 @@ func (r *receivingRuntime) checkAcceptedRecipients(ctx context.Context, d ingres
 }
 
 // commitAccept stores scanned bytes for a staged delivery under its frozen
-// owners' current authority and their per-message limits.
-func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery, sender string, raw []byte, proofs []sso.NativeDomain, scan ingress.ScanVerdict, provenance receipt.Payload) error {
+// owners' current authority and their per-message limits. recipients is the envelope's, "" where
+// the gateway does not name them again.
+func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery, sender, recipients string, raw []byte, proofs []sso.NativeDomain, scan ingress.ScanVerdict, provenance receipt.Payload) error {
 	// Optional classification has its own short deadline. It must not use the
 	// time reserved for acknowledging the ordinary receiving transaction.
 	forwardCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -1206,6 +1216,13 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 		return err
 	}
 	return r.frozenAuthority(ctx, true, d, proofs, func(ctx context.Context, current map[string]sso.NativeAssignment) error {
+		// Under the fence once more: postmaster@ on a customer's domain is bound to its account
+		// holder's own address, which does not show that the domain has another holder now.
+		if r.customDomains != nil && recipients != "" {
+			if err := r.checkAcceptedRecipients(ctx, d, recipients); err != nil {
+				return err
+			}
+		}
 		return r.quotaFence(ctx, current, func(ctx context.Context) error {
 			// Another accept may have completed since d was read. Replays never reserve again.
 			latest, err := r.holding.GetMetadata(ctx, r.gatewayID(), d.ID)

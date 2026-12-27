@@ -47,7 +47,7 @@ func domainSendFixture(t *testing.T) *ruleFixture {
 	t.Setenv(config.DKIMSuffixEnv, "dkim.mail.example")
 	t.Setenv(config.DomainResolverEnv, "127.0.0.1:1")
 	fx.srv.domainKey = must1(cryptutil.LoadOrCreateKey(filepath.Join(config.SecretDir(), tenancy.DomainKeyFile)))
-	must1(fx.srv.ssoLifecycle.AddNativeAlias(t.Context(), fx.srv.stateDir, fx.a.ID, "info@acme.example"))
+	must1(fx.srv.ssoLifecycle.AddNativeAlias(fx.domainHolder(t.Context(), "info@acme.example"), fx.srv.stateDir, fx.a.ID, "info@acme.example"))
 	fx.from = "info@acme.example"
 	return fx
 }
@@ -176,7 +176,7 @@ func TestMailToOwnDomainIsEncrypted(t *testing.T) {
 	fx := hostedRuleFixture(t)
 	_, bUser := fx.equip(fx.b)
 	const theirs, unknown = "info@beta.example", "nobody@beta.example"
-	must1(fx.srv.ssoLifecycle.AddNativeAlias(t.Context(), fx.srv.stateDir, fx.b.ID, theirs))
+	must1(fx.srv.ssoLifecycle.AddNativeAlias(fx.domainHolder(t.Context(), theirs), fx.srv.stateDir, fx.b.ID, theirs))
 	send := func(address, raw string) *httptest.ResponseRecorder {
 		return fx.sendPGP(clientEncryptedSendRequest{Deliveries: []clientEncryptedDelivery{to(address, raw)}})
 	}

@@ -77,7 +77,7 @@ func (r *receivingRuntime) ownDomain(ctx context.Context, from string) string {
 	if from, err = r.asciiDomain(strings.ToLower(from)); err != nil {
 		return unsignedNoDomainList
 	}
-	switch live, err := tenancy.LiveMailDomains(ctx, r.customDomains.db, sso.AddressDomain(from)); {
+	switch live, _, err := tenancy.LiveMailDomains(ctx, r.customDomains.db, sso.AddressDomain(from)); {
 	case err != nil:
 		return unsignedNoDomainList
 	case len(live) > 0:

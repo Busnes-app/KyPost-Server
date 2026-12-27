@@ -43,6 +43,8 @@ type CustomDomain struct {
 type CustomDomains interface {
 	// Live is the customer domains whose addresses work, or only domain unless that is "".
 	Live(ctx context.Context, domain string) (map[string]CustomDomain, error)
+	// Dormant is the scopes of the domains whose addresses do not work but may again.
+	Dormant(ctx context.Context) (map[string]bool, error)
 	// SubjectOrg is the organisation a mailbox's owner belongs to, "" when unknown.
 	SubjectOrg(ctx context.Context, issuer, subject string) (string, error)
 }
@@ -70,6 +72,34 @@ var (
 	// ErrCustomerDomainGone: the domain isn't the sender's organisation's any more.
 	ErrCustomerDomainGone = fmt.Errorf("the domain is not the organisation's any more: %w", ErrNativeOutboundStale)
 )
+
+// AccountHolder is who gives out addresses on their organisation's own domains.
+type AccountHolder struct{ Org, Issuer, Subject string }
+
+type accountHolderKey struct{}
+
+// WithAccountHolder makes the ledger changes under ctx h's. Only such a change reaches an
+// address on a customer's domain, and it reaches no other address.
+func WithAccountHolder(ctx context.Context, h AccountHolder) context.Context {
+	return context.WithValue(ctx, accountHolderKey{}, h)
+}
+
+// ErrAccountHolder refuses a change by somebody who is not, or no longer, the account holder
+// of the organisation that holds the domain.
+var ErrAccountHolder = errors.New("only your organization's account holder can change addresses on its own domains")
+
+// admitHolder decides on the change under ctx of an address on d, the zero one for a domain
+// that is not a customer's.
+func admitHolder(ctx context.Context, d CustomDomain) error {
+	h, holder := ctx.Value(accountHolderKey{}).(AccountHolder)
+	switch {
+	case holder != (d.Scope != ""):
+		return ErrNativeAddressDomain
+	case holder && (h.Org == "" || h.Subject == "" || h != AccountHolder{d.Org, d.HolderIssuer, d.HolderSubject}):
+		return ErrAccountHolder
+	}
+	return nil
+}
 
 // customKey is the ledger key of address on the domain bound with scope.
 func customKey(address, scope string) string { return address + "." + scope + customSuffix }
@@ -168,10 +198,29 @@ func (s *LifecycleStore) customAddress(ctx context.Context, address string) (Nat
 // address's domain now; false for a domain nobody holds. Receiving asks it before it routes
 // mail for a domain that is not the platform's.
 func (s *LifecycleStore) OwnsCustomDomain(ctx context.Context, address, issuer, subject string) (bool, error) {
+	return s.holdsDomain(ctx, address, "", issuer, subject)
+}
+
+// CustomKeyStands reports whether mail bound to a ledger key may still go to its owner: the
+// key's domain is bound with the key's scope, to the owner's organisation. A binding is as old
+// as the RCPT it was made for, and the ledger's row follows the domain only within a minute.
+// Always true for an address that is not on a customer's domain, and for a store that was not
+// told about those: it cannot know.
+func (s *LifecycleStore) CustomKeyStands(ctx context.Context, key, issuer, subject string) (bool, error) {
+	address, scope, custom := splitCustomKey(key)
+	if !custom || s.Custom == nil {
+		return true, nil
+	}
+	return s.holdsDomain(ctx, address, scope, issuer, subject)
+}
+
+// holdsDomain reports whether the account's organisation holds address's domain now, with
+// scope unless that is "".
+func (s *LifecycleStore) holdsDomain(ctx context.Context, address, scope, issuer, subject string) (bool, error) {
 	domain := AddressDomain(address)
 	live, err := s.live(ctx, domain)
 	d, ok := live[domain]
-	if err != nil || !ok {
+	if err != nil || !ok || scope != "" && scope != d.Scope {
 		return false, err
 	}
 	org, err := s.Custom.SubjectOrg(ctx, issuer, subject)
@@ -221,7 +270,8 @@ func (s *LifecycleStore) holderAddress(ctx context.Context, address string, d Cu
 var ErrNativeAddressLimit = errors.New("this mailbox has the most addresses on your own domains it can have")
 
 // admitCustom refuses key for the mailbox it is about to route to unless the mailbox's owner
-// belongs to the organisation that holds the domain, and the mailbox has room for one more.
+// belongs to the organisation that holds the domain, and the mailbox has room for one more. An
+// address whose domain may come back takes room too, or it would come back over the limit.
 func (s *LifecycleStore) admitCustom(ctx context.Context, l nativeLedger, key, mailboxID string, d CustomDomain, live map[string]CustomDomain) error {
 	m := l.Mailboxes[mailboxID]
 	org, err := s.Custom.SubjectOrg(ctx, m.Owner.Issuer, m.Owner.Subject)
@@ -231,12 +281,16 @@ func (s *LifecycleStore) admitCustom(ctx context.Context, l nativeLedger, key, m
 	if org == "" || org != d.Org {
 		return ErrNativeAddressDomain
 	}
+	dormant, err := s.Custom.Dormant(ctx)
+	if err != nil {
+		return err
+	}
 	held := 0
 	for other, x := range l.Addresses {
 		if x.Mailbox != mailboxID || other == key {
 			continue
 		}
-		if address, scope, custom := splitCustomKey(other); custom && live[AddressDomain(address)].Scope == scope {
+		if address, scope, custom := splitCustomKey(other); custom && (dormant[scope] || live[AddressDomain(address)].Scope == scope) {
 			held++
 		}
 	}
