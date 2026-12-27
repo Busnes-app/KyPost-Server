@@ -39,6 +39,7 @@ type fakeZone struct {
 	delErr  error
 	keeps   bool // a deletion is accepted and does nothing
 	onPut   func()
+	until   time.Time // the deadline of the last write
 }
 
 func (z *fakeZone) Get(_ context.Context, name string) ([]string, error) {
@@ -47,7 +48,8 @@ func (z *fakeZone) Get(_ context.Context, name string) ([]string, error) {
 	return slices.Clone(z.records[name]), z.getErr
 }
 
-func (z *fakeZone) Put(_ context.Context, name, value string, ttl time.Duration) error {
+func (z *fakeZone) Put(ctx context.Context, name, value string, ttl time.Duration) error {
+	z.until, _ = ctx.Deadline()
 	if z.onPut != nil {
 		z.onPut()
 	}
@@ -547,10 +549,39 @@ func TestDomainKeeperChecks(t *testing.T) {
 			t.Errorf("%s: ok_at says %v", c.what, ok)
 		}
 	}
-	f.zone.records["k2."+f.label()+"."+testSuffix] = []string{record}
-	f.pass()
-	if got := f.slot("k2"); got != "ok wrong" {
+	// A record at an empty slot, whoever wrote it, is taken away again.
+	empty := "k2." + f.label() + "." + testSuffix
+	f.zone.records[empty] = []string{record}
+	f.zone.keeps = true
+	f.now = f.now.Add(domainCheckEvery)
+	if err := f.run(); err == nil {
+		t.Error("a record that can't be removed is not reported")
+	}
+	if got := f.slot("k2"); got != "ok wrong" || f.one(`SELECT published_at FROM mail_domain_keys WHERE selector = 'k2'`) == "0" {
 		t.Errorf("a record at an empty slot: %q", got)
+	}
+	f.zone.keeps = false
+	f.pass()
+	if len(f.zone.records[empty]) != 0 {
+		t.Error("the record stayed")
+	}
+}
+
+// The time a write may take includes the check before it: a process that stood still in
+// between writes nothing late.
+func TestDomainKeeperPutDeadline(t *testing.T) {
+	f := newKeeper(t)
+	f.domain(DomainVerified, 1)
+	var checked time.Time
+	f.k.Now = func() time.Time { checked = time.Now(); return f.now }
+	f.zone.onPut = func() {
+		if f.zone.until.IsZero() || f.zone.until.After(checked.Add(publishTimeout)) {
+			t.Error("the write's time began after the check", f.zone.until, checked)
+		}
+	}
+	f.pass()
+	if f.zone.puts == 0 {
+		t.Fatal("no write")
 	}
 }
 
@@ -687,9 +718,13 @@ func TestDomainKeeperPublishing(t *testing.T) {
 		f.k.Publisher = f.zone
 		target := "k1." + f.label() + "." + testSuffix
 		f.zone.records[target] = []string{"foreign"}
+		f.point()
 		f.now = f.now.Add(domainCheckEvery)
 		if err := f.run(); !errors.Is(err, errForeignRecord) || f.zone.puts != 0 || f.zone.records[target][0] != "foreign" {
 			t.Error(err, f.zone.puts)
+		}
+		if f.slot("k1") != "ok wrong" || f.num("k.published_at") != 0 {
+			t.Error("taken for a published key:", f.slot("k1"))
 		}
 	})
 	t.Run("another suffix stops", func(t *testing.T) {
