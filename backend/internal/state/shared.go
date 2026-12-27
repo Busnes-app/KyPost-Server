@@ -463,8 +463,8 @@ func (s *Store) enqueuePullShared(n PullNotification, data string) error {
  WHERE org_id = $1 AND scope_id = $2 RETURNING pull_seq`, s.org(), s.sid()).Scan(&seq); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO kypost_user_state.pull_notifications (org_id, scope_id, seq, title, body, data, created_at, device_ids)
- VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, s.org(), s.sid(), seq, n.Title, n.Body, data, n.CreatedAt, deviceIDs); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO kypost_user_state.pull_notifications (org_id, scope_id, seq, title, body, data, created_at, device_ids, message_ref)
+ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`, s.org(), s.sid(), seq, n.Title, n.Body, data, n.CreatedAt, deviceIDs, n.Data["messageId"]); err != nil {
 			return err
 		}
 		_, err = tx.Exec(ctx, `DELETE FROM kypost_user_state.pull_notifications WHERE org_id = $1 AND scope_id = $2 AND seq <= $3`,
@@ -479,12 +479,12 @@ func (s *Store) enqueuePullShared(n PullNotification, data string) error {
 // queue is full of entries made since then, because n's own entry would
 // already have been trimmed, and adding it again would push out one of theirs.
 func (s *Store) unqueuedShared(ctx context.Context, tx pgx.Tx, n PullNotification) ([]string, error) {
-	rows, err := tx.Query(ctx, `SELECT data, device_ids FROM kypost_user_state.pull_notifications
+	rows, err := tx.Query(ctx, `SELECT data, device_ids, message_ref FROM kypost_user_state.pull_notifications
  WHERE org_id = $1 AND scope_id = $2 AND created_at >= $3`, s.org(), s.sid(), n.Since.UTC().Format(time.RFC3339))
 	if err != nil {
 		return nil, err
 	}
-	type entry struct{ Data, DeviceIDs string }
+	type entry struct{ Data, DeviceIDs, Ref string }
 	since, err := pgx.CollectRows(rows, pgx.RowToStructByPos[entry])
 	if err != nil || len(since) >= maxPullNotifications {
 		return nil, err
@@ -492,7 +492,11 @@ func (s *Store) unqueuedShared(ctx context.Context, tx pgx.Tx, n PullNotificatio
 	left := slices.Clone(n.DeviceIDs)
 	for _, e := range since {
 		var data map[string]string
-		if json.Unmarshal([]byte(e.Data), &data) != nil || data["messageId"] != n.Data["messageId"] || data["mailbox"] != n.Data["mailbox"] {
+		if e.Data == "" { // its message was deleted since
+			if e.Ref != n.Data["messageId"] {
+				continue
+			}
+		} else if json.Unmarshal([]byte(e.Data), &data) != nil || data["messageId"] != n.Data["messageId"] || data["mailbox"] != n.Data["mailbox"] {
 			continue
 		}
 		var ids []string
@@ -513,6 +517,8 @@ type pullRow struct {
 	Title, Body, Data, CreatedAt, DeviceIDs string
 }
 
+// pullAfterShared leaves out the entries of deleted messages, whose data is blank (a phone
+// would announce "New email" for one). cursor counts them.
 func (s *Store) pullAfterShared(after int64) (cursor int64, out []pullRow, err error) {
 	err = s.stx(context.Background(), true, false, func(ctx context.Context, tx pgx.Tx) error {
 		if err := tx.QueryRow(ctx, `SELECT pull_seq FROM kypost_user_state.scopes WHERE org_id = $1 AND scope_id = $2`,
@@ -520,7 +526,7 @@ func (s *Store) pullAfterShared(after int64) (cursor int64, out []pullRow, err e
 			return err
 		}
 		rows, err := tx.Query(ctx, `SELECT seq, title, body, data, created_at, device_ids FROM kypost_user_state.pull_notifications
- WHERE org_id = $1 AND scope_id = $2 AND seq > $3 ORDER BY seq`, s.org(), s.sid(), after)
+ WHERE org_id = $1 AND scope_id = $2 AND seq > $3 AND data <> '' ORDER BY seq`, s.org(), s.sid(), after)
 		if err != nil {
 			return err
 		}

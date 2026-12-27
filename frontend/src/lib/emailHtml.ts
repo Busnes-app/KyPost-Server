@@ -1,5 +1,5 @@
 import DOMPurify from "dompurify";
-import { cleanStyle, setsColour, solidGround } from "./emailCss";
+import { cleanSheet, cleanStyle, SCOPE, setsColour, solidGround } from "./emailCss";
 
 // clean() is the ONLY place untrusted email HTML becomes live markup. Every
 // caller that turns an email body into DOM must route through one of its two
@@ -31,7 +31,9 @@ import { cleanStyle, setsColour, solidGround } from "./emailCss";
 //     picture and restyling the application are different decisions, and only
 //     the first is what the toggle asks about.
 //     The framed entry point has no app stylesheet or banner to reach, so there
-//     style attributes pass an allowlist (emailCss.ts). <style> stays out.
+//     style attributes pass an allowlist (emailCss.ts). The <style> elements go
+//     as well, and their allowed rules are written out again, held inside the
+//     message.
 //
 // blockRemoteContent adds background, svg, video, audio. Stripping <img>
 // alone does not stop remote loads: background="...", SVG <image href>,
@@ -60,8 +62,12 @@ const forbiddenTags = ["form", "input", "button", "textarea", "select", "option"
 // theme-light text, and one that sets only a foreground puts dark text on a dark
 // theme. The layout attributes DOMPurify allows (align, width, height) are
 // untouched.
-const framedForbiddenAttrs = ["class", "id", "open"];
-const forbiddenAttrs = [...framedForbiddenAttrs, "style", "color", "bgcolor"];
+//
+// The frame's document has no class of ours a sender could borrow (`.mail` is
+// matched by its place, EmailBodyFrame.tsx), so there class and id stay for the
+// sender's own rules. SCOPE is ours alone.
+const framedForbiddenAttrs = ["open", SCOPE];
+const forbiddenAttrs = [...framedForbiddenAttrs, "class", "id", "style", "color", "bgcolor"];
 
 // The URI schemes an email is allowed to link to.
 //
@@ -94,8 +100,20 @@ function isAllowedUri(href: string): boolean {
   return allowedUriSchemes.test(href.replace(attrWhitespace, ""));
 }
 
+/**
+ * Elements of a document the sender wrote, in tree order. Ask here, never through a member
+ * of such a document (`doc.querySelectorAll`, `doc.body`): in some browsers an element's
+ * name stands in for the member. New text nodes come from the app's own document.
+ */
+export function mailElements<T extends Element = HTMLElement>(doc: Document, selector: string): NodeListOf<T> {
+  return Document.prototype.querySelectorAll.call(doc, selector) as NodeListOf<T>;
+}
+
+/** The `<body>` (or `<frameset>`) of a document the sender wrote. */
+export const mailBody = (doc: Document): HTMLElement | undefined => mailElements(doc, "body, frameset")[0];
+
 /** What the framed entry point found out about a message while cleaning it. */
-type Framed = { ownColours: boolean; blocked: boolean; bodyStyle: string; ground: string };
+type Framed = { scope: string; ownColours: boolean; blocked: boolean; css: string; body: string; ground: string };
 
 // blockRemoteContent defaults to TRUE. That default is the security property,
 // not a convenience: a caller that wants remote content must say so, so
@@ -115,7 +133,6 @@ function clean(html: string, blockRemoteContent: boolean, inlineImages?: InlineI
   const purify = DOMPurify(window);
   purify.addHook("uponSanitizeElement", (node, data) => {
     if (!(node instanceof Element)) return;
-    const doc = node.ownerDocument;
     // Every element a click navigates: <a> (HTML, and SVG's, whose link may be
     // xlink:href) and image-map <area>. Sanitizing alone strips the href and
     // leaves the anchor: styled like a link, silently doing nothing when
@@ -124,13 +141,23 @@ function clean(html: string, blockRemoteContent: boolean, inlineImages?: InlineI
       const href = node.getAttribute("href") ?? node.getAttribute("xlink:href");
       if (href !== null && !isAllowedUri(href)) {
         const scheme = href.replace(attrWhitespace, "").match(leadingScheme)?.[1]?.toLowerCase();
-        node.replaceWith(doc.createTextNode(`[Blocked link: ${scheme ? `${scheme}:` : "unrecognized address"}]`));
+        node.replaceWith(document.createTextNode(`[Blocked link: ${scheme ? `${scheme}:` : "unrecognized address"}]`));
       }
       return;
     }
     if (framed && data.tagName === "body") {
-      framed.bodyStyle = bodyStyle(node as HTMLBodyElement);
-      framed.ground = solidGround((node as HTMLBodyElement).style);
+      const body = node as HTMLBodyElement;
+      const style = bodyStyle(body);
+      // Every <style> of this same tree, before the elements themselves are dropped.
+      const sheet = cleanSheet(mailElements<HTMLStyleElement>(node.ownerDocument, "style:not([type]), style[type='' i], style[type='text/css' i]"), `[${SCOPE}="${framed.scope}"]`, body);
+      framed.css = sheet.css;
+      framed.ownColours ||= sheet.ownColours;
+      framed.ground = solidGround(body.style) || sheet.ground;
+      framed.body = (["class", "id"] as const)
+        .map((name) => [name, body.getAttribute(name)])
+        .concat([["style", style]])
+        .map(([name, value]) => (value ? ` ${name}="${escapeHtmlText(value)}"` : ""))
+        .join("");
     }
     if (framed && blockRemoteContent && data.tagName === "svg") framed.blocked = true;
     if (data.tagName !== "img") return;
@@ -149,9 +176,9 @@ function clean(html: string, blockRemoteContent: boolean, inlineImages?: InlineI
       node.setAttribute("src", dataUrl);
     } else if (blockRemoteContent && framed && node instanceof HTMLImageElement) {
       framed.blocked = true;
-      if (!standIn(node)) node.replaceWith(doc.createTextNode(""));
+      if (!standIn(node)) node.replaceWith(document.createTextNode(""));
     } else if (blockRemoteContent) {
-      node.replaceWith(doc.createTextNode("[Image Blocked]"));
+      node.replaceWith(document.createTextNode("[Image Blocked]"));
     }
   });
   if (framed) {
@@ -294,11 +321,12 @@ export function looksLikeHtml(body: string): boolean {
   if (!body.includes("<")) {
     return false;
   }
-  const doc = new DOMParser().parseFromString(body, "text/html");
-  const hasRealElement = Array.from(doc.body.querySelectorAll("*")).some(
+  const parsed = mailBody(new DOMParser().parseFromString(body, "text/html"));
+  if (!parsed) return false;
+  const hasRealElement = Array.from(parsed.querySelectorAll("*")).some(
     (el) => !(el instanceof HTMLUnknownElement)
   );
-  return hasRealElement && doc.body.textContent !== body;
+  return hasRealElement && parsed.textContent !== body;
 }
 
 /**
@@ -344,14 +372,20 @@ export type FramedEmail = {
 /**
  * The layout-keeping entry point. The result belongs in a document of its own
  * with FRAME_SANDBOX and frameCsp (EmailBodyFrame.tsx), never in the app's: it
- * carries the sender's inline styles.
+ * carries the sender's styles.
+ *
+ * `index` tells messages sharing one document apart (printing), so the rules of
+ * one never reach another.
  */
-export function processFramedEmailHtml(html: string, showImages: boolean, inlineImages?: InlineImages): FramedEmail {
-  const framed: Framed = { ownColours: false, blocked: false, bodyStyle: "", ground: "" };
+export function processFramedEmailHtml(html: string, showImages: boolean, inlineImages?: InlineImages, index = 0): FramedEmail {
+  const framed: Framed = { scope: String(index), ownColours: false, blocked: false, css: "", body: "", ground: "" };
   const cleaned = clean(html, !showImages, inlineImages, framed);
   return {
     // Around finished, balanced markup, so nothing in it can close the wrapper.
-    html: framed.bodyStyle ? `<div style="${escapeHtmlText(framed.bodyStyle)}">${cleaned}</div>` : cleaned,
+    html:
+      framed.css || framed.body
+        ? `${framed.css && `<style>${framed.css}</style>`}<div ${SCOPE}="${framed.scope}"${framed.body}>${cleaned}</div>`
+        : cleaned,
     ownColours: framed.ownColours,
     ground: framed.ground,
     blocked: framed.blocked

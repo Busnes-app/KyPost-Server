@@ -269,8 +269,8 @@ WHERE excluded.revision >= orgs.revision AND orgs.status <> 'deleted'`,
 }
 
 // ApplyForeignOrg records a listed org of another cell (MH9; KyIdentity tenancy spec, Cells,
-// C5) as its ID, cell and revision only, and drops any cached row for it that is not a
-// deleted tombstone, so every way in answers it as an org the cache does not hold. A lower
+// C5) as its ID, cell and revision only, and drops its mail domains and any cached row for
+// it that is not a deleted tombstone, so every way in answers it as an org the cache does not hold. A lower
 // revision than the recorded one changes nothing.
 func ApplyForeignOrg(ctx context.Context, db *sql.DB, o suitedir.Org) error {
 	if err := ValidOrg(o); err != nil {
@@ -279,10 +279,17 @@ func ApplyForeignOrg(ctx context.Context, db *sql.DB, o suitedir.Org) error {
 	if _, err := db.ExecContext(ctx, `DELETE FROM orgs WHERE id = ? AND revision <= ? AND status <> 'deleted'`, o.ID, o.Revision); err != nil {
 		return err
 	}
-	_, err := db.ExecContext(ctx, `INSERT INTO foreign_orgs(id, home_region, revision) VALUES(?, ?, ?)
+	if _, err := db.ExecContext(ctx, `INSERT INTO foreign_orgs(id, home_region, revision) VALUES(?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET home_region = excluded.home_region, revision = excluded.revision
-WHERE excluded.revision >= foreign_orgs.revision`, o.ID, o.HomeRegion, o.Revision)
-	return err
+WHERE excluded.revision >= foreign_orgs.revision`, o.ID, o.HomeRegion, o.Revision); err != nil {
+		return err
+	}
+	if id, err := lookup(ctx, db, `SELECT id FROM orgs WHERE id = ? AND status <> 'deleted'`, o.ID); err != nil || id != "" {
+		return err // a newer answer still says it is ours
+	}
+	// Its domains are the other cell's now. Only after the marker is written: a domain poll
+	// between the two would write them back.
+	return PurgeMailDomains(ctx, db, o.ID)
 }
 
 // Foreign reports whether org is recorded as another cell's (ApplyForeignOrg).

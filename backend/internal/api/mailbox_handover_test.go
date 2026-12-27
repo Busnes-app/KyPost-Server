@@ -888,7 +888,7 @@ func TestTableDocumentsAHandOverStoppedAnywhereIsFinished(t *testing.T) {
 }
 
 func runStoppedHandOver(t *testing.T, tableMode bool) {
-	for step := 1; step <= 6; step++ {
+	for step := 1; step <= 5; step++ {
 		t.Run(strconv.Itoa(step), func(t *testing.T) {
 			hx, ctx := newHandoverFixture(t, tableMode), context.Background()
 			first := hx.a.User
@@ -903,29 +903,34 @@ func runStoppedHandOver(t *testing.T, tableMode bool) {
 			t.Cleanup(func() { handOverHook = nil })
 			hx.event("user.deleted", "member-a2", false)
 			hx.owned(first)
-			hx.owed(step < 6) // 5 is after the last of them, and 6 stops nothing
+			hx.owed(step < 5) // 4 is after the last of them, and 5 stops nothing
 			if !hx.reads(first, early) {
 				t.Fatal("the new owner can't read")
 			}
 			// Their own erasure doesn't begin before the hand-over to them is finished.
 			late := hx.join("member-a5")
-			if w := postDirectory(t, hx.srv, testSyncKey, "user.erased", "ev-early", 900, orgUser("member-a", orgA, false)); (w.Code == http.StatusOK) != (step == 6) {
+			if w := postDirectory(t, hx.srv, testSyncKey, "user.erased", "ev-early", 900, orgUser("member-a", orgA, false)); (w.Code == http.StatusOK) != (step == 5) {
 				t.Fatal("the new owner's erasure", w.Code, w.Body)
 			}
-			if live, err := tenancy.LivePurges(ctx, hx.db); err != nil || (len(live) != 0) != (step == 6) {
+			if live, err := tenancy.LivePurges(ctx, hx.db); err != nil || (len(live) != 0) != (step == 5) {
 				t.Fatal("purges", live, err)
 			}
-			if step == 6 {
+			if step == 5 {
 				return
 			}
+			// The mail is the new owner's from the commit on, however late the rest is done.
+			theirs := hx.deliver("after the change")
 			handOverHook = nil
 			entries := 1
-			if step == 5 { // written, and then not noted: every further try writes it again
+			if step == 4 { // written, and then not noted: every further try writes it again
 				entries = len(hx.audited()) + 1
 			}
 			hx.passedTimes(hx.other.User, first, entries)
 			if hx.grants(hx.other.User) != 1 {
-				t.Fatal("the former owner has no way back to earlier mail")
+				t.Fatal("the former owner has the way back to earlier mail, and to no later mail:", hx.grants(hx.other.User))
+			}
+			if !hx.reads(first, theirs) {
+				t.Fatal("the new owner can't read their first mail")
 			}
 			// staff add somebody, and then the new owner is erased.
 			if members, err := tenancy.MailboxMembers(ctx, hx.db, hx.box); err != nil || !slices.Contains(members, hx.other.ID) {
@@ -1177,7 +1182,7 @@ func TestAStoppedErasureLeavesNobodyOnTheList(t *testing.T) {
 			t.Cleanup(func() { handOverHook = nil })
 			if deleted { // both stop once the former owner is on the list
 				handOverHook = func(step int) error {
-					if step == 4 {
+					if step == 3 {
 						return errKilled
 					}
 					return nil

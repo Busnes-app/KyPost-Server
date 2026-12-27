@@ -32,10 +32,10 @@ and message delivery separately to establish progress and capacity.
 
 `kypost-server shared-v2 provision` prepares a PostgreSQL 18 database for the
 shared-table layout of the database redesign
-([spec](superpowers/specs/2026-12-20-kypost-db-redesign.md)). It is an operator
-tool for staging the later migration. Nothing in this release reads the new
-schemas, and the server refuses to start on a provisioned database
-(`storage_layout = shared_v2`). It needs:
+([spec](superpowers/specs/2026-12-20-kypost-db-redesign.md)). A
+multi-tenant server serves the layout its database records
+(`storage_layout = shared_v2`); a single-tenant one refuses such a database. An
+existing database is never converted. Provisioning needs:
 
 - `--database-url-file`: a file holding a **superuser** URL (creating a
   `BYPASSRLS` role requires one). This is not the runtime `KYPOST_DATABASE_URL`.
@@ -48,7 +48,9 @@ schemas, and the server refuses to start on a provisioned database
 Start with a new, empty database (encoding `UTF8`, locale `C`): provisioning
 creates every table, in one transaction. A database a server of today's layout
 has used is refused, not converted. The database must belong to a superuser or
-to `kypost_owner`.
+to `kypost_owner`. Give it object storage of its own (a bucket or prefix no other
+database used): a server takes a new database beside another one's restore marks
+for a restored one and refuses to start.
 
 KyPost's six roles belong to the whole PostgreSQL cluster, not to one database.
 So also for a new, empty database, provisioning refuses when one of them is a
@@ -74,7 +76,18 @@ every tenant's rows, but only in the tables that
 [system_areas.txt](../backend/internal/dbbackend/sharedv2/system_areas.txt)
 lists; mail, mailbox state and the capability keys are not among them. The list
 gets shorter with each release, and the role goes when it is empty. Give each
-role its own password; provisioning sets none.
+role its own password; provisioning sets none. PostgreSQL does not write the
+parameters of their statements to its log, also when it logs slow ones.
+Don't widen these roles: a server refuses to start, and names the role, when one is a
+superuser, bypasses row security or is a member of another role.
+Provisioning also records who owns and may use what in KyPost's schemas, with their row
+security, and who owns the database and may create something in it (not who may connect).
+A server refuses to start, and names up to five differences, when that is no longer so: a
+grant more or less, also to a role of your own, another owner, or a changed or switched-off
+policy. Outside KyPost's schemas, give its roles nothing, and PUBLIC nothing that PostgreSQL
+doesn't give it itself: server and provisioning refuse that. Take the change back, or run the provisioning again, with the image of
+the newest release that provisioned this database. Do the latter also if a new major version
+of PostgreSQL words the policies differently.
 
 A rerun also refuses, and names what it found, when:
 
@@ -110,13 +123,21 @@ refuses a start without it in most cases, not in all.
    known one, its application. KyPost's servers have an empty one.
 2. With the cell's own environment, keys and image version, run
    `kypost-server fence-restored-database`. It prints a report and exits non-zero.
+   On the shared-table layout add `--database-url-file <file>` here and in step 3,
+   a file holding a **superuser** URL of the restored database, as `shared-v2
+   provision` takes: the servers' roles cannot change every organisation's mail.
+   Delete the file afterwards.
    Every connection it uses is read-only for PostgreSQL, so it changes nothing, not
    even the tables of an older version. Keep the report: it lists the access the
-   next step removes.
+   next step removes. `restoreSeen` says whether the bucket's restore mark shows that this
+   database was restored. If it is `false`, check that the URL is not the live database's.
 3. Run it again with `--confirm <cell> --reason <text>`, the cell as `KY_CELLS`
    names it. The reason and the report go to the audit log before the first
    change. If it stops, keep everything stopped and repeat the same command until
-   it says it has fenced. A server of this version or a newer one that starts
+   it says it has fenced. While `restoreSeen` is `false` it changes nothing, so that it can't
+   fence the live database by mistake. If you are sure that this is the restored one, add
+   `--without-restore-mark`: after a backup that was only minutes old, with a new bucket that
+   has no marks, or to run it again after it finished. A server of this version or a newer one that starts
    meanwhile waits for it to end and sends nothing; an older one does not wait.
 4. Start KyPost with `KYPOST_NATIVE_RESTORE_RELEASE=true`. Native mail is held.
    Until the release nothing is deleted from storage: organisations deleted and people
@@ -143,7 +164,7 @@ Its last step, after every fence and the release's marker, lets KyPost start aga
 on this database. A run that ends before that leaves every start refused.
 
 It refuses, changing nothing, when another session is connected, when `--confirm`
-names another cell, and when the database holds a table, document or setting this
+names another cell, when nothing shows that the database was restored, and when the database holds a table, document or setting this
 version does not know or a key that does not open (`refusals`): use the version that ran
 before the restore, or a newer one. It also stops, changing nothing, when the
 tables are too old for this version to read: then use the version that ran before
