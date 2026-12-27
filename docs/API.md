@@ -11,8 +11,9 @@ Native `/api/mail/send` and `/api/mail/send-pgp` safety refusals (spam, files to
   person's erasure from beginning, that 404 is JSON with the code `waiting_for_hand_over` and the
   IDs of the `mailboxes`. The response has `step` and `started_at`; it includes
   `done_at` only once the live-data purge commits, and `storage_erasure_due_at` for
-  completed purges with hosted object storage. Timestamps are UTC RFC 3339. The latter
-  is a [lifecycle estimate](STORAGE-AND-RECOVERY.md#hosted-object-retention), not a deletion receipt.
+  completed purges with hosted object storage. An unfinished purge on the shared-table
+  layout has `waiting_for: "erasure_order"`: access has ended, the stored data is still
+  there. Timestamps are UTC RFC 3339. `storage_erasure_due_at` is a [lifecycle estimate](STORAGE-AND-RECOVERY.md#hosted-object-retention), not a deletion receipt.
 
 Auth:
 

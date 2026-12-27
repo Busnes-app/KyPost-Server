@@ -303,8 +303,8 @@ func SendNativePushToDevices(ctx context.Context, dispatcher *NativePushDispatch
 		return NativePushOutcome{}, nil
 	}
 
-	// ponytail: the queue is capped at maxPullNotifications and never expires
-	// by age; a device polling only as a fallback reads whatever the cap kept.
+	// ponytail: the queue is capped at maxPullNotifications and expires by age
+	// only on the shared layout (sys_retire_mailbox_rows); a device polling only as a fallback reads whatever the cap kept.
 	// In push mode the queue is the fallback, so its error does not stop the
 	// relay send below; in pull mode it is the delivery and is returned.
 	deviceIDs := make([]string, 0, len(devices))
