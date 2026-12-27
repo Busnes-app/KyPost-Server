@@ -81,14 +81,18 @@ afterEach(() => {
   window.sessionStorage.clear();
 });
 
+/** Gives the open window another answer to the mailbox list. */
+let reload: (list: Parameters<typeof useCompose>[0]["mailboxes"], known: boolean) => void;
+
 // The real window and editor, so the body read back is what Quill serialised.
 function compose(boxes: Parameters<typeof useCompose>[0]["mailboxes"] = mailboxes) {
   const result: { current: Compose } = { current: undefined as unknown as Compose };
-  function Harness() {
-    result.current = useCompose({ userId: "u1", mailboxes: boxes });
-    return createElement(ComposeWindow, { compose: result.current, mailboxes: boxes });
+  function Harness({ list = boxes, known = true }: { list?: typeof boxes; known?: boolean }) {
+    result.current = useCompose({ userId: "u1", mailboxes: list, mailboxesKnown: known });
+    return createElement(ComposeWindow, { compose: result.current, mailboxes: list });
   }
-  render(createElement(Harness));
+  const { rerender } = render(createElement(Harness));
+  reload = (list, known) => rerender(createElement(Harness, { list, known }));
   return result;
 }
 
@@ -154,6 +158,16 @@ describe("compose signatures", () => {
       await waitFor(() => expect(body()).toContain("Alice"));
       act(() => result.current.setComposeFrom(quiet));
       await waitFor(() => expect(body()).not.toContain("Alice"));
+    });
+
+    it.each([["failed to load", [], false], ["no longer has it", mailboxes, true]])("adds none after the list %s", async (_name, list, known) => {
+      const result = compose(masked);
+      act(() => result.current.openDraftInCompose({ intent: "reply", body: REPLY, from: quiet }));
+      await waitFor(() => expect(getSignatures).toHaveBeenCalledTimes(1));
+      await act(async () => {});
+      await act(async () => reload(list, known));
+      expect(result.current.composeFrom).toBe(quiet);
+      expect(body()).toBe(REPLY_SHOWN);
     });
 
     it("adds the one set for it", async () => {

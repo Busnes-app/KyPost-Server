@@ -270,6 +270,9 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
   const signatureLoad = useRef(0);
   const composeFromRef = useRef("");
   const noDefaultSignature = useRef(false);
+  // Every masked address seen for this account. The list can fail to reload, or lose one
+  // paused elsewhere, while a message from it is open.
+  const knownMasked = useRef(new Set<string>());
   const drive = useComposeDrive({
     composeOpen, quill: quillInstanceRef, attachments: composeAttachments, setAttachments: setComposeAttachments, setError: setComposeError
   });
@@ -598,8 +601,8 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
 
   // A signature names the account's key, so mail from a masked address has none.
   // composeSign keeps the user's choice for when they pick another From.
-  const maskedAddresses = mailboxOf(composeMailbox)?.masked ?? [];
-  const isMasked = (address: string) => maskedAddresses.includes(address) || maskedAddresses.includes(plusBase(address));
+  for (const address of mailboxes.flatMap((m) => m.masked ?? [])) knownMasked.current.add(address);
+  const isMasked = (address: string) => knownMasked.current.has(address) || knownMasked.current.has(plusBase(address));
   const composeFromMasked = isMasked(composeFrom);
   const signing = composeSign && !composeFromMasked;
 
@@ -840,6 +843,7 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
     clearOtherDraftSnapshots(id);
     if (composeOwner.current === id) return;
     composeOwner.current = id;
+    knownMasked.current.clear();
     holdSession.current = {};
     composeSnapshotPending.current = false;
     setSendAsOptions([]);
@@ -1428,9 +1432,10 @@ export function useCompose({ userId, mailboxes, mailboxesKnown = true, outboundF
     setComposeNotice("Encrypt is off. A draft saved now is stored as readable text.");
   }
 
-  /** Whether From is still to be chosen, saying so. */
+  /** Whether From is still to be chosen, or a masked one can't be confirmed yet, saying so. */
   function fromMissing(): boolean {
-    if (!composeFromRequired || composeFrom) return false;
+    const unconfirmed = !mailboxesKnown && composeFromMasked;
+    if (!unconfirmed && (!composeFromRequired || composeFrom)) return false;
     setComposeError(mailboxesKnown
       ? `Choose the address to send from: ${APP_NAME} could not tell which of your addresses this message belongs to.`
       : "Your addresses are not loaded yet. Try again in a moment.");
