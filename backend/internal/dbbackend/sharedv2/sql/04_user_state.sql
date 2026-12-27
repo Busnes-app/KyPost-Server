@@ -1,4 +1,4 @@
--- Spec §2.3: kypost_user_state, 13 logical tables (the 31 root-only clones are
+-- Spec §2.3: kypost_user_state, 14 logical tables (the 31 root-only clones are
 -- not recreated). scope_id is user.ID (scope_kind 'user') or an extra
 -- mailbox's ID (scope_kind 'mailbox').
 
@@ -249,3 +249,28 @@ CREATE TABLE IF NOT EXISTS kypost_user_state.ooo_senders (
     PRIMARY KEY (org_id, scope_id, sender),
     FOREIGN KEY (org_id, scope_id) REFERENCES kypost_user_state.scopes (org_id, scope_id) ON DELETE RESTRICT
 );
+
+-- The certificates of an account's hidden addresses, one row per address, version and secret
+-- they were calculated from. Rows are only added; published says which one senders get now, at
+-- most one per address. The owner's apps read old mail by the others. The private halves are
+-- calculated from the account's ring and never get here.
+CREATE TABLE IF NOT EXISTS kypost_user_state.address_keys (
+    org_id     TEXT    NOT NULL,
+    scope_id   TEXT    NOT NULL,
+    seq        BIGINT  NOT NULL,
+    address    TEXT    NOT NULL,
+    version    TEXT    NOT NULL,
+    secret_fp  TEXT    NOT NULL,
+    v4_fp      TEXT    NOT NULL,
+    v4_subkey  TEXT    NOT NULL,
+    v6_fp      TEXT    NOT NULL,
+    v6_subkey  TEXT    NOT NULL,
+    v4_cert    BYTEA   NOT NULL,
+    v6_cert    BYTEA   NOT NULL,
+    published  BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at BIGINT  NOT NULL DEFAULT pg_catalog.floor(pg_catalog.date_part('epoch', pg_catalog.statement_timestamp()))::BIGINT,
+    PRIMARY KEY (org_id, scope_id, seq),
+    UNIQUE (org_id, scope_id, address, version, secret_fp),
+    FOREIGN KEY (org_id, scope_id) REFERENCES kypost_user_state.scopes (org_id, scope_id) ON DELETE RESTRICT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS address_keys_published ON kypost_user_state.address_keys (org_id, scope_id, address) WHERE published;

@@ -200,11 +200,11 @@ func main() {
 		"addressKey": op(func(req js.Value) (map[string]any, error) {
 			member := bytesOf(req.Get("secret"))
 			defer zero(member)
-			priv, fp, subkey, err := addressKey(member, req.Get("address").String(), req.Get("version").Int())
+			priv, fp, subkey, certificate, err := addressKey(member, req.Get("address").String(), req.Get("version").Int())
 			if err != nil {
 				return nil, err
 			}
-			return map[string]any{"privateKey": priv, "fingerprint": fp, "subkey": subkey}, nil
+			return map[string]any{"privateKey": priv, "fingerprint": fp, "subkey": subkey, "certificate": toJS(certificate)}, nil
 		}),
 		"messageKeys": op(func(req js.Value) (map[string]any, error) {
 			list, err := messageKeys(bytesOf(req.Get("message")))
@@ -238,7 +238,7 @@ func main() {
 		"decrypt": op(func(req js.Value) (map[string]any, error) {
 			keys := bytesList(req.Get("decryptionKeys"))
 			defer zero(keys...)
-			data, sigs, err := decrypt(bytesOf(req.Get("message")), keys, bytesList(req.Get("verificationKeys")), int64(req.Get("maxBytes").Int()))
+			data, sigs, err := decrypt(bytesOf(req.Get("message")), keys, bytesList(req.Get("verificationKeys")), int64(req.Get("maxBytes").Int()), req.Get("exact").Truthy())
 			if err != nil {
 				return nil, err
 			}

@@ -49,8 +49,8 @@ export interface PgpEngine {
   inspect(armoredKey: string): Promise<KeyInfo>;
   /** A ring member with a fresh secret for address keys. */
   newAddressSecret(): Promise<{ armoredPrivateKey: string; fingerprint: string }>;
-  /** The key of one address, calculated from that member; always the same for the same three inputs. */
-  addressKey(opts: { secret: string; address: string; version: 4 | 6 }): Promise<{ armoredPrivateKey: string; fingerprint: string; subkey: string }>;
+  /** The key of one address, calculated from that member; always the same for the same three inputs. `certificate` is what is published of it. */
+  addressKey(opts: { secret: string; address: string; version: 4 | 6 }): Promise<{ armoredPrivateKey: string; fingerprint: string; subkey: string; certificate: Uint8Array }>;
   messageKeys(armoredMessage: string): Promise<MessageKey[]>;
   /** One delivery group: every recipient key must be the same version. */
   encrypt(opts: { text: string; encryptionKeys: string[]; signingKey?: string }): Promise<string>;
@@ -58,6 +58,9 @@ export interface PgpEngine {
   /** decryptionKeys is the whole ring; the engine picks the member that opens it. */
   decrypt(opts: { armoredMessage: string; decryptionKeys: string[]; verificationKeys: string[]; maxBytes: number }):
     Promise<{ data: string; signatures: SignatureCheck[]; quantumSafe?: boolean }>;
+  /** As decrypt, with the bytes exactly as they were encrypted, line ends and character set included. */
+  decryptBytes(opts: { armoredMessage: string; decryptionKeys: string[]; verificationKeys: string[]; maxBytes: number }):
+    Promise<{ data: Uint8Array; signatures: SignatureCheck[] }>;
   /** Re-encrypts a v4 encrypted message to the account's v6 key, preserving inner signatures byte-for-byte. */
   reencrypt(opts: { armoredMessage: string; decryptionKeys: string[]; encryptionKey: string; maxBytes: number }): Promise<string>;
   verifyDetached(opts: { data: Uint8Array; armoredSignature: string; verificationKeys: string[] }): Promise<SignatureCheck[]>;

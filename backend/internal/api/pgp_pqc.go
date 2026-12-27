@@ -137,6 +137,7 @@ func (s *Server) pgpV6Readiness(u users.User) (bool, error) {
 	if u.PGPPublicKeyV6 == "" || u.PGPKeyring == nil || u.PGPKeyring.Version != 2 || !pgpmail.EncryptsNow(u.PGPPublicKeyV6) {
 		return false, nil
 	}
+	keyRead("store")
 	store, err := s.userStore(u.ID)
 	if err != nil {
 		return false, err
@@ -346,7 +347,7 @@ func (s *Server) hasOwnKey(ctx context.Context, u users.User, address string) (b
 	return err == nil && (!hosted || owner != nil && owner.ID == u.ID), err // not hosted: a send-as alias elsewhere
 }
 
-// keyReadHook is a test seam: called before every read of keyOwnerOf.
+// keyReadHook is a test seam: called before every read of keyHolderOf and recipientKey.
 var keyReadHook func(what string)
 
 func keyRead(what string) {
@@ -355,16 +356,28 @@ func keyRead(what string) {
 	}
 }
 
-// keyOwnerOf is the active account whose key address has as its own, for an address in
-// this server's ledger (hosted), or nil. Nil is an answer only for this closed list: the
-// address is unknown, disabled, released, masked, refused or a shared mailbox's, or its
+// keyOwnerOf is keyHolderOf for everything that ties an address to its account's key: a
+// masked address, which has a key of its own, has no owner here.
+func (s *Server) keyOwnerOf(ctx context.Context, asker, address string) (hosted bool, owner *users.User, err error) {
+	hosted, owner, masked, err := s.keyHolderOf(ctx, asker, address)
+	if masked != "" {
+		owner = nil
+	}
+	return hosted, owner, err
+}
+
+// keyHolderOf is the active account whose key address has as its own, for an address in
+// this server's ledger (hosted), or nil. For a masked address in use it is the account that
+// holds it, and masked is the address as it was made, without a plus tag: its key is
+// recipientKey's, never the account's. Nil is an answer only for this closed list: the
+// address is unknown, disabled, released, refused or a shared mailbox's, or its
 // account is deactivated. (An account not set up yet is returned; it has no key.) Anything
 // else, such as a half-made mailbox or an owner without a record, is an error.
 //
 // It reads the current state on every call. An address without an account costs the same
 // reads as one with: asker's own records are read then, and not used, so the time doesn't
 // tell which of the reasons it is. An empty asker does without that.
-func (s *Server) keyOwnerOf(ctx context.Context, asker, address string) (hosted bool, owner *users.User, err error) {
+func (s *Server) keyHolderOf(ctx context.Context, asker, address string) (hosted bool, owner *users.User, masked string, err error) {
 	defer func() {
 		if ctx.Err() == nil { // given up by the caller, whatever the store says then
 			s.markRecipientKeysUnread(err)
@@ -372,25 +385,25 @@ func (s *Server) keyOwnerOf(ctx context.Context, asker, address string) (hosted 
 	}()
 	if s.ssoLifecycle == nil {
 		if s.multiTenant() {
-			return false, nil, errors.New("a hosted server without its address ledger")
+			return false, nil, "", errors.New("a hosted server without its address ledger")
 		}
-		return false, nil, nil
+		return false, nil, "", nil
 	}
 	keyRead("ledger")
 	x, err := s.ssoLifecycle.NativeKeyAddress(ctx, strings.ToLower(strings.TrimSpace(address)))
 	if err != nil {
-		return false, nil, err
+		return false, nil, "", err
 	}
 	held, id := x.State == sso.KeyAddressHeld, x.User
 	if !held {
 		if id = asker; id == "" {
-			return x.State != sso.KeyAddressUnknown, nil, nil
+			return x.State != sso.KeyAddressUnknown, nil, "", nil
 		}
 	}
 	keyRead("settings")
 	settings, settingsErr := config.LoadUserSettingsContext(ctx, s.userSettingsPath(id))
 	if err := ctx.Err(); err != nil { // the next reading can't be stopped
-		return held, nil, err
+		return held, nil, "", err
 	}
 	keyRead("account")
 	u, userErr := s.users.Get(id)
@@ -401,19 +414,21 @@ func (s *Server) keyOwnerOf(ctx context.Context, asker, address string) (hosted 
 		members, membersErr = tenancy.MailboxMembers(ctx, s.tenancy, x.Mailbox)
 	}
 	if !held {
-		return x.State != sso.KeyAddressUnknown, nil, nil
+		return x.State != sso.KeyAddressUnknown, nil, "", nil
 	}
 	if userErr != nil {
 		userErr = fmt.Errorf("the account %s of an address in use: %w", id, userErr)
 	}
 	if err := errors.Join(settingsErr, userErr, membersErr); err != nil {
-		return true, nil, err
+		return true, nil, "", err
 	}
-	_, masked := settings.Masked(x.Address)
-	if !u.Active || masked || settings.RefusesAddress(x.Address, x.Tagged, time.Now()) || len(members) > 0 {
-		return true, nil, nil
+	if !u.Active || settings.RefusesAddress(x.Address, x.Tagged, time.Now()) || len(members) > 0 {
+		return true, nil, "", nil
 	}
-	return true, &u, nil
+	if _, ok := settings.Masked(x.Address); ok {
+		masked = x.Address
+	}
+	return true, &u, masked, nil
 }
 
 // keyless reports whether address is hosted here and has no key of its own, so that no

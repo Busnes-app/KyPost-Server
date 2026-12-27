@@ -579,8 +579,26 @@ domain belongs to; the platform's own domain set above never holds one.
   simply omits it, with no fallback to an earlier route). A deleted address is
   never reissued: the ledger never deletes records, and the administrator
   release and reassign routes answer 409 for any address a user's record
-  holds. Limits: 100 not deleted per user, 20 created in any 24 hours. A masked
-  address has no key of its own to look up (`TestMaskedAddressHasNoKeyToLookUp`).
+  holds. Limits: 100 not deleted per user, 20 created in any 24 hours.
+- **Keys of masked addresses** (hosted, with user state in the shared layout). Each
+  masked address can have a v4 and a v6 certificate of its own, which name nothing but
+  the address. The owner's web app calculates them from a secret in the account's ring
+  (ky-primitives `addresskey`) and publishes them when the address is made or resumed,
+  and what is missing after an unlock, each signed with the account's own key, so a
+  stolen web session publishes nothing (`TestAddressKeyNeedsTheAccountsSignature`); the
+  server stores no private half and calculates nothing. Until then, and on every other installation, a masked address has no key to
+  look up (`TestMaskedAddressHasNoKeyToLookUp`), so members can't write to it. Lookups
+  answer with the published certificates of a live address, also for its plus tags, and
+  as for an unknown address when it is paused, expired, deleted or without a key, or
+  when the owner is suspended or has no key of the same kind any more
+  (`TestMaskedAddressHasItsOwnKey`). Only what is sealed to the address's own key is
+  delivered to it. Records are never changed, and are deleted only with the account's key
+  or the account; which one is published can change. The web app compares what is
+  published with its own calculation at most every 12 hours, and always on Settings →
+  Addresses; it puts its own key back and warns the owner when another one was there.
+  Mail from outside is encrypted to the owner's own key as before. Publishing needs every
+  server on a version that knows these keys: an older one drops the ring's
+  `addressSecret` when it writes the account, so don't go back to one afterwards.
 - **Sending as a masked address**: From and the envelope sender are the masked
   address, the Message-ID domain is its domain, DKIM signs `d=` that domain
   with no `i=`, and no Reply-To, Sender or Autocrypt header names the primary
@@ -880,8 +898,9 @@ Export Mail; [mail import](#mail-import) is its mirror.
   `proxy_http_version 1.1;`; its default upstream protocol is 1.0). An EML zip
   is still served over HTTP/1.0, since a truncated zip lacks its central
   directory.
-- Formats hold the exact stored bytes, so PGP-encrypted messages stay
-  encrypted and the server decrypts nothing. Flags and labels are not exported.
+- mbox and EML zip hold the exact stored bytes, so PGP-encrypted messages stay
+  encrypted; the [readable copy](#readable-copy) is made in the browser. The
+  server decrypts nothing. Flags and labels are not exported.
   mbox is mboxrd: a `From <envelope sender> <asctime UTC>` separator
   (`MAILER-DAEMON` when no delivery receipt holds a sender, or it contains
   whitespace or control characters), one `>` added to every `^>*From ` line,
@@ -897,7 +916,110 @@ Export Mail; [mail import](#mail-import) is its mirror.
 - Each export is audited as `mail export` with actor, target (the mailbox),
   folder, format, `messages` and `bytes` as integers, a random per-grant
   `correlation_id` (never the token) and result (`authorized`, `started`,
-  `finished`, `failed`, `refused`); never subjects or addresses.
+  `finished`, `failed`, `refused`, and `part` for one part of a readable copy);
+  never subjects or addresses.
+
+#### Readable copy
+
+The page's default. The browser takes the stored messages, opens them with every
+key of the person's keyring, old ones included, then with the keys of their private
+addresses, and writes the files. The server
+sees no key and no plain text, and stores nothing. In an export-only session the page
+forgets every key it holds in memory at the end of each run, however it ends, and after
+a start that failed. In any session it does so when the server refuses a part or the
+list below with 401 or 403, when the address book, read to check signatures, is refused
+because access has ended, when a start finds the session gone or the organisation not
+active, and when another tab signs out, whichever page of the app is open. The keys of
+private addresses are calculated in the page from the list of `GET /api/addresses/keys`,
+which an export-only session may read too. While that list can't be loaded, a message
+that may need it isn't counted as closed: the page asks again, then stops where a later
+run can go on. A list refused with 401 or 403 ends the run as a refused part does, and no
+key the page knew before opens another message.
+
+- `POST /api/export` with `format: "messages"` answers `{url, expiresInSeconds,
+  messages}`. One confirmation covers one run: a part doesn't spend the grant,
+  which ends with the run (`DELETE /api/export/{token}`), with the session, or
+  after one hour, even within a part, whichever comes first. An export-only session also
+  gets `wrappedKey`, the account's sealed key as `/api/pgp/bootstrap` would give
+  it, since it reaches no other key route. The page opens it with the key KyIdentity
+  handed over at that sign-in, which stays in the page's memory and is never stored,
+  or with one the browser had before.
+- `GET /api/export/{token}/messages?after=&limit=` sends the messages with an ID
+  above `after`, in the order of their IDs. A first line `{"left":{folder: count}}`
+  counts them. Then comes for each a JSON line
+  `{id, folder, sender, at, size, digest}` and exactly `size` raw bytes. `digest` is
+  the SHA-256 of the message as it came, taken before the server encrypted it. A
+  part ends with the mailbox (or the one folder the grant names), or with the message that reaches `limit`
+  bytes (at most 256 MiB), and closes with the line `{"end":true,"more":bool}`; a
+  part without that line was cut off. The last part's line also has `messages`,
+  the number the mailbox or folder holds then. A message keeps its ID when it is
+  moved, so a move neither skips nor repeats one. Refusals are JSON: 410 the run
+  ended (confirm again), 409 with `busy` `organization` or `server` (try again).
+  A grant of one kind never serves the other's route. A part takes the same
+  places as a download, so others get their turn between parts.
+- Only a mailbox's owner can export it. A member of a shared mailbox gets 404.
+- A message the server encrypted when it arrived or was stored comes out byte for
+  byte as it came, under the line below, but only when its SHA-256 is the
+  `digest`. Nobody signed that encryption, so a sender can imitate it; the digest
+  proves which content the server had. Of the fields that mail servers add
+  (`Authentication-Results`, `ARC-*`, `Received`, `Received-SPF`,
+  `DKIM-Signature`, `Return-Path`, `X-KyPost-*`), one the outside has too stays as
+  it is outside. Any other message, and one from an older server that sends no
+  `digest`, keeps its stored headers, with the opened content
+  under them, attachments and parts the sender signed included. From the headers
+  inside the encryption only the content's own (`Content-*`), the subject, and
+  recipients the outside doesn't name (a draft keeps them inside) are taken.
+- A signature inside the encryption is gone with it. Over every message
+  without a valid one, encrypted or not, a line says so: `X-KyPost-Signature: wrong`,
+  `missing` or `not checked` (no confirmed key of the sender was available, the
+  signature is still in the message, or the message could not be opened), each with a
+  short explanation. If the sender
+  encrypted a message that the server then encrypted again, the sender's
+  signature counts. A field of that name the message brought itself is taken out,
+  because any sender can write one. So no line means a valid signature, and a line with
+  a good result is never written. Text that stood after an encrypted block in the body was
+  neither encrypted nor signed: it comes under a line that says so, and a signature that
+  is valid for the block is then noted as `missing for a part of it`.
+- Whose key may vouch for a signature is told by the one mailbox in `From`. With a second
+  `From` or mailbox, or an address inside a comment, mail programs could show another
+  sender: the signature is then `not checked`.
+- A `multipart/encrypted` message is opened only when it has exactly the two parts of
+  RFC 3156 and nothing else in or after them. With more in it, it stays as stored, so
+  nothing is left out of the copy without a word.
+- A message that can't be opened stays in the file as stored, under that line. The page counts
+  them by reason and `messages-still-encrypted.txt` in each zip lists them. At
+  the end it shows how many messages the mailbox holds, how many were written and
+  how many were not opened.
+- Files are `mail-<date>-<n>.zip`, stored without compression, with one mboxrd per
+  folder: about 250 MB each, 64 MB on a phone. A folder's file has its name; when that
+  had to be changed to be a safe file name, or another folder's would be the same,
+  `~` and a number made from the whole folder name follow, and a count should two such
+  names still be the same. One file at a time is put
+  together in memory and handed to the browser's downloads; the page writes no
+  mail to site storage. The last file stays in memory to be saved again, until another tab
+  signs out, 30 seconds after access ended, or the page is left.
+- A run that stops early saves what it read, whole messages only, and the file's
+  name says so: `…-to-be-continued.zip` when the copy can go on (the session or its
+  confirmation ran out, a lost connection, "Stop and save"), `…-incomplete.zip` when
+  nothing follows (403, the right to export ended; or the folder or mailbox is
+  gone). `messages-missing.txt` in it counts the missing messages by folder and
+  names the last one the copy has. If the run stops right after a full file, that
+  text comes in a file of its own.
+- A page can't learn whether the browser finished a download. A file the browser
+  refuses at once ends the run and doesn't count. For all others the page lists the
+  names and asks for the first missing one. "Continue" makes that file and
+  all after it again, or goes on after the last one when none is missing. A copy is
+  called complete only once the person has said that every file is there.
+- A copy of one folder can miss a message that was moved into it, or have one that was
+  moved out, while it was read. The page always says so and points to a copy of all
+  folders, which moves don't touch. Any copy can miss a message that was deleted while it
+  was read. New mail can make up for it in the numbers, so the page says that too, even
+  when they are the same.
+- Site storage holds how far each file not confirmed yet came (its name, message ID and
+  counts), for each person and mailbox, until the person has confirmed the files, a
+  sign-out or "Forget it". A
+  sign-out in any tab also ends a run in another. After a closed tab or an ended
+  session "Continue" goes on there in the same browser.
 
 ### Mail import
 

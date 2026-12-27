@@ -170,6 +170,7 @@ const (
 	// from another replica too. A deletion counts only after it.
 	publishSettled  = 5 * time.Minute
 	unknownCache    = 24 * time.Hour
+	absentCache     = 3 * time.Hour // the longest RFC 2308 section 5 advises for an absent name
 	longestCache    = 7 * 24 * time.Hour
 	failedCacheTime = 5 * time.Minute // RFC 2308 section 7: the most a resolver keeps SERVFAIL
 )
@@ -197,6 +198,7 @@ type DomainKeeper struct {
 	}
 	Publisher DKIMPublisher // nil: keys are made and nothing is published
 	Now       func() time.Time
+	Settings  error // why Suffix and DNS cannot be used, nil when both are set
 }
 
 type domainLabel struct {
@@ -212,10 +214,15 @@ func (l domainLabel) target(selector string) string {
 	return selector + "." + l.label + "." + l.suffix
 }
 
-// servedBinding is true of a label's or key's binding while it is verified, at the revision
-// given, in an organisation that is served.
-const servedBinding = `EXISTS(SELECT 1 FROM mail_domains d JOIN orgs o ON o.id = d.org_id
- WHERE d.id = ? AND d.revision = ? AND d.state = 'verified' AND o.status = 'active' AND o.enabled = 1 AND o.home_region = ?)`
+// bindingAt is true of a label's or key's binding at the revision that was read, in the cell
+// that was read, while its organisation is served. Its state follows.
+const bindingAt = `EXISTS(SELECT 1 FROM mail_domains d JOIN orgs o ON o.id = d.org_id
+ WHERE d.id = ? AND d.revision = ? AND o.status = 'active' AND o.enabled = 1 AND o.home_region = ? AND d.state `
+
+const (
+	servedBinding = bindingAt + `= 'verified')`
+	seenBinding   = bindingAt + `IN ('verified','lapsed'))` // checks go on after a lapse
+)
 
 // Run makes one pass: first keys for new domains, checks of those due, and the removal of
 // the records of ended keys and of removed domains. Its errors name bindings, never a domain.
@@ -481,7 +488,7 @@ func (k DomainKeeper) checkProof(ctx context.Context, l domainLabel) error {
 		okAt, missedAt = 0, now
 	}
 	res, err := k.DB.ExecContext(ctx, `UPDATE mail_domain_labels SET proof_ok_at = ?, proof_missed_at = ? WHERE binding_id = ?
- AND EXISTS(SELECT 1 FROM mail_domains d WHERE d.id = ? AND d.state = 'verified' AND d.proof_name = ? AND d.proof = ?)`, okAt, missedAt, l.ID, l.ID, l.ProofName, l.Proof)
+ AND EXISTS(SELECT 1 FROM mail_domains d WHERE d.id = ? AND d.proof_name = ? AND d.proof = ?) AND `+servedBinding, okAt, missedAt, l.ID, l.ID, l.ProofName, l.Proof, l.ID, l.Revision, l.cell)
 	if err := oneRow(res, err); err != nil || missedAt == 0 {
 		return err
 	}
@@ -639,7 +646,8 @@ func judgeRecord(a dnscheck.Answer, private mailmsg.DKIMKey) string {
 
 // save stores what a check found. A key is ready once every cache that may hold an older
 // answer has let it go, counted from the first time it was seen right. A definitive failure
-// starts that again; a temporary one changes only what is shown.
+// starts that again; a temporary one changes only what is shown. Nothing is stored once the
+// binding moved, its organisation is not served or its label is held.
 func (k DomainKeeper) save(ctx context.Context, l domainLabel, key domainKey, delegation, record string, a dnscheck.Answer) error {
 	now := k.Now().Unix()
 	seconds := int64(min(a.TTL, longestCache) / time.Second)
@@ -659,12 +667,15 @@ func (k DomainKeeper) save(ctx context.Context, l domainLabel, key domainKey, de
 		key.cache = max(key.cache, seconds, int64(dkimRecordTTL/time.Second))
 		key.ready = key.seen + key.cache
 	default:
-		if seconds == 0 {
-			seconds = int64(unknownCache / time.Second)
-			if a.Result == dnscheck.Bogus {
-				seconds = int64(failedCacheTime / time.Second)
-			}
+		// The resolver tells what is left of the time, not what another one may have left.
+		floor := unknownCache
+		switch {
+		case a.Result == dnscheck.Bogus:
+			floor = failedCacheTime
+		case a.Result == dnscheck.Absent && seconds != 0 && (len(a.Aliases) == 0 || delegation == checkOK):
+			floor = absentCache
 		}
+		seconds = max(seconds, int64(floor/time.Second))
 		if key.seen != 0 && now >= key.ready {
 			key.cache = 0 // only this answer is kept anywhere now
 		}
@@ -672,8 +683,9 @@ func (k DomainKeeper) save(ctx context.Context, l domainLabel, key domainKey, de
 		key.okAt, key.seen, key.ready = 0, 0, 0
 	}
 	res, err := k.DB.ExecContext(ctx, `UPDATE mail_domain_keys SET delegation = ?, key_check = ?, checked_at = ?, ok_at = ?, seen_at = ?, cache_seconds = ?, ready_at = ?
- WHERE binding_id = ? AND selector = ? AND generation = ? AND state = ? AND sealed = ?`,
-		delegation, record, now, key.okAt, key.seen, key.cache, key.ready, l.ID, key.selector, key.generation, key.state, key.sealed)
+ WHERE binding_id = ? AND selector = ? AND generation = ? AND state = ? AND sealed = ?
+ AND EXISTS(SELECT 1 FROM mail_domain_labels WHERE binding_id = ? AND held = '') AND `+seenBinding,
+		delegation, record, now, key.okAt, key.seen, key.cache, key.ready, l.ID, key.selector, key.generation, key.state, key.sealed, l.ID, l.ID, l.Revision, l.cell)
 	return oneRow(res, err)
 }
 
@@ -683,8 +695,22 @@ func (k DomainKeeper) clear(ctx context.Context, l domainLabel) error {
 	if l.putAt == 0 {
 		return nil // no write ever began
 	}
+	if k.Settings != nil { // also where customers' domains are off: these names must be looked up
+		return k.Settings
+	}
 	if k.Publisher == nil {
-		return errNoPublisher
+		// Nothing can be deleted here. A restore marks labels that never had a record too, so
+		// the names being absent from DNS is enough. A resolver's cache can hide a record
+		// written just before; its private key is gone then, and it proves nothing.
+		for _, selector := range domainSelectors {
+			if k.DNS.TXT(ctx, l.target(selector)).Result != dnscheck.Absent {
+				return errNoPublisher
+			}
+		}
+		if !k.settled(l) {
+			return errStillPublishing
+		}
+		return nil
 	}
 	if l.suffix != k.Suffix {
 		return errSuffix
@@ -777,8 +803,23 @@ func MailDomainKeyRows(ctx context.Context, db *sql.DB, org string) (n int, err 
 	return n, err
 }
 
-// SealedDomainKeys counts the keys that DomainKeyFile opens: a backup needs it with them.
-func SealedDomainKeys(ctx context.Context, db *sql.DB) (n int, err error) {
-	err = db.QueryRowContext(ctx, `SELECT count(*) FROM mail_domain_keys WHERE sealed <> ''`).Scan(&n)
-	return n, err
+// DomainKeysOpen reports whether wrap opens the stored keys, true where none is stored. One
+// is enough: a single damaged row must not stop every backup.
+func DomainKeysOpen(ctx context.Context, db *sql.DB, wrap []byte) (bool, error) {
+	rows, err := db.QueryContext(ctx, `SELECT sealed FROM mail_domain_keys WHERE sealed <> ''`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	open := true
+	for rows.Next() {
+		var sealed string
+		if err := rows.Scan(&sealed); err != nil {
+			return false, err
+		}
+		if open = mailmsg.HostedDKIMOpens(sealed, wrap); open {
+			return true, nil
+		}
+	}
+	return open, rows.Err()
 }

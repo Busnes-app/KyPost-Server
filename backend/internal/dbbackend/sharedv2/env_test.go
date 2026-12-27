@@ -196,6 +196,8 @@ func (e *env) seed(t *testing.T) {
 			`INSERT INTO kypost_user_state.decisions (org_id, scope_id, at_unix, id) VALUES (@org, @usr, 1, 1)`,
 			`INSERT INTO kypost_user_state.snoozes (org_id, scope_id, message_id, wake_at) VALUES (@org, @usr, 'm1', 1)`,
 			`INSERT INTO kypost_user_state.pending_notifications (org_id, scope_id, message_id, lease_until) VALUES (@org, @usr, 'm1', 1)`,
+			`INSERT INTO kypost_user_state.address_keys (org_id, scope_id, seq, address, version, secret_fp, v4_fp, v4_subkey, v6_fp, v6_subkey, v4_cert, v6_cert, published)
+				VALUES (@org, @usr, 1, 'quiet-fox@masked.example', 'v1', repeat('A', 40), repeat('B', 40), repeat('C', 40), repeat('D', 64), repeat('E', 64), 'v4', 'v6', TRUE)`,
 			`INSERT INTO kypost_user_state.native_devices (org_id, scope_id, device_id, seq) VALUES (@org, @usr, 'dev-' || @usr, 1)`,
 			`INSERT INTO kypost_ingress.deliveries (gateway, id, sender, created, digest, raw, state) VALUES ('gw', @mbx, 's', 1, 'd', 'raw', 'new')`,
 			`INSERT INTO kypost_ingress.mail_blocks (org, account, id, kind, value) VALUES (@org, @usr, 'b', 'address', 'x@example.org')`,
