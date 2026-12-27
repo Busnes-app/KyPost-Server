@@ -75,6 +75,9 @@ var (
 	ErrCustomerDomainWaits = fmt.Errorf("the organisation's own domain can't send now: %w", ErrNativeOutboundHeld)
 	// ErrCustomerDomainGone: the domain isn't the sender's organisation's any more.
 	ErrCustomerDomainGone = fmt.Errorf("the domain is not the organisation's any more: %w", ErrNativeOutboundStale)
+	// errCustomerUnknown: whether the domain may send could not be asked. Queued mail is tried
+	// again, no longer than for ErrCustomerDomainWaits.
+	errCustomerUnknown = errors.New("can't tell whether the organisation's own domain can send")
 )
 
 // AccountHolder is who gives out addresses on their organisation's own domains.

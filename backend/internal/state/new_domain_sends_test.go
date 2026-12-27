@@ -195,6 +195,25 @@ func TestNewDomainLedgerCleanUp(t *testing.T) {
 	if got := newDomainUsed(t, s, "acme.example"); got != 7 {
 		t.Errorf("%d recipients kept, want 7", got)
 	}
+	if dbbackend.Postgres() { // the store's clock jumped ahead of the replica's: nothing is over
+		if _, err := newDomainSend(t, s, "native:jump", "u", "org1", "jump.example", 7, now.Unix()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.db.Exec(`UPDATE domain_send_ledger SET at=? WHERE id='native:jump'`, now.Unix()-sendDay-60); err != nil {
+			t.Fatal(err)
+		}
+		behind := now.Add(-2 * time.Hour)
+		if _, err := s.SpendExternalCell(t.Context(), "jump", 1, 500, 0, behind); err != nil {
+			t.Fatal(err)
+		}
+		s.sesSwept.Store(0)
+		if err := s.SweepSES(t.Context(), behind.Unix()); err != nil {
+			t.Fatal(err)
+		}
+		if got := newDomainUsed(t, s, "jump.example"); got != 7 {
+			t.Errorf("%d recipients kept after the store's clock jumped, want 7", got)
+		}
+	}
 	// A cell that sends nothing outside any more forgets them too, by the store's clock: on
 	// PostgreSQL a replica that is hours ahead forgets nothing early.
 	if _, err := newDomainSend(t, s, "native:quiet", "u", "org1", "quiet.example", 7, now.Unix()); err != nil {

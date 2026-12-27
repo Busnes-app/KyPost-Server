@@ -202,7 +202,7 @@ func (s NativeOutbound) withAuthority(ctx context.Context, mailboxID, from strin
 				var grant CustomerGrant
 				if custom {
 					// A read of this server's own store: the network's part is done.
-					grant, err = s.Customers.SendGrant(ctx, domain, u.OrgID)
+					grant, err = s.customerGrant(ctx, domain, u.OrgID)
 					if errors.Is(err, ErrCustomerDomainWaits) {
 						unproven = err
 					} else if err != nil {
@@ -814,6 +814,15 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 	return s.deliver(ctx, claim)
 }
 
+// customerGrant is SendGrant whose other errors are errCustomerUnknown.
+func (s NativeOutbound) customerGrant(ctx context.Context, domain, org string) (CustomerGrant, error) {
+	g, err := s.Customers.SendGrant(ctx, domain, org)
+	if err != nil && !errors.Is(err, ErrCustomerDomainWaits) && !errors.Is(err, ErrCustomerDomainGone) {
+		err = fmt.Errorf("%w: %w", errCustomerUnknown, err)
+	}
+	return g, err
+}
+
 // checkCustomer asks again, after the fences, whether the claim's customer domain may send: the
 // answer it was claimed under is older by then, and staff, a payment or DNS may have ended it.
 // What changes after this no longer recalls the message.
@@ -823,7 +832,7 @@ func (s NativeOutbound) checkCustomer(ctx context.Context, c nativeOutboundClaim
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	g, err := s.Customers.SendGrant(ctx, AddressDomain(c.from), c.orgID)
+	g, err := s.customerGrant(ctx, AddressDomain(c.from), c.orgID)
 	if err != nil {
 		return err
 	}
@@ -1225,7 +1234,7 @@ func (s NativeOutbound) recoverDeliveries(ctx context.Context, mailboxID, id str
 			refused[status.Sequence] = returnedUnsealed
 			return refused, failed
 		}
-		if gone := errors.Is(submitErr, ErrCustomerDomainGone); gone || errors.Is(submitErr, ErrCustomerDomainWaits) && s.queuedFor(ctx, mailboxID, id, s.now()) >= customerDomainWait {
+		if gone := errors.Is(submitErr, ErrCustomerDomainGone); gone || (errors.Is(submitErr, ErrCustomerDomainWaits) || errors.Is(submitErr, errCustomerUnknown)) && s.queuedFor(ctx, mailboxID, id, s.now()) >= customerDomainWait {
 			// The whole message is from that domain, so nothing else of it goes out either.
 			why := returnedDomain
 			if gone {

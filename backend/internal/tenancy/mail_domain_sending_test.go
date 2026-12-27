@@ -144,7 +144,7 @@ func TestSendGrant(t *testing.T) {
 // Every replica judges by the store's clock: one that is hours off neither takes old evidence
 // nor refuses fresh one, and the grant ends at the right moment of its own time.
 func TestSendGrantStoreClock(t *testing.T) {
-	for _, skew := range []time.Duration{0, -2 * time.Hour, 2 * time.Hour} {
+	for _, skew := range []time.Duration{0, -4 * time.Minute, 4 * time.Minute} {
 		f := newKeeper(t)
 		f.maySend()
 		began := time.Now()
@@ -155,7 +155,11 @@ func TestSendGrantStoreClock(t *testing.T) {
 			f.exec(`UPDATE mail_domain_keys SET checked_at = ?, ready_at = 1`, at)
 			f.exec(`UPDATE mail_domain_keys SET ok_at = ? WHERE state = 'active'`, at)
 		}
-		f.k = f.k.follow(began, began.Add(skew))
+		k, err := f.k.follow(began, began.Add(skew))
+		if err != nil {
+			t.Fatal(skew, err)
+		}
+		f.k = k
 		seen(time.Minute)
 		g, err := f.grant()
 		if err != nil {
@@ -187,6 +191,12 @@ func TestSendGrantStoreClock(t *testing.T) {
 		f.pass()
 		if _, err := f.grant(); err != nil {
 			t.Errorf("%s: not looked at again: %v", column, err)
+		}
+	}
+	// Clocks this far apart say that one jumped, and a jump must not end a day or a week early.
+	for _, skew := range []time.Duration{clocksApart + time.Minute, -clocksApart - time.Minute, 25 * time.Hour} {
+		if k, err := (DomainKeeper{}).follow(time.Now(), time.Now().Add(skew)); !errors.Is(err, errClocksApart) || k.now != nil {
+			t.Errorf("%v apart: %v", skew, err)
 		}
 	}
 	// The clock itself, as the server uses it.

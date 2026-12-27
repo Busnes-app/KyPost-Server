@@ -268,6 +268,45 @@ func TestCustomDomainWaits(t *testing.T) {
 	}
 }
 
+// Whether the domain may send can't be asked at all, before the claim or after it: the message is
+// tried again, and after the same five days it goes back to its sender.
+func TestCustomDomainUnanswered(t *testing.T) {
+	down := errors.New("the domain key is unreadable")
+	for name, fail := range map[string]func(f *customOutbound){
+		"at the claim": func(f *customOutbound) { f.fake.err = down },
+		"after the fences": func(f *customOutbound) {
+			f.fake.again = func(context.Context) (CustomerGrant, error) { return CustomerGrant{}, down }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			f := customOutboundFixture(t)
+			if err := f.Queue(ctx, f.u.ID, customID, f.job("info@acme.example")); err != nil {
+				t.Fatal(err)
+			}
+			f.fake.asked = nil
+			fail(f)
+			if err := f.Recover(ctx, f.u.ID, customID); !errors.Is(err, down) || f.state(t) != "queued" {
+				t.Errorf("at first: %s, %v", f.state(t), err)
+			}
+			// Another message, since the first one's next attempt has to wait for real.
+			f = customOutboundFixture(t)
+			if err := f.Queue(ctx, f.u.ID, customID, f.job("info@acme.example")); err != nil {
+				t.Fatal(err)
+			}
+			f.fake.asked = nil
+			fail(f)
+			f.clock = f.clock.Add(customerDomainWait + time.Minute)
+			if err := f.Recover(ctx, f.u.ID, customID); err != nil || f.state(t) != "failed" {
+				t.Errorf("five days later: %s, %v", f.state(t), err)
+			}
+			if got := folderTexts(t, f.NativeOutbound, f.u.ID, "Drafts"); len(got) != 1 {
+				t.Errorf("%d drafts, want the message back", len(got))
+			}
+		})
+	}
+}
+
 // Switching customers' domains off loses no queued mail: it waits, and comes back in the end.
 func TestCustomDomainsSwitchedOff(t *testing.T) {
 	ctx := t.Context()
