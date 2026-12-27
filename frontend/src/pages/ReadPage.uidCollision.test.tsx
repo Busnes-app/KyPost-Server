@@ -37,6 +37,7 @@ vi.mock("../lib/pgpClient", () => ({
 
 vi.mock("../lib/pgpSession", () => ({
   isClientProtected: () => false,
+  pgpCustody: () => "other",
   needsUnlock: () => false,
   subscribePGPSession: () => () => {}
 }));
@@ -167,5 +168,73 @@ describe("a verified verdict does not cross mailboxes on a shared UID", () => {
     // the account's configured folder. Substituting "INBOX" here made the
     // payload describe a different folder's UID 42.
     expect(getPGPMessagePayload).toHaveBeenLastCalledWith("", "42");
+  });
+});
+
+// A folder that was rebuilt (restored, deleted and made again) numbers its mail anew.
+describe("a message number used again in the same folder", () => {
+  it("shows the new message with its own text and its own check", async () => {
+    vi.clearAllMocks();
+    mockEndpoints();
+    const answer = getJSON.getMockImplementation()!;
+    let listed: Record<string, unknown> = { ...attackerSigned, body: undefined };
+    let text = "server copy of mallory";
+    getJSON.mockImplementation((url: string) => {
+      if (url.startsWith("/api/inbox")) return Promise.resolve({ tabs: ["Primary"], byTab: { Primary: [listed] } });
+      if (url.startsWith("/api/mail/body")) return Promise.resolve({ body: text, bodyMode: "html", pgpSigned: true, pgpEncrypted: false });
+      return answer(url);
+    });
+    verifySignedMessage.mockResolvedValueOnce({
+      body: "<h1>MALLORY CONTROLLED BODY</h1>", bodyMode: "html", signed: true, verified: true, signerFingerprint: "DEADBEEFDEADBEEF"
+    });
+    verifySignedMessage.mockRejectedValue(new Error("no key"));
+    const user = userEvent.setup();
+    renderApp();
+    await user.click(await screen.findByText("Hello from Mallory"));
+    await waitFor(() => expect(readerBodyHtml()).toContain("MALLORY CONTROLLED BODY"));
+
+    listed = { ...bankStatement, body: undefined };
+    text = "<p>real statement</p>";
+    document.dispatchEvent(new Event("visibilitychange"));
+    await user.click(await screen.findByText("Your March statement"));
+    await waitFor(() => expect(getPGPMessagePayload).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(readerBodyHtml()).toContain("real statement"));
+    expect(readerBodyHtml()).not.toContain("MALLORY");
+  });
+
+  it("closes the open message and drops it from the selection, so no action reaches the new one", async () => {
+    vi.clearAllMocks();
+    mockEndpoints();
+    const answer = getJSON.getMockImplementation()!;
+    const kept = { ...bankStatement, messageId: "77", subject: "Still the same", body: undefined };
+    let listed: Record<string, unknown> = { ...attackerSigned, body: undefined };
+    getJSON.mockImplementation((url: string) => {
+      if (url.startsWith("/api/inbox")) return Promise.resolve({ tabs: ["Primary"], byTab: { Primary: [listed, kept] } });
+      if (url.startsWith("/api/mail/body")) return Promise.resolve({ body: "text", bodyMode: "plain" });
+      return answer(url);
+    });
+    const user = userEvent.setup();
+    renderApp();
+    await user.click(await screen.findByRole("checkbox", { name: "Select email Hello from Mallory" }));
+    await user.click(await screen.findByRole("checkbox", { name: "Select email Still the same" }));
+    await user.click(await screen.findByText("Hello from Mallory"));
+    expect(await screen.findByRole("dialog")).toBeTruthy();
+
+    // The same list again: everything stays.
+    const asked = () => getJSON.mock.calls.filter((call) => String(call[0]).startsWith("/api/inbox")).length;
+    let before = asked();
+    document.dispatchEvent(new Event("visibilitychange"));
+    await waitFor(() => expect(asked()).toBeGreaterThan(before));
+    await new Promise((done) => setTimeout(done, 20));
+    expect(screen.queryByRole("dialog")).toBeTruthy();
+
+    listed = { ...bankStatement, body: undefined };
+    before = asked();
+    document.dispatchEvent(new Event("visibilitychange"));
+    await waitFor(() => expect(asked()).toBeGreaterThan(before));
+    await screen.findByText("Your March statement");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "Select email Your March statement" }).checked).toBe(false);
+    expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "Select email Still the same" }).checked).toBe(true);
   });
 });
