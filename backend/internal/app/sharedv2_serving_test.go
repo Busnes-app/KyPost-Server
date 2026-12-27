@@ -474,6 +474,12 @@ func fenceSharedCell(t *testing.T, e *sharedv2test.Env, members []users.User) {
 		return out
 	}
 	generation := generations()
+	databaseID := func() (id string) {
+		t.Helper()
+		ck(e.Super.QueryRow(ctx, `SELECT id FROM kypost_rls.database_id`).Scan(&id))
+		return id
+	}
+	name := databaseID()
 	objects, err := openObjects([]string{"test-1"})
 	ck(err)
 	st, err := state.New(stateDir)
@@ -535,7 +541,7 @@ func fenceSharedCell(t *testing.T, e *sharedv2test.Env, members []users.User) {
 		if err == nil || !strings.Contains(out, c.want) {
 			t.Fatalf("want %q: %v\n%s", c.want, err, out)
 		}
-		if waiting() != before || generations() != generation {
+		if waiting() != before || generations() != generation || databaseID() != name {
 			t.Fatalf("a run refused with %q changed something", c.want)
 		}
 	}
@@ -558,6 +564,14 @@ func fenceSharedCell(t *testing.T, e *sharedv2test.Env, members []users.User) {
 		}
 	}
 	e.Super, err = pgx.Connect(ctx, e.SuperURL)
+	ck(err)
+	// The copy has its own name before anything else changes, so also when the run stops halfway.
+	_, err = e.Super.Exec(ctx, `ALTER TABLE kypost_mail.mailboxes ADD CONSTRAINT stop CHECK (ref_gen_token = '') NOT VALID`)
+	ck(err)
+	if out, err := run(e.SuperURL, confirmed...); err == nil || !strings.Contains(out, "fence mailboxes") || databaseID() == name {
+		t.Fatalf("a run that stops halfway: %v\n%s", err, out)
+	}
+	_, err = e.Super.Exec(ctx, `ALTER TABLE kypost_mail.mailboxes DROP CONSTRAINT stop`)
 	ck(err)
 	boxes := len(members) + 1 // and the one two of them share, whose members the first run takes off its list
 	for attempt := 1; attempt <= 2; attempt++ {
@@ -607,6 +621,9 @@ func fenceSharedCell(t *testing.T, e *sharedv2test.Env, members []users.User) {
 	}
 	if s := left(); s != "" {
 		t.Error("left:", s)
+	}
+	if databaseID() == name {
+		t.Error("the restored copy still takes the erasure orders of the database it was made from")
 	}
 	for _, c := range []struct{ change, want string }{
 		{`INSERT INTO kypost_user_state.native_devices (org_id, scope_id, device_id, registered_at, seq) SELECT org_id, scope_id, 'd' || scope_id, '2026-01-01T00:00:00Z', 1 FROM kypost_user_state.scopes LIMIT 1`, "1 "},
