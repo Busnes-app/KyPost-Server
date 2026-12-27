@@ -9,14 +9,17 @@ import type { SignatureSettings } from "../api/signatures";
 
 export type ComposeKind = "new" | "reply" | "forward";
 
-/** The signature text for a message from `from` ("" is the account address), or "" for none. */
-export function signatureTextFor(settings: SignatureSettings | null, from: string, kind: ComposeKind): string {
+/**
+ * The signature text for a message from `from` ("" is the account address), or "" for none.
+ * Without useDefault (a masked address) only one set for that address counts.
+ */
+export function signatureTextFor(settings: SignatureSettings | null, from: string, kind: ComposeKind, useDefault = true): string {
   if (!settings) return "";
   if (kind === "reply" && !settings.onReply) return "";
   if (kind === "forward" && !settings.onForward) return "";
   const key = from.trim().toLowerCase();
   const byAddress = settings.byAddress ?? {};
-  const id = key && Object.prototype.hasOwnProperty.call(byAddress, key) ? byAddress[key] : settings.defaultId;
+  const id = key && Object.prototype.hasOwnProperty.call(byAddress, key) ? byAddress[key] : useDefault ? settings.defaultId : "";
   if (!id) return "";
   return (settings.signatures ?? []).find((s) => s.id === id)?.text ?? "";
 }

@@ -33,7 +33,7 @@ func (p *Poller) SortHostedIncoming(ctx, optional context.Context, owner mailbox
 		}
 		settings, err := config.LoadUserSettingsContext(ctx, p.userSettingsPath(u.ID))
 		now := time.Now()
-		if err != nil || !settings.OutOfOffice.ActiveAt(now) || maskedReceipt(settings, recipients) {
+		if err != nil || !settings.OutOfOffice.ActiveAt(now) || MaskedReceipt(settings, recipients) {
 			return ""
 		}
 		own := map[string]bool{}
@@ -71,7 +71,9 @@ func (p *Poller) SortHostedIncoming(ctx, optional context.Context, owner mailbox
 	}})
 }
 
-func maskedReceipt(settings config.UserSettings, recipients []string) bool {
+// MaskedReceipt says whether a message's envelope recipients name a masked address of the account,
+// plus tag or not.
+func MaskedReceipt(settings config.UserSettings, recipients []string) bool {
 	for _, address := range recipients {
 		address = strings.ToLower(address)
 		_, masked := settings.Masked(address)
@@ -96,7 +98,7 @@ func (p *Poller) SendHostedReply(ctx context.Context, owner mailbox.Owner, accou
 	}
 	settings, err := config.LoadUserSettingsContext(ctx, p.userSettingsPath(u.ID))
 	now := time.Now()
-	if err != nil || !settings.OutOfOffice.ActiveAt(now) || settings.OutOfOffice.Period != period || maskedReceipt(settings, recipients) {
+	if err != nil || !settings.OutOfOffice.ActiveAt(now) || settings.OutOfOffice.Period != period || MaskedReceipt(settings, recipients) {
 		return
 	}
 	cfg, err := config.LoadContext(ctx, filepath.Join(p.configDir, "config.yaml"))
@@ -242,7 +244,7 @@ func (p *Poller) replyToLocal(ctx context.Context, a localArrival, domains *sso.
 		skip("off") // or another absence than the one it came in
 		return
 	}
-	if maskedReceipt(settings, []string{a.To}) {
+	if MaskedReceipt(settings, []string{a.To}) {
 		skip("masked_recipient")
 		return
 	}

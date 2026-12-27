@@ -67,6 +67,8 @@ type fakeMailClient struct {
 	// message raw, because a detached signature covers bytes no MIME-parsed copy
 	// preserves. See handlePGPPayload.
 	rawMessages map[int][]byte
+	// deliveredTo is the message's delivery receipt; nil is a message without one.
+	deliveredTo map[int][]string
 	bodiesErr   error
 
 	olderOverviews []imapadapter.Overview
@@ -136,6 +138,7 @@ func (f *fakeMailClient) GetMessageBodies(_ context.Context, _ string, uids []in
 		} else if b, ok := f.bodies[uid]; ok {
 			out[uid] = imapadapter.MessageContent{
 				Body:                b,
+				DeliveredTo:         f.deliveredTo[uid],
 				HasAttachments:      f.bodyHasAttachments[uid],
 				PGPEncrypted:        f.bodyPGPEncrypted[uid],
 				Sender:              f.bodySender[uid],

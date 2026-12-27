@@ -141,23 +141,9 @@ func (s *Server) serveSharedMailbox(w http.ResponseWriter, r *http.Request, a ss
 			return
 		}
 		parent := strings.TrimSpace(q.Get("parent"))
-		prefix := parent
-		if prefix != "" {
-			prefix += "/"
-		}
 		out := []inboxFolder{}
-		seen := map[string]bool{}
-		for _, folder := range folders {
-			rest, ok := strings.CutPrefix(folder, prefix)
-			if !ok || rest == "" {
-				continue
-			}
-			child, _, _ := strings.Cut(rest, "/")
-			path := prefix + child
-			if !seen[path] {
-				seen[path] = true
-				out = append(out, inboxFolder{Path: path})
-			}
+		for _, path := range mailbox.ChildFolders(folders, parent) {
+			out = append(out, inboxFolder{Path: path})
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"parent": parent, "folders": out})
 	case "GET /api/mail/body", "GET /api/mail/pgp-payload":
@@ -184,7 +170,7 @@ func (s *Server) serveSharedMailbox(w http.ResponseWriter, r *http.Request, a ss
 			return
 		}
 		if r.Pattern == "GET /api/mail/body" {
-			writeJSON(w, http.StatusOK, map[string]any{"body": "", "bodyMode": "plain"})
+			writeJSON(w, http.StatusOK, map[string]any{"body": "", "bodyMode": "plain", "pgpEncrypted": true})
 			return
 		}
 		u, err := s.users.Get(ac.UserID)

@@ -14,8 +14,7 @@ import (
 // function on a connection holding no capability, returning only the
 // identifiers of mailboxes that have work, so a sweep visits O(changed)
 // mailboxes instead of reading every mailbox's store. The per-mailbox work
-// then runs under that mailbox's own capability. No runtime path calls them
-// until the cutover.
+// then runs under that mailbox's own capability.
 
 // MailboxRef names one shared_v2 mailbox.
 type MailboxRef struct{ Org, Mailbox string }

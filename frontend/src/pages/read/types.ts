@@ -5,6 +5,8 @@ import type { DraftComposePayload, InboxFolder } from "../../app/types";
 // its decrypted counterpart, and the list's sort/swipe state.
 export type InboxEmail = {
   receipt?: string;
+  /** The delivery receipt's recipients, once the body is loaded; empty when it could not be. */
+  deliveredTo?: string[];
   messageId: string;
   sender: string;
   sentTo?: string;
@@ -47,6 +49,15 @@ export type InboxEmail = {
   changeType?: "new" | "updated";
 };
 
+/**
+ * GET /api/mail/body. The flags are the server's last word on a message: rows from
+ * search, or below the list's window, may lack them. An older server leaves them out.
+ */
+export type MessageBody = Pick<InboxEmail, "bodyMode" | "receipt" | "pgpEncrypted" | "pgpSigned" | "pgpDecryptError" | "hasAttachments"> & {
+  body: string;
+  deliveredTo?: string[];
+};
+
 // DecryptedView is one locally-decrypted message: the plaintext body plus
 // what the signature check found. Held in component state only, so it is
 // gone on reload along with the key that produced it.
@@ -69,6 +80,8 @@ export type DecryptedView = {
   error: string;
   /** Encrypted to none of this account's keys, in a mailbox that is not theirs alone. No error. */
   noAccess?: boolean;
+  /** The message hides whose key it needs, and more addresses can be tried from this one on. No error. */
+  moreKeysFrom?: number;
   /**
    * True when `body` was parsed out of bytes this browser cryptographically
    * checked — the decrypted plaintext, or the verified signed part.

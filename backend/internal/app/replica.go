@@ -290,9 +290,8 @@ func checkpointSQLite(logger *logging.Logger, roots ...string) {
 // always fingerprinted, so a replica without it fails the check by name (a
 // fingerprint ignores a key only one side has). On today's layout it exists
 // only once shared-v2 provision has loaded it, so it joins when present.
-// Callers pass dbbackend.SharedLayoutSeen(): this build refuses a shared_v2
-// database before here (dbbackend.ErrSharedLayout), and once the cutover lets
-// one open, the layout it records turns the requirement on.
+// Callers pass dbbackend.SharedLayoutSeen(): the layout the database records
+// turns the requirement on.
 func replicaSignerFiles(secretDir string, shared bool) map[string]string {
 	keys := provisionedKeys(secretDir)
 	if strings.TrimSpace(os.Getenv(tenancy.FeedbackDKIMSelectorEnv)) != "" {

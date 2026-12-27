@@ -32,6 +32,7 @@ vi.mock("../lib/pgpClient", () => ({
 const vault = vi.hoisted(() => ({ locked: false }));
 vi.mock("../lib/pgpSession", () => ({
   isClientProtected: () => true,
+  pgpCustody: () => "client",
   needsUnlock: () => vault.locked,
   subscribePGPSession: () => () => {}
 }));
@@ -100,6 +101,7 @@ describe("opening an encrypted draft", () => {
     await waitFor(() => expect(onOpenDraft).toHaveBeenCalledTimes(1));
     expect(onOpenDraft.mock.calls[0][0]).toEqual({
       mailbox: "",
+      from: "me@example.com",
       sentTo: "a@example.com",
       cc: "c@example.com",
       bcc: "hidden@example.com",
@@ -108,8 +110,8 @@ describe("opening an encrypted draft", () => {
       attachments: [{ name: "n.txt", mimeType: "text/plain", dataBase64: btoa("note"), size: 4 }]
     });
     expect(getPGPMessagePayload).toHaveBeenCalledWith("Drafts", "42");
-    // The server was never asked for a body or an attachment.
-    expect(getJSON.mock.calls.map((call) => String(call[0])).filter((u) => /\/api\/mail\/(body|attachment)/.test(u))).toEqual([]);
+    // The server says whether the draft is encrypted; it was never asked for an attachment.
+    expect(getJSON.mock.calls.map((call) => String(call[0])).filter((u) => u.includes("/api/mail/attachment"))).toEqual([]);
   });
 
   it("falls back to the outer recipients when the draft protects only the Subject", async () => {

@@ -1,0 +1,3 @@
+Added
+
+- **Webmail can read mail that is encrypted to a private address of its own.** On hosted servers the key ring of a new account holds one more secret, from which each private address gets its own keys, so an address's key says nothing about whose it is. Webmail finds the right key by itself. When a message hides which key it needs, it tries the addresses the message was sent to and then the newest ones, 20 at a time, and shows "Try more addresses" if there are more. Private addresses don't have keys yet: this only prepares for them. An account that already has its keys changes only when you press the button in Settings > Mail > Addresses; paired phones then need a new code before they can send again. Nothing else waits for it.
