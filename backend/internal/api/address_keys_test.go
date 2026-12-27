@@ -28,6 +28,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
+	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
@@ -151,6 +152,9 @@ func TestMaskedAddressHasItsOwnKey(t *testing.T) {
 	}
 	shown("published")
 	// Mail reaches it, but it is no person with a calendar.
+	if err := tenancy.SetSendDomains(t.Context(), s.tenancy, []string{"other.test"}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
 	if class, err := s.calendarClass(t.Context(), fx.a.ID, masked); err != nil || class != classKrotriNoKey {
 		t.Errorf("for a calendar: %q %v", class, err)
 	}
