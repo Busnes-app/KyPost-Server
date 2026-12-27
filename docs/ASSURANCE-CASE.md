@@ -164,7 +164,8 @@ Native outbound scanning trusts an operator-controlled private Rspamd with plain
    count and the pause go by the domain's name, so a new binding, another organization or the
    deletion of the first one ends neither. A direct delivery that can't be counted
    isn't made; relayed mail, which gets its ID only once it has left, is recorded and counted in one
-   transaction. An earlier release, which knows no such breaker, ignores the setting's name
+   transaction. A lift ends the count of what has left, not of a direct delivery that is still being
+   tried (`TestLiftKeepsAttemptsUnderWay`). An earlier release, which knows no such breaker, ignores the setting's name
    and sends nothing from these domains. A breaker that can't be read refuses the message. `TestDomainBreaker*`,
    `TestDomainMessages`, `TestDomainMessageIsRecordedWhole`, `TestDomainBreakerOutlivesOrganisation`, `TestCustomerDomainPauseRoutes`, `TestCustomDomainFeedback`,
    `TestSendGrant`, `TestNewDomainFirstWeek`, `TestStaffHoldSurvivesNewBinding`,

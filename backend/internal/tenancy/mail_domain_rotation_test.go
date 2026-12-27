@@ -447,6 +447,10 @@ func TestDomainRotationNeedsFreshLooks(t *testing.T) {
 	if err := f.k.Reset(t.Context(), bindID(1)); err != nil {
 		t.Fatal(err)
 	}
+	// Whatever this server's clock says, even 1970, the record is known to be there.
+	if got := f.one(`SELECT published_at FROM mail_domain_keys WHERE selector = 'k1'`); got != "1" {
+		t.Error("a reset took published_at from a clock:", got)
+	}
 	l, _ := loaded(f)
 	f.now = f.now.Add(publishSettled)
 	f.exec(`UPDATE mail_domain_labels SET put_at = ?`, f.now.Unix())

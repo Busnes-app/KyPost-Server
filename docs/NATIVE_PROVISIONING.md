@@ -520,7 +520,8 @@ domain belongs to; the platform's own domain set above never holds one.
 - **Bounces and complaints** are counted for each domain too, with the limits of an organization:
   more than 2% hard bounces, or 0.1% complaints from at least two people, over at least 50
   recipients in 30 days. Above them the domain stops sending, like a hold by staff, until platform
-  staff lift the pause with [`/api/admin/send-pauses/lift`](API.md). Receiving goes on. The same
+  staff lift the pause with [`/api/admin/send-pauses/lift`](API.md). The count then starts again with
+  what leaves after the lift, queued mail included. Receiving goes on. The same
   mail also counts for the account and the organization, which have their own pauses. The
   count and an open pause belong to the domain's name: they stay when the domain is added again,
   moves to another organization, or its organization is deleted.

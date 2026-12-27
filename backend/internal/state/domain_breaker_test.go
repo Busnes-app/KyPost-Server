@@ -3,6 +3,7 @@ package state
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -179,5 +180,50 @@ func TestDomainBreakerOutlivesOrganisation(t *testing.T) {
 	}
 	if err := refusal(3); err != nil {
 		t.Error("after the lift:", err)
+	}
+}
+
+// A direct attempt under way at a lift counts for every breaker once it is accepted, also when
+// that takes until a later try. What was accepted or reported before the lift doesn't count again.
+func TestLiftKeepsAttemptsUnderWay(t *testing.T) {
+	for name, c := range map[string]struct{ key, count string }{
+		"domain":  {DomainPauseKey("b1"), `SELECT count(*) FROM domain_messages WHERE counted=1`},
+		"account": {"u", `SELECT count(*) FROM ses_messages WHERE counted=1`},
+		"org":     {OrgPauseKey("org-a"), `SELECT count(*) FROM ses_messages WHERE org_counted=1`},
+		"cell":    {CellPauseKey, `SELECT count(*) FROM ses_messages WHERE cell_counted=1`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, ctx := newScheduledStore(t), context.Background()
+			now := time.Now().Unix()
+			try := func(i int) DirectDelivery {
+				t.Helper()
+				d := DirectDelivery{ID: fmt.Sprintf("%048x", i), UserID: "u", OrgID: "org-a", Mailbox: "mailbox", Job: "job", Sequence: i, Recipient: fmt.Sprintf("r%d@example.net", i)}
+				if err := errors.Join(s.RecordDirectAttempt(ctx, d, now), s.BindDomainMessage(ctx, DirectMessageID(d.ID), "b1")); err != nil {
+					t.Fatal(err)
+				}
+				return d
+			}
+			waits, accepted, reported := try(1), try(2), try(3)
+			if err := s.AcceptDirectDelivery(ctx, accepted.ID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.ApplyDirectFeedback(ctx, reported.ID, reported.Recipient, SESHard, now); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.pauseSES(ctx, c.key, 0, now, "test"); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.LiftSendPause(ctx, c.key, "staff", now); err != nil {
+				t.Fatal(err)
+			}
+			try(1) // the next try of the same delivery
+			if err := s.AcceptDirectDelivery(ctx, waits.ID); err != nil {
+				t.Fatal(err)
+			}
+			var n int
+			if err := s.db.QueryRow(c.count).Scan(&n); err != nil || n != 1 {
+				t.Errorf("%d messages count after the lift, want the one that left after it (%v)", n, err)
+			}
+		})
 	}
 }

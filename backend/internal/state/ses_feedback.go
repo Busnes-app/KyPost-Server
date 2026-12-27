@@ -537,18 +537,20 @@ func (s *Store) SendPauses(ctx context.Context) ([]SendPause, error) {
 // LiftSendPause unpauses key: an account ID, OrgPauseKey(org), DomainPauseKey or CellPauseKey.
 // In the same transaction every message sent so far stops counting for that
 // breaker only, so its rates restart with what follows, ordered by the
-// database rather than by second-precision times.
+// database rather than by second-precision times. A direct attempt that nobody has
+// accepted yet has not been sent: it keeps counting, as it may leave after the lift.
 func (s *Store) LiftSendPause(ctx context.Context, key, by string, now int64) error {
-	reset := `UPDATE ses_messages SET counted=0 WHERE user_id=?`
+	reset := `UPDATE ses_messages SET counted=0 WHERE recipients>0 AND user_id=?`
 	args := []any{key}
 	domain, isDomain := PausedDomain(key)
 	switch {
 	case isDomain:
-		reset, args = `UPDATE domain_messages SET counted=0 WHERE domain=?`, []any{domain}
+		reset, args = `UPDATE domain_messages SET counted=0 WHERE domain=?
+			AND EXISTS(SELECT 1 FROM ses_messages m WHERE m.message_id=domain_messages.message_id AND m.recipients>0)`, []any{domain}
 	case key == sesCellKey:
-		reset, args = `UPDATE ses_messages SET cell_counted=0`, nil
+		reset, args = `UPDATE ses_messages SET cell_counted=0 WHERE recipients>0`, nil
 	case strings.HasPrefix(key, sesOrgKey):
-		reset, args = `UPDATE ses_messages SET org_counted=0 WHERE org_id=?`, []any{strings.TrimPrefix(key, sesOrgKey)}
+		reset, args = `UPDATE ses_messages SET org_counted=0 WHERE recipients>0 AND org_id=?`, []any{strings.TrimPrefix(key, sesOrgKey)}
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
