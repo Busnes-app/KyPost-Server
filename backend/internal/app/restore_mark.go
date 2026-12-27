@@ -25,8 +25,8 @@ const (
 	restoreMarkEvery = time.Minute
 	// restoreMarkAge is how old the mark gets, which with restoreMarkEvery bounds what a restore
 	// can go back unnoticed: about five minutes. Each raise is one more object and the delete
-	// marker of the one before, kept 35 days in a hosted bucket: about 24,000, and at one a
-	// minute 100,000. Every look lists past them.
+	// marker of the one before, kept as long as the bucket's rule says (35 days: about 24,000,
+	// and at one a minute 100,000). Every look lists past them.
 	restoreMarkAge = 4 * time.Minute
 	// restoreMarkLock is held from raising the database's mark until the bucket has it.
 	restoreMarkLock = "restore-mark"
@@ -183,6 +183,21 @@ func checkRestored(ctx context.Context) (guard *restoreGuard, err error) {
 	}
 	g.seen.Store(mark)
 	return g, nil
+}
+
+// restoreSeen reports whether the marks show that st's database was restored and is not fenced
+// yet: what a start is refused for.
+func (g *restoreGuard) restoreSeen(ctx context.Context, st *state.Store) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	id, _, err := st.RestoreMark(ctx)
+	if err == nil {
+		_, _, err = g.compare(ctx, id, st.RestoreMark)
+	}
+	if errors.As(err, new(restoredError)) {
+		return true, nil
+	}
+	return false, err
 }
 
 // accept makes st's fenced database the current one, whatever the bucket's mark says.

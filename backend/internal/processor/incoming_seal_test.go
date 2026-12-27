@@ -121,6 +121,54 @@ func TestArrivalSealProvenance(t *testing.T) {
 	}
 }
 
+// Only the account's own copy records who got it readable, and only inside the ciphertext.
+func TestOwnCopySealNamesItsReaders(t *testing.T) {
+	identity, err := pgpmailtest.GenerateIdentity("Alice", "alice@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := users.User{Active: true, PGPPublicKey: identity.ArmoredPublicKey, PGPFingerprint: identity.Fingerprint, PGPPrivateKeyWrapped: `{"v":1}`}
+	const name = "X-KyPost-Readable-Recipients: "
+	open := func(ctx context.Context, headers string) string {
+		t.Helper()
+		sealed, _, err := sealTo(ctx, u, []byte("From: alice@example.com\r\n"+headers+"\r\nSent body.\r\n"), func(string) func() (*state.Store, error) { return nil }, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(sealed, []byte(name)) {
+			t.Fatal("the record is outside the ciphertext")
+		}
+		armored, err := pgpmail.ExtractPGPMIMEEncryptedPayload(sealed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opened, err := pgpmailtest.DecryptMIME(armored, identity, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		head, _, _ := strings.Cut(string(opened.Content), "\r\n\r\n")
+		_, value, _ := strings.Cut(head, name)
+		value, _, _ = strings.Cut(value, "\r\n")
+		return value
+	}
+	own, sent := mailbox.OwnCopy(context.Background()), "To: \"Smith, Bob\" <bob@example.com>\r\nCc: carol@example.com\r\nBcc: dan@example.com\r\n"
+	for headers, want := range map[string]string{
+		sent:                            "bob@example.com, carol@example.com, dan@example.com",
+		"Subject: Hello\r\n" + sent:     "bob@example.com, carol@example.com, dan@example.com",
+		"To: Bob <bob\r\nCc: c@d.e\r\n": "unknown, c@d.e",
+		"Subject: Not sent\r\n":         "",
+	} {
+		if got := open(own, headers); got != want {
+			t.Errorf("%q: recorded %q, want %q", headers, got, want)
+		}
+	}
+	for name, ctx := range map[string]context.Context{"received": context.Background(), "at arrival": mailbox.SealAtArrival(context.Background())} {
+		if got := open(ctx, sent); got != "" {
+			t.Errorf("%s: received mail records %q", name, got)
+		}
+	}
+}
+
 // Mail stored while the owner had no key is sealed in place once they have one: a
 // bounded batch a tick, resuming from the cursor, across folders, idempotent, and with
 // nothing left in plaintext in the rows or the files.
@@ -178,7 +226,7 @@ func TestSealBacklog(t *testing.T) {
 	backlogBatch = 2
 	t.Cleanup(func() { backlogBatch = 100 })
 	for want := range []int{2, 3, 3} {
-		if err := p.sealBacklog(ctx, uc, cache); err != nil {
+		if _, err := p.sealBacklog(ctx, uc, cache); err != nil {
 			t.Fatal(err)
 		}
 		if got := sealedCount(); got != []int{2, 3, 3}[want] {
@@ -193,7 +241,7 @@ func TestSealBacklog(t *testing.T) {
 	if err := os.Remove(filepath.Join(p.userStateDir(uc.id), "sealed-backlog-"+uc.id+".json")); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.sealBacklog(ctx, uc, cache); err != nil {
+	if _, err := p.sealBacklog(ctx, uc, cache); err != nil {
 		t.Fatal(err)
 	}
 	if after, _ := client.GetRawMessage(ctx, "Archive", int(ids[2])); !bytes.Equal(before, after) {
@@ -245,7 +293,7 @@ func TestSealBacklogPolicyOff(t *testing.T) {
 	if err := p.globalStore.SetSetting(state.EncryptionPolicySetting, `{"key":"required","incoming":"off"}`); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.sealBacklog(ctx, uc, cache); err != nil {
+	if _, err := p.sealBacklog(ctx, uc, cache); err != nil {
 		t.Fatal(err)
 	}
 	if raw, _ := client.GetRawMessage(ctx, "INBOX", int(id)); !bytes.Equal(raw, sealRaw) {
@@ -308,7 +356,7 @@ func TestSealBacklogScope(t *testing.T) {
 	uc.mailbox, uc.primary = uc.id, uc.store
 	uc.mail = &movingMail{Client: client, store: store, id: received}
 	for range 2 {
-		if err := p.sealBacklog(ctx, uc, cache); err != nil {
+		if _, err := p.sealBacklog(ctx, uc, cache); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -382,13 +430,13 @@ func TestSealBacklogResidue(t *testing.T) {
 		t.Fatal(err)
 	}
 	cache := &failOnceCache{Store: inner}
-	if err := p.sealBacklog(ctx, uc, cache); err == nil {
+	if _, err := p.sealBacklog(ctx, uc, cache); err == nil {
 		t.Fatal("cache removal failure not reported")
 	}
 	if raw, _ := client.GetRawMessage(ctx, "INBOX", int(id)); !isSealed(raw) {
 		t.Fatal("replacement did not commit before the cache failure")
 	}
-	if err := p.sealBacklog(ctx, uc, cache); err != nil {
+	if _, err := p.sealBacklog(ctx, uc, cache); err != nil {
 		t.Fatal(err)
 	}
 	if b, err := os.ReadFile(filepath.Join(cacheDir, "mailcache.json")); err != nil || bytes.Contains(b, []byte(sealMarker)) {
@@ -436,7 +484,7 @@ func TestSealBacklogStaleSync(t *testing.T) {
 	}
 	// Read before the seal, written after it.
 	stale := mailcache.Overview{UID: int(id), Subject: sealMarker, Sender: "bob@example.com", AtUTC: "2026-09-01T10:00:00Z"}
-	if err := p.sealBacklog(ctx, uc, cache); err != nil {
+	if _, err := p.sealBacklog(ctx, uc, cache); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := cache.Sync("INBOX", 50, []mailcache.Overview{stale}, 0); err != nil {
@@ -445,7 +493,7 @@ func TestSealBacklogStaleSync(t *testing.T) {
 	if err := cache.Upsert("INBOX", []mailcache.Entry{{UID: int(id), MessageID: strconv.FormatInt(id, 10), Subject: sealMarker, Sender: "bob@example.com"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.sealBacklog(ctx, uc, cache); err != nil {
+	if _, err := p.sealBacklog(ctx, uc, cache); err != nil {
 		t.Fatal(err)
 	}
 	if b, err := os.ReadFile(filepath.Join(cacheDir, "mailcache.json")); err != nil || bytes.Contains(b, []byte(sealMarker)) {
@@ -490,7 +538,7 @@ func TestSealBacklogFencesKeyReplacement(t *testing.T) {
 	}}
 	uc.mail, uc.mailbox, uc.primary = mail, uc.id, uc.store
 	cache, _ := mailcache.New(t.TempDir())
-	if err := p.sealBacklog(ctx, uc, cache); err != nil {
+	if _, err := p.sealBacklog(ctx, uc, cache); err != nil {
 		t.Fatal(err)
 	}
 	if !errors.Is(mail.err, users.ErrIncomingEncryptionPending) {
@@ -546,9 +594,9 @@ func TestSealBacklogConcurrentMailboxesHoldKey(t *testing.T) {
 	extra.mail, extra.mailbox, extra.primary = fast, "extra-1", uc.store
 	cache, _ := mailcache.New(t.TempDir())
 	done := make(chan error, 1)
-	go func() { done <- p.sealBacklog(ctx, primary, cache) }()
+	go func() { _, err := p.sealBacklog(ctx, primary, cache); done <- err }()
 	<-slow.paused
-	if err := p.sealBacklog(ctx, extra, cache); err != nil {
+	if _, err := p.sealBacklog(ctx, extra, cache); err != nil {
 		t.Fatal(err)
 	}
 	// The second sweep really ran (no skip behind the first) and committed under the key.
@@ -638,7 +686,7 @@ func TestSealBacklogMismatchedCursorSkipsPending(t *testing.T) {
 		t.Fatal(err)
 	}
 	cache, _ := mailcache.New(t.TempDir())
-	if err := p.sealBacklog(context.Background(), uc, cache); err != nil {
+	if _, err := p.sealBacklog(context.Background(), uc, cache); err != nil {
 		t.Fatal(err)
 	}
 	decisions, err := uc.store.DecisionsStrict(0)
@@ -697,12 +745,12 @@ func TestSealBacklogSharesItsBatch(t *testing.T) {
 	cache, _ := mailcache.New(t.TempDir())
 	backlogBatch = 4
 	t.Cleanup(func() { backlogBatch = 100 })
-	if err := p.sealBacklog(ctx, uc, cache); err != nil { // steps over the four
+	if _, err := p.sealBacklog(ctx, uc, cache); err != nil { // steps over the four
 		t.Fatal(err)
 	}
 	clear(mail.failed)
 	for tick, want := range []string{"[0 1 4 5]", "[0 1 2 3 4 5 6 7]"} {
-		if err := p.sealBacklog(ctx, uc, cache); err != nil {
+		if _, err := p.sealBacklog(ctx, uc, cache); err != nil {
 			t.Fatal(err)
 		}
 		var sealed []int
@@ -751,16 +799,25 @@ func TestSealBacklogStepsOverALostBody(t *testing.T) {
 	}
 	step := func(what string, fails bool, want ...bool) {
 		t.Helper()
-		if err := p.sealBacklog(ctx, uc, cache); (err != nil) != fails || !slices.Equal(sealed(), want) {
+		if _, err := p.sealBacklog(ctx, uc, cache); (err != nil) != fails || !slices.Equal(sealed(), want) {
 			t.Fatalf("%s: %v, sealed %v, want %v", what, err, sealed(), want)
+		}
+	}
+	// What the wake loop hears: a message that stays lost, or is deleted then, leaves nothing.
+	settled := func(what string) {
+		t.Helper()
+		if res, err := p.sealBacklog(ctx, uc, cache); err != nil || res != passClean {
+			t.Fatalf("%s: result %d, %v, want a settled mailbox", what, res, err)
 		}
 	}
 	step("an outage", true, true, false, false, false)
 	mail.failed[refs[1].ID] = fmt.Errorf("%w: gone", imapadapter.ErrBodyLost)
 	step("a lost body", false, true, false, true, true)
 	step("still lost", false, true, false, true, true)
+	settled("still lost")
 	delete(mail.failed, refs[1].ID)
 	step("back", false, true, true, true, true)
+	settled("back")
 
 	var cur backlogCursor
 	path := filepath.Join(p.userStateDir(uc.id), "sealed-backlog-"+uc.mailbox+".json")
@@ -778,6 +835,15 @@ func TestSealBacklogStepsOverALostBody(t *testing.T) {
 	}
 	mail.failed[refs[2].ID] = imapadapter.ErrBodyLost
 	step("a lost body with cleanup owed", false, true, true, true, true)
+
+	cur.Pending, cur.Lost = 0, []int64{refs[3].ID + 1} // an ID no message has: deleted
+	if body, err = json.Marshal(cur); err == nil {
+		err = os.WriteFile(path, body, 0o600)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	settled("lost, then deleted")
 }
 
 // failingReplace refuses every replacement before it commits (a quota the encrypted copy
@@ -805,7 +871,7 @@ func TestSealBacklogFailedReplaceKeepsResidue(t *testing.T) {
 	}
 	cache, _ := mailcache.New(t.TempDir())
 	for range 2 {
-		if err := p.sealBacklog(ctx, uc, cache); err == nil {
+		if _, err := p.sealBacklog(ctx, uc, cache); err == nil {
 			t.Fatal("failed replacement not reported")
 		}
 	}

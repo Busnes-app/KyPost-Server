@@ -67,7 +67,7 @@ func runReceivingOriginal(args []string, output io.Writer) (result error) {
 	defer store.Close()
 	raw, err := store.DeletedOriginal(ctx, id)
 	if errors.Is(err, mailbox.ErrNotFound) {
-		return errors.New("no original is kept for this message: it was never replaced, or more than 30 days ago")
+		return errors.New("no original is kept for this message: it was never replaced, or more than 14 days ago")
 	}
 	if err != nil {
 		return err

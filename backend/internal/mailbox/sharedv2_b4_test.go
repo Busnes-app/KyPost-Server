@@ -64,7 +64,7 @@ func TestB4SharedBurstAndIdle(t *testing.T) {
 			for i := range jobs {
 				id := fmt.Sprintf("u%05d", i)
 				start := time.Now()
-				err := mailbox.PrepareShared(ctx, fmt.Sprintf("org%d", i%10), mailbox.Owner{Issuer: "https://id.example.test", Subject: "s" + id, Mailbox: id}, limits, true)
+				_, err := mailbox.PrepareShared(ctx, fmt.Sprintf("org%d", i%10), mailbox.Owner{Issuer: "https://id.example.test", Subject: "s" + id, Mailbox: id}, limits, true)
 				latencies[i] = time.Since(start)
 				if err != nil {
 					mu.Lock()

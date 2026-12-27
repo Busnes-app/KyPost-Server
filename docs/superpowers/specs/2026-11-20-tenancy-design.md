@@ -769,6 +769,9 @@ Steps:
    - `addresses`, `address_history`, `routes_pending`: the org's rows are deleted. First, each
      address is written as an HMAC under the tombstone key into a new `address_tombstones` table,
      which the conflict check consults first (M open question 4). No plain address remains.
+     Only addresses the purged mailboxes hold now, released ones included, are treated so. One
+     that an administrator has passed to a colleague stays the colleague's when the former
+     holder is erased; only the erased mailboxes' own `address_history` rows for it go.
    - `directory`: kept, with `resource` (the SCIM body, which holds names and emails) set to NULL,
      so the revision fence still refuses a replayed event.
    - `directory_primary_emails`: the org's rows are deleted.
@@ -789,9 +792,9 @@ Steps:
    **Hosted object erasure:** per ky-kubernetes `docs/HOSTED-BACKUPS.md` (§9 #5), this
    supersedes version erasure in the original MH11 design. Both org purge and member
    erasure hide current objects with delete markers; app credentials never delete versions.
-   Bucket lifecycle expires noncurrent versions after 35 days. Record the expected end of
-   that window with `done_at` in `org_purges.storage_erasure_due_at`, exposed to platform
-   staff by `GET /api/admin/tenancy/purge-status`. The audit reports verification before
+   Bucket lifecycle expires noncurrent versions after 35 days, or the
+   number in `KYPOST_S3_VERSION_DAYS`. Record the expected end of that window with `done_at`
+   in `org_purges.storage_erasure_due_at`, exposed to platform staff by `GET /api/admin/tenancy/purge-status`. The audit reports verification before
    the transaction commits, not completion. `done_at` is the live-data purge, not a receipt
    for physical erasure.
 
@@ -1985,7 +1988,9 @@ tests build the multi paths as PRs 2 to 5 do (`makeMultiTenant`, now through the
      - Every ID is checked as a safe path component first.
   4. The ledger, under the named trigger exception (below). Then `ingress.ScrubArchived`
      (`ingress/purge.go:65`) drops every tombstoned address from the receiving tombstones'
-     recipient lists.
+     recipient lists. On PostgreSQL it finds them by an index on the recipients. A purge that
+     goes on after an interruption reads every receiving tombstone, since the ledger may no longer
+     name the addresses.
   5. The users' root-store rows (`state.PurgeUsers`: `agent_tokens`, `scheduled_sends`,
      `send_ledger`, `sessions`, `session_revocations`, `auth_challenges`, `import_jobs`). Then
      their `users.json` records (`users.Store.RemoveUsers`), then their `user_orgs` rows.
@@ -2146,7 +2151,12 @@ tests build the multi paths as PRs 2 to 5 do (`makeMultiTenant`, now through the
     `exportOnlyRoutes` is:
     - `/api/auth/me`, `/api/auth/csrf` and logout;
     - the three OIDC step-up routes and the SSO callback, which confirm the export;
-    - `/api/mailboxes` and the four export routes.
+    - `/api/mailboxes` and the four export routes;
+    - the address book: `GET /api/contact-book`, its photos, the photos of a book from before
+      the encryption, and the claim of the handed-over key (`keyring-binding`). KyIdentity
+      hands an export-only sign-in the app's key if there is one. The session never gets the
+      first-key allowance, and no route of it changes the member's data
+      (`TestExportOnlySessionWritesNothing`).
 
     Once the org is active or deleted, or KyIdentity withdraws the export, every route refuses
     the session. A stale cache answers `503` and keeps it.
@@ -2426,7 +2436,8 @@ public images never ship multi mode on (owner, 2026-11-28). Paths are under `bac
   cell, with no key: the purge's lists and deletes.
 - **The body sweep.** `Server.StartBodySweeper` runs on the elected `api-sweepers` worker,
   hourly: `sweepBodies` opens every prepared native mailbox and runs `SweepBodies`, logging and
-  skipping one mailbox's failure.
+  skipping one mailbox's failure. While a restore hold stands it deletes nothing, and the
+  poller only records purges (`duePurges`).
 - **Masked relay addresses under the cell's code** (M D3, multi-host spec "Mail per region").
   In multi mode `randomMaskedAddress` draws `adjective.animal.` plus the org's cell's code
   (`tenancy.RelayCode`) plus 6 random base32 characters, so MH10's MX router

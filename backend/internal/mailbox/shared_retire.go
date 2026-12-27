@@ -88,7 +88,7 @@ func (s *Store) judgeShared(ctx context.Context, object string, now, cutoff int6
 		err := tx.QueryRow(ctx, `SELECT at FROM kypost_mail.body_tombstones WHERE org_id = $1 AND mailbox_id = $2 AND object = $3`,
 			s.org(), s.mbx(), object).Scan(&at)
 		if err == nil {
-			drop = at <= cutoff
+			drop = at < cutoff
 			return nil
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
@@ -101,13 +101,13 @@ func (s *Store) judgeShared(ctx context.Context, object string, now, cutoff int6
 				s.org(), s.mbx(), object, now)
 			return err
 		}
-		drop = err == nil && at <= cutoff
+		drop = err == nil && at < cutoff
 		return err
 	})
 	return drop, err
 }
 
-// forgetObjectShared drops a removed object's tombstone and orphan marker.
+// forgetObjectShared is forgetObject on the shared layout.
 func (s *Store) forgetObjectShared(ctx context.Context, object string) error {
 	return s.tx(ctx, false, false, func(ctx context.Context, tx pgx.Tx) error {
 		for _, table := range []string{"kypost_mail.body_tombstones", "kypost_mail.body_orphans"} {

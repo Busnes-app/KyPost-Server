@@ -18,12 +18,13 @@ vi.mock("../api/pgp", () => ({
   getPGPMessagePayload: () => Promise.resolve({ messageId: "41", mailbox: "INBOX", encryptedPayload: "cipher", signerKeys: [] })
 }));
 vi.mock("../lib/pgpClient", () => ({ decryptMessage, decryptForList: () => Promise.reject(new Error("closed")), verifySignedMessage: vi.fn() }));
-vi.mock("../lib/pgpSession", () => ({ isClientProtected: () => true, needsUnlock: () => false, subscribePGPSession: () => () => {} }));
+vi.mock("../lib/pgpSession", () => ({ isClientProtected: () => true, needsUnlock: () => false, subscribePGPSession: () => () => {}, loadPGPSession: vi.fn() }));
 vi.mock("../components/PgpUnlockDialog", () => ({ PgpUnlockDialog: () => null }));
 
 import { MailboxContext } from "../app/mailboxes";
 import { NoMessageKeyError } from "../lib/pgpEngine";
-import { NO_ACCESS } from "./read/encryption";
+import { MoreAddressKeysError } from "../lib/addressKeys";
+import { MORE_KEYS, NO_ACCESS } from "./read/encryption";
 import { ReadPage } from "./ReadPage";
 
 afterEach(cleanup);
@@ -36,7 +37,7 @@ async function open(selected: string, error: Error) {
   getJSON.mockImplementation((url: string) =>
     Promise.resolve(
       url.startsWith("/api/inbox")
-        ? { tabs: ["Primary"], byTab: { Primary: [{ messageId: "41", sender: "a@example.com", subject: "Encrypted mail", status: "read", atUtc: "2026-07-27T10:00:00Z", pgpEncrypted: true }] } }
+        ? { tabs: ["Primary"], byTab: { Primary: [{ messageId: "41", sender: "a@example.com", sentTo: "Me <quiet.fox@example.com>", cc: "c@example.com", subject: "Encrypted mail", status: "read", atUtc: "2026-07-27T10:00:00Z", pgpEncrypted: true }] } }
         : { ok: true, attachments: [] }
     )
   );
@@ -66,5 +67,24 @@ describe("mail for people who no longer have access", () => {
     await open(team, new Error("damaged"));
     await screen.findByText("PGP: could not decrypt");
     expect(screen.queryByText(NO_ACCESS)).toBeNull();
+  });
+});
+
+describe("mail that hides whose key it needs", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  // Also beside the primary mailbox, where "no access" would be a wrong answer too early.
+  // 0: the first keys it names were wrong, and the next try goes on with others.
+  it.each([["", 20], [team, 20], ["", 0]] as const)("offers to try more addresses, and goes on where it stopped (%s, %i)", async (selected, next) => {
+    await open(selected, new MoreAddressKeysError(next));
+    await screen.findByText(MORE_KEYS);
+    expect(screen.queryByText("PGP: could not decrypt")).toBeNull();
+    expect(screen.queryByText(NO_ACCESS)).toBeNull();
+    expect(decryptMessage.mock.lastCall?.[3]).toEqual({ addresses: ["quiet.fox@example.com", "c@example.com"], from: 0 });
+    decryptMessage.mockResolvedValue({ body: "The text", bodyMode: "plain", signed: false, verified: false, signerFingerprint: "", attachments: [], attachmentsOmitted: 0, protectedHeaders: {} });
+    await userEvent.click(screen.getByRole("button", { name: "Try more addresses" }));
+    await screen.findByText("The text");
+    expect(decryptMessage.mock.lastCall?.[3]).toEqual({ addresses: ["quiet.fox@example.com", "c@example.com"], from: next });
+    expect(screen.queryByRole("button", { name: "Try more addresses" })).toBeNull();
   });
 });

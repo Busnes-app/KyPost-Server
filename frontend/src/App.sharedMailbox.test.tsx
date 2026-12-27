@@ -144,6 +144,28 @@ describe("a member in a shared mailbox", () => {
     await stillThere();
   });
 
+  it("chooses one of their own addresses for a reply begun before the list arrived", async () => {
+    let arrive: (list: unknown) => void = () => {};
+    mailboxList = new Promise((resolve) => { arrive = resolve; });
+    const user = userEvent.setup();
+    renderApp();
+    await user.click(await screen.findByText("Team inbox", {}, { timeout: 5000 }));
+    await user.click(within(await screen.findByRole("dialog", { name: "Team inbox" })).getByRole("button", { name: "Reply" }));
+    await screen.findByLabelText("To recipients");
+    arrive({ mailboxes: [primary, team] });
+    const from = await screen.findByRole<HTMLSelectElement>("combobox", { name: "From" });
+    await waitFor(() => expect(within(from).getByRole("option", { name: "me@example.com" })).toBeTruthy());
+    expect(from.value).toBe("");
+    expect(within(from).queryByRole("option", { name: "team@example.com" })).toBeNull();
+    await user.selectOptions(from, "me@example.com");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(calls.filter((c) => c.url === "/api/mail/send")).toHaveLength(1));
+    const send = calls.find((c) => c.url === "/api/mail/send");
+    expect(send?.mailbox).toBeNull();
+    expect(JSON.parse(send?.body ?? "{}")).toMatchObject({ from: "me@example.com" });
+    await stillThere();
+  });
+
   it("sees their own scheduled mail, and no rule run", async () => {
     renderApp("/scheduled");
     expect(await screen.findByText("Nothing is scheduled.", {}, { timeout: 5000 })).toBeTruthy();

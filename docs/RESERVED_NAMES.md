@@ -20,8 +20,9 @@ or label.
 
 KyPost returns `409` with `code: "name_unavailable"` for an unavailable name,
 including an occupied native alias. A failed or unusable KyIdentity check returns
-`503` with the same neutral text; invalid claims can return `400`. None returns
-the matched rule or an upstream error. Existing active aliases, stored sender identities, and single-tenant
+`503` and asks to try again in a minute; invalid claims can return `400`. None returns
+the matched rule or an upstream error. If KyIdentity answers `404`, it does not know this
+server for the cell or the organisation there: the log says so, since trying again won't help. Existing active aliases, stored sender identities, and single-tenant
 installs do not need the checker to keep working. Resuming a paused masked address
 is not a new claim. Primary addresses assigned by KyIdentity are checked there.
 

@@ -495,7 +495,7 @@ func (s NativeOutbound) queue(ctx context.Context, mailboxID, id string, job mai
 		job.FromGeneration = x.Generation
 		job.PGPFingerprint = u.PGPFingerprint
 		return s.withJobAuthority(ctx, u, a, x, d, relay, job, unproven, func(ctx context.Context) error {
-			if err := s.admitHostedJob(ctx, u, id, allRecipients); err != nil {
+			if err := s.admitHostedJob(ctx, u, id, job.CalendarKind, allRecipients); err != nil {
 				return err
 			}
 			claim.stored = true
@@ -506,7 +506,7 @@ func (s NativeOutbound) queue(ctx context.Context, mailboxID, id string, job mai
 				return nil
 			}
 			if !job.Deliveries[0].Local {
-				if err := s.spendCellBudget(ctx, u.OrgID, id, 0, job.Deliveries[0].Recipients); err != nil {
+				if err := s.spendCellBudget(ctx, u.OrgID, id, 0, job.CalendarKind, job.Deliveries[0].Recipients); err != nil {
 					return err
 				}
 			}
@@ -550,7 +550,7 @@ func (s NativeOutbound) checkExternal(ctx context.Context, org string, recipient
 	if err != nil {
 		return nil, err
 	}
-	if len(external) > limit {
+	if len(external) > limit-config.ExternalCellReserve(limit) {
 		return nil, state.ErrExternalCellTooLarge
 	}
 	return external, nil
@@ -566,7 +566,7 @@ func (s NativeOutbound) payGate(ctx context.Context, org string, recipients []st
 
 // Every hosted retry re-admits the entire immutable message. An expired quota
 // ID is charged again in the current window; within a window it counts once.
-func (s NativeOutbound) admitHostedJob(ctx context.Context, u users.User, id string, recipients []string) error {
+func (s NativeOutbound) admitHostedJob(ctx context.Context, u users.User, id, calendar string, recipients []string) error {
 	if u.OrgID == "" {
 		return nil
 	}
@@ -580,14 +580,22 @@ func (s NativeOutbound) admitHostedJob(ctx context.Context, u users.User, id str
 	if err := s.SendLedger.EnsureExternalCellBudget(ctx, now); err != nil {
 		return &state.SendAdmissionError{Cause: err}
 	}
-	wait, err := s.Admission(ctx, "native:"+id, u, recipients, s.Install, now)
+	prefix := "native:"
+	switch calendar {
+	case "":
+	case state.CalendarChange, state.CalendarCancel:
+		prefix = state.CalendarFreeSendID
+	default:
+		prefix = state.CalendarSendID
+	}
+	wait, err := s.Admission(ctx, prefix+id, u, recipients, s.Install, now)
 	if err != nil {
 		return &state.SendAdmissionError{Cause: err, Wait: wait}
 	}
 	return nil
 }
 
-func (s NativeOutbound) spendCellBudget(ctx context.Context, org, id string, sequence int, recipients []string) error {
+func (s NativeOutbound) spendCellBudget(ctx context.Context, org, id string, sequence int, calendar string, recipients []string) error {
 	if org == "" {
 		return nil
 	}
@@ -612,9 +620,13 @@ func (s NativeOutbound) spendCellBudget(ctx context.Context, org, id string, seq
 	if err != nil {
 		return err
 	}
-	budget, err := s.SendLedger.SpendExternalCell(ctx, "delivery:"+id+":"+strconv.Itoa(sequence), len(external), limit, now)
+	reserve := config.ExternalCellReserve(limit)
+	if calendar == state.CalendarCancel {
+		reserve = 0
+	}
+	budget, err := s.SendLedger.SpendExternalCell(ctx, "delivery:"+id+":"+strconv.Itoa(sequence), len(external), limit, reserve, now)
 	if budget.Alert > 0 && s.Logger != nil {
-		s.Logger.Warn("outside sending cell budget alert", "task_id", "external-send-budget", "target", "cell", "result", strconv.Itoa(budget.Alert)+"_percent", "recipient_count", strconv.Itoa(budget.Used), "limit", strconv.Itoa(limit))
+		s.Logger.Warn("outside sending cell budget alert", "task_id", "external-send-budget", "target", "cell", "result", strconv.Itoa(budget.Alert)+"_percent", "recipient_count", strconv.Itoa(budget.Used), "limit", strconv.Itoa(budget.Limit))
 	}
 	return err
 }
@@ -675,7 +687,9 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 	// delivery go. A held, paused or stale job is theirs to decide.
 	var unsealed error
 	if s.Sealed != nil {
-		sealed, err := s.Sealed(ctx, stored.Deliveries[sequence])
+		delivery := stored.Deliveries[sequence]
+		delivery.Class = stored.Calendar
+		sealed, err := s.Sealed(ctx, delivery)
 		noteKeys(mailboxID, id, sequence, err != nil, s.now())
 		if err != nil {
 			unsealed = errNativeOutboundKeys
@@ -706,7 +720,7 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 		if !job.Independent && sequence > 0 && (len(statuses) == 0 || statuses[0].State != "accepted") {
 			return mailbox.ErrOutbound
 		}
-		if u.Paused || u.OrgID != "" && (s.Orgs == nil || s.Orgs.Serve(ctx, u.OrgID) != nil || s.Sealed == nil) {
+		if s.held(ctx, u) || u.OrgID != "" && s.Sealed == nil {
 			return ErrNativeOutboundHeld
 		}
 		if sequence < 0 || sequence >= len(job.Deliveries) {
@@ -747,11 +761,11 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 			for _, delivery := range job.Deliveries {
 				recipients = append(recipients, delivery.Recipients...)
 			}
-			if err := s.admitHostedJob(ctx, u, id, recipients); err != nil {
+			if err := s.admitHostedJob(ctx, u, id, job.CalendarKind, recipients); err != nil {
 				return err
 			}
 			if !job.Deliveries[sequence].Local {
-				if err := s.spendCellBudget(ctx, u.OrgID, id, sequence, job.Deliveries[sequence].Recipients); err != nil {
+				if err := s.spendCellBudget(ctx, u.OrgID, id, sequence, job.CalendarKind, job.Deliveries[sequence].Recipients); err != nil {
 					return err
 				}
 			}
@@ -977,6 +991,16 @@ func (s NativeOutbound) openStorage(mailboxID string) (*mailbox.Store, []byte, e
 	return box, key, err
 }
 
+// Stored reports whether the outbox has job id, finished or not.
+func (s NativeOutbound) Stored(ctx context.Context, mailboxID, id string) (bool, error) {
+	box, _, err := s.openStorage(mailboxID)
+	if err != nil {
+		return false, err
+	}
+	defer box.Close()
+	return box.HasOutbound(ctx, id)
+}
+
 func (s NativeOutbound) Status(ctx context.Context, mailboxID, id string) ([]mailbox.OutboundStatus, bool, error) {
 	box, key, err := s.openStorage(mailboxID)
 	if err != nil {
@@ -985,8 +1009,24 @@ func (s NativeOutbound) Status(ctx context.Context, mailboxID, id string) ([]mai
 	defer box.Close()
 	// A filed Sent copy is sent > 0 for whole and compacted jobs alike.
 	_, statuses, sent, err := box.ReadOutbound(ctx, key, id)
+	for i := range statuses {
+		if statuses[i].State != "retryable" { // of any other it isn't an attempt to come
+			statuses[i].NextAttempt = 0
+		}
+	}
 	return statuses, sent > 0, err
 }
+
+// Progress is mailbox.OutboundProgress in the sending mailbox.
+func (s NativeOutbound) Progress(ctx context.Context, mailboxID, id string) (progress string, open bool, err error) {
+	box, _, err := s.openStorage(mailboxID)
+	if err != nil {
+		return "", false, err
+	}
+	defer box.Close()
+	return box.OutboundProgress(ctx, id)
+}
+
 func (s NativeOutbound) Pending(ctx context.Context, mailboxID string, limit int) ([]string, error) {
 	box, _, err := s.openStorage(mailboxID)
 	if err != nil {
@@ -1005,12 +1045,12 @@ func (s NativeOutbound) FileSent(ctx context.Context, mailboxID, id string) erro
 	return err
 }
 
-// Expire ends and compacts an expired job (mailbox.Store.ExpireOutbound); done reports the
-// job is compacted or gone.
-func (s NativeOutbound) Expire(ctx context.Context, mailboxID, id string, now time.Time) (bool, error) {
+// Expire ends and compacts an expired job and says how it had ended (mailbox.Store.ExpireOutbound);
+// done reports the job is compacted or gone.
+func (s NativeOutbound) Expire(ctx context.Context, mailboxID, id string, now time.Time) (end string, done bool, err error) {
 	box, key, err := s.openStorage(mailboxID)
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
 	defer box.Close()
 	return box.ExpireOutbound(ctx, key, id, now)
@@ -1033,6 +1073,23 @@ func tooLarge(err error) bool {
 // endsDelivery reports an error after which the worker gives an unsent delivery up.
 func endsDelivery(err error) bool {
 	return errors.Is(err, ErrNativeOutboundStale) || errors.Is(err, ErrNativeProvisioning) || errors.Is(err, state.ErrNativeSendDevice) || errors.Is(err, ErrNativeOutboundSuppressed) || errors.Is(err, ErrNativeOutboundUnsealed) || tooLarge(err) || Refused(err)
+}
+
+// CalendarEnd is the code KyCalendar gets for a message of class that ends because of err.
+func CalendarEnd(class string, err error) string {
+	switch {
+	case errors.Is(err, ErrNativeOutboundUnsealed) && class == "outside":
+		return "encryption_required"
+	case errors.Is(err, ErrNativeOutboundUnsealed):
+		return "now_outside"
+	case errors.Is(err, ErrNativeOutboundSuppressed):
+		return "suppressed"
+	case tooLarge(err):
+		return "too_many_recipients"
+	case Refused(err):
+		return "send_safety"
+	}
+	return "unavailable" // the sender's account, address or key changed since
 }
 
 // WillRetry reports that the worker tries a stored delivery again by itself. cause is what the
@@ -1093,13 +1150,27 @@ func (s NativeOutbound) recoverDeliveries(ctx context.Context, mailboxID, id str
 		if (status.State != "queued" && status.State != "retryable") || status.NextAttempt > time.Now().Unix() {
 			continue
 		}
+		if job.Calendar != "" && job.ExpiresAt <= s.now().Unix() {
+			continue // its sweeper ends it (api StartSealedSendSweeper)
+		}
 		if job.AutoReply && job.ExpiresAt != 0 && job.ExpiresAt <= s.now().Unix() {
 			refused[status.Sequence] = returnedUnsealed // too late to be of use
 			continue
 		}
 		result, submitErr := s.Submit(recoverCtx, mailboxID, id, status.Sequence)
 		unread := errors.Is(submitErr, errNativeOutboundKeys)
-		overdue := unread && s.keysOverdue(ctx, mailboxID, id, status.Sequence)
+		if job.Calendar != "" && endsDelivery(submitErr) {
+			if job.ExpiresAt <= s.now().Unix() {
+				continue // expired meanwhile: the sweeper's, as above
+			}
+			// The reason first: once the delivery has ended, nobody could tell it.
+			if err := s.SendLedger.NoteSealedSendEnd(ctx, id, CalendarEnd(job.Calendar, submitErr)); err != nil {
+				return refused, err
+			}
+			refused[status.Sequence] = returnedUnsealed
+			return refused, failed
+		}
+		overdue := unread && job.Calendar == "" && s.keysOverdue(ctx, mailboxID, id, status.Sequence)
 		if errors.Is(submitErr, ErrNativeOutboundUnsealed) || overdue || job.AutoReply && errors.Is(submitErr, ErrNativeOutboundStale) {
 			refused[status.Sequence] = returnedUnsealed
 			if overdue {

@@ -18,6 +18,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/kycalendar"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/replica"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
@@ -286,9 +287,8 @@ func checkpointSQLite(logger *logging.Logger, roots ...string) {
 // always fingerprinted, so a replica without it fails the check by name (a
 // fingerprint ignores a key only one side has). On today's layout it exists
 // only once shared-v2 provision has loaded it, so it joins when present.
-// Callers pass dbbackend.SharedLayoutSeen(): this build refuses a shared_v2
-// database before here (dbbackend.ErrSharedLayout), and once the cutover lets
-// one open, the layout it records turns the requirement on.
+// Callers pass dbbackend.SharedLayoutSeen(): the layout the database records
+// turns the requirement on.
 func replicaSignerFiles(secretDir string, shared bool) map[string]string {
 	keys := provisionedKeys(secretDir)
 	if strings.TrimSpace(os.Getenv(tenancy.FeedbackDKIMSelectorEnv)) != "" {
@@ -297,6 +297,14 @@ func replicaSignerFiles(secretDir string, shared bool) map[string]string {
 	p := filepath.Join(secretDir, dbbackend.ScopeKeyFile)
 	if _, err := os.Stat(p); err == nil || shared {
 		keys[dbbackend.ScopeKeyFile] = p
+	}
+	// Optional, but the same wherever it is: with another one KyPost doesn't know its own hashes.
+	hash := strings.TrimSpace(os.Getenv("KYPOST_CALENDAR_HASH_KEY_FILE"))
+	if hash == "" {
+		hash = filepath.Join(secretDir, kycalendar.TagsKeyFile)
+	}
+	if _, err := os.Stat(hash); err == nil {
+		keys[kycalendar.TagsKeyFile] = hash
 	}
 	return keys
 }

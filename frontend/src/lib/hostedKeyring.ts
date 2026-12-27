@@ -1,3 +1,4 @@
+import { dropAddressKeys } from "./addressKeys";
 import { setContactSession } from "./contactBook";
 // Hosted mail key (App Keyring Integration design, row 7). KyIdentity hands this browser a
 // 32-byte subkey in the URL fragment; it becomes the cache key (non-extractable) that wraps the
@@ -28,12 +29,14 @@ import {
 import { requirePGPRevision, upgradePGPToPQC, type PGPBootstrap } from "../api/pgp";
 import { withSSOStepUp } from "../api/stepup";
 import { HttpError, postJSON } from "../api/client";
-import { addPQCertificate } from "./pgpKeyring";
+import { addAddressSecret, addPQCertificate } from "./pgpKeyring";
 import { generateIdentity } from "./pgpClient";
 import { engineModule, PgpEngineLoadError } from "./pgpEngine";
 import { acceptCommittedPGPKey, loadPGPSession } from "./pgpSession";
 
 const APP = "kypost";
+/** Where an export-only sign-in lands; the server sends it there whatever was asked for. */
+export const EXPORT_PAGE = "/settings/account?tab=export";
 export const KEYRING_PREFIX = "keyring/1:";
 const PENDING = "kypost-keyring-pending";
 const RESTARTED = "kypost-keyring-restarted";
@@ -116,8 +119,8 @@ export async function openWrapped(scope: KeyringScope, kek: CachedKek, wrapped: 
   return new TextDecoder().decode(await openEnvelope(kek.kek, wrapContext(scope, kek, purpose), fromB64(wrapped.slice(KEYRING_PREFIX.length))));
 }
 
-/** Claims the binding the callback left, then opens `#kh=`. Null on 404 so the caller wipes. */
-async function claimAndOpen(scope: KeyringScope, redirectUri: string): Promise<CachedKek> {
+/** Claims the binding the callback left, then opens `#kh=`. Null on 404 so the caller wipes. keep: store the key in this browser. */
+async function claimAndOpen(scope: KeyringScope, redirectUri: string, keep = true): Promise<CachedKek> {
   // Load the engine before claiming anything: one that cannot load fails here,
   // with the binding, the fragment and the seed all still unused, instead of
   // inside the open as a decrypt failure that spends them.
@@ -133,7 +136,9 @@ async function claimAndOpen(scope: KeyringScope, redirectUri: string): Promise<C
   const frag = fragment;
   fragment = null;
   try {
-    return await consumeHandoff({ fragment: frag, binding, expected: { issuer: scope.issuer, clientId: scope.clientId, redirectUri }, adapter, store: getStore() });
+    return await consumeHandoff({ fragment: frag, binding, expected: { issuer: scope.issuer, clientId: scope.clientId, redirectUri }, adapter, persistKek: keep,
+      // Not keeping it would also delete a key this browser had before; that one stays.
+      store: keep ? getStore() : { ...getStore(), getKek: async () => undefined } });
   } finally {
     // A seed whose binding never arrived is dead either way.
     if (!binding) await wipeSeedByScan();
@@ -206,6 +211,53 @@ export async function bringUpHostedKeyring(scope: KeyringScope): Promise<void> {
   }
 }
 
+// The key an export-only sign-in handed over. Only in this page's memory: such a sign-in may be
+// on a borrowed computer, and nobody signs out of a closed tab.
+let exportKey: CachedKek | null = null;
+let exportKeyDrops = 0;
+
+/** Forgets that key: at a sign-out, once access has ended, and when the page goes away. */
+export function dropExportKey(): void {
+  exportKeyDrops++;
+  exportKey = null;
+}
+
+/** Whether this page has the account's present key, so that another sign-in would bring no other. */
+export const hasPresentExportKey = () => exportKey !== null;
+
+/** What an export-only page can open with: the key handed over, then one kept from before. */
+async function exportKeys(scope: KeyringScope): Promise<CachedKek[]> {
+  const kept = await loadCachedKek(getStore(), scopeList(scope)).catch(() => null);
+  return [exportKey, kept].filter(k => k !== null);
+}
+
+/**
+ * An export-only session's key: the one its sign-in handed over, or one kept from before. Unlike
+ * bringUpHostedKeyring it sets nothing up, stores no key and writes nothing to the server. False:
+ * no key here.
+ */
+export async function bringUpExportKey(scope: KeyringScope): Promise<boolean> {
+  const drops = exportKeyDrops;
+  // A page kept for the back button keeps its memory too.
+  globalThis.addEventListener?.("pagehide", dropExportKey);
+  setContactSession({ scope, load: async () => (await exportKeys(scope))[0] ?? null, keys: () => exportKeys(scope) });
+  if (fragment || sessionStorage.getItem(PENDING)) {
+    sessionStorage.removeItem(PENDING);
+    try {
+      const key = await claimAndOpen(scope, `${location.origin}/api/auth/oidc/callback`, false);
+      if (drops === exportKeyDrops) exportKey = key;
+    } catch { /* a key from before still works */ }
+  }
+  return (await exportKeys(scope)).length > 0;
+}
+
+/** Why startHostedSignIn could not start, in words the person can act on. */
+export function signInFailure(e: unknown): string {
+  if (e instanceof PgpEngineLoadError) return e.message;
+  if (e instanceof DOMException || e instanceof KeyringError && e.code === "storage_unavailable") return "Could not start unlocking. Allow site storage for this page, then try again.";
+  return "Could not start unlocking. Check your connection, then try again.";
+}
+
 async function restartOnce(scope: KeyringScope, message: string): Promise<void> {
   if (sessionStorage.getItem(RESTARTED)) return set({ status: "retry", message });
   sessionStorage.setItem(RESTARTED, "1");
@@ -218,8 +270,8 @@ type Snapshot = Pick<PGPBootstrap, "fingerprint" | "publicKey" | "pgpRevision" |
 
 /**
  * Both writes, in order, each only if still owed: the v4 identity under a keyring/1 `wrapped`,
- * then the v6 certificate with a new keyring/1 envelope over v4+v6 as `wrapped` and
- * `recoveryEnvelope`. Safe to run again after a failure; sets "ready" only after the pair.
+ * then the v6 certificate and the address secret with a new keyring/1 envelope over the whole
+ * ring as `wrapped` and `recoveryEnvelope`. Safe to run again after a failure; sets "ready" only after the pair.
  */
 export async function ensureMailKey(scope: KeyringScope, record: CachedKek): Promise<void> {
   let boot = (await loadPGPSession()).bootstrap;
@@ -261,7 +313,7 @@ function done() {
 async function addV6(scope: KeyringScope, record: CachedKek, privateRing: string, snap: Snapshot): Promise<void> {
   const [email, ...aliases] = snap.suggestedUserIDs;
   const pq = await generateIdentity(snap.displayName, email, aliases, "v6");
-  const { plaintext, metadata } = await addPQCertificate(privateRing, { fingerprint: snap.fingerprint, publicKey: snap.publicKey }, pq);
+  const { plaintext, metadata } = await addPQCertificate(privateRing, { fingerprint: snap.fingerprint, publicKey: snap.publicKey }, pq, true);
   await upgradePGPToPQC({
     expectedRevision: requirePGPRevision(snap),
     expectedFingerprint: snap.fingerprint,
@@ -276,6 +328,32 @@ async function addV6(scope: KeyringScope, record: CachedKek, privateRing: string
   if (!current?.publicKeyV6) throw new Error("setup not confirmed");
   acceptCommittedPGPKey(plaintext, { fingerprint: current.fingerprint, pgpRevision: requirePGPRevision(current) });
   done();
+}
+
+/**
+ * Adds the address secret to a complete ring made without one: by an earlier version, or by a
+ * phone app that set the account up. Mail works without it, so nothing runs this by itself or
+ * holds the mailbox back for it. Paired phones need a new code afterwards: the ring has grown.
+ */
+export async function addHostedAddressSecret(scope: KeyringScope): Promise<void> {
+  const record = await loadCachedKek(getStore(), scopeList(scope));
+  const boot = (await loadPGPSession()).bootstrap;
+  if (!record || !boot?.publicKeyV6) throw new Error("Your mail key is not ready. Reload the page, then try again.");
+  // Another tab or device was first: its secret is the account's.
+  if (boot.keyring?.addressSecret) return;
+  const { plaintext, metadata } = await addAddressSecret(await openWrapped(scope, record, boot.wrappedPrivateKey), { ...boot, publicKeyV6: boot.publicKeyV6 });
+  await upgradePGPToPQC({
+    expectedRevision: requirePGPRevision(boot),
+    expectedFingerprint: boot.fingerprint,
+    wrapped: await sealWrapped(scope, record, plaintext),
+    recoveryEnvelope: await sealWrapped(scope, record, plaintext, RECOVERY),
+    keyring: metadata,
+    credentialSecret: "",
+    isCurrent: () => true,
+  });
+  const current = (await loadPGPSession()).bootstrap;
+  if (current?.keyring?.addressSecret !== metadata.addressSecret) throw new Error("The change was not confirmed. Reload the page.");
+  acceptCommittedPGPKey(plaintext, { fingerprint: current!.fingerprint, pgpRevision: requirePGPRevision(current!) });
 }
 
 /** The retry screen's button: whatever is still owed, under the normal step-up. */
@@ -299,6 +377,8 @@ export async function forgetHostedKeyring(): Promise<void> {
 
 async function dropHostedKeyring(): Promise<void> {
   setContactSession();
+  dropAddressKeys();
+  dropExportKey();
   fragment = null;
   sessionStorage.removeItem(PENDING);
   sessionStorage.removeItem(RESTARTED);

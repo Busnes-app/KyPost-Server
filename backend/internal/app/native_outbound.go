@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"sync"
 	"time"
@@ -73,17 +74,49 @@ func startNativeOutbound(ctx context.Context, d runDeps) <-chan struct{} {
 func startNativeOutboundRuntime(ctx context.Context, d runDeps, sender sso.NativeOutbound) <-chan struct{} {
 	done := make(chan struct{})
 	life := sso.NewLifecycleStore(sender.ConfigDir)
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		wait := time.NewTimer(finishOutboxFirst)
+		defer wait.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-wait.C:
+				finishOutbox(ctx, d, sender, life)
+				wait.Reset(finishOutboxEvery)
+			}
+		}
+	}()
 	go func() {
 		defer close(done)
+		defer func() { <-finished }()
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
 		quiet := map[string]outboxQuietEntry{}
 		quietInitialized := false
+		var after mailbox.MailboxRef
 		for {
 			if ctx.Err() != nil {
 				return
 			}
 			now := time.Now()
+			shared, err := dbbackend.ServesShared(ctx)
+			if err == nil && shared {
+				err = outboxPassShared(ctx, now, &after, func(ctx context.Context, mailboxID string) { drainOutbox(ctx, d, sender, mailboxID) })
+			}
+			if err != nil && ctx.Err() == nil {
+				d.logger.Error("native outbox discovery deferred; retain queued mail", "error", "mailbox storage unavailable")
+			}
+			if err != nil || shared {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+				}
+				continue
+			}
 			var stamps map[string]int64
 			if dbbackend.Postgres() {
 				if s, err := dbbackend.StoreStamps(ctx, mailbox.Kind); err == nil {
@@ -198,6 +231,90 @@ func startNativeOutboundRuntime(ctx context.Context, d runDeps, sender sso.Nativ
 	return done
 }
 
+// finishOutbox runs hourly: often enough that a message the server stopped comes back the same
+// hour, and seldom enough to look at every mailbox. A person who saw their message refused has
+// had time to send it again from the open window.
+const (
+	finishOutboxFirst = 10 * time.Minute
+	finishOutboxEvery = time.Hour
+)
+
+// finishOutboxMax is what one mailbox may take of a pass, so that a stuck one doesn't hold up
+// those after it. A large message must fit. A var for tests.
+var finishOutboxMax = 5 * time.Minute
+
+// finishOutbox ends the messages of every mailbox that no attempt will end
+// (sso.NativeOutbound.Finish).
+// ponytail: each replica looks; whoever commits first ends a message, the others find nothing.
+func finishOutbox(ctx context.Context, d runDeps, sender sso.NativeOutbound, life *sso.LifecycleStore) {
+	finish := func(id string) {
+		one, cancel := context.WithTimeout(ctx, finishOutboxMax)
+		err := sender.Finish(one, id)
+		cancel()
+		if err != nil && ctx.Err() == nil && !errors.Is(err, sso.ErrNativeRestoreHold) {
+			d.logger.Error("unfinished outgoing mail waits; it is tried again within the hour", "target", id, "error", "mailbox storage unavailable")
+		}
+	}
+	shared, err := dbbackend.ServesShared(ctx)
+	if err == nil && shared {
+		err = finishOutboxShared(ctx, time.Now(), finish)
+	}
+	if err != nil || shared {
+		if err != nil && ctx.Err() == nil {
+			d.logger.Error("unfinished outgoing mail waits", "error", "mailbox storage unavailable")
+		}
+		return
+	}
+	all, err := d.users.List()
+	var mailboxes []sso.NativeMailbox
+	if err == nil {
+		mailboxes, err = life.NativeMailboxesWithoutAddresses()
+	}
+	if err != nil {
+		d.logger.Error("unfinished outgoing mail waits", "error", "account storage unavailable")
+		return
+	}
+	dirs := map[string]string{}
+	var paths []string
+	for _, m := range mailboxes {
+		dirs[m.ID] = filepath.Join(m.Dir, "mailbox")
+		paths = append(paths, dirs[m.ID])
+	}
+	// A mailbox without a hint, as every SQLite file, is looked at.
+	hints, _ := mailbox.HasPendingOutboundMany(ctx, paths)
+	for _, id := range outboxMailboxes(all, mailboxes) {
+		if ctx.Err() != nil {
+			return
+		}
+		if hint, ok := hints[dirs[id]]; ok && !hint.Unfinished {
+			continue
+		}
+		finish(id)
+	}
+}
+
+// finishOutboxShared calls finish for every mailbox of the shared_v2 layout that has such a
+// message at now, so that a pass opens no other.
+func finishOutboxShared(ctx context.Context, now time.Time, finish func(mailboxID string)) error {
+	var after mailbox.MailboxRef
+	for {
+		page, err := mailbox.UnfinishedOutboxShared(ctx, now, after, outboxSharedPage)
+		if err != nil {
+			return err
+		}
+		for _, m := range page {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			finish(m.Mailbox)
+		}
+		if len(page) < outboxSharedPage {
+			return nil
+		}
+		after = page[len(page)-1]
+	}
+}
+
 // drainOutbox recovers up to 50 of mailboxID's pending outbox jobs.
 func drainOutbox(ctx context.Context, d runDeps, sender sso.NativeOutbound, mailboxID string) {
 	ids, err := sender.Pending(ctx, mailboxID, 50)
@@ -224,8 +341,7 @@ func drainOutbox(ctx context.Context, d runDeps, sender sso.NativeOutbound, mail
 // feedback: what drainOutbox's Pending returns), instead of every mailbox's
 // catalog stamp and outbox probe, and each is passed to drain (the legacy
 // loop's drainOutbox), four at a time. A mailbox whose only work is in
-// flight is left to its submitter. No runtime path calls it until the
-// cutover.
+// flight is left to its submitter.
 //
 // Discovery pages on (org, mailbox) from *after, the caller's cursor, so
 // mailboxes that stay due (say, held by their org's sending policy) never

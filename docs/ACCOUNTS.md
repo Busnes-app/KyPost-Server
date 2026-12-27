@@ -24,6 +24,8 @@ Commands and unlinked file paths below are relative to the repository root.
   out other sessions" and an administrator's "Revoke sessions" in KyIdentity: every token
   created or renewed until then ends, and the agents need new ones. KyPost and KyIdentity
   compare times, so keep both servers' clocks in step (NTP).
+- New recovery codes, AI agent tokens and pairing codes are shown only once. If the page fails before you
+  see one, make a new one.
 - Don't change roles while an update is rolling out. A server still on the earlier
   version changes a role without marking older sign-ins as ended.
 
@@ -114,9 +116,10 @@ off for the person they belong to. A link that was used, has run out, or whose o
 or gone for good is dead instead, as any expired link. Published PGP keys (WKD) stay available, so that nobody
 falls back to unencrypted mail.
 
-While the deletion is scheduled, or KyIdentity allows it for a suspended organisation, the page offers **Download your data**: a sign-in for the mail export
-and nothing else, for an hour. It replaces the browser's sign-in, so the person signs in once more
-when the organisation is active again. Phones and agent tokens never get one.
+While the deletion is scheduled, or KyIdentity allows it for a suspended organisation, the page offers **Download your data**: a sign-in for the export of
+mail and contacts and nothing else, for an hour. The key for the address book is kept only while that page is open. It replaces the browser's sign-in, so the person signs in once more
+when the organisation is active again. Phones and agent tokens never get one. If the organisation is
+stopped once more, KyIdentity's logout ends this sign-in at once.
 
 Per-user data layout:
 

@@ -15,6 +15,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/cfreceiving"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
@@ -24,10 +25,24 @@ import (
 // never initialized.
 func (s *Server) openHolding() (*ingress.Store, error) {
 	dir := filepath.Join(s.stateDir, "receiving")
+	// In multi mode PostgreSQL holds it, whether this replica has the empty folder yet or not
+	// (app.openReceivingRuntime).
+	if s.tenancy != nil && dbbackend.Postgres() {
+		if held, err := dbbackend.Exists(filepath.Join(dir, "ingress.db")); err != nil || !held {
+			return nil, err
+		}
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, err
+		}
+	}
 	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
-	return ingress.OpenExisting(dir, ingress.ReceivingLimits)
+	holding, err := ingress.OpenExisting(dir, ingress.ReceivingLimits)
+	if s.tenancy != nil && errors.Is(err, os.ErrNotExist) {
+		return nil, nil // provisioned, not initialized
+	}
+	return holding, err
 }
 
 // handleCloudflareReceivingStatus reports the continuous Cloudflare profile:

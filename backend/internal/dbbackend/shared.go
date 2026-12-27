@@ -35,6 +35,9 @@ import (
 // EnvPoolSize is the maximum server connections one process opens on Postgres.
 const EnvPoolSize = "KYPOST_DATABASE_POOL_SIZE"
 
+// EnvSystemPoolSize is the same for the second pool, of EnvSystemURL on the shared_v2 layout.
+const EnvSystemPoolSize = "KYPOST_SYSTEM_DATABASE_POOL_SIZE"
+
 // EnvMinConns is the warm idle connection floor one process keeps open on Postgres.
 // Defaults to min(PoolSize, 4) so first requests hit warm connections without pinning
 // the entire pool size at idle across multi-replica PgBouncer session pools.
@@ -71,12 +74,16 @@ func CheckNativePool(native bool) error {
 	if !native || !Postgres() {
 		return nil
 	}
-	n, err := PoolSize()
+	n, err := StorePoolSize()
 	if err != nil {
 		return err
 	}
 	if n < NativePoolMinimum {
-		return fmt.Errorf("%s must be at least %d with native mail on PostgreSQL; use the default %d and budget all process pools", EnvPoolSize, NativePoolMinimum, defaultPoolSize)
+		env := EnvPoolSize
+		if s := current(); s.tenant != s.url {
+			env = EnvSystemPoolSize
+		}
+		return fmt.Errorf("%s must be at least %d with native mail on PostgreSQL; use the default %d and budget all process pools", env, NativePoolMinimum, defaultPoolSize)
 	}
 	if _, err := PoolMinConns(n); err != nil {
 		return err
@@ -108,6 +115,27 @@ func PoolSize() (int, error) {
 	n, err := strconv.Atoi(raw)
 	if err != nil || n < 4 || n > 1000 {
 		return 0, fmt.Errorf("%s must be a whole number from 4 to 1000", EnvPoolSize)
+	}
+	return n, nil
+}
+
+// StorePoolSize is the size of the pool that the stores' handles and locks share: on the
+// shared_v2 layout the system role's, else the one pool's.
+func StorePoolSize() (int, error) {
+	if s := current(); s.tenant != s.url {
+		return systemPoolSize()
+	}
+	return PoolSize()
+}
+
+// systemPoolSize is KYPOST_SYSTEM_DATABASE_POOL_SIZE: PoolSize by default, from 4 to 1000.
+func systemPoolSize() (int, error) {
+	if os.Getenv(EnvSystemPoolSize) == "" || poolSizeForTest.Load() > 0 {
+		return PoolSize()
+	}
+	n, err := strconv.Atoi(os.Getenv(EnvSystemPoolSize))
+	if err != nil || n < 4 || n > 1000 {
+		return 0, fmt.Errorf("%s must be a whole number from 4 to 1000", EnvSystemPoolSize)
 	}
 	return n, nil
 }
@@ -171,7 +199,11 @@ func sharedLocked(rawURL string) (*pgxpool.Pool, error) {
 	if p := pools[rawURL]; p != nil {
 		return p, nil
 	}
-	n, err := PoolSize()
+	size := PoolSize
+	if selected != nil && rawURL == selected.url && rawURL != selected.tenant {
+		size = systemPoolSize
+	}
+	n, err := size()
 	if err != nil {
 		return nil, err
 	}

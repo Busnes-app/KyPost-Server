@@ -549,7 +549,9 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit,
 		// Header matches first; then the bodies still needed for this page,
 		// within the remaining byte budget (searchBodies bounds how many are
 		// held at once). A body search skips OpenPGP mail, whose text never
-		// matches; "all" still reads its plaintext headers.
+		// matches. For "all", shared_v2 matches it by its row alone (sender,
+		// recipients, subject); today's layout still reads its other plaintext
+		// headers.
 		found := make([]bool, len(messages))
 		var need []int64
 		sizes := map[int64]int64{}
@@ -557,7 +559,11 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit,
 		for i, m := range messages {
 			o := nativeOverview(m)
 			found[i] = (field == "sender" || field == "all") && strings.Contains(strings.ToLower(o.Sender), query) || (field == "subject" || field == "all") && strings.Contains(strings.ToLower(o.Subject), query)
-			if found[i] || field != "body" && field != "all" || m.PGP && field == "body" || short >= 0 || unanswered == maxUnanswered {
+			row := m.PGP && c.store.shared != nil
+			if row && field == "all" {
+				found[i] = found[i] || strings.Contains(strings.ToLower(o.SentTo+"\n"+o.CC+"\n"+o.BCC), query)
+			}
+			if found[i] || field != "body" && field != "all" || row || m.PGP && field == "body" || short >= 0 || unanswered == maxUnanswered {
 				continue
 			}
 			if budget += m.Size; budget > batchBytes {

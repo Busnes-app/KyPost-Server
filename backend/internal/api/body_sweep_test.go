@@ -13,6 +13,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol/objecttest"
@@ -56,6 +57,17 @@ func TestBodySweepVisitsEveryMailbox(t *testing.T) {
 		if n, _ := res.RowsAffected(); err != nil || n != 1 {
 			t.Fatalf("mailbox %s: %d sightings, %v", mb, n, err)
 		}
+	}
+	// Nothing is deleted while a restore hold stands.
+	hold := filepath.Join(px.srv.stateDir, sso.NativeRestoreHoldFile)
+	if err := os.WriteFile(hold, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if n, _, complete := px.srv.sweepBodies(ctx); n != 0 || !complete {
+		t.Fatalf("the pass under a hold deleted %d (complete %t)", n, complete)
+	}
+	if err := os.Remove(hold); err != nil {
+		t.Fatal(err)
 	}
 	if n, _, _ := px.srv.sweepBodies(ctx); n != len(orphans) {
 		t.Fatalf("second pass deleted %d, want %d", n, len(orphans))

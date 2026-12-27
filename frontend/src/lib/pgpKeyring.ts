@@ -11,15 +11,24 @@ export type KeyringMetadata = {
   materialGeneration: number;
   primaryFingerprints: string[];
   keyFingerprints: string[];
+  /** Fingerprint of the member whose secret new hidden addresses' keys are calculated from. */
+  addressSecret?: string;
 };
 
 /** One ring member: its armor exactly as stored, and what the engine read from it. */
 export type RingKey = { armored: string; info: KeyInfo; revocationCertificate?: string };
 
+/**
+ * `keys` are the ones mail is encrypted to, signed and opened with. The members in
+ * `addressSecrets` are none of these: they only calculate the keys of hidden addresses
+ * (lib/addressKeys.ts). They stand apart so that no reader of `keys` has to leave them out, and
+ * so that a writer, who must keep them, sees them.
+ */
 export type ParsedKeyring = {
   activeKey: RingKey;
   activeKeys: RingKey[];
   keys: RingKey[];
+  addressSecrets: RingKey[];
 } & ({ kind: "legacy" } | { kind: "keyring"; metadata: KeyringMetadata });
 
 function invalid(): never {
@@ -51,9 +60,9 @@ export async function parseKeyring(raw: string): Promise<ParsedKeyring> {
       // Preserve the existing armor reader: legacy exports may carry preambles,
       // large certification/UID sets or a GNU dummy primary with live subkeys.
       const info = await (await pgpEngine()).inspect(raw);
-      if (!info.isPrivate) invalid();
+      if (!info.isPrivate || info.addressSecret) invalid();
       const activeKey = { armored: raw, info };
-      return { kind: "legacy", activeKey, activeKeys: [activeKey], keys: [activeKey] };
+      return { kind: "legacy", activeKey, activeKeys: [activeKey], keys: [activeKey], addressSecrets: [] };
     }
     if (raw.length > MAX_KEYRING_BYTES || new TextEncoder().encode(raw).length > MAX_KEYRING_BYTES) invalid();
     const value: unknown = JSON.parse(raw);
@@ -63,6 +72,7 @@ export async function parseKeyring(raw: string): Promise<ParsedKeyring> {
         !Array.isArray(value.keys) || value.keys.length < 1 || value.keys.length > MAX_KEYS) invalid();
 
     const keys: RingKey[] = [];
+    const addressSecrets: RingKey[] = [];
     const primaryFingerprints = new Set<string>();
     for (const entry of value.keys) {
       if (!record(entry) || typeof entry.fingerprint !== "string" || typeof entry.privateKey !== "string" ||
@@ -71,9 +81,9 @@ export async function parseKeyring(raw: string): Promise<ParsedKeyring> {
       const fingerprint = key.info.fingerprint;
       if (entry.fingerprint.toUpperCase() !== fingerprint || primaryFingerprints.has(fingerprint)) invalid();
       primaryFingerprints.add(fingerprint);
-      keys.push({ ...key, ...(typeof entry.revocationCertificate === "string" ? { revocationCertificate: entry.revocationCertificate } : {}) });
+      (key.info.addressSecret ? addressSecrets : keys).push({ ...key, ...(typeof entry.revocationCertificate === "string" ? { revocationCertificate: entry.revocationCertificate } : {}) });
     }
-    const inventory = keys.flatMap(key => key.info.fingerprints);
+    const inventory = [...keys, ...addressSecrets].flatMap(key => key.info.fingerprints);
     const declared = value.keyFingerprints.map((fingerprint: string) => fingerprint.toUpperCase());
     if (inventory.length > MAX_FINGERPRINTS || new Set(inventory).size !== inventory.length || new Set(declared).size !== declared.length ||
         inventory.length !== declared.length || !inventory.every(fingerprint => declared.includes(fingerprint))) invalid();
@@ -102,7 +112,7 @@ export async function parseKeyring(raw: string): Promise<ParsedKeyring> {
     if (!activeKey) invalid();
     const metadata: KeyringMetadata = { version: value.format === "kypost-pgp-keyring-v1" ? 1 : 2, materialGeneration: value.materialGeneration,
       primaryFingerprints: [...primaryFingerprints].sort(), keyFingerprints: inventory.slice().sort() };
-    return { kind: "keyring", activeKey, activeKeys, keys, metadata };
+    return { kind: "keyring", activeKey, activeKeys, keys, addressSecrets, metadata };
   } catch {
     // Parser errors can contain hostile input; never surface key material.
     return invalid();
@@ -123,7 +133,11 @@ export function parseKeyringMetadata(value: unknown): KeyringMetadata {
   const primaryFingerprints = inventory(value.primaryFingerprints, MAX_KEYS);
   const keyFingerprints = inventory(value.keyFingerprints, MAX_FINGERPRINTS);
   if (!primaryFingerprints.every(fingerprint => keyFingerprints.includes(fingerprint))) invalid();
-  return { version: value.version, materialGeneration: value.materialGeneration, primaryFingerprints, keyFingerprints };
+  const metadata: KeyringMetadata = { version: value.version, materialGeneration: value.materialGeneration, primaryFingerprints, keyFingerprints };
+  if (value.addressSecret === undefined) return metadata;
+  if (typeof value.addressSecret !== "string" || !/^[a-f0-9]{64}$/i.test(value.addressSecret) ||
+      !primaryFingerprints.includes(value.addressSecret.toUpperCase())) invalid();
+  return { ...metadata, addressSecret: value.addressSecret.toUpperCase() };
 }
 
 // The public packet multiset: User ID order may differ between the stored
@@ -138,10 +152,12 @@ export async function validateKeyringSnapshot(raw: string, snapshot: {
 }) {
   const ring = await parseKeyring(raw);
   if (ring.kind !== "keyring") invalid();
-  const metadata = parseKeyringMetadata(snapshot.keyring);
+  // The ring can't say which secret is in use, so that part is checked against the member itself.
+  const { addressSecret, ...metadata } = parseKeyringMetadata(snapshot.keyring);
   const activeKey = typeof snapshot.fingerprint === "string"
     ? ring.activeKeys.find(key => key.info.fingerprint === snapshot.fingerprint.toUpperCase()) : undefined;
-  if (JSON.stringify(metadata) !== JSON.stringify(ring.metadata) || !activeKey) {
+  if (JSON.stringify(metadata) !== JSON.stringify(ring.metadata) || !activeKey ||
+      (addressSecret !== undefined && !ring.addressSecrets.some(key => key.info.fingerprint === addressSecret))) {
     throw new Error("This backup does not contain the current complete keyring. Older backups cannot recover newer keys; keep this copy for a future merge into an unlocked current ring.");
   }
   try {
@@ -158,11 +174,39 @@ export async function validateKeyringSnapshot(raw: string, snapshot: {
   } catch {
     throw new Error("The backup's public key does not match the current keyring. Public identities or revocations may have changed; no key was restored.");
   }
-  return { ...ring, activeKey };
+  return { ...ring, activeKey, metadata: { ...ring.metadata, ...(addressSecret !== undefined ? { addressSecret } : {}) } };
 }
 
-/** Add the PQ member without editing, retiring or dropping any existing packet. */
-export async function addPQCertificate(raw: string, snapshot: { fingerprint: string; publicKey: string; keyring?: KeyringMetadata | null }, generated: { armoredPrivateKey: string }) {
+type Snapshot = { fingerprint: string; publicKey: string; keyring?: KeyringMetadata | null };
+
+/** Writes a whole v2 ring from an old one plus new members, and reads it back. */
+async function growRing(ring: ParsedKeyring, active: { v4: string; v6: string }, added: RingKey[]) {
+  const keys = [...ring.keys, ...ring.addressSecrets, ...added];
+  const plaintext = JSON.stringify({ format: "kypost-pgp-keyring-v2",
+    materialGeneration: ring.kind === "keyring" ? ring.metadata.materialGeneration + 1 : 1,
+    active,
+    keyFingerprints: keys.flatMap(key => key.info.fingerprints),
+    keys: keys.map(key => ({ fingerprint: key.info.fingerprint, privateKey: key.armored,
+      ...(key.revocationCertificate !== undefined ? { revocationCertificate: key.revocationCertificate } : {}) })) });
+  const parsed = await parseKeyring(plaintext);
+  if (parsed.kind !== "keyring") invalid();
+  return { plaintext, metadata: parsed.metadata };
+}
+
+/**
+ * The member a ring's hidden addresses are to use: the one it has already, when an earlier write
+ * put it there and its name was not kept, or a new one. With two there is no telling which.
+ */
+async function addressSecretFor(ring: ParsedKeyring): Promise<{ secret: RingKey; isNew: boolean }> {
+  if (ring.addressSecrets.length > 1) invalid();
+  if (ring.addressSecrets.length === 1) return { secret: ring.addressSecrets[0], isNew: false };
+  const secret = await readSingleKey((await (await pgpEngine()).newAddressSecret()).armoredPrivateKey);
+  if (!secret.info.addressSecret) invalid();
+  return { secret, isNew: true };
+}
+
+/** Add the PQ member, and with it the address secret when asked for, without editing, retiring or dropping any existing packet. */
+export async function addPQCertificate(raw: string, snapshot: Snapshot, generated: { armoredPrivateKey: string }, withAddressSecret = false) {
   const ring = snapshot.keyring ? await validateKeyringSnapshot(raw, { ...snapshot, keyring: snapshot.keyring }) : await parseKeyring(raw);
   const v4 = ring.activeKeys.find(key => key.info.version === 4);
   if (!v4 || v4.info.fingerprint !== snapshot.fingerprint.toUpperCase() || ring.activeKeys.some(key => key.info.version === 6)) invalid();
@@ -170,14 +214,21 @@ export async function addPQCertificate(raw: string, snapshot: { fingerprint: str
   if (packetSet(await engine.inspect(snapshot.publicKey)) !== packetSet(v4.info)) invalid();
   const pq = await readSingleKey(generated.armoredPrivateKey);
   if (pq.info.version !== 6 || JSON.stringify(pq.info.algorithms) !== "[30,35]") invalid();
-  const keys = [...ring.keys, pq];
-  const plaintext = JSON.stringify({ format: "kypost-pgp-keyring-v2",
-    materialGeneration: ring.kind === "keyring" ? ring.metadata.materialGeneration + 1 : 1,
-    active: { v4: v4.info.fingerprint, v6: pq.info.fingerprint },
-    keyFingerprints: keys.flatMap(key => key.info.fingerprints),
-    keys: keys.map(key => ({ fingerprint: key.info.fingerprint, privateKey: key.armored,
-      ...(key.revocationCertificate !== undefined ? { revocationCertificate: key.revocationCertificate } : {}) })) });
-  const parsed = await parseKeyring(plaintext);
-  if (parsed.kind !== "keyring") invalid();
-  return { plaintext, metadata: parsed.metadata };
+  const active = { v4: v4.info.fingerprint, v6: pq.info.fingerprint };
+  if (!withAddressSecret) return growRing(ring, active, [pq]);
+  const { secret, isNew } = await addressSecretFor(ring);
+  const { plaintext, metadata } = await growRing(ring, active, isNew ? [pq, secret] : [pq]);
+  return { plaintext, metadata: { ...metadata, addressSecret: secret.info.fingerprint } };
+}
+
+/** Give a ring that already has both certificates its address secret. A secret that is only unnamed changes no byte of it. */
+export async function addAddressSecret(raw: string, snapshot: Snapshot & { publicKeyV6: string }) {
+  if (!snapshot.keyring || snapshot.keyring.addressSecret !== undefined) invalid();
+  const ring = await validateKeyringSnapshot(raw, { ...snapshot, keyring: snapshot.keyring });
+  const v4 = ring.activeKeys.find(key => key.info.version === 4), v6 = ring.activeKeys.find(key => key.info.version === 6);
+  if (!v4 || !v6) invalid();
+  const { secret, isNew } = await addressSecretFor(ring);
+  const { plaintext, metadata } = isNew
+    ? await growRing(ring, { v4: v4.info.fingerprint, v6: v6.info.fingerprint }, [secret]) : { plaintext: raw, metadata: ring.metadata };
+  return { plaintext, metadata: { ...metadata, addressSecret: secret.info.fingerprint } };
 }

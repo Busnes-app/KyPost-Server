@@ -261,7 +261,7 @@ func TestCatalogAndExists(t *testing.T) {
 	if _, err := Open(path, Options{Kind: "mailbox"}); err == nil {
 		t.Fatal("opened a state store as a mailbox")
 	}
-	if err := Remove(filepath.Join(dir, "users", "x")); err != nil {
+	if err := Remove(t.Context(), filepath.Join(dir, "users", "x")); err != nil {
 		t.Fatal(err)
 	}
 	if ok, err := Exists(path); err != nil || ok {

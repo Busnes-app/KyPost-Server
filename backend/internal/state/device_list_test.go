@@ -106,7 +106,7 @@ func TestDeviceListFollowsTheAccounts(t *testing.T) {
 	if err := add(a, "three", "t3"); err != nil {
 		t.Fatal(err)
 	}
-	if err := dbbackend.Remove(a.baseDir); err != nil {
+	if err := dbbackend.Remove(t.Context(), a.baseDir); err != nil {
 		t.Fatal(err)
 	}
 	expect("account deleted", "three", "")
@@ -150,7 +150,7 @@ func TestDeviceListKnowsAPreparedAccount(t *testing.T) {
 		t.Fatal(err)
 	}
 	target := filepath.Join(usersDir, "new", "state.db")
-	if err := dbbackend.Stage(t.Context(), map[string]string{filepath.Join(stage, "state.db"): target}, func() error { return nil }); err != nil {
+	if err := dbbackend.Stage(t.Context(), map[string]string{filepath.Join(stage, "state.db"): target}, nil, func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if err := dbbackend.Settle(t.Context(), target); err != nil {

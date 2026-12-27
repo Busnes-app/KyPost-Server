@@ -127,7 +127,11 @@ func QuarantineRestoredOutbox(tx interface {
 
 // FenceRestored is both fences above in one transaction, on a restored PostgreSQL mailbox
 // schema that no other process uses. An empty source is a mailbox the ledger does not
-// publish: only its outgoing work is stopped.
+// publish: its references stay as they are.
+//
+// It also starts every deleted body's time again: the restored marks are as old as the backup,
+// and an object unnamed then may be named by a message nobody sees yet. So the sweep deletes
+// nothing in the first BodyRetention after a restore.
 func FenceRestored(ctx context.Context, db *sql.DB, source string) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -136,6 +140,14 @@ func FenceRestored(ctx context.Context, db *sql.DB, source string) error {
 	defer func() { _ = tx.Rollback() }()
 	if err := QuarantineRestoredOutbox(tx); err != nil {
 		return err
+	}
+	for _, q := range []string{
+		"DELETE FROM body_orphans",
+		"UPDATE body_tombstones SET at=floor(extract(epoch from statement_timestamp()))::bigint",
+	} {
+		if _, err := tx.ExecContext(ctx, q); err != nil {
+			return err
+		}
 	}
 	if source != "" {
 		if err := rotateRestoredReferences(tx, source, true); err != nil {
@@ -235,18 +247,27 @@ func MissingRestoredBodies(ctx context.Context, db *sql.DB) (mailbox string, mis
 	if err := rows.Err(); err != nil || len(named) == 0 {
 		return s.owner.Mailbox, 0, err
 	}
-	if err := s.placeBodies(); err != nil {
+	if missing, err = missingBodies(ctx, s.owner, named); err != nil {
 		return "", 0, err
 	}
+	return s.owner.Mailbox, missing, nil
+}
+
+// missingBodies counts the objects in named, which it changes, that the bucket does not hold.
+func missingBodies(ctx context.Context, owner Owner, named map[string]bool) (int, error) {
+	s := &Store{owner: owner}
+	if err := s.placeBodies(); err != nil {
+		return 0, err
+	}
 	if s.objects == nil {
-		return "", 0, errors.New("mailbox object storage is not configured")
+		return 0, errors.New("mailbox object storage is not configured")
 	}
 	keys, err := s.objects.List(ctx, s.bodyPrefix)
 	if err != nil {
-		return "", 0, err
+		return 0, err
 	}
 	for _, key := range keys {
 		delete(named, strings.TrimPrefix(key, s.bodyPrefix))
 	}
-	return s.owner.Mailbox, len(named), nil
+	return len(named), nil
 }

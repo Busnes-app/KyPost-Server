@@ -31,6 +31,10 @@ var orgAccessors = map[string]int{
 // orgGates are the functions that make the org check for a hop.
 var orgGates = []string{"orgAdmit", "peerOrgAdmit", "sameOrgPeople", "addressOneOrg", "quarantineOneOrg", "checkAccountOrg", "bindDirectoryOrg", "staffOrgAdmit", "staffTarget", "staffMailboxAdmit", "staffAddressAdmit"}
 
+// orgAdmitted return, first, an account that has passed an org gate in them. The scan reads them like
+// any other function.
+var orgAdmitted = []string{"calendarUser"}
+
 // authSources return the caller's own AuthContext; ownIDSources return, first, the ID of
 // the account whose credential the request presented.
 var (
@@ -172,6 +176,9 @@ func orgScan(files []*ast.File, exempt map[string]string) []string {
 					if c, ok := x.Rhs[0].(*ast.CallExpr); ok && len(x.Rhs) == 1 {
 						if id, ok := x.Lhs[0].(*ast.Ident); ok {
 							sf.lhsOf[c] = id.Name
+							if slices.Contains(orgAdmitted, callName(c)) {
+								sf.gateArgs[id.Name] = true
+							}
 						}
 					}
 				}

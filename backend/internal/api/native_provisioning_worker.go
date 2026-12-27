@@ -17,7 +17,8 @@ import (
 )
 
 // nativeMailboxLimits are new mailboxes' limits; existing ones carry theirs in
-// the ledger, which migrate-native keeps equal to these. No automatic eviction.
+// the ledger, which migrate-native, or StartMailboxLimits on the shared_v2 layout,
+// brings to these. No automatic eviction.
 var nativeMailboxLimits = mailbox.NativeLimits(mailbox.DefaultQuotaBytes)
 
 // SetMailboxQuota applies the deployment's quota to new mailboxes and to the
@@ -149,6 +150,11 @@ func (s *Server) reconcileNativeSubjectHeld(ctx context.Context, issuer, subject
 		if !reserved {
 			return nil
 		}
+		if lookupErr != nil {
+			if err := s.ssoLifecycle.DiscardUnclaimedStorage(ctx, s.stateDir, issuer, subject, s.users); err != nil {
+				return err
+			}
+		}
 		// Disabling needs no proof; the reserved address's domain may be retired.
 		domains, err := s.nativeDomains.ReadSet()
 		domain := sso.AddressDomain(a.Address)
@@ -158,7 +164,7 @@ func (s *Server) reconcileNativeSubjectHeld(ctx context.Context, issuer, subject
 		if err != nil || domains.Issuer != issuer || !domains.Known(domain) {
 			return sso.ErrNativeProvisioning
 		}
-		_, err = s.ssoLifecycle.DisableNativeMailboxContext(ctx, s.stateDir, issuer, subject, a.Owner.Mailbox, domain, a.Limits)
+		_, err = s.ssoLifecycle.DisableNativeMailboxContext(ctx, s.stateDir, issuer, subject, a.Owner.Mailbox, domain, a.Limits, s.users)
 		return err
 	}
 	limits := nativeMailboxLimits
@@ -203,6 +209,11 @@ func (s *Server) StartNativeProvisioning(ctx context.Context) {
 				s.logger.Error("native address reconcile pending", "error", err.Error())
 			}
 			s.sweepMaskedAddresses(ctx)
+			if n, err := s.ssoLifecycle.SweepAbandonedStages(ctx, s.stateDir); err != nil {
+				s.logger.Error("abandoned mailbox preparation not removed", "error", err.Error())
+			} else if n > 0 {
+				s.logger.Info("abandoned mailbox preparation removed", "count", strconv.Itoa(n))
+			}
 		}
 		if settings.Enabled && released && s.nativeMail {
 			s.repairPass(ctx, settings.IssuerURL)
@@ -214,6 +225,43 @@ func (s *Server) StartNativeProvisioning(ctx context.Context) {
 			full = true
 		case <-s.provisionKick:
 			full = false
+		}
+	}
+}
+
+// StartMailboxLimits brings every mailbox of the shared_v2 layout to the configured limits
+// after a start, and hourly any that took a predecessor's since. One that fails is
+// tried again after five minutes, and a database that can't be read after one.
+func (s *Server) StartMailboxLimits(ctx context.Context) {
+	if !s.nativeMail {
+		return
+	}
+	for {
+		wait := time.Minute // also while a restore is held
+		shared, err := dbbackend.ServesShared(ctx)
+		if err == nil && !shared {
+			return
+		}
+		if err == nil {
+			err = sso.RequireNativeRestoreReleased(s.stateDir)
+		}
+		if err == nil {
+			var n int
+			wait = time.Hour
+			if n, err = s.ssoLifecycle.ConvergeNativeLimits(ctx, nativeMailboxLimits); err != nil {
+				wait = 5 * time.Minute
+			}
+			if n > 0 {
+				s.logger.Info("configured mailbox limits applied", "count", strconv.Itoa(n))
+			}
+		}
+		if err != nil && !errors.Is(err, sso.ErrNativeRestoreHold) && ctx.Err() == nil {
+			s.logger.Error("configured mailbox limits not applied everywhere", "error", logging.WithoutAddresses(err.Error()))
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
 		}
 	}
 }
@@ -391,7 +439,8 @@ func (s *Server) repairPass(ctx context.Context, issuer string) {
 		wg.Go(func() {
 			defer func() { <-slots }()
 			rctx, sink := withRepairVersionSink(ctx)
-			if err := s.reconcileNativeSubject(rctx, issuer, subject); err != nil {
+			// Whoever waits for an organisation on hold isn't failing: asked again next pass.
+			if err := s.reconcileNativeSubject(rctx, issuer, subject); err != nil && !errors.Is(err, sso.ErrOrgOnHold) {
 				s.logger.Error("native mailbox repair pending", "error", err.Error())
 				s.repairFailingSince.LoadOrStore(repairBackoffKey(issuer, subject), now)
 				if domainErr == nil && sink.ok && shouldBackoffRepair(err) {

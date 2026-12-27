@@ -9,6 +9,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"strings"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 )
 
 const forwardAttemptSchema = `
@@ -57,7 +59,8 @@ func forwardReturnTag(address string) string {
 // BeginForwardAttempt spends independent budget and commits a single attempt
 // before handing any plaintext to SMTP. The caller must hold the revocation
 // fences while recomputing currentAuthority and calling this method, and must
-// drop them before sending. No caller may retry a begun attempt after a crash.
+// drop them before sending. No caller may retry a begun attempt after a crash. After any error but
+// ErrForwardAttempt and ErrCapacity the attempt may be stored: give it back (ReleaseForwardAttempt).
 func (s *Store) BeginForwardAttempt(ctx context.Context, scope ForwardScope, currentAuthority, returnPath string, key []byte) ([]byte, error) {
 	if s.orgOf != nil || scope.Org != "" || scope.Gateway != LocalSMTPGateway || scope.Owner != scope.Mailbox || !address(returnPath, false) || !identifier(currentAuthority) {
 		return nil, ErrForwardAttempt
@@ -70,7 +73,8 @@ func (s *Store) BeginForwardAttempt(ctx context.Context, scope ForwardScope, cur
 	if err != nil {
 		return nil, err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	// Nothing is sent yet: an attempt that is stored and looks failed would never be tried again.
+	tx, err := s.db.BeginTx(pgdialect.Settled(ctx), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -125,6 +129,13 @@ func (s *Store) BeginForwardAttempt(ctx context.Context, scope ForwardScope, cur
 		return nil, err
 	}
 	return raw, nil
+}
+
+// ReleaseForwardAttempt takes back a begun attempt after which nothing was sent, told by its own
+// return path, as if it had never begun: it doesn't count. It is safe to repeat.
+func (s *Store) ReleaseForwardAttempt(ctx context.Context, returnPath string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM forward_attempts WHERE return_tag=? AND outcome='begun'`, forwardReturnTag(returnPath))
+	return err
 }
 
 // FinishForwardAttempt purges terminal payloads. Only the transport's definite

@@ -5,6 +5,8 @@ import type { DraftComposePayload, InboxFolder } from "../../app/types";
 // its decrypted counterpart, and the list's sort/swipe state.
 export type InboxEmail = {
   receipt?: string;
+  /** The delivery receipt's recipients, once the body is loaded; empty when it could not be. */
+  deliveredTo?: string[];
   messageId: string;
   sender: string;
   sentTo?: string;
@@ -78,6 +80,8 @@ export type DecryptedView = {
   error: string;
   /** Encrypted to none of this account's keys, in a mailbox that is not theirs alone. No error. */
   noAccess?: boolean;
+  /** The message hides whose key it needs, and more addresses can be tried from this one on. No error. */
+  moreKeysFrom?: number;
   /**
    * True when `body` was parsed out of bytes this browser cryptographically
    * checked — the decrypted plaintext, or the verified signed part.

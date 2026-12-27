@@ -2,6 +2,7 @@ package state_test
 
 import (
 	"context"
+	"os"
 	"testing"
 	"time"
 
@@ -93,5 +94,29 @@ func TestSharedSnoozeAndRoutingDiscovery(t *testing.T) {
 		if err != nil || user != c.user || org != c.org {
 			t.Errorf("relay message %q: (%q, %q, %v), want (%q, %q)", c.id, user, org, err, c.user, c.org)
 		}
+	}
+}
+
+// A start without its key is refused while any organisation's account holds a sealed push
+// secret, and goes on when none does.
+func TestSharedPushKeyPreflight(t *testing.T) {
+	e := sharedv2test.Setup(t)
+	e.Serve(t)
+	t.Setenv("SECRET_DIR", t.TempDir())
+	ctx, base := t.Context(), os.Getenv("STATE_DIR")
+	exec := func(q string) {
+		t.Helper()
+		if _, err := e.Super.Exec(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	exec(`INSERT INTO kypost_user_state.scopes (org_id, scope_id, scope_kind, status, subscriber_id, created_at) VALUES ('orgA', 'u1', 'user', 'active', 'sub-1', 0), ('orgB', 'u2', 'user', 'active', 'sub-2', 0)`)
+	exec(`INSERT INTO kypost_user_state.native_devices (org_id, scope_id, device_id, seq, auth) VALUES ('orgA', 'u1', 'dev-1', 1, 'plain')`)
+	if err := state.PreflightPushAuthKey(ctx, base); err != nil {
+		t.Fatalf("no sealed secret, yet refused: %v", err)
+	}
+	exec(`INSERT INTO kypost_user_state.native_devices (org_id, scope_id, device_id, seq, auth) VALUES ('orgB', 'u2', 'dev-2', 1, 'kpps1:x')`)
+	if err := state.PreflightPushAuthKey(ctx, base); err == nil {
+		t.Fatal("a sealed secret without its key must refuse the start")
 	}
 }

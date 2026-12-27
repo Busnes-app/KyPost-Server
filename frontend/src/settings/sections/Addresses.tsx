@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { APP_NAME, profile } from "../../brand";
+import { AddressSecretNotice } from "../../components/AddressSecretNotice";
 import { HttpError, deleteJSON, getJSON, postJSON, putJSON, toErrorMessage } from "../../api/client";
 
 export type MaskedAddress = { address: string; note: string; state: "active" | "paused" | "deleted"; createdAt: number; expiresAt?: number };
@@ -149,6 +150,7 @@ export function Addresses() {
         <ul>{deleted.map((m) => <li key={m.address}>{m.address}{m.note && ` · ${m.note}`}</li>)}</ul>
       </details>}
       {notice && <p className="config-muted" role="status">{notice}</p>}
+      <AddressSecretNotice />
     </>}
   </div>;
 }

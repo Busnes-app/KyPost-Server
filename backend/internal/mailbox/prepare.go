@@ -7,19 +7,24 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/mail"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
+	"github.com/Busnes-app/kypost-server/backend/internal/volumes"
 )
 
 var ErrPreparation = errors.New("native account preparation conflicts with existing state; preserve account data and reconcile provisioning")
@@ -48,13 +53,76 @@ func PrepareAccountContext(ctx context.Context, stateRoot string, owner Owner, a
 	return prepareAccountContext(ctx, filepath.Join(stateRoot, "users"), owner, address, limits, true, publishPreparedAccount)
 }
 
-// PrepareAccountStorageContext prepares the account's Postgres mailbox and state
-// schemas in table mode without writing native-mailbox.json yet. AllocateNativeAccount
-// calls this before publishing the accounts row (since vol.Table locks the committed
-// accounts row FOR KEY SHARE), then calls PrepareAccountContext to write the manifest.
-// In file mode it behaves identically to PrepareAccountContext.
+// PrepareAccountStorageContext builds the storage of an account that does not exist yet. In
+// table mode both schemas stay pending, so no open and no backup finds them, and a repeated
+// call builds them anew: nobody has used them. FinishAccountContext makes them usable once
+// the accounts row is committed. In file mode it behaves identically to PrepareAccountContext.
 func PrepareAccountStorageContext(ctx context.Context, stateRoot string, owner Owner, address string, limits Limits) (string, error) {
 	return prepareAccountContext(ctx, filepath.Join(stateRoot, "users"), owner, address, limits, false, publishPreparedAccount)
+}
+
+// FinishAccountContext makes the storage of an account that exists usable: in table mode it
+// settles the schemas and writes native-mailbox.json, in file mode there is nothing left to
+// do but the check. source is the account's own; storage with another one, or none, is an
+// error and never built, because the account's mail may have been in it.
+func FinishAccountContext(ctx context.Context, stateRoot string, owner Owner, address string, limits Limits, source string) (string, error) {
+	if !fsutil.SafePathComponent(owner.Mailbox) || source == "" {
+		return "", ErrPreparation
+	}
+	target := filepath.Join(stateRoot, "users", owner.Mailbox)
+	doc := vol.OpenDocument(filepath.Join(target, preparationFile))
+	if !dbbackend.Postgres() || !doc.IsTable() {
+		got, err := ValidatePreparedAccount(stateRoot, owner, address, limits)
+		if err == nil && got != source {
+			err = ErrPreparation
+		}
+		return got, err
+	}
+	ctx, release, err := vol.Lock(ctx, target, vol.FenceMailbox+owner.Mailbox, vol.Exclusive)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	_, err = doc.Read()
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	published := err == nil
+	org, shared, err := ownerTenant(ctx, owner)
+	if err != nil {
+		return "", err
+	}
+	if !shared {
+		if err = dbbackend.Settle(ctx, preparedTargets(target)...); err != nil {
+			return "", err
+		}
+	}
+	var got string
+	switch {
+	case published:
+		got, err = preparedSource(target, owner, address, limits)
+	case shared:
+		got, err = preparedShared(ctx, org, owner, limits)
+	default:
+		got, err = validatePreparedDatabases(target, owner, limits)
+	}
+	if err != nil {
+		return "", err
+	}
+	if got != source {
+		return "", ErrPreparation
+	}
+	if !published {
+		if err = vol.PersistJSON(doc, preparedAccount{owner, address, limits, source}); err != nil {
+			return "", fmt.Errorf("%w: %v", ErrPreparation, err)
+		}
+	}
+	return source, ctx.Err()
+}
+
+// preparedTargets are the databases of the mailbox directory target.
+func preparedTargets(target string) []string {
+	return []string{filepath.Join(target, "state.db"), filepath.Join(target, "mailbox", "mailbox.db")}
 }
 
 // PrepareMailboxContext prepares a mailbox under parent ($STATE_DIR/mailboxes
@@ -74,6 +142,11 @@ func prepareAccountContext(ctx context.Context, root string, owner Owner, addres
 		return "", ErrPreparation
 	}
 	target := filepath.Join(root, owner.Mailbox)
+	if org, shared, err := ownerTenant(ctx, owner); err != nil {
+		return "", err
+	} else if shared {
+		return prepareAccountShared(ctx, root, org, owner, address, limits, writeManifest)
+	}
 	if doc := vol.OpenDocument(filepath.Join(target, preparationFile)); dbbackend.Postgres() && doc.IsTable() {
 		return prepareAccountTable(ctx, root, target, doc, owner, address, limits, writeManifest)
 	}
@@ -88,7 +161,7 @@ func prepareAccountContext(ctx context.Context, root string, owner Owner, addres
 	if _, err = os.Lstat(target); err == nil {
 		if dbbackend.Postgres() {
 			// A published directory is complete: settle what a crash left pending.
-			if err = dbbackend.Settle(ctx, filepath.Join(target, "state.db"), filepath.Join(target, "mailbox", "mailbox.db")); err != nil {
+			if err = dbbackend.Settle(ctx, preparedTargets(target)...); err != nil {
 				return "", err
 			}
 		}
@@ -96,16 +169,16 @@ func prepareAccountContext(ctx context.Context, root string, owner Owner, addres
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
-	// ponytail: crash-abandoned staging directories are empty-mail preparation,
-	// never live mailboxes. Add explicit bounded orphan cleanup before activation.
-	stage, err := os.MkdirTemp(root, ".native-prepare-")
+	// A crash leaves the stage behind: empty-mail preparation, never a live mailbox.
+	// sso.SweepAbandonedStages removes it.
+	stage, err := os.MkdirTemp(root, stagePrefix)
 	if err != nil {
 		return "", err
 	}
 	defer func() { _ = os.RemoveAll(stage) }()
 	if dbbackend.Postgres() {
 		// The stage's schemas, unless published under the target's names.
-		defer func() { _ = dbbackend.Remove(stage) }()
+		defer func() { _ = dbbackend.Remove(context.WithoutCancel(ctx), stage) }()
 	}
 	store, err := Open(filepath.Join(stage, "mailbox"), owner, limits)
 	if err != nil {
@@ -163,14 +236,14 @@ func prepareAccountContext(ctx context.Context, root string, owner Owner, addres
 		// pending schemas the next attempt replaces, one after it a published directory
 		// whose retry settles them (preparedSource), as a published SQLite directory is
 		// complete.
-		targets := []string{filepath.Join(target, "state.db"), filepath.Join(target, "mailbox", "mailbox.db")}
+		targets := preparedTargets(target)
 		err = dbbackend.Stage(ctx, map[string]string{
 			filepath.Join(stage, "account", "state.db"):   targets[0],
 			filepath.Join(stage, "mailbox", "mailbox.db"): targets[1],
-		}, publishSchemasStep)
+		}, nil, publishSchemasStep)
 		if err == nil {
 			if err = publish(account, target); err != nil {
-				err = errors.Join(err, dbbackend.Unstage(context.WithoutCancel(ctx), targets...))
+				err = errors.Join(err, dbbackend.Unstage(context.WithoutCancel(ctx), nil, targets...))
 			} else {
 				err = dbbackend.Settle(context.WithoutCancel(ctx), targets...)
 			}
@@ -190,16 +263,16 @@ func prepareAccountContext(ctx context.Context, root string, owner Owner, addres
 // prepareAccountTable publishes a mailbox in table mode: schemas are created under a
 // logical stage prefix, staged under the target names, published by writing
 // native-mailbox.json to the documents table, and settled. Nothing is created on disk.
-// When writeManifest is false (table-mode AllocateNativeAccount before the accounts row
-// commits), schemas are staged and settled without writing native-mailbox.json; the
-// subsequent writeManifest=true call validates those settled schemas and writes the manifest.
+// When writeManifest is false (AllocateNativeAccount before the accounts row commits), the
+// schemas stay pending and FinishAccountContext does the rest. A pending leftover is
+// replaced; settled schemas without a manifest, as earlier versions left them, are reused.
 func prepareAccountTable(ctx context.Context, root, target string, doc *vol.Document, owner Owner, address string, limits Limits, writeManifest bool) (string, error) {
 	ctx, release, err := vol.Lock(ctx, target, vol.FenceMailbox+owner.Mailbox, vol.Exclusive)
 	if err != nil {
 		return "", err
 	}
 	defer release()
-	targets := []string{filepath.Join(target, "state.db"), filepath.Join(target, "mailbox", "mailbox.db")}
+	targets := preparedTargets(target)
 	if _, err = doc.Read(); err == nil {
 		if err = dbbackend.Settle(ctx, targets...); err != nil {
 			return "", err
@@ -220,8 +293,8 @@ func prepareAccountTable(ctx context.Context, root, target string, doc *vol.Docu
 	if err != nil {
 		return "", err
 	}
-	stage := filepath.Join(root, ".native-prepare-"+id)
-	defer func() { _ = dbbackend.Remove(stage) }()
+	stage := filepath.Join(root, stagePrefix+id)
+	defer func() { _ = dbbackend.Remove(context.WithoutCancel(ctx), stage) }()
 	store, err := Open(filepath.Join(stage, "mailbox"), owner, limits)
 	if err != nil {
 		return "", err
@@ -246,17 +319,17 @@ func prepareAccountTable(ctx context.Context, root, target string, doc *vol.Docu
 	if err = ctx.Err(); err != nil {
 		return "", err
 	}
+	var guard dbbackend.DropGuard
+	if filepath.Base(root) == "users" {
+		guard = noAccount(filepath.Dir(root), owner.Mailbox)
+	}
 	err = dbbackend.Stage(ctx, map[string]string{
 		filepath.Join(stage, "account", "state.db"):   targets[0],
 		filepath.Join(stage, "mailbox", "mailbox.db"): targets[1],
-	}, publishSchemasStep)
-	if err == nil {
-		if writeManifest {
-			if err = vol.PersistJSON(doc, preparedAccount{owner, address, limits, source}); err != nil {
-				err = errors.Join(err, dbbackend.Unstage(context.WithoutCancel(ctx), targets...))
-			} else {
-				err = dbbackend.Settle(context.WithoutCancel(ctx), targets...)
-			}
+	}, guard, publishSchemasStep)
+	if err == nil && writeManifest {
+		if err = vol.PersistJSON(doc, preparedAccount{owner, address, limits, source}); err != nil {
+			err = errors.Join(err, dbbackend.Unstage(context.WithoutCancel(ctx), guard, targets...))
 		} else {
 			err = dbbackend.Settle(context.WithoutCancel(ctx), targets...)
 		}
@@ -265,6 +338,161 @@ func prepareAccountTable(ctx context.Context, root, target string, doc *vol.Docu
 		return "", fmt.Errorf("%w: %v", ErrPreparation, err)
 	}
 	return source, nil
+}
+
+// prepareAccountShared is prepareAccountTable serving shared_v2: the
+// mailbox's rows commit in one transaction (PrepareShared), so nothing is
+// staged, and a retry after a crash finds them or creates them. Without
+// writeManifest FinishAccountContext publishes them once the account exists.
+func prepareAccountShared(ctx context.Context, root, org string, owner Owner, address string, limits Limits, writeManifest bool) (string, error) {
+	target := filepath.Join(root, owner.Mailbox)
+	doc := vol.OpenDocument(filepath.Join(target, preparationFile))
+	if !doc.IsTable() {
+		return "", fmt.Errorf("%w: the shared_v2 layout keeps volume documents in tables", ErrPreparation)
+	}
+	ctx, release, err := vol.Lock(ctx, target, vol.FenceMailbox+owner.Mailbox, vol.Exclusive)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	if _, err = doc.Read(); err == nil {
+		// Published: its rows exist or are lost, and lost mail is never replaced by an empty mailbox.
+		return preparedSource(target, owner, address, limits)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	primary := filepath.Base(root) == "users"
+	source, err := PrepareShared(ctx, org, owner, limits, primary)
+	if errors.Is(err, ErrPreparation) && !writeManifest {
+		// No account exists yet, so an earlier attempt's mailbox is unused and takes today's limits.
+		wrote, convergeErr := ConvergeLimitsShared(ctx, org, owner, limits)
+		if convergeErr != nil {
+			return "", convergeErr
+		}
+		if wrote {
+			source, err = PrepareShared(ctx, org, owner, limits, primary)
+		}
+	}
+	if err != nil || !writeManifest {
+		return source, err
+	}
+	if err = vol.PersistJSON(doc, preparedAccount{owner, address, limits, source}); err != nil {
+		return "", fmt.Errorf("%w: %v", ErrPreparation, err)
+	}
+	return source, nil
+}
+
+// stagePrefix starts the name of every preparation's private directory.
+const stagePrefix = ".native-prepare-"
+
+// Stages lists the preparation stages under parent, directories and schemas alike. One
+// exists while its preparation runs, or after a crash.
+func Stages(ctx context.Context, parent string) ([]string, error) {
+	names := map[string]bool{}
+	entries, err := os.ReadDir(parent)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), stagePrefix) {
+			names[e.Name()] = true
+		}
+	}
+	if dbbackend.Postgres() {
+		held, err := dbbackend.DirsUnder(ctx, parent, stagePrefix)
+		if err != nil {
+			return nil, err
+		}
+		for _, name := range held {
+			names[name] = true
+		}
+	}
+	out := make([]string, 0, len(names))
+	for _, name := range slices.Sorted(maps.Keys(names)) {
+		out = append(out, filepath.Join(parent, name))
+	}
+	return out, nil
+}
+
+// RemoveStage deletes one of Stages. The caller excludes running preparations; ctx is the
+// one its fence gave it.
+func RemoveStage(ctx context.Context, stage string) error {
+	if !strings.HasPrefix(filepath.Base(stage), stagePrefix) {
+		return ErrPreparation
+	}
+	return removePreparation(ctx, stage)
+}
+
+// HasPreparation reports whether any storage of account id exists, published or not. An
+// error means unknown, never none. Serving shared_v2 there is none to discard: what an
+// attempt left behind is an empty mailbox's rows, which the next one takes over.
+func HasPreparation(stateRoot, id string) (bool, error) {
+	target := filepath.Join(stateRoot, "users", id)
+	if _, err := os.Lstat(target); err == nil {
+		return true, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	if !dbbackend.Postgres() {
+		return false, nil
+	}
+	for _, path := range preparedTargets(target) {
+		if found, err := dbbackend.Exists(path); err != nil || found {
+			return found, err
+		}
+	}
+	return false, nil
+}
+
+// DiscardPreparation deletes the storage of account id. The caller proves that no account
+// has the ID, that no source was ever acknowledged for it (so no mail reached it), and that
+// no preparation runs. In table mode that proof may be out of date by the time this deletes,
+// so only pending schemas go, and the deleting transaction asks for the account once more.
+func DiscardPreparation(ctx context.Context, stateRoot, id string) error {
+	if !fsutil.SafePathComponent(id) {
+		return ErrPreparation
+	}
+	target := filepath.Join(stateRoot, "users", id)
+	ctx, release, err := vol.Lock(ctx, target, vol.FenceMailbox+id, vol.Exclusive)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if dbbackend.Postgres() && vol.OpenDocument(filepath.Join(target, preparationFile)).IsTable() {
+		return dbbackend.Unstage(ctx, noAccount(stateRoot, id), preparedTargets(target)...)
+	}
+	return removePreparation(ctx, target)
+}
+
+// noAccount refuses to drop storage once an account has id (table mode).
+// users.Store.HoldPreparedStorage is the account transaction's side.
+func noAccount(stateRoot, id string) dbbackend.DropGuard {
+	return func(ctx context.Context, tx *sql.Tx) error {
+		schema, _, err := dbbackend.SchemaName(filepath.Join(stateRoot, volumes.File))
+		if err != nil {
+			return err
+		}
+		var n int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+dbbackend.QuoteIdent(schema)+`.accounts WHERE id=?`, id).Scan(&n); err != nil {
+			return err
+		}
+		if n != 0 {
+			return fmt.Errorf("%w: the storage has an account", ErrPreparation)
+		}
+		return nil
+	}
+}
+
+func removePreparation(ctx context.Context, dir string) error {
+	if dbbackend.Postgres() {
+		if err := dbbackend.Remove(ctx, dir); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return os.RemoveAll(dir)
 }
 
 // validatePreparedDatabases opens existing settled state.db and mailbox.db read-only
@@ -652,6 +880,18 @@ func (p *Prepared) check(owner Owner, address string, limits Limits) (string, er
 	if pa.Owner != owner || pa.Address != address || pa.Limits != limits {
 		return "", ErrPreparation
 	}
+	if org, shared, err := ownerTenant(context.Background(), owner); err != nil {
+		return "", err
+	} else if shared {
+		source, err := preparedShared(context.Background(), org, owner, limits)
+		if err == nil && source != pa.Source {
+			err = ErrPreparation
+		}
+		if err != nil {
+			return "", err
+		}
+		return source, nil
+	}
 	statePath, mailPath := filepath.Join(dir, "state.db"), filepath.Join(dir, "mailbox", "mailbox.db")
 	if p.state == nil {
 		if p.state, p.stateFile, err = openHeld(statePath); err != nil {
@@ -907,7 +1147,13 @@ func openReadOnly(path string) (*sql.DB, error) {
 // ReadUsage reads the usage counters of the mailbox database in dir without
 // a writer, for admission and display.
 func ReadUsage(dir string) (Usage, error) {
-	db, err := openReadOnly(filepath.Join(dir, "mailbox.db"))
+	path := filepath.Join(dir, "mailbox.db")
+	if org, id, shared, err := dbbackend.Tenant(context.Background(), path); err != nil {
+		return Usage{}, err
+	} else if shared {
+		return ReadUsageShared(context.Background(), org, id)
+	}
+	db, err := openReadOnly(path)
 	if err != nil {
 		return Usage{}, err
 	}
@@ -1011,6 +1257,23 @@ func ReadUsageMany(ctx context.Context, dirs []string) (map[string]Usage, error)
 	return out, firstErr
 }
 
+// convergeUnpublished is ConvergeLimits for a mailbox shared_v2 prepared whose document
+// FinishAccountContext has still to write. One without rows, or purged, has nothing to converge.
+func convergeUnpublished(ctx context.Context, owner Owner, limits Limits) (bool, error) {
+	org, shared, err := dbbackend.OwnerTenant(ctx, owner.Issuer, owner.Subject)
+	if errors.Is(err, dbbackend.ErrNotFound) || errors.Is(err, dbbackend.ErrPurged) {
+		return false, nil
+	}
+	if err != nil || !shared {
+		return false, err
+	}
+	wrote, err := ConvergeLimitsShared(ctx, org, owner, limits)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	return wrote, err
+}
+
 // convergeStep lets tests stop ConvergeLimits between its two writes, as a
 // crash would.
 var convergeStep = func() error { return nil }
@@ -1020,7 +1283,8 @@ var convergeStep = func() error { return nil }
 // first, native-mailbox.json last, so a file at the target proves both are.
 // Any earlier value is replaced, so an interrupted run, or one for a quota
 // changed since, completes on the next. A directory never published (no
-// preparation file) has nothing to converge. Reports whether it wrote.
+// preparation file) has nothing to converge but the rows shared_v2 may already
+// hold for it. Reports whether it wrote.
 func ConvergeLimits(ctx context.Context, dir string, owner Owner, limits Limits) (bool, error) {
 	if !limits.valid() || !fsutil.SafePathComponent(owner.Mailbox) || filepath.Base(dir) != owner.Mailbox {
 		return false, ErrPreparation
@@ -1048,7 +1312,7 @@ func ConvergeLimits(ctx context.Context, dir string, owner Owner, limits Limits)
 	}
 	raw, err := doc.Read()
 	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
+		return convergeUnpublished(ctx, owner, limits)
 	}
 	if err != nil {
 		return false, err
@@ -1062,6 +1326,18 @@ func ConvergeLimits(ctx context.Context, dir string, owner Owner, limits Limits)
 	}
 	if p.Limits == limits {
 		return false, nil
+	}
+	if org, shared, err := ownerTenant(ctx, owner); err != nil {
+		return false, err
+	} else if shared {
+		if _, err := ConvergeLimitsShared(ctx, org, owner, limits); err != nil {
+			return false, err
+		}
+		if err := convergeStep(); err != nil {
+			return false, err
+		}
+		p.Limits = limits
+		return true, vol.PersistJSON(doc, p)
 	}
 	db, err := openSQLite(filepath.Join(dir, "mailbox", "mailbox.db"), "mode=rw&_txlock=immediate&_pragma=synchronous(FULL)&_pragma=busy_timeout(5000)")
 	if err != nil {

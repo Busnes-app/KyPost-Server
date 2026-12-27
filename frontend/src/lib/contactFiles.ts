@@ -53,7 +53,10 @@ const maxCardBytes = 64 * 1024 * 1024;
 // The importer removes exactly the one added by the exporter.
 const csvNeedsPrefix = /^'*(?:\s*[=+@-]|[\t\r\n])/;
 
-export async function exportBook(rows: Contact[], format: "csv" | "vcard", groups: Group[] = []) {
+const storedPhoto = (row: Contact) => openPhoto(row.photoRef!);
+
+/** `photo` answers "" to leave a photo out. */
+export async function exportBook(rows: Contact[], format: "csv" | "vcard", groups: Group[] = [], photo = storedPhoto) {
   if (format === "csv") {
     const quote = (v = "") => '"' + (csvNeedsPrefix.test(v) ? "'" : "") + v.replaceAll('"', '""') + '"';
     const csv = [csvHeader, ...rows.map(c =>
@@ -73,6 +76,7 @@ export async function exportBook(rows: Contact[], format: "csv" | "vcard", group
       if (!name) throw new Error("Reload contact groups before exporting.");
       return escapeText(name);
     });
+    const picture = c.photoRef ? await photo(c) : "";
     const lines = ["BEGIN:VCARD", "VERSION:4.0", ...field("FN", c.fn), "N:" + names,
       ...(c.org || c.department ? ["ORG:" + escapeText(c.org ?? "") + ";" + escapeText(c.department ?? "")] : []),
       ...(categories.length ? ["CATEGORIES:" + categories.join(",")] : []),
@@ -88,7 +92,7 @@ export async function exportBook(rows: Contact[], format: "csv" | "vcard", group
       ...(c.phones ?? []).flatMap(p => field("TEL" + param("TYPE", p.label), p.value)),
       ...(c.websites ?? []).flatMap(w => field("URL" + param("TYPE", w.label), w.value)),
       ...(c.addresses ?? []).map(a => "ADR" + param("TYPE", a.label) + ":;;" + [a.street, a.city, a.region, a.postalCode, a.country].map(v => escapeText(v ?? "")).join(";")),
-      ...(c.photoRef ? ["PHOTO:" + await openPhoto(c.photoRef)] : []),
+      ...(picture ? ["PHOTO:" + picture] : []),
       ...field("KEY", c.pgpKey), ...field("KEY;X-KY-SLOT=6", c.pgpKeyV6), "END:VCARD", ""];
     const card = new Blob([lines.join("\r\n")]);
     size += card.size;
@@ -98,8 +102,8 @@ export async function exportBook(rows: Contact[], format: "csv" | "vcard", group
   return new Blob(cards, { type: "text/vcard" });
 }
 
-export async function downloadBook(rows: Contact[], format: "csv" | "vcard", groups: Group[]) {
-  const file = await exportBook(rows, format, groups);
+export async function downloadBook(rows: Contact[], format: "csv" | "vcard", groups: Group[], photo = storedPhoto) {
+  const file = await exportBook(rows, format, groups, photo);
   const link = document.createElement("a");
   link.href = URL.createObjectURL(file);
   link.download = format === "csv" ? "contacts.csv" : "contacts.vcf";

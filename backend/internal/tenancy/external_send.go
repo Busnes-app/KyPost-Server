@@ -131,6 +131,31 @@ func SetSendDomains(ctx context.Context, db *sql.DB, domains []string, now time.
 	return err
 }
 
+// ErrNoSendDomains: the suite's list of mail domains is missing or too old to tell who is outside.
+var ErrNoSendDomains = errors.New("the list of mail domains is missing or too old")
+
+// SendDomains is the suite's list of mail domains, for a caller that must not take somebody on
+// Krotri for an outsider.
+func SendDomains(ctx context.Context, db *sql.DB) ([]string, error) {
+	var raw string
+	var polled, now int64
+	err := db.QueryRowContext(ctx, `SELECT domains_json, polled_at, unixepoch() FROM send_domains WHERE id=1`).Scan(&raw, &polled, &now)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNoSendDomains
+	}
+	if err != nil {
+		return nil, err
+	}
+	var domains []string
+	if err := json.Unmarshal([]byte(raw), &domains); err != nil {
+		return nil, err
+	}
+	if age := now - polled; len(domains) == 0 || age < -60 || age > int64(StaleAfter/time.Second) {
+		return nil, ErrNoSendDomains
+	}
+	return domains, nil
+}
+
 // ExternalRecipients classifies exact domains, never suffixes, display names or
 // client-supplied internal flags. Callers pass parsed SMTP envelope addresses.
 func ExternalRecipients(ctx context.Context, db *sql.DB, recipients, localDomains []string, now time.Time) ([]string, error) {

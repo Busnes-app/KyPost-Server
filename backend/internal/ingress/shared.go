@@ -12,7 +12,7 @@ import (
 // database redesign PR 3c): the runtime role's DELETE would reach only the
 // rows of the capability it holds, so the tenant-wide expiry runs in
 // kypost_ingress.sys_prune_mail_blocks, whose cutoffs are the database clock
-// and the fixed 30-day window. No runtime path calls it until the cutover.
+// and the fixed 30-day window. No runtime path calls it until its area moves.
 func PruneMailBlocksShared(ctx context.Context) (int64, error) {
 	return pruneShared(ctx, `SELECT kypost_ingress.sys_prune_mail_blocks()`)
 }

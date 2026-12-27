@@ -161,6 +161,12 @@ func openPushAuth(scope, table, rowID, stored string) (string, error) {
 }
 
 func hasSealedPushAuthDB(db *sql.DB) (bool, error) {
+	if shared, err := dbbackend.ServesShared(context.Background()); err != nil || shared {
+		if err != nil {
+			return false, err
+		}
+		return sealedPushAuthShared(context.Background()) // every account's at once
+	}
 	for _, table := range []string{"notifications", "native_devices"} {
 		var one int
 		err := db.QueryRow(`SELECT 1 FROM ` + table + ` WHERE auth LIKE '` + pushAuthPrefix + `%' LIMIT 1`).Scan(&one)
@@ -335,6 +341,9 @@ func sealStoredPushAuth(db *sql.DB) error {
 func sealStoredPushAuthDB(ctx context.Context, db *sql.DB, pg bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if shared, err := dbbackend.ServesShared(ctx); err != nil || shared {
+		return err // subscriptions live in user-state scopes there, which only ever store sealed secrets
 	}
 	if _, keyErr := loadPushAuthKey(); keyErr != nil {
 		if sealed, err := hasSealedPushAuthDB(db); err != nil {

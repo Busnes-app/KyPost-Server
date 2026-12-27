@@ -25,14 +25,25 @@
     ["bob@xn--bcher-kva.test", "bob@xn--bcher-kva.test"],
     ["bob@straße.test", "bob@xn--strae-oqa.test"],
     ["bob@ｏｕｔｓｉｄｅ.test", "bob@outside.test"],
-    ["bob@outside。test", "bob@outside.test"]
+    ["bob@outside。test", "bob@outside.test"],
+    [" Bob  <bob@outside.test> ", "bob@outside.test"],
+    ["o'brien@outside.test", "o'brien@outside.test"],
+    ["bob@ab--cd.test", "bob@ab--cd.test"],
+    ["bob@ab--cd.bücher.test", "bob@ab--cd.xn--bcher-kva.test"],
+    ["bob@lllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll.lllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll", "bob@lllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll.lllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll"],
+    ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb@outside.test", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb@outside.test"]
   ],
   "refused": [
     "", "bob", "@outside.test", "bob@", "bob@outside.test eve", "bob@outside.test eve@other.test",
     "bob@outside.test,eve@other.test", "\"b ob\"@outside.test", "\"bob <bob@outside.test>", "bob@outside.test (Bob",
     ".bob@outside.test", "bob.@outside.test", "b..ob@outside.test", "bob@.outside.test", "bob@outside.test.",
     "bob@outside..test", "bob@-outside.test", "bob@[192.0.2.1]", "bob@eve@outside.test", "bob@out\u0000side.test", "bob@outside.test/x",
-    "bob @ outside.test", "bob@ outside.test", "Bob <bob@ outside.test>", "bob@192.0.2.1", "böb@outside.test"
+    "bob @ outside.test", "bob@ outside.test", "Bob <bob@ outside.test>", "bob@192.0.2.1", "böb@outside.test",
+    "<bob@outside.test> eve@other.test", "<bob@outside.test> <eve@other.test>", "<bob@outside.test>, <eve@other.test>",
+    "<bob@outside.test> eve", "<bob@outside.test> \"eve\"", "<eve@other.test", "Bob <bob@outside.test", "bob@outside.test <",
+    "<<bob@outside.test>", "<bob@outside.test>>", "bob@outside.test>", "<>", "bob@outside.-test", "bob@outside.test-",
+    "bob@llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll.test", "bob@outside.llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb@outside.test", "bob@lllllllllllllllllllllllllllllllllllllllllllllllll.lllllllllllllllllllllllllllllllllllllllllllllllll.lllllllllllllllllllllllllllllllllllllllllllllllll.lllllllllllllllllllllllllllllllllllllllllllllllll.lllllllllllllllllllllllllllllllllllllllllllllllll.test",
+    "bob@א\u200cב.test"
   ],
-  "unconvertible": ["bob@bü\u200bcher\u2028.test", "bob@\u0301b.test", "bob@xn--.bücher.test"]
+  "unconvertible": ["bob@bü\u200bcher\u2028.test", "bob@\u0301b.test", "bob@xn--.bücher.test", "bob@אb.test"]
 }

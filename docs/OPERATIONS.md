@@ -32,10 +32,10 @@ and message delivery separately to establish progress and capacity.
 
 `kypost-server shared-v2 provision` prepares a PostgreSQL 18 database for the
 shared-table layout of the database redesign
-([spec](superpowers/specs/2026-12-20-kypost-db-redesign.md)). It is an operator
-tool for staging the later migration. Nothing in this release reads the new
-schemas, and the server refuses to start on a provisioned database
-(`storage_layout = shared_v2`). It needs:
+([spec](superpowers/specs/2026-12-20-kypost-db-redesign.md)). A
+multi-tenant server serves the layout its database records
+(`storage_layout = shared_v2`); a single-tenant one refuses such a database. An
+existing database is never converted. Provisioning needs:
 
 - `--database-url-file`: a file holding a **superuser** URL (creating a
   `BYPASSRLS` role requires one). This is not the runtime `KYPOST_DATABASE_URL`.
@@ -45,8 +45,62 @@ schemas, and the server refuses to start on a provisioned database
 - `--purge-verify-keys`: lines of `<key id> <cell> <hex Ed25519 public key>`,
   the purge authority's verify keys.
 
-It refuses a database that still holds per-user `kypost_f_*` schemas. Rerunning
-it is safe and is how keys rotate: keys absent from the files are deactivated.
+Start with a new, empty database (encoding `UTF8`, locale `C`): provisioning
+creates every table, in one transaction. A database a server of today's layout
+has used is refused, not converted. The database must belong to a superuser or
+to `kypost_owner`. Give it object storage of its own (a bucket or prefix no other
+database used): a server takes a new database beside another one's restore marks
+for a restored one and refuses to start.
+
+KyPost's six roles belong to the whole PostgreSQL cluster, not to one database.
+So also for a new, empty database, provisioning refuses when one of them is a
+member of another role, or when anybody but a superuser is a member of one,
+directly or through other roles. It names both roles: `REVOKE` the membership
+and run it again.
+
+Run it again to rotate keys (keys absent from the files are deactivated) and for
+a release that changes tables, because the runtime role cannot create or change
+them. Use that release's image, before its servers start. A rerun locks tables
+until it is done, so do it in a maintenance window. If a table is in use, or
+another database of the cluster is being provisioned and keeps one of KyPost's
+roles, it waits about three seconds for it, then gives up, changes nothing and
+says so. A second run in the same database waits until the first one is done.
+
+The database keeps a list of the releases it was provisioned for
+(`kypost_catalog.releases`), so servers of the release before still start during a
+rollout.
+
+Provisioning creates two login roles for the servers. `kypost` reads and writes
+only what a signed capability allows, one tenant at a time. `kypost_system` sees
+every tenant's rows, but only in the tables that
+[system_areas.txt](../backend/internal/dbbackend/sharedv2/system_areas.txt)
+lists; mail, mailbox state and the capability keys are not among them. The list
+gets shorter with each release, and the role goes when it is empty. Give each
+role its own password; provisioning sets none. PostgreSQL does not write the
+parameters of their statements to its log, also when it logs slow ones.
+Don't widen these roles: a server refuses to start, and names the role, when one is a
+superuser, bypasses row security or is a member of another role.
+Provisioning also records who owns and may use what in KyPost's schemas, with their row
+security, and who owns the database and may create something in it (not who may connect).
+A server refuses to start, and names up to five differences, when that is no longer so: a
+grant more or less, also to a role of your own, another owner, or a changed or switched-off
+policy. Outside KyPost's schemas, give its roles nothing, and PUBLIC nothing that PostgreSQL
+doesn't give it itself: server and provisioning refuse that. Take the change back, or run the provisioning again, with the image of
+the newest release that provisioned this database. Do the latter also if a new major version
+of PostgreSQL words the policies differently.
+
+A rerun also refuses, and names what it found, when:
+
+- something in KyPost's schemas belongs to another role, or is granted to
+  `PUBLIC` or to a role KyPost does not have. Provisioning works there as a
+  superuser, so it accepts only what it made itself;
+- somebody else could still put something there: `CREATE` on one of the schemas
+  or on the database, `TRIGGER` or `REFERENCES` on a table, a grant that may be
+  passed on or was made by another role than the owner, or default privileges
+  for KyPost's schemas or roles;
+- a schema is gone: restore the database from a backup;
+- a newer release provisioned the database: use that release's image.
+
 `kypost-server shared-v2 check`, run with the runtime role's
 `KYPOST_DATABASE_URL`, fails unless that role is contained (no superuser, no
 `BYPASSRLS`, no `CREATE`, no access to the key table) and a forged capability is
@@ -69,15 +123,26 @@ refuses a start without it in most cases, not in all.
    known one, its application. KyPost's servers have an empty one.
 2. With the cell's own environment, keys and image version, run
    `kypost-server fence-restored-database`. It prints a report and exits non-zero.
+   On the shared-table layout add `--database-url-file <file>` here and in step 3,
+   a file holding a **superuser** URL of the restored database, as `shared-v2
+   provision` takes: the servers' roles cannot change every organisation's mail.
+   Delete the file afterwards.
    Every connection it uses is read-only for PostgreSQL, so it changes nothing, not
    even the tables of an older version. Keep the report: it lists the access the
-   next step removes.
+   next step removes. `restoreSeen` says whether the bucket's restore mark shows that this
+   database was restored. If it is `false`, check that the URL is not the live database's.
 3. Run it again with `--confirm <cell> --reason <text>`, the cell as `KY_CELLS`
    names it. The reason and the report go to the audit log before the first
    change. If it stops, keep everything stopped and repeat the same command until
-   it says it has fenced. A server of this version or a newer one that starts
+   it says it has fenced. While `restoreSeen` is `false` it changes nothing, so that it can't
+   fence the live database by mistake. If you are sure that this is the restored one, add
+   `--without-restore-mark`: after a backup that was only minutes old, with a new bucket that
+   has no marks, or to run it again after it finished. A server of this version or a newer one that starts
    meanwhile waits for it to end and sends nothing; an older one does not wait.
 4. Start KyPost with `KYPOST_NATIVE_RESTORE_RELEASE=true`. Native mail is held.
+   Until the release nothing is deleted from storage: organisations deleted and people
+   erased since the backup are only written down, and their data goes right after it. The
+   content of deleted messages stays 15 days more, counted from the restore.
    Follow [the release of a hosted cell](RESTORE.md#releasing-a-hosted-cell-or-more-than-256-people)
    as a staff administrator: challenge, resync, parts, repair, release. It is refused until KyIdentity has
    answered since the restore. Afterwards stop KyPost, remove the variable, run
@@ -86,11 +151,20 @@ refuses a start without it in most cases, not in all.
 5. Go through the report's two lists of removed access, [as described below](#access-that-the-report-lists),
    and re-check what it says it does not cover.
 
+On a PostgreSQL server that other applications share, the command holds nothing of
+theirs up for long: each mailbox and each account's state has a short transaction of
+its own. Only three cover every account at once: the notes of paired phones, local
+passwords and then sign-in tokens. With PostgreSQL on the same machine, the first
+took 0.2 seconds for 25,000 phones, the most it notes. The other two took 2.6 and 1.1
+seconds for 10,000 accounts, each with a password. Allow several times that over a
+network. While one of them is open, PostgreSQL keeps what finished serializable transactions of
+every database on the server read, so don't run it in the others' busiest hour.
+
 Its last step, after every fence and the release's marker, lets KyPost start again
 on this database. A run that ends before that leaves every start refused.
 
 It refuses, changing nothing, when another session is connected, when `--confirm`
-names another cell, and when the database holds a table, document or setting this
+names another cell, when nothing shows that the database was restored, and when the database holds a table, document or setting this
 version does not know or a key that does not open (`refusals`): use the version that ran
 before the restore, or a newer one. It also stops, changing nothing, when the
 tables are too old for this version to read: then use the version that ran before
@@ -113,7 +187,8 @@ The report (IDs, counts and public keys; no address, subject or secret):
   [candidates to confirm](#access-that-the-report-lists), not a list to add back.
 - `changesMissingSince`: everything up to this time was restored; changes after it are
   missing or may be. Empty if KyPost never set its mark in this database.
-- `missingBodies`: messages per mailbox whose content the bucket no longer holds.
+- `missingBodies`: messages per mailbox whose content the bucket no longer holds, and
+  `missingBodiesTotal`, their number altogether.
 - `dkim`: the DNS records the restored signing keys need. `receiptKeys`: the
   receipt signing keys and their restored state.
 - `notCovered`: read it every time. Above all, a single message deleted for good
@@ -135,7 +210,8 @@ an entry is added again, nobody has that access. For each one:
   changes shows no `receiving gateway revoke` or `retire` for it since then. KyPost logs
   these commands only in the output of the command itself. If anything is unclear, make a
   new key on the host with `receiving gateway keygen` and add that one.
-- **Confirm the shared mailboxes before the release** (step 4 above). A mailbox passes to
+- **Confirm the shared mailboxes before the release** (step 4 above;
+  [the calls](RESTORE.md#confirming-the-members-of-a-shared-mailbox)). A mailbox passes to
   a member when its owner is deleted, and only people on the confirmed list can take it.
   A mailbox whose owner was only deleted stays with them until the list is saved.
   While native mail is held, the erasure of an owner waits for that list, and the log
@@ -209,7 +285,8 @@ protection: it stops one of the two, and that can be the live one. If it happene
 2. If the live cell runs, leave it running. If it refuses to start, its mark is only
    behind the copy's. It still has to be fenced: treat it as a restore and run the command.
 3. Look for messages whose content is missing or damaged. For each affected object, bring
-   back the version from before the copy started (the bucket keeps old versions for 35 days).
+   back the version from before the copy started ([how long the bucket
+   keeps old versions](#how-long-the-bucket-keeps-hidden-files)).
 
 A new database whose very first start is interrupted within its first moments is
 refused as well: it has one store and no mark. `fence-restored-database` cannot help,
@@ -225,8 +302,24 @@ a write that storage carries out late cannot put an older mark in its place. Aft
 one, KyPost deletes the lower ones. The name is random, is made with the first mark and stays
 in the database (`restore_id` in the state store's `meta`), so a restored database still finds
 its marks. The objects are outside `cells/`, so no purge, orphan check or storage report meets
-them. The deleted ones, about 24,000 versions and delete markers in 35 days, expire with the
+them. The deleted ones, about 700 versions and delete markers a day, expire with the
 bucket's other noncurrent versions. Never expire a current object under `<prefix>/restore/`.
+
+### How long the bucket keeps hidden files
+
+On a hosted server the bucket's rule for noncurrent versions decides how long a hidden file
+stays, usually 35 days. KyPost can't read that rule. `KYPOST_S3_VERSION_DAYS` tells it the
+number, and the date in the staff purge status counts with it, up to the next midnight UTC.
+The log says the number at start. To shorten the time, for example to 32 days:
+
+1. Change the bucket's rule and read it back.
+2. Only when it is in force, set `KYPOST_S3_VERSION_DAYS=32` and restart KyPost.
+
+The other way round, the status promises an erasure earlier than it happens. To lengthen the
+time, do it in reverse: the setting first, then the rule. Dates already written down stay,
+and a longer rule also holds what was hidden before it. So after lengthening, add the
+difference to every date that is still to come.
+Without the setting KyPost counts 35 days, so a server that keeps 35 needs nothing.
 
 ### Body size histogram
 
@@ -342,7 +435,8 @@ upgrade/rollback matrix. Take a backup before upgrading — see
 With PostgreSQL replicas ([Replicas on one host](RUNNING.md#replicas-on-one-host)) use
 `docker compose pull && docker compose stop kypost-server && docker compose up -d --wait`
 instead of `update-host.sh`, which refuses replicas: mixed versions are not supported, so an
-upgrade is a short full outage.
+upgrade is a short full outage. All servers stop before the first new one starts; an older
+one beside a newer one can leave a new person's mailbox unusable.
 
 On PostgreSQL each account has its own tables. A release that changes them changes every
 account's once, one after the other, after the first start: about a minute for 300 people,

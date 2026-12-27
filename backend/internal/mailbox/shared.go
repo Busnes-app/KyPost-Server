@@ -41,20 +41,22 @@ func mailboxScope(org, mailbox string) dbbackend.Scope {
 // PrepareShared publishes an empty shared_v2 mailbox in one transaction of
 // three INSERTs: the parent row, its default folders and its user-state scope
 // (scope_kind "user" for a user's primary mailbox, whose ID is the user's,
-// "mailbox" for an extra one). A retry with the same owner and limits is a
-// no-op; any other existing row is ErrPreparation.
-func PrepareShared(ctx context.Context, org string, owner Owner, limits Limits, primary bool) error {
+// "mailbox" for an extra one), bound to the mail source it returns. A retry
+// with the same owner and limits changes nothing and returns the same source;
+// any other existing row, a scope that began without a mailbox included, is
+// ErrPreparation.
+func PrepareShared(ctx context.Context, org string, owner Owner, limits Limits, primary bool) (source string, err error) {
 	if !validText(org, 256) || !validText(owner.Issuer, 2048) || !validText(owner.Subject, 512) ||
 		!fsutil.SafePathComponent(owner.Mailbox) || !limits.valid() {
-		return errors.New("invalid mailbox identity or limits")
+		return "", errors.New("invalid mailbox identity or limits")
 	}
 	namespace, err := fsutil.NewUUIDv4()
 	if err != nil {
-		return err
+		return "", err
 	}
 	generation, err := fsutil.NewUUIDv4()
 	if err != nil {
-		return err
+		return "", err
 	}
 	kind := "mailbox"
 	if primary {
@@ -70,17 +72,11 @@ func PrepareShared(ctx context.Context, org string, owner Owner, limits Limits, 
 			namespace, generation, now); err != nil {
 			return err
 		}
-		var got Owner
-		var gotLimits Limits
-		var status string
-		if err := tx.QueryRow(ctx, `SELECT issuer, subject, mailbox_id, status, message_bytes_limit, payload_bytes_limit, records_limit
- FROM kypost_mail.mailboxes WHERE org_id = $1 AND mailbox_id = $2`, org, owner.Mailbox).Scan(
-			&got.Issuer, &got.Subject, &got.Mailbox, &status, &gotLimits.MessageBytes, &gotLimits.PayloadBytes, &gotLimits.Records); err != nil {
+		namespace, _, err := mailboxRowShared(ctx, tx, org, owner, limits)
+		if err != nil {
 			return err
 		}
-		if got != owner || gotLimits != limits || status != "active" {
-			return ErrPreparation
-		}
+		source = MailSource(owner, namespace)
 		if _, err := tx.Exec(ctx, `INSERT INTO kypost_mail.folders (org_id, mailbox_id, name)
  SELECT $1, $2, f FROM pg_catalog.unnest($3::text[]) AS f ON CONFLICT DO NOTHING`, org, owner.Mailbox, defaultFolders); err != nil {
 			return err
@@ -88,18 +84,107 @@ func PrepareShared(ctx context.Context, org string, owner Owner, limits Limits, 
 		if err := dbbackend.Rescope(ctx, tx, dbbackend.Scope{Kind: dbbackend.ScopeState, OrgID: org, EntityID: owner.Mailbox}); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `INSERT INTO kypost_user_state.scopes (org_id, scope_id, scope_kind, status, created_at)
- VALUES ($1, $2, $3, 'active', $4) ON CONFLICT DO NOTHING`, org, owner.Mailbox, kind, now)
-		return err
+		if _, err := tx.Exec(ctx, `INSERT INTO kypost_user_state.scopes (org_id, scope_id, scope_kind, status, mail_source, created_at)
+ VALUES ($1, $2, $3, 'active', $4, $5) ON CONFLICT DO NOTHING`, org, owner.Mailbox, kind, source, now); err != nil {
+			return err
+		}
+		return checkScopeShared(ctx, tx, org, owner.Mailbox, source)
 	})
 	if dbbackend.IsLockWait(err) {
 		// A directory-sync burst waits at most this long for one mailbox; the
 		// request answers 503 with Retry-After (MarkBusy) and the sync
 		// retries, rather than parking the account as uncertain.
 		dbbackend.MarkBusy(ctx)
-		return fmt.Errorf("%w: mailbox preparation", state.ErrFenceWait)
+		return "", fmt.Errorf("%w: mailbox preparation", state.ErrFenceWait)
+	}
+	if err != nil {
+		return "", err
+	}
+	return source, nil
+}
+
+// mailboxRowShared reads the active parent row bound to owner and limits, and
+// its tokens; anything else is ErrPreparation.
+func mailboxRowShared(ctx context.Context, tx pgx.Tx, org string, owner Owner, limits Limits) (namespace, generation string, err error) {
+	var got Owner
+	var gotLimits Limits
+	var status string
+	err = tx.QueryRow(ctx, `SELECT issuer, subject, mailbox_id, status, message_bytes_limit, payload_bytes_limit, records_limit,
+ namespace_token, ref_gen_token FROM kypost_mail.mailboxes WHERE org_id = $1 AND mailbox_id = $2`, org, owner.Mailbox).Scan(
+		&got.Issuer, &got.Subject, &got.Mailbox, &status, &gotLimits.MessageBytes, &gotLimits.PayloadBytes, &gotLimits.Records,
+		&namespace, &generation)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", ErrPreparation
+	}
+	if err != nil {
+		return "", "", err
+	}
+	if got != owner || gotLimits != limits || status != "active" || namespace == "" || !validReferenceGeneration(generation) {
+		return "", "", ErrPreparation
+	}
+	return namespace, generation, nil
+}
+
+// checkScopeShared requires the mailbox's user-state scope to be active and
+// bound to source, under the scope's capability (Rescope).
+func checkScopeShared(ctx context.Context, tx pgx.Tx, org, id, source string) error {
+	var status, bound string
+	err := tx.QueryRow(ctx, `SELECT status, mail_source FROM kypost_user_state.scopes WHERE org_id = $1 AND scope_id = $2`, org, id).Scan(&status, &bound)
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && (status != "active" || bound != source) {
+		return ErrPreparation
 	}
 	return err
+}
+
+// preparedShared is a prepared mailbox's mail source: what the per-user
+// databases' checks read, from the owner's rows.
+func preparedShared(ctx context.Context, org string, owner Owner, limits Limits) (source string, err error) {
+	err = dbbackend.ScopedTx(ctx, mailboxScope(org, owner.Mailbox), dbbackend.TxOptions{ReadOnly: true}, func(ctx context.Context, tx pgx.Tx) error {
+		namespace, _, err := mailboxRowShared(ctx, tx, org, owner, limits)
+		if err != nil {
+			return err
+		}
+		source = MailSource(owner, namespace)
+		if err := dbbackend.Rescope(ctx, tx, dbbackend.Scope{Kind: dbbackend.ScopeState, OrgID: org, EntityID: owner.Mailbox}); err != nil {
+			return err
+		}
+		return checkScopeShared(ctx, tx, org, owner.Mailbox, source)
+	})
+	return source, err
+}
+
+// ownerTenant is dbbackend.OwnerTenant; an owner no organization is bound to
+// has no prepared mailbox.
+func ownerTenant(ctx context.Context, owner Owner) (org string, shared bool, err error) {
+	org, shared, err = dbbackend.OwnerTenant(ctx, owner.Issuer, owner.Subject)
+	if errors.Is(err, dbbackend.ErrNotFound) {
+		err = ErrPreparation
+	}
+	return org, shared, err
+}
+
+// openOwnerShared is OpenExisting serving shared_v2; shared is false on
+// today's layout.
+func openOwnerShared(owner Owner, limits Limits, source string) (s *Store, shared bool, err error) {
+	ctx := context.Background()
+	org, shared, err := ownerTenant(ctx, owner)
+	if err != nil || !shared {
+		return nil, shared, err
+	}
+	if s, err = OpenShared(ctx, org, owner, limits); err != nil {
+		return nil, true, err
+	}
+	if MailSource(s.owner, s.namespace) != source {
+		_ = s.Close()
+		return nil, true, ErrPreparation
+	}
+	return s, true, nil
+}
+
+// MailSource is the source an account's state is bound to: its mailbox's
+// owner and namespace.
+func MailSource(owner Owner, namespace string) string {
+	return (&Client{store: &Store{owner: owner, namespace: namespace}}).MailSourceIdentity()
 }
 
 // PrepareFenceWait bounds PrepareShared's wait for its mailbox's lock (spec
@@ -117,23 +202,9 @@ func OpenShared(ctx context.Context, org string, owner Owner, limits Limits) (*S
 	scope := mailboxScope(org, owner.Mailbox)
 	s := &Store{db: dbbackend.FailingDB(errSharedPending), owner: owner, limits: limits, postgres: true, table: true, shared: &scope}
 	err := dbbackend.ScopedTx(ctx, scope, dbbackend.TxOptions{ReadOnly: true}, func(ctx context.Context, tx pgx.Tx) error {
-		var got Owner
-		var gotLimits Limits
-		var status string
-		err := tx.QueryRow(ctx, `SELECT issuer, subject, mailbox_id, status, message_bytes_limit, payload_bytes_limit, records_limit,
- namespace_token, ref_gen_token FROM kypost_mail.mailboxes WHERE org_id = $1 AND mailbox_id = $2`, org, owner.Mailbox).Scan(
-			&got.Issuer, &got.Subject, &got.Mailbox, &status, &gotLimits.MessageBytes, &gotLimits.PayloadBytes, &gotLimits.Records,
-			&s.namespace, &s.referenceGeneration)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrPreparation
-		}
-		if err != nil {
-			return err
-		}
-		if got != owner || gotLimits != limits || status != "active" || s.namespace == "" || !validReferenceGeneration(s.referenceGeneration) {
-			return ErrPreparation
-		}
-		return nil
+		var err error
+		s.namespace, s.referenceGeneration, err = mailboxRowShared(ctx, tx, org, owner, limits)
+		return err
 	})
 	if err != nil {
 		_ = s.db.Close()
@@ -194,17 +265,19 @@ func (s *Store) appendSharedTx(ctx context.Context, a appendShared) (int64, erro
 			// A retired message (sys_retire_mailbox_rows) leaves its receipt
 			// as the bare delivery key (envelope and digest empty, message 0):
 			// a replay of that delivery is answered as delivered, ID 0, and
-			// nothing is stored. Callers ignore Import's ID.
-			err := tx.QueryRow(ctx, `SELECT r.envelope, r.digest, r.message_id, COALESCE(m.copy_id, '') FROM kypost_mail.receipts AS r
+			// nothing is stored. Callers ignore Import's ID. A deleted one kept
+			// its digest but not the envelope (expungeShared).
+			var deleted bool
+			err := tx.QueryRow(ctx, `SELECT r.envelope, r.digest, r.message_id, COALESCE(m.copy_id, ''), COALESCE(m.body_state = 0, FALSE) FROM kypost_mail.receipts AS r
  LEFT JOIN kypost_mail.messages AS m ON m.org_id = r.org_id AND m.mailbox_id = r.mailbox_id AND m.id = r.message_id AND m.mailbox_id = $2
  WHERE r.org_id = $1 AND r.mailbox_id = $2 AND r.gateway = $3 AND r.delivery = $4`,
-				s.org(), s.mbx(), a.gateway, a.delivery).Scan(&oldEnvelope, &oldDigest, &id, &oldCopyID)
+				s.org(), s.mbx(), a.gateway, a.delivery).Scan(&oldEnvelope, &oldDigest, &id, &oldCopyID, &deleted)
 			if err == nil && oldDigest == "" {
 				return nil
 			}
 			if err == nil {
 				legacyMatch := oldCopyID == "" && a.copy.id == "" && a.copy.digest != "" && oldDigest == a.copy.digest
-				if oldEnvelope != a.envelope || oldDigest != a.digest && !legacyMatch || oldCopyID != "" && a.copy.id != "" && oldCopyID != a.copy.id {
+				if !deleted && oldEnvelope != a.envelope || oldDigest != a.digest && !legacyMatch || oldCopyID != "" && a.copy.id != "" && oldCopyID != a.copy.id {
 					return ErrConflict
 				}
 				return nil
@@ -252,7 +325,11 @@ func (s *Store) appendSharedTx(ctx context.Context, a appendShared) (int64, erro
 				at = a.imported.Received.UTC()
 			}
 		}
-		if id, err = s.insertMessageShared(ctx, tx, newMessage{folder: a.folder, raw: a.raw, stored: a.stored, pending: a.pending,
+		labels, err := json.Marshal(a.verdict.marks)
+		if err != nil {
+			return err
+		}
+		if id, err = s.insertMessageShared(ctx, tx, newMessage{folder: a.folder, labels: string(labels), raw: a.raw, stored: a.stored, pending: a.pending,
 			isPGP: a.isPGP, digest: a.digest, headers: headers, subject: subject, at: at.Format(time.RFC3339), seen: seen, starred: starred, draft: a.draft,
 			copyID: a.copy.id}); err != nil {
 			return err
@@ -386,12 +463,14 @@ func (s *Store) insertMessageShared(ctx context.Context, tx pgx.Tx, m newMessage
 
 // committing marks p's object as the orphan sweep's to judge from here on:
 // the commit's outcome may be unknown even on error (commitBody).
-func committing(p *pendingBody) error {
-	if p == nil {
-		return nil
+func committing(bodies ...*pendingBody) error {
+	named := false
+	for _, p := range bodies {
+		if p != nil {
+			p.committing, named = true, true
+		}
 	}
-	p.committing = true
-	if bodyCommitHook != nil {
+	if named && bodyCommitHook != nil {
 		return bodyCommitHook()
 	}
 	return nil
@@ -437,6 +516,7 @@ func (s *Store) applyVerdictShared(ctx context.Context, tx pgx.Tx, id int64, at 
 		seen[strings.ToLower(l)] = true
 		labels = append(labels, l)
 	}
+	labels = append(labels, v.marks...)
 	sort.Strings(labels)
 	encoded, err := json.Marshal(labels)
 	if err != nil {
@@ -897,12 +977,15 @@ func (s *Store) relocateShared(ctx context.Context, folder string, id int64, tar
 		if target != "" {
 			return s.changeShared(ctx, tx, id, target, false)
 		}
-		return nil
+		// Its sorting history and the notifications waiting for phones name it too.
+		_, err = tx.Exec(ctx, `SELECT kypost_mail.sys_forget_messages($1)`, []int64{id})
+		return err
 	})
 }
 
 // sharedExpungeRow tombstones a message row: only its digest stays (an
-// outbox receipt checks its filed Sent copy against it), and expunged_at
+// outbox receipt checks its filed Sent copy against it, a repeated delivery
+// its bytes), and expunged_at
 // starts BodyRetention before sys_retire_mailbox_rows removes the row.
 const sharedExpungeRow = `UPDATE kypost_mail.messages SET body_state = 0, size_bytes = 0, is_pgp = FALSE, sender = '',
  subject = '', sent_to = '', cc = '', bcc = '', at_utc = '', labels = '[]', thread_own = NULL, thread_refs = NULL,
@@ -912,6 +995,7 @@ const sharedExpungeRow = `UPDATE kypost_mail.messages SET body_state = 0, size_b
 func (s *Store) expungeShared(ctx context.Context, tx pgx.Tx, id int64) error {
 	for _, q := range []string{
 		`DELETE FROM kypost_mail.shared_reads WHERE org_id = $1 AND mailbox_id = $2 AND message_id = $3`,
+		`UPDATE kypost_mail.receipts SET envelope = '' WHERE org_id = $1 AND mailbox_id = $2 AND message_id = $3`,
 		sharedExpungeRow,
 	} {
 		if _, err := tx.Exec(ctx, q, s.org(), s.mbx(), id); err != nil {
