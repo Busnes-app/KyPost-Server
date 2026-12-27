@@ -5,6 +5,8 @@ import type { DraftComposePayload, InboxFolder } from "../../app/types";
 // its decrypted counterpart, and the list's sort/swipe state.
 export type InboxEmail = {
   receipt?: string;
+  /** The delivery receipt's recipients, once the body is loaded; empty when it could not be. */
+  deliveredTo?: string[];
   messageId: string;
   sender: string;
   sentTo?: string;
