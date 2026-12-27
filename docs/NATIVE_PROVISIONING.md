@@ -522,7 +522,7 @@ domain belongs to; the platform's own domain set above never holds one.
   `<the holder's own address>.<scope>.holder.invalid`: it stays theirs only while the domain is
   their organization's and KyIdentity names them as its account holder. If it names nobody, or
   somebody else, the mail is quarantined; while a newer entry of the organization is only half
-  read, the mail waits. The ledger holds no such key.
+  read, the mail waits, and a sender is told to try again later. The ledger holds no such key.
 - **When the domain goes.** Its addresses become disabled within a minute and delivered mail stays.
   While the proof is only gone for a while (`lapsed`) they stay active, and
   [receiving](RECEIVING_SETUP.md#customers-own-domains) ends after 7 days. If the same organization

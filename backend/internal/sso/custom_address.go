@@ -328,7 +328,13 @@ func (s *LifecycleStore) addressOrHolder(ctx context.Context, address string) (N
 // (RFC 5321, 4.5.1; RFC 2142). Its key names the domain's scope (holderSuffix).
 func (s *LifecycleStore) holderAddress(ctx context.Context, address string, d CustomDomain) (x NativeAddress, err error) {
 	local, _, _ := strings.Cut(strings.ToLower(address), "@")
-	if local != "postmaster" && local != "abuse" || d.HolderSubject == "" {
+	if local != "postmaster" && local != "abuse" || d.Scope == "" {
+		return NativeAddress{}, nil
+	}
+	if !d.HolderKnown {
+		return NativeAddress{}, errHolderUnknown // "try again later", not "no such address"
+	}
+	if d.HolderSubject == "" {
 		return NativeAddress{}, nil
 	}
 	err = s.authority().View(ctx, func(r authorityReader) error {
