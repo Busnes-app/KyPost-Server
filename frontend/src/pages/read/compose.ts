@@ -6,7 +6,7 @@
 // does not fire its tracking pixels the moment they press Reply.
 
 import { processEmailHtml } from "../../lib/emailHtml";
-import { displayBody } from "./body";
+import { displayBody, displaySubject } from "./body";
 import { firstAddressFromText, listAddressesFromText, plusBase } from "../../lib/addressText";
 import type { DecryptedView, InboxEmail } from "./types";
 import { formatTimestamp } from "./format";
@@ -32,6 +32,11 @@ export function escapeHtml(value: string): string {
     .replaceAll("'", "&#39;");
 }
 
+/** Plain text as the editor holds it: one block per line, with its runs of spaces. */
+function textLines(text: string, tag: "p" | "blockquote"): string {
+  return text.trimEnd().split(/\r?\n/).map((line) => `<${tag}>${escapeHtml(line).replace(/ (?= )/g, "\u00a0") || "<br>"}</${tag}>`).join("");
+}
+
 // decrypted is the locally-decrypted view when there is one. Without it, quoting
 // a client-protected account's mail quotes the envelope — an armored blob or
 // nothing at all — and pairs the plaintext with the envelope's render mode. See
@@ -39,12 +44,12 @@ export function escapeHtml(value: string): string {
 export function buildReplyBody(email: InboxEmail, decrypted?: DecryptedView): string {
   const time = formatTimestamp(email.atUtc);
   const sender = email.sender || "-";
-  const subject = email.subject || "(no subject)";
+  const subject = displaySubject(email, decrypted) || "(no subject)";
   const quoted = displayBody(email, decrypted);
   const body = quoted.body;
   const isHtml = quoted.mode === "html" && Boolean(body);
   // The read view's pipeline with images off (see the header comment).
-  const rendered = isHtml ? processEmailHtml(body, false) : `<pre style=\"white-space: pre-wrap; margin: 0;\">${escapeHtml(body)}</pre>`;
+  const rendered = isHtml ? processEmailHtml(body, false) : textLines(body, "blockquote");
   return [
     "<p><br /></p>",
     `<p>On ${escapeHtml(time)}, ${escapeHtml(sender)} wrote:</p>`,
@@ -55,23 +60,32 @@ export function buildReplyBody(email: InboxEmail, decrypted?: DecryptedView): st
   ].join("");
 }
 
-export function buildForwardBody(email: InboxEmail, decrypted?: DecryptedView): string {
+/**
+ * hide: the user's own addresses, for the quoted header to leave out where some of them are masked,
+ * so it never says which address belongs to which. Then it shows nothing but bare addresses: whoever
+ * wrote the message chose the names in it. Without hide the header is quoted as it is.
+ */
+export function buildForwardBody(email: InboxEmail, decrypted?: DecryptedView, hide?: string[]): string {
   const time = formatTimestamp(email.atUtc);
-  const sender = email.sender || "-";
-  const sentTo = email.sentTo || "-";
-  const subject = email.subject || "(no subject)";
+  // Without tags on both sides: a receipt can name a tagged address, the header the same one plain.
+  const hidden = new Set(hide?.map((a) => plusBase(a).toLowerCase()));
+  const isHidden = (a: string) => hidden.has(plusBase(a).toLowerCase());
+  const bare = (addresses: string[]) => addresses.filter((a) => /^[^\s@"<>]+@[^\s@"<>]+$/.test(a) && !isHidden(a)).join(", ");
+  const sentTo = hide ? bare(listAddressesFromText(email.sentTo ?? "")) : email.sentTo || "-";
+  const sender = hide ? bare([firstAddressFromText(email.sender ?? "")]) : email.sender || "-";
+  const subject = displaySubject(email, decrypted) || "(no subject)";
   const quoted = displayBody(email, decrypted);
   const body = quoted.body;
   const isHtml = quoted.mode === "html" && Boolean(body);
   // The read view's pipeline with images off (see the header comment).
-  const rendered = isHtml ? processEmailHtml(body, false) : `<pre style=\"white-space: pre-wrap; margin: 0;\">${escapeHtml(body)}</pre>`;
+  const rendered = isHtml ? processEmailHtml(body, false) : textLines(body, "p");
   return [
     "<p><br /></p>",
     "<p>---------- Forwarded message ----------</p>",
-    `<p><strong>From:</strong> ${escapeHtml(sender)}</p>`,
+    sender ? `<p><strong>From:</strong> ${escapeHtml(sender)}</p>` : "",
     `<p><strong>Date:</strong> ${escapeHtml(time)}</p>`,
     `<p><strong>Subject:</strong> ${escapeHtml(subject)}</p>`,
-    `<p><strong>To:</strong> ${escapeHtml(sentTo)}</p>`,
+    sentTo ? `<p><strong>To:</strong> ${escapeHtml(sentTo)}</p>` : "",
     rendered
   ].join("");
 }
@@ -82,9 +96,12 @@ export function buildForwardBody(email: InboxEmail, decrypted?: DecryptedView): 
  * envelope recipients (trusted, unlike headers, and set for Bcc): the To/Cc
  * address naming one keeps its tag, else the delivered own address; null when
  * none is the user's, so they must choose. Without a receipt (external IMAP,
- * Sent) the own To/Cc address is used, and "" keeps the account default.
+ * Sent) it is the own To/Cc address, else "" for the account default, or null
+ * when some of the own are masked. In Sent the address that wrote the message
+ * comes first. Anywhere else a sender can be forged, so an own one that To and
+ * Cc don't confirm leaves the choice to the user.
  */
-export function replyFromAddress(email: InboxEmail, own: string[], delivered?: string[]): string | null {
+export function replyFromAddress(email: InboxEmail, own: string[], delivered?: string[], masked: string[] = [], inSent = false): string | null {
   const mine = new Set(own.map((a) => a.toLowerCase()));
   const isMine = (a: string) => mine.has(a) || mine.has(plusBase(a));
   const headers = [...listAddressesFromText(email.sentTo ?? ""), ...listAddressesFromText(email.cc ?? "")].map((a) => a.toLowerCase());
@@ -93,12 +110,21 @@ export function replyFromAddress(email: InboxEmail, own: string[], delivered?: s
     const tagged = headers.find((a) => (got.has(a) || got.has(plusBase(a))) && isMine(a));
     return tagged ?? [...got].find((a) => mine.has(a)) ?? null;
   }
-  return headers.find(isMine) ?? "";
+  const sender = firstAddressFromText(email.sender ?? "").toLowerCase();
+  const to = headers.find(isMine);
+  if (isMine(sender)) return inSent || sender === to ? sender : null;
+  return to ?? (masked.length > 0 ? null : "");
 }
 
-export function buildReplyAllRecipients(email: InboxEmail): { to: string; cc: string } {
+/**
+ * The sender in To, the others in Cc, without the user's own addresses, tagged or not: From alone says
+ * who answers. For a message the user wrote, everybody else in To; the sender only if nobody else is left.
+ */
+export function buildReplyAllRecipients(email: InboxEmail, own: string[] = []): { to: string; cc: string } {
   const sender = firstAddressFromText(email.sender || "");
   const senderKey = sender.toLowerCase();
+  const mine = new Set(own.map((a) => plusBase(a).toLowerCase()));
+  const isMine = (a: string) => mine.has(plusBase(a).toLowerCase());
   const recipients = [
     ...listAddressesFromText(email.sentTo || ""),
     ...listAddressesFromText(email.cc || "")
@@ -107,12 +133,13 @@ export function buildReplyAllRecipients(email: InboxEmail): { to: string; cc: st
   const seen = new Set<string>();
   for (const recipient of recipients) {
     const key = recipient.toLowerCase();
-    if (!recipient || key === senderKey || seen.has(key)) {
+    if (!recipient || key === senderKey || seen.has(key) || isMine(recipient)) {
       continue;
     }
     seen.add(key);
     cc.push(recipient);
   }
+  if (isMine(sender) && cc.length > 0) return { to: cc.join(", "), cc: "" };
   return { to: sender, cc: cc.join(", ") };
 }
 

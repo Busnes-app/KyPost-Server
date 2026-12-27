@@ -5,15 +5,19 @@ package app
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -24,25 +28,45 @@ import (
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/kypost-server/backend/internal/api"
+	"github.com/Busnes-app/kypost-server/backend/internal/backup"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
 	"github.com/Busnes-app/kypost-server/backend/internal/health"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
+	"github.com/jackc/pgx/v5"
 )
 
 // A hosted cell's api, sweepers, mail runtime and daemon run on the shared_v2 layout with
 // its two database roles: accounts are provisioned, their mail is read over HTTP, one
 // organization's members see only their own, and nothing in the logs says that a query was
 // refused or that code still asks for a database of its own.
+//
+// Then its database is taken for a restored one: fence-restored-database makes it safe.
 func TestServedSharedLayoutRunsACell(t *testing.T) {
+	t.Setenv(dbbackend.EnvMinConns, "0") // this process must be able to leave the database
+	t.Setenv("KYPOST_STAFF_ORG_ID", sharedStaffOrg)
+	t.Setenv("KY_CELLS", "test-1")
 	e := sharedv2test.Setup(t)
 	e.Serve(t)
+	members := runSharedCell(t, e)
+	if !t.Failed() {
+		fenceSharedCell(t, e, members)
+	}
+}
+
+const sharedStaffOrg = "00000000-0000-4000-8000-000000000001"
+
+func runSharedCell(t *testing.T, e *sharedv2test.Env) (members []users.User) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	cfgDir, stateDir, secretDir := os.Getenv("CONFIG_DIR"), os.Getenv("STATE_DIR"), os.Getenv("SECRET_DIR")
@@ -118,9 +142,9 @@ func TestServedSharedLayoutRunsACell(t *testing.T) {
 	})()
 	epoch, err := st.SSOEpoch(ctx)
 	ck(err)
-	deliver := func(u users.User, subject string) {
+	deliverTo := func(u users.User, id, subject string) {
 		t.Helper()
-		a, err := life.AdmitNativeMailbox(ctx, stateDir, idp.URL, u.ID, u.ID, accounts)
+		a, err := life.AdmitNativeMailbox(ctx, stateDir, idp.URL, u.ID, id, accounts)
 		ck(err)
 		box, err := mailbox.OpenExisting(filepath.Join(a.Dir(stateDir), "mailbox"), a.Owner, a.Limits, a.Source)
 		ck(err)
@@ -129,7 +153,7 @@ func TestServedSharedLayoutRunsACell(t *testing.T) {
 		ck(err)
 		_ = box.Close()
 	}
-	var members []users.User
+	deliver := func(u users.User, subject string) { t.Helper(); deliverTo(u, u.ID, subject) }
 	for i, org := range []string{"1a2b3c4d-0000-4000-8000-000000000001", "1a2b3c4d-0000-4000-8000-000000000001", "1a2b3c4d-0000-4000-8000-000000000002"} {
 		ck(tenancy.ApplyOrg(ctx, td, suitedir.Org{ID: org, Status: suitedir.OrgActive, Revision: 1, Enabled: true, Quotas: json.RawMessage(`{}`), HomeRegion: "test-1"}, time.Now()))
 		sub := fmt.Sprintf("u%d", i)
@@ -157,7 +181,7 @@ func TestServedSharedLayoutRunsACell(t *testing.T) {
 		}
 		u, err := life.AllocateNativeAccount(ctx, stateDir, idp.URL, sub, domains, accounts, limits, org)
 		ck(err)
-		ck(tenancy.BindUserAccount(ctx, td, stateDir, u.ID, org, "staff"))
+		ck(tenancy.BindUserAccount(ctx, td, stateDir, u.ID, org, sharedStaffOrg))
 		deliver(u, "for "+sub)
 		data, _ := json.Marshal(api.Session{UserID: u.ID, IssuedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour), CSRFToken: "csrf", CredentialGeneration: u.CredentialGeneration, SSOEpoch: epoch, CeilingVersion: 1})
 		sum := sha256.Sum256([]byte("token-" + sub))
@@ -172,7 +196,7 @@ func TestServedSharedLayoutRunsACell(t *testing.T) {
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
 	defer slog.SetDefault(previous)
-	d := runDeps{nativeMail: true, aiSortingOffCause: config.AIOffSetting, cfg: cfg, configDir: cfgDir, stateDir: stateDir, logger: logger, store: st, users: accounts, health: health.NewService(), tenancy: td, staffOrg: "staff", cells: []string{"test-1"}}
+	d := runDeps{nativeMail: true, aiSortingOffCause: config.AIOffSetting, cfg: cfg, configDir: cfgDir, stateDir: stateDir, logger: logger, store: st, users: accounts, health: health.NewService(), tenancy: td, staffOrg: sharedStaffOrg, cells: []string{"test-1"}}
 	var running sync.WaitGroup
 	var backups sync.WaitGroup
 	running.Go(func() {
@@ -318,7 +342,12 @@ func TestServedSharedLayoutRunsACell(t *testing.T) {
 			t.Fatalf("%d mailbox records are still at the former quota", behind)
 		}
 	}
-	// A removed person's sign-in ends and their mailbox is closed; a colleague's stays.
+	// A removed person's sign-in ends and their mailbox is closed; a colleague's stays. The
+	// mailbox the two share passes to the colleague, with its documents and the mail in it.
+	team, err := life.CreateNativeMailbox(ctx, stateDir, members[0].ID, "team@example.test")
+	ck(err)
+	ck(tenancy.SetMailboxMembers(ctx, td, team.ID, []string{members[1].ID}))
+	deliverTo(members[0], team.ID, pgpmail.OuterPlaceholderSubject)
 	gone := []byte(`{"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"],"id":"u0","externalId":"u0","userName":"u0","active":false,"org_id":"1a2b3c4d-0000-4000-8000-000000000001","emails":[{"value":"u0@signin.test","type":"work","primary":true},{"value":"u0@example.test","type":"mailbox","primary":false}],"meta":{"version":"W/\"2\""}}`)
 	h, err := syncauth.Sign([]byte(api.ReadPairingSecret(config.SecretFile("PAIRING_SECRET_FILE", "pairing.key"))), time.Now(), "user.deleted", "removed-u0", gone)
 	ck(err)
@@ -351,6 +380,25 @@ func TestServedSharedLayoutRunsACell(t *testing.T) {
 	if _, err := life.AdmitNativeMailbox(ctx, stateDir, idp.URL, members[0].ID, members[0].ID, accounts); err == nil {
 		t.Error("a removed person's mailbox is still admitted")
 	}
+	within("the hand-over", func() bool {
+		owed, err := life.HandOversOwed(ctx)
+		ck(err)
+		return !owed
+	})
+	a, err := life.AdmitNativeMailbox(ctx, stateDir, idp.URL, members[1].ID, team.ID, accounts)
+	if err != nil || a.Address != "team@example.test" || a.Owner.Subject != "u0" {
+		t.Fatalf("u1 does not own the team mailbox: %+v %v", a, err)
+	}
+	if status, body := get("token-u1", "/api/mailboxes"); status != http.StatusOK || !strings.Contains(body, team.ID) || strings.Contains(body, `"kind":"shared"`) {
+		t.Errorf("u1's mailboxes: %d %s", status, body)
+	}
+	if n := e.Int(t, `SELECT count(*) FILTER (WHERE owner = $1) * 1000 + count(*) FILTER (WHERE owner IS DISTINCT FROM $1) FROM kypost_volumes.documents WHERE path LIKE 'mailboxes/' || $2 || '/%'`, members[1].ID, team.ID); n < 1000 || n%1000 != 0 {
+		t.Errorf("the team mailbox's documents: %d", n)
+	}
+	if n := e.Int(t, `SELECT count(*) FROM kypost_mail.shared_reads WHERE mailbox_id = $1 AND member = $2`, team.ID, members[0].ID); n != 1 {
+		t.Errorf("the former owner is granted %d messages", n)
+	}
+	deliverTo(members[1], team.ID, "for the team")
 	time.Sleep(10 * time.Second)
 	for line := range strings.Lines(logs.String()) {
 		for _, bad := range []string{"42501", "permission denied", "shared_v2 layout", "database of its own", "scope is not active"} {
@@ -358,6 +406,218 @@ func TestServedSharedLayoutRunsACell(t *testing.T) {
 				t.Errorf("logged: %s", line)
 				break
 			}
+		}
+	}
+	return members
+}
+
+// TestFenceSharedProcess is fence-restored-database in a process of its own, which can trust
+// the test bucket also on macOS.
+func TestFenceSharedProcess(t *testing.T) {
+	system, tenant, ok := strings.Cut(os.Getenv("KYPOST_FENCE_SHARED_TEST"), " ")
+	if !ok {
+		t.Skip("fenceSharedCell's child")
+	}
+	release, err := sharedv2.Release()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbbackend.FreshDatabaseForTest(t) // a server's schema names
+	dbbackend.ServeSharedLayout(release)
+	dbbackend.SetURLsForTest(t, system, tenant)
+	cert, err := os.ReadFile(os.Getenv("SSL_CERT_FILE"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(cert)
+	http.DefaultTransport = &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}}
+	if err := runFenceRestored(flag.Args(), os.Stdout); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func fenceSharedCell(t *testing.T, e *sharedv2test.Env, members []users.User) {
+	ctx := t.Context()
+	configDir, stateDir := os.Getenv("CONFIG_DIR"), os.Getenv("STATE_DIR")
+	fakeBucketEnv(t)
+	ck := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// What the backup brings back: a paired device, its queue, a browser's target and mail that waits.
+	for _, q := range []string{
+		`INSERT INTO kypost_user_state.native_devices (org_id, scope_id, device_id, registered_at, seq, secret_hash, sso_sid, sso_issued_at)
+ SELECT org_id, scope_id, 'd' || scope_id, '2026-01-01T00:00:00Z', 1, 'h' || scope_id, 'sid', 7 FROM kypost_user_state.scopes`,
+		`INSERT INTO kypost_mail.body_orphans (org_id, mailbox_id, object, seen_at) SELECT org_id, mailbox_id, 'orphan' || mailbox_id, 1 FROM kypost_mail.mailboxes`,
+		`INSERT INTO kypost_mail.body_tombstones (org_id, mailbox_id, object, at) SELECT org_id, mailbox_id, 'tombstone' || mailbox_id, 1 FROM kypost_mail.mailboxes`,
+		`INSERT INTO kypost_user_state.notifications (org_id, scope_id, endpoint, updated_at, seq) SELECT org_id, scope_id, 'e', '2026-01-01T00:00:00Z', 1 FROM kypost_user_state.scopes`,
+		`INSERT INTO kypost_user_state.pull_notifications (org_id, scope_id, seq, title, body, data, created_at) SELECT org_id, scope_id, 999, 't', '', '{}', '2026-01-01T00:00:00Z' FROM kypost_user_state.scopes`,
+		`INSERT INTO kypost_mail.outbox (org_id, mailbox_id, id, ciphertext, sent_bytes, sent_reserved) SELECT org_id, mailbox_id, 'o', '', 0, 0 FROM kypost_mail.mailboxes`,
+		`INSERT INTO kypost_mail.outbox_deliveries (org_id, mailbox_id, job, sequence, state) SELECT org_id, mailbox_id, 'o', 0, 'queued' FROM kypost_mail.mailboxes`,
+	} {
+		_, err := e.Super.Exec(ctx, q)
+		ck(err)
+	}
+	waiting := func() int64 {
+		return e.Int(t, `SELECT (SELECT count(*) FROM kypost_user_state.native_devices) + (SELECT count(*) FROM kypost_user_state.notifications) + (SELECT count(*) FROM kypost_user_state.pull_notifications) + (SELECT count(*) FROM kypost_mail.outbox_deliveries WHERE state = 'queued')`)
+	}
+	before := waiting()
+	if before < 3*int64(len(members)) {
+		t.Fatalf("%d rows to fence for %d members", before, len(members))
+	}
+	generations := func() (out string) {
+		t.Helper()
+		ck(e.Super.QueryRow(ctx, `SELECT string_agg(ref_gen_token, ',' ORDER BY mailbox_id) FROM kypost_mail.mailboxes`).Scan(&out))
+		return out
+	}
+	generation := generations()
+	objects, err := openObjects([]string{"test-1"})
+	ck(err)
+	st, err := state.New(stateDir)
+	ck(err)
+	mark, err := st.AcceptRestoreMark(ctx, 0)
+	ck(err)
+	id, _, err := st.RestoreMark(ctx)
+	ck(errors.Join(err, st.Close()))
+
+	starts := func() error {
+		_, err := checkRestored(ctx)
+		return err
+	}
+	run := func(url string, args ...string) (string, error) {
+		t.Helper()
+		if url != "" {
+			file := filepath.Join(t.TempDir(), "url")
+			ck(os.WriteFile(file, []byte(url+"\n"), 0o600))
+			args = append(args, "--database-url-file", file)
+		}
+		ck(e.Super.Close(ctx)) // the command wants to be alone
+		dbbackend.ResetPoolsForTest()
+		cmd := exec.Command(os.Args[0], append([]string{"-test.run=^TestFenceSharedProcess$", "--"}, args...)...)
+		cmd.Env = append(os.Environ(), dbbackend.EnvTestSkipStaleSweep+"=1", "KYPOST_FENCE_SHARED_TEST="+e.RoleURL("kypost_system")+" "+e.RoleURL("kypost"))
+		out, err := cmd.CombinedOutput()
+		var again error
+		e.Super, again = pgx.Connect(ctx, e.SuperURL)
+		ck(again)
+		return string(out), err
+	}
+	confirmed := []string{"--confirm", "test-1", "--reason", "restore drill"}
+	refused := func(when string) {
+		t.Helper()
+		rows, generation := waiting(), generations()
+		out, err := run(e.SuperURL, confirmed...)
+		if err == nil || !strings.Contains(out, "--without-restore-mark") || !strings.Contains(out, `"restoreSeen": false`) {
+			t.Fatalf("%s: %v\n%s", when, err, out)
+		}
+		if waiting() != rows || generations() != generation {
+			t.Fatalf("%s: the refused run changed something", when)
+		}
+	}
+	refused("on a live database")
+	ck(objects.SetRestoreMark(ctx, id, mark+60)) // now the database is behind the bucket
+	if err := starts(); !errors.As(err, new(restoredError)) {
+		t.Fatal("a start on the restored database:", err)
+	}
+	for _, c := range []struct {
+		url  string
+		args []string
+		want string
+	}{
+		{"", confirmed, "--database-url-file"},
+		{e.RoleURL("kypost_system"), confirmed, "not a superuser"},
+		{os.Getenv(dbbackend.EnvTestURL), confirmed, "another database"},
+		{e.SuperURL, nil, "nothing was changed; keep this report"},
+	} {
+		out, err := run(c.url, c.args...)
+		if err == nil || !strings.Contains(out, c.want) {
+			t.Fatalf("want %q: %v\n%s", c.want, err, out)
+		}
+		if waiting() != before || generations() != generation {
+			t.Fatalf("a run refused with %q changed something", c.want)
+		}
+	}
+	// The program itself serves the layout to a multi-tenant server only.
+	file := filepath.Join(t.TempDir(), "url")
+	ck(os.WriteFile(file, []byte(e.SuperURL), 0o600))
+	ck(e.Super.Close(ctx))
+	dbbackend.ResetPoolsForTest()
+	for _, c := range []struct {
+		tenancy, want string
+		args          []string
+	}{
+		{"multi", "nothing was changed; keep this report", []string{fenceRestoredCommand, "--database-url-file", file}},
+		{"single", dbbackend.ErrSharedLayout.Error(), []string{"setup-status"}},
+	} {
+		cmd := exec.Command(buildServer(t), c.args...)
+		cmd.Env = append(os.Environ(), "KYPOST_TENANCY="+c.tenancy, dbbackend.EnvURL+"="+e.RoleURL("kypost"), dbbackend.EnvSystemURL+"="+e.RoleURL("kypost_system"))
+		if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), c.want) {
+			t.Errorf("a %s-tenant kypost-server %s: %v\n%s", c.tenancy, c.args[0], err, out)
+		}
+	}
+	e.Super, err = pgx.Connect(ctx, e.SuperURL)
+	ck(err)
+	boxes := len(members) + 1 // and the one two of them share, whose members the first run takes off its list
+	for attempt := 1; attempt <= 2; attempt++ {
+		if attempt == 2 {
+			refused("on a fenced database")
+			confirmed = append(confirmed, "--without-restore-mark")
+		}
+		out, err := run(e.SuperURL, confirmed...)
+		var report backup.RestoreReport
+		if err != nil || json.NewDecoder(strings.NewReader(out[strings.Index(out, "{\n"):])).Decode(&report) != nil || len(report.Refusals) != 0 || report.RestoreSeen != (attempt == 1) ||
+			report.Mailboxes != boxes || report.Sending.Stopped != boxes || len(report.SharedMailboxes) != 2-attempt {
+			t.Fatalf("attempt %d: %v\n%s", attempt, err, out)
+		}
+		if n := waiting(); n != 0 || generations() == generation {
+			t.Fatalf("attempt %d left %d rows", attempt, n)
+		}
+	}
+	// Each member's phone keeps its note, and no body may be deleted before its time runs again.
+	for _, m := range members {
+		if n := e.Int(t, `SELECT count(*) FROM kypost_state.revoked_native_devices WHERE device_id = 'd' || $1 AND user_id = $1 AND secret_hash = 'h' || $1
+ AND sign_in_again = 1 AND sso_sid = 'sid' AND sso_issued_at = 7`, m.ID); n != 1 {
+			t.Errorf("%d notes of a member's phone", n)
+		}
+	}
+	if n := e.Int(t, `SELECT (SELECT count(*) FROM kypost_mail.body_orphans) + (SELECT count(*) FROM kypost_mail.body_tombstones WHERE at < extract(epoch FROM now()) - 3600)`); n != 0 {
+		t.Errorf("%d body marks are as old as the backup", n)
+	}
+
+	// The servers' own roles see what they need for the release, and that it holds.
+	ck(starts())
+	release, err := startDocuments(ctx, configDir, stateDir, os.Getenv("SECRET_DIR"), config.TenancyMulti)
+	ck(err)
+	defer release()
+	if held, err := vol.Exists(filepath.Join(stateDir, sso.NativeRestoreHoldFile)); err != nil || !held {
+		t.Fatal("mail is not held:", err)
+	}
+	life := sso.NewLifecycleStore(configDir)
+	q, err := life.CheckNativeRestoreQualification(ctx, stateDir)
+	if err != nil || len(q.Mailboxes) != boxes {
+		t.Fatalf("the qualification: %v %+v", err, q)
+	}
+	left := func() string {
+		t.Helper()
+		rows, err := backup.RestoredLeft(ctx, q.CreatedAt)
+		ck(err)
+		return strings.Join(rows, "; ")
+	}
+	if s := left(); s != "" {
+		t.Error("left:", s)
+	}
+	for _, c := range []struct{ change, want string }{
+		{`INSERT INTO kypost_user_state.native_devices (org_id, scope_id, device_id, registered_at, seq) SELECT org_id, scope_id, 'd' || scope_id, '2026-01-01T00:00:00Z', 1 FROM kypost_user_state.scopes LIMIT 1`, "1 "},
+		{`UPDATE kypost_mail.outbox_deliveries SET state = 'queued'`, "queued or retryable"},
+		{`UPDATE kypost_mail.mailboxes SET ref_gen_token = 'older'`, "generation"},
+	} {
+		_, err := e.Super.Exec(ctx, c.change)
+		ck(err)
+		_, err = life.CheckNativeRestoreQualification(ctx, stateDir)
+		if said := fmt.Sprint(left(), err); !strings.Contains(said, c.want) {
+			t.Errorf("after %s: %s", c.change, said)
 		}
 	}
 }

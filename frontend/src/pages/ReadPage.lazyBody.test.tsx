@@ -30,6 +30,7 @@ vi.mock("../lib/pgpClient", () => ({
 
 vi.mock("../lib/pgpSession", () => ({
   isClientProtected: () => false,
+  pgpCustody: () => "other",
   needsUnlock: () => false,
   subscribePGPSession: () => () => {}
 }));

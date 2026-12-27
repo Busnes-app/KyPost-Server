@@ -123,6 +123,12 @@ func LookupOrg(ctx context.Context, db *sql.DB, org string) (Org, error) {
 	if db == nil {
 		return Org{}, ErrOrgMismatch
 	}
+	return lookupOrg(ctx, db, org)
+}
+
+func lookupOrg(ctx context.Context, db interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}, org string) (Org, error) {
 	var (
 		o                Org
 		enabled          int64
@@ -270,20 +276,40 @@ WHERE excluded.revision >= orgs.revision AND orgs.status <> 'deleted'`,
 }
 
 // ApplyForeignOrg records a listed org of another cell (MH9; KyIdentity tenancy spec, Cells,
-// C5) as its ID, cell and revision only, and drops any cached row for it that is not a
-// deleted tombstone, so every way in answers it as an org the cache does not hold. A lower
-// revision than the recorded one changes nothing.
+// C5) as its ID, cell and revision only, and drops its mail domains and any cached row for
+// it that is not a deleted tombstone, so every way in answers it as an org the cache does not
+// hold. A lower revision than the recorded one, or than that of a row that says the org is
+// ours, changes nothing. One transaction, which excludes every other write to this store
+// (see ReserveMail): a marker without the rest would let a domain poll end the mail of an
+// org that is ours, or leave another cell's domains here.
 func ApplyForeignOrg(ctx context.Context, db *sql.DB, o suitedir.Org) error {
 	if err := ValidOrg(o); err != nil {
 		return err
 	}
-	if _, err := db.ExecContext(ctx, `DELETE FROM orgs WHERE id = ? AND revision <= ? AND status <> 'deleted'`, o.ID, o.Revision); err != nil {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
 		return err
 	}
-	_, err := db.ExecContext(ctx, `INSERT INTO foreign_orgs(id, home_region, revision) VALUES(?, ?, ?)
+	defer func() { _ = tx.Rollback() }()
+	var newer int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM orgs WHERE id = ? AND revision > ? AND status <> 'deleted'`, o.ID, o.Revision).Scan(&newer); err != nil || newer != 0 {
+		return err
+	}
+	for _, q := range []struct {
+		sql  string
+		args []any
+	}{
+		{`DELETE FROM orgs WHERE id = ? AND status <> 'deleted'`, []any{o.ID}},
+		{`INSERT INTO foreign_orgs(id, home_region, revision) VALUES(?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET home_region = excluded.home_region, revision = excluded.revision
-WHERE excluded.revision >= foreign_orgs.revision`, o.ID, o.HomeRegion, o.Revision)
-	return err
+WHERE excluded.revision >= foreign_orgs.revision`, []any{o.ID, o.HomeRegion, o.Revision}},
+		{`DELETE FROM mail_domains WHERE org_id = ?`, []any{o.ID}},
+	} {
+		if _, err := tx.ExecContext(ctx, q.sql, q.args...); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // Foreign reports whether org is recorded as another cell's (ApplyForeignOrg).
@@ -392,14 +418,17 @@ func (g *Gate) ServedOrg(ctx context.Context, org string) (Org, error) {
 	if err != nil {
 		return Org{}, err
 	}
-	now := time.Now
-	if g.Now != nil {
-		now = g.Now
-	}
-	if err := o.ServeErr(now()); err != nil {
+	if err := o.ServeErr(g.now()); err != nil {
 		return Org{}, err
 	}
 	return o, nil
+}
+
+func (g *Gate) now() time.Time {
+	if g.Now != nil {
+		return g.Now()
+	}
+	return time.Now()
 }
 
 // ServeErr is nil when o is served at now, ErrStale when only the cache's age stops it

@@ -3,7 +3,7 @@ import { getJSON, toErrorMessage } from "../../api/client";
 import { usageLevel, usageNotice, usageText } from "../../lib/mailboxUsage";
 import { APP_NAME } from "../../brand";
 
-type Mailbox = { id: string; addresses: { address: string }[]; usedBytes?: unknown; quotaBytes?: unknown };
+type Mailbox = { id: string; kind?: string; addresses: { address: string }[]; usedBytes?: unknown; quotaBytes?: unknown };
 
 const bytes = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : null;
 
@@ -15,7 +15,7 @@ export function MailStorage() {
   useEffect(() => {
     let live = true;
     getJSON<{ mailboxes: Mailbox[] }>("/api/mailboxes")
-      .then(r => { if (live) setMailboxes(r.mailboxes); })
+      .then(r => { if (live) setMailboxes(r.mailboxes.filter(m => m.kind !== "shared")); })
       .catch((e: unknown) => { if (live) { setMailboxes([]); setError(toErrorMessage(e, "Could not read your mailboxes.")); } });
     return () => { live = false; };
   }, []);

@@ -17,7 +17,7 @@ import (
 // address as written when the ledger holds it, in any state, else its
 // PlusBase. Unknown, inactive and unbound addresses all return ok false; the
 // rest of the ledger row is read under the resolved org's capability. No
-// runtime path calls it until the cutover.
+// runtime path calls it until its area moves.
 // ponytail: address must be a ledger key by then; one on an organisation's own domain needs
 // its scope first (customAddress).
 func NativeAddressOwnerShared(ctx context.Context, address string) (org, mailbox string, ok bool, err error) {

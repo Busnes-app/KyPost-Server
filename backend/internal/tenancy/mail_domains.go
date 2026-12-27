@@ -99,6 +99,9 @@ func (d MailDomain) bound() bool {
 
 var mailDomain = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
+// proofLabel is the first label of a proof's name; KyIdentity chooses which.
+var proofLabel = regexp.MustCompile(`^_[a-z0-9]([a-z0-9-]{0,60}[a-z0-9])?$`)
+
 func (d MailDomain) valid() bool {
 	if !config.ValidOrgID(d.ID) || !config.ValidOrgID(d.Org) || !validCell(d.HomeRegion) ||
 		len(d.Domain) > 253 || !mailDomain.MatchString(d.Domain) || d.Revision <= 0 || d.LapsedAt < 0 || d.ReleaseAt < 0 ||
@@ -108,7 +111,7 @@ func (d MailDomain) valid() bool {
 	switch d.State {
 	case DomainVerified:
 		label, under := strings.CutSuffix(d.ProofName, "."+d.Domain)
-		return under && strings.HasPrefix(label, "_") && !strings.Contains(label, ".") && d.Proof != "" && len(d.Proof) <= 255
+		return under && len(d.ProofName) <= 253 && proofLabel.MatchString(label) && d.Proof != "" && len(d.Proof) <= 255
 	case DomainPending, DomainReleasing, DomainRemoved:
 		return d.ProofName == "" && d.Proof == ""
 	case DomainLapsed: // the receiving window counts from it
