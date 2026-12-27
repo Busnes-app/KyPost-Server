@@ -386,9 +386,14 @@ func (k DomainKeeper) start(ctx context.Context, l domainLabel) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	// SELECT ... WHERE: PostgreSQL and SQLite both take a fenced INSERT this way.
-	res, err := tx.ExecContext(ctx, `INSERT INTO mail_domain_labels(binding_id, org_id, label, suffix, created_at, told, held, put_at, cleared_at, checked_at, proof_ok_at, proof_missed_at, report_seq)
- SELECT d.id, d.org_id, ?, ?, ?, 0, '', 0, 0, 0, 0, 0, 0 FROM mail_domains d WHERE d.id = ? AND `+servedBinding+`
+	// SELECT ... WHERE: PostgreSQL and SQLite both take a fenced INSERT this way. A hold by staff
+	// is the domain's: the binding before this one passes it on, whichever organization had it.
+	// Only the last one with a label counts, so a hold that was released does not come back.
+	res, err := tx.ExecContext(ctx, `INSERT INTO mail_domain_labels(binding_id, org_id, label, suffix, created_at, told, held, put_at, cleared_at, checked_at, proof_ok_at, proof_missed_at, report_seq, send_held)
+ SELECT d.id, d.org_id, ?, ?, ?, 0, '', 0, 0, 0, 0, 0, 0,
+  COALESCE((SELECT b.send_held FROM mail_domain_labels b JOIN mail_domains p ON p.id = b.binding_id
+   WHERE p.domain = d.domain AND p.id <> d.id ORDER BY p.revision DESC, p.id DESC LIMIT 1), 0)
+ FROM mail_domains d WHERE d.id = ? AND `+servedBinding+`
  ON CONFLICT(binding_id) DO NOTHING`, l.label, l.suffix, now.Unix(), l.ID, l.ID, l.Revision, l.cell)
 	if err := oneRow(res, err); err != nil {
 		return err

@@ -197,8 +197,9 @@ func (k DomainKeeper) checkDMARC(ctx context.Context, l domainLabel) error {
 	return oneRow(res, err)
 }
 
-// HoldSending stops a binding's sending until staff release it, or ends that hold. Receiving,
-// stored mail and the first week stay as they are.
+// HoldSending stops a binding's sending until staff release it, or ends that hold. The domain's
+// next binding takes the hold over (start). Receiving, stored mail and the first week stay as
+// they are.
 func (k DomainKeeper) HoldSending(ctx context.Context, id string, hold bool) error {
 	held := 0
 	if hold {

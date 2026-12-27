@@ -511,7 +511,9 @@ domain belongs to; the platform's own domain set above never holds one.
   recipients a day, all its members together, beside each member's own limits. Mail over that waits
   like mail over any other limit. The count belongs to the registered domain: a subdomain, removing
   and adding the domain again, or moving it to another organization doesn't start a new one, and a
-  binding made anew has its own first week. A hold by staff doesn't make the week longer.
+  binding made anew has its own first week. A hold by staff doesn't make the week longer. It isn't
+  ended by removing and adding the domain or by moving it to another organization either: staff
+  release it. It is forgotten only when the organization that had the domain is deleted.
 - **Mail to them** from accounts on the same server is encrypted or not sent, like all mail between
   members.
 - **The ledger's key.** A domain can pass to another organization and a ledger address never can.

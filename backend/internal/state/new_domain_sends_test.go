@@ -194,3 +194,56 @@ func TestNewDomainLedgerCleanUp(t *testing.T) {
 		t.Errorf("%d recipients kept, want 7", got)
 	}
 }
+
+// A message charged before, tried again when a limit has become lower than what was charged: it
+// waits, and its place on the domain's count ends with its last admitted attempt.
+func TestNewDomainRefusedRetryRenewsNothing(t *testing.T) {
+	const d = "acme.example"
+	now := time.Now().Unix()
+	full := OrgSendLimit{OrgID: "org1", Members: []string{"u1"}, NewDomain: d, MessagesPerHour: 10, RecipientsPerDay: 100,
+		ExternalRecipients: 5, ExternalMessagesPerHour: 10, ExternalRecipientsPerDay: 100}
+	for name, lower := range map[string]func(member *int, org *OrgSendLimit){
+		"member":       func(m *int, _ *OrgSendLimit) { *m = 4 },
+		"outside":      func(_ *int, o *OrgSendLimit) { o.ExternalRecipientsPerDay = 4 },
+		"organisation": func(_ *int, o *OrgSendLimit) { o.RecipientsPerDay = 4 },
+		"more outside": func(_ *int, o *OrgSendLimit) { o.ExternalRecipients = 6 },
+	} {
+		for _, id := range []string{"native:a", "other:a"} {
+			t.Run(name+" "+id, func(t *testing.T) {
+				s, err := New(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.Close()
+				counted := func(want int64) {
+					t.Helper()
+					var at, n int64
+					if err := s.db.QueryRow(`SELECT at, recipients FROM domain_send_ledger WHERE domain=? AND id=?`, d, id).Scan(&at, &n); err != nil || at != want || n != 5 {
+						t.Errorf("%d recipients counted at %d, want 5 at %d (%v)", n, at, want, err)
+					}
+				}
+				if _, err := s.AdmitOrgSend(t.Context(), id, "u1", 5, 10, 100, full, now); err != nil {
+					t.Fatal(err)
+				}
+				member, org := 100, full
+				lower(&member, &org)
+				for _, later := range []int64{60, 2 * sendHour} {
+					if later != 60 && name == "more outside" && id == "native:a" {
+						continue // charged afresh after an hour, with all its recipients
+					}
+					if wait, err := s.AdmitOrgSend(t.Context(), id, "u1", 5, 10, member, org, now+later); !errors.Is(err, ErrSendQuota) || errors.Is(err, ErrNewDomainQuota) || wait <= 0 {
+						// After an hour a queued message is charged afresh, so one that never fits says so.
+						if later == 60 || !errors.Is(err, ErrSendTooLarge) {
+							t.Errorf("after %d s: %v %v", later, wait, err)
+						}
+					}
+					counted(now)
+				}
+				if _, err := s.AdmitOrgSend(t.Context(), id, "u1", 5, 10, 100, full, now+60); err != nil {
+					t.Fatal(err)
+				}
+				counted(now + 60)
+			})
+		}
+	}
+}
