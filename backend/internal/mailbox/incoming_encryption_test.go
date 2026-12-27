@@ -119,6 +119,13 @@ func TestNativeIncomingReplacementAtomicRecovery(t *testing.T) {
 	if replacement <= uid {
 		t.Fatal("replacement reused original ID")
 	}
+	// An export says what came, not what the replacement holds: only that proves the content is whole.
+	must(t, c.ExportAfter(ctx, "INBOX", 0, func(m ExportMessage) error {
+		if m.ID != int64(replacement) || m.Digest != hashIncoming(raw) {
+			t.Errorf("exported %d with digest %q", m.ID, m.Digest)
+		}
+		return nil
+	}))
 	if _, err = s.Raw(ctx, "INBOX", int64(uid)); !errors.Is(err, ErrNotFound) {
 		t.Fatal("live plaintext retained")
 	}

@@ -1,10 +1,11 @@
 // Keys of the account's hidden addresses. Each address has a v4 and a v6 key of its own, which
 // nothing ties to the account. No key is stored: every app calculates it from a secret in the
-// ring (ky-primitives addresskey) and the address. This module only reads mail with them.
+// ring (ky-primitives addresskey) and the address. This module only reads mail with them;
+// addressKeyPublisher.ts publishes them.
 //
 // The server keeps the list of keys in use. It only grows, and this browser keeps what it has
 // read: an answer that is empty, shorter or missing never makes old mail unreadable.
-import { getJSONWithin, HttpError } from "../api/client";
+import { getJSONWithin, HttpError, isSessionChanged, refusedStatus } from "../api/client";
 import { openEnvelope, sealEnvelope, type CachedKek } from "../ky-ui/keyring.js";
 import { hostedSession } from "./contactBook";
 import { keySession, onVaultChange } from "./keyVault";
@@ -38,6 +39,20 @@ export class MoreAddressKeysError extends NoMessageKeyError {
   constructor(readonly next: number) {
     super("The most likely keys did not fit this message. There are more to try.");
     this.name = "MoreAddressKeysError";
+  }
+}
+
+/** Without the server's list nobody knows whether a message can be opened. It says nothing about the message. */
+export class AddressListError extends Error {
+  /** reason: why there is no list, where the request said so. */
+  constructor(readonly reason?: unknown) {
+    super("The list of your private addresses could not be loaded, so this message may need a key that is not known here. Check your connection, then open it again.");
+    this.name = "AddressListError";
+  }
+
+  /** Access ended, or another account holds this browser's sign-in. Not: the server can't be reached. */
+  get refused(): boolean {
+    return refusedStatus(this.reason) !== undefined || isSessionChanged(this.reason);
   }
 }
 
@@ -102,22 +117,29 @@ function merge(list: unknown): boolean {
 const context = (scope: { orgId: string; userId: string }, kek: CachedKek) =>
   ({ app: "kypost", orgId: scope.orgId, userId: scope.userId, purpose: PURPOSE, keyVersion: kek.key_version });
 
-async function openKept(stillOpen: () => void): Promise<void> {
-  if (readKept) return;
+async function keptList(): Promise<unknown> {
   const session = hostedSession();
-  let list: unknown;
   try {
     const sealed = localStorage.getItem(KEPT);
     const kek = sealed && session ? await session.load() : null;
-    if (sealed && session && kek) {
-      const data = await openEnvelope(kek.kek, context(session.scope, kek), Uint8Array.from(atob(sealed), (c) => c.charCodeAt(0)));
-      list = JSON.parse(new TextDecoder().decode(data));
-    }
-  } catch { /* another account's, another key's or damaged: the server has the list */ }
+    if (!sealed || !session || !kek) return undefined;
+    const data = await openEnvelope(kek.kek, context(session.scope, kek), Uint8Array.from(atob(sealed), (c) => c.charCodeAt(0)));
+    return JSON.parse(new TextDecoder().decode(data));
+  } catch {
+    return undefined; // another account's, another key's or damaged: the server has the list
+  }
+}
+
+async function openKept(stillOpen: () => void): Promise<void> {
+  if (readKept) return;
+  const list = await keptList();
   stillOpen();
   merge(list);
   readKept = true;
 }
+
+const oneTabAtATime = (work: () => Promise<void>): Promise<void> =>
+  globalThis.navigator?.locks ? navigator.locks.request("kypost-address-keys", work) as Promise<void> : work();
 
 async function keep(stillOpen: () => void): Promise<void> {
   const session = hostedSession();
@@ -126,29 +148,42 @@ async function keep(stillOpen: () => void): Promise<void> {
   try {
     const kek = await session.load();
     if (!kek) return;
-    const sealed = await sealEnvelope(kek.kek, context(session.scope, kek), new TextEncoder().encode(JSON.stringify(records)));
-    let raw = "";
-    for (const byte of sealed) raw += String.fromCharCode(byte);
-    stillOpen();
-    if (session === hostedSession()) localStorage.setItem(KEPT, btoa(raw));
+    await oneTabAtATime(async () => {
+      // Another tab may have kept records this one doesn't know.
+      const list = await keptList();
+      stillOpen();
+      merge(list);
+      const sealed = await sealEnvelope(kek.kek, context(session.scope, kek), new TextEncoder().encode(JSON.stringify(records)));
+      let raw = "";
+      for (const byte of sealed) raw += String.fromCharCode(byte);
+      stillOpen();
+      if (session === hostedSession()) localStorage.setItem(KEPT, btoa(raw));
+    });
   } catch { /* no storage, or signed out meanwhile: the list is read from the server again */ }
 }
 
-/** Asks the server for the list. False: it did not answer. */
-async function refresh(stillOpen: () => void): Promise<boolean> {
-  if (loadedAt && Date.now() - loadedAt < FRESH_MS) return true;
+/** A record this browser just made: its mail opens before the list is read again. */
+export async function learnAddressRecord(record: unknown): Promise<void> {
+  const stillOpen = keySession();
+  await openKept(stillOpen);
+  if (merge([record])) await keep(stillOpen);
+}
+
+/** Asks the server for the list. The error, not thrown: it did not answer with one. */
+async function refresh(stillOpen: () => void): Promise<AddressListError | undefined> {
+  if (loadedAt && Date.now() - loadedAt < FRESH_MS) return undefined;
   let list: unknown;
   try {
     list = (await getJSONWithin<{ records?: unknown } | null>("/api/addresses/keys", MAX_ANSWER_BYTES))?.records;
-    if (!Array.isArray(list) || list.length > MAX_ANSWER) return false;
+    if (!Array.isArray(list) || list.length > MAX_ANSWER) return new AddressListError();
   } catch (e) {
     // A server without this route has no such keys.
-    if (!(e instanceof HttpError && e.status === 404)) return false;
+    if (!(e instanceof HttpError && e.status === 404)) return new AddressListError(e);
   }
   stillOpen();
   loadedAt = Date.now();
   if (merge(list)) await keep(stillOpen);
-  return true;
+  return undefined;
 }
 
 /** Answers whether the message names a key: by its whole fingerprint, or by the key ID taken from it. Reads the recipients once. */
@@ -248,7 +283,9 @@ export async function openWithAddressKeys<T>(ring: ParsedKeyring, armoredMessage
   // may have a better one.
   let opened = await tryNamed();
   if (opened) return opened.value;
-  const answered = await refresh(stillOpen);
+  const failure = await refresh(stillOpen);
+  // Known keys open mail without the server, but not after it said that access has ended.
+  if (failure?.refused) throw failure;
   opened = await tryNamed();
   if (opened) return opened.value;
   const from = search?.from ?? 0;
@@ -263,7 +300,7 @@ export async function openWithAddressKeys<T>(ring: ParsedKeyring, armoredMessage
     if (hidden) return hidden.value;
     if (order.length > from + HIDDEN_LIMIT) throw new MoreAddressKeysError(from + HIDDEN_LIMIT);
   }
-  if (!answered) throw new Error("The list of your private addresses could not be loaded, so this message may need a key that is not known here. Check your connection, then open it again.");
+  if (failure) throw failure;
   if (problem) throw problem;
   if ([...records, ...unkept].some((r) => "newer" in r && (written.has(r.address) || isNamed(4, r.subkeys[4]) || isNamed(6, r.subkeys[6]) || (search && versions.length > 0)))) {
     throw new Error("This message may need a key from a newer version of this app. Update the app, then open it again.");

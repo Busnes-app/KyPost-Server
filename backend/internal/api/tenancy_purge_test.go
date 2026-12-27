@@ -587,7 +587,8 @@ func TestPurgeMailDomainKeys(t *testing.T) {
 	if n := rows(orgA); n != 2 {
 		t.Fatalf("the final check counts %d, want 2", n)
 	}
-	if err := px.srv.runPurges(t.Context(), time.Now()); err == nil || rows(orgA) != 2 {
+	// Nothing is configured here, so the error has to name the missing setting.
+	if err := px.srv.runPurges(t.Context(), time.Now()); err == nil || !strings.Contains(err.Error(), config.DKIMSuffixEnv) || rows(orgA) != 2 {
 		t.Fatalf("finished with a record in DNS: %v", err)
 	}
 	if live, err := tenancy.LivePurges(t.Context(), px.db); err != nil || len(live) != 1 {

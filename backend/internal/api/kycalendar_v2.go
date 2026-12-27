@@ -521,7 +521,7 @@ func (s *Server) calendarClasses(ctx context.Context, asker string, addresses []
 	for _, address := range addresses {
 		rk, here := keys[address]
 		switch {
-		case here && rk.Usable:
+		case here && rk.Usable && !rk.masked: // a masked address is no person with a calendar
 			out[address] = classKrotri
 		case here:
 			out[address] = classKrotriNoKey
