@@ -491,11 +491,12 @@ Hosted only, and off unless `KYPOST_CUSTOM_DOMAINS=true`. KyIdentity proves whic
 domain belongs to; the platform's own domain set above never holds one.
 
 - **Who gives them out.** Only the organization's account holder, as KyIdentity names them, under
-  Settings → Mail → Own domain addresses ([`/api/domain-addresses`](API.md)), and platform staff
-  through the ordinary routes. Nobody else sees that tab. Members do not
-  make their own. Role names such as `info@` are allowed.
+  Settings → Mail → Own domain addresses ([`/api/domain-addresses`](API.md)). Nobody else sees that
+  tab. The change itself checks once more that they still are. Platform staff neither see nor change
+  these addresses, and members do not make their own. Role names such as `info@` are allowed.
 - **What they are.** An extra address of a mailbox whose owner belongs to that organization, at most
-  20 for each mailbox. Never a mailbox's own address: that one stays KyIdentity's, on the platform's
+  20 for each mailbox, released ones and those of a domain that may still come back included. Never a
+  mailbox's own address: that one stays KyIdentity's, on the platform's
   domain.
 - **Sending from them** works once the domain may send: its proof, its three DKIM records and its
   key were seen in public DNS within 5 minutes, its DMARC policy is `p=quarantine` or `p=reject`
@@ -528,13 +529,16 @@ domain belongs to; the platform's own domain set above never holds one.
   While the proof is only gone for a while (`lapsed`) they stay active, and
   [receiving](RECEIVING_SETUP.md#customers-own-domains) ends after 7 days. If the same organization
   proves the domain again within 90 days, and nobody else had it in between, the addresses work
-  again. Otherwise the domain starts with none.
+  again. Otherwise the domain starts with none. Who holds the domain is checked again when a message
+  ends and when it is imported, so mail for the former organization never reaches the new one, nor
+  the other way round.
 - **Forwarding** to an address on a customer's domain is refused, whether or not it exists.
 - **After a restore** the domains wait until KyIdentity lists them again. Their scopes come back
   with the backup, so the addresses do too. No domain sends until staff release it, because a hold
   set after the backup is not in it.
-- **Erasing an organization** erases them. They leave no tombstone, because nobody else can get the
-  same key.
+- **Erasing a member** leaves a tombstone for each of their addresses here, also for one that a
+  colleague has now. The colleague keeps it, and another colleague can still get one that is free.
+- **Erasing an organization** erases them all.
 
 ## Plus addressing and masked addresses
 
