@@ -370,14 +370,14 @@ it("opens such mail in a readable copy, a hidden one too, however many addresses
   // The right record is the oldest of more than one try takes.
   api.list = [a.record, ...Array.from({ length: HIDDEN_LIMIT }, (_, i) => wrong(`other${i}@example.test`, b.record))];
   const copy = async (raw: Uint8Array) => {
-    const { bytes, kept } = await readableMessage(raw, opener(await openRing(), noSigners));
+    const { bytes, kept } = await readableMessage(raw, opener(await openRing(), noSigners), "");
     return [new TextDecoder().decode(bytes).split("\r\n").pop(), kept];
   };
   for (const version of [4, 6] as const) expect(await copy(stored(await mail(a.keys[version], `version ${version}`)))).toEqual([`version ${version}`, undefined]);
   expect(await copy(stored(await hide(await mail(a.keys[6], "hidden")), "somebody@example.test"))).toEqual(["hidden", undefined]);
   // The recipient's own address is tried first.
   const asked = vi.fn<OpenMessage>(async () => ({ bytes: new Uint8Array(), signature: "none" }));
-  await readableMessage(stored(await mail(a.keys[4])), asked);
+  await readableMessage(stored(await mail(a.keys[4])), asked, "");
   expect(asked).toHaveBeenCalledWith(expect.any(String), "a@outside.test", ["quiet.fox@example.test"]);
   // Mail for somebody else, and mail for an address whose key this page can't work out.
   const stranger = await generateIdentity("Else", "else@example.test");
@@ -393,14 +393,14 @@ it("counts no message of a readable copy while the list can't be loaded, and ask
   api.error = new HttpError("down", 503, null);
   const raw = stored(await mail(a.keys[4]));
   const line = (value: unknown) => new TextEncoder().encode(`${JSON.stringify(value)}\n`);
-  const from: Progress = { mailbox: "m", only: "", after: 0, files: 0, messages: 0, kept: {} };
+  const from: Progress = { mailbox: "m", only: "", after: 0, files: 0, messages: 0, kept: {}, unconfirmed: [] };
   const run = async (answer: (part: number) => Response | undefined) => {
     vi.useFakeTimers();
     let part = 0;
     const saved: Progress[] = [];
     const result = runReadableExport({
       url: "/api/export/t", from, open: opener(await openRing(), noSigners), fileBytes: 1 << 20, signal: new AbortController().signal,
-      get: async () => answer(++part) ?? new Response(new Blob([line({ left: { INBOX: 1 } }), line({ id: 1, folder: "INBOX", sender: "", at: "2026-09-01T10:00:00Z", size: raw.length }), raw, line({ end: true, more: false, messages: 1 })])),
+      get: async () => answer(++part) ?? new Response(new Blob([line({ left: { INBOX: 1 } }), line({ id: 1, folder: "INBOX", sender: "", at: "2026-09-01T10:00:00Z", size: raw.length, digest: "" }), raw, line({ end: true, more: false, messages: 1 })])),
       save: () => {}, saved: (p) => saved.push(p), progress: () => {}, kept: () => {},
     });
     let over = false;
@@ -413,6 +413,11 @@ it("counts no message of a readable copy while the list can't be loaded, and ask
   expect(offline.saved).toEqual([]);
   // Access ended meanwhile: the part says so.
   expect((await run((part) => part > 1 ? new Response(null, { status: 401 }) : undefined)).result).toEqual({ why: "ended" });
+  // And when the list itself is refused, no further list is asked for.
+  api.error = new HttpError("forbidden", 403, null);
+  api.calls = 0;
+  const refused = await run((part) => part > 1 ? new Response(null, { status: 403 }) : undefined);
+  expect([refused.result, refused.part, refused.saved, api.calls]).toEqual([{ why: "closed" }, 2, [], 1]);
   const back = await run((part) => { if (part > 1) api.error = null; return undefined; });
   expect([back.result, back.part, back.saved[0]!.kept]).toEqual([{ why: "done", inMailbox: 1 }, 2, {}]);
 }, 60_000);

@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -483,8 +484,9 @@ func TestMailExport(t *testing.T) {
 			Sender string
 			At     time.Time
 			Size   int
+			Digest string
 		}
-		if w.Code != 200 || json.Unmarshal(head, &m) != nil || m.Folder != "INBOX" || m.Sender != "bounce@outside.test" || m.ID < 1 || m.At.Year() != 2026 || m.Size != len(primaryRaw) || string(rest) != string(primaryRaw)+"{\"end\":true,\"more\":true}\n" {
+		if w.Code != 200 || json.Unmarshal(head, &m) != nil || m.Digest != fmt.Sprintf("%x", sha256.Sum256([]byte(primaryRaw))) || m.Folder != "INBOX" || m.Sender != "bounce@outside.test" || m.ID < 1 || m.At.Year() != 2026 || m.Size != len(primaryRaw) || string(rest) != string(primaryRaw)+"{\"end\":true,\"more\":true}\n" {
 			t.Fatalf("part: %d %q", w.Code, w.Body)
 		}
 	}

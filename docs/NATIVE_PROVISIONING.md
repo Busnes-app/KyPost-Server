@@ -856,7 +856,9 @@ Export Mail; [mail import](#mail-import) is its mirror.
 The page's default. The browser takes the stored messages, opens them with every
 key of the person's keyring, old ones included, then with the keys of their private
 addresses, and writes the files. The server
-sees no key and no plain text, and stores nothing. The keys of private addresses are
+sees no key and no plain text, and stores nothing. In an export-only session the page
+forgets every key it holds in memory at the end of each run, however it ends; in any
+session it does so when another tab signs out. The keys of private addresses are
 calculated in the page from the list of `GET /api/addresses/keys`, which an export-only
 session may read too. While that list can't be loaded, a message that may need it isn't
 counted as closed: the page asks again, then stops where a later run can go on.
@@ -871,8 +873,10 @@ counted as closed: the page asks again, then stops where a later run can go on.
   or with one the browser had before.
 - `GET /api/export/{token}/messages?after=&limit=` sends the messages with an ID
   above `after`, in the order of their IDs. A first line `{"left":{folder: count}}`
-  counts them. Then comes for each a JSON line `{id, folder, sender, at, size}` and exactly `size` raw bytes. It ends with the mailbox (or
-  the one folder the grant names), or with the message that reaches `limit`
+  counts them. Then comes for each a JSON line
+  `{id, folder, sender, at, size, digest}` and exactly `size` raw bytes. `digest` is
+  the SHA-256 of the message as it came, taken before the server encrypted it. A
+  part ends with the mailbox (or the one folder the grant names), or with the message that reaches `limit`
   bytes (at most 256 MiB), and closes with the line `{"end":true,"more":bool}`; a
   part without that line was cut off. The last part's line also has `messages`,
   the number the mailbox or folder holds then. A message keeps its ID when it is
@@ -882,29 +886,33 @@ counted as closed: the page asks again, then stops where a later run can go on.
   places as a download, so others get their turn between parts.
 - Only a mailbox's owner can export it. A member of a shared mailbox gets 404.
 - A message the server encrypted when it arrived or was stored comes out byte for
-  byte as it came, under the line below. Nobody signed that encryption, so a
-  sender can imitate it. Therefore fields that mail servers add
+  byte as it came, under the line below, but only when its SHA-256 is the
+  `digest`. Nobody signed that encryption, so a sender can imitate it; the digest
+  proves which content the server had. Of the fields that mail servers add
   (`Authentication-Results`, `ARC-*`, `Received`, `Received-SPF`,
-  `DKIM-Signature`, `Return-Path`, `X-KyPost-*`) come from inside only when the
-  outside has none of them, as with mail the server encrypted; else the
-  outside's stay. Any other message keeps its stored headers, with the opened content
+  `DKIM-Signature`, `Return-Path`, `X-KyPost-*`), one the outside has too stays as
+  it is outside. Any other message, and one from an older server that sends no
+  `digest`, keeps its stored headers, with the opened content
   under them, attachments and parts the sender signed included. From the headers
   inside the encryption only the content's own (`Content-*`), the subject, and
   recipients the outside doesn't name (a draft keeps them inside) are taken.
-- A signature inside the encryption is gone with it. Over every opened message
-  without a valid one a line says so: `X-KyPost-Signature: wrong`, `missing` or
-  `not checked` (no confirmed key of the sender was available, or the signature
-  is still in the message), each with a short explanation. If the sender
+- A signature inside the encryption is gone with it. Over every message
+  without a valid one, encrypted or not, a line says so: `X-KyPost-Signature: wrong`,
+  `missing` or `not checked` (no confirmed key of the sender was available, the
+  signature is still in the message, or the message could not be opened), each with a
+  short explanation. If the sender
   encrypted a message that the server then encrypted again, the sender's
-  signature counts. No line means a valid signature, or that the message was not
-  opened. A line with a good result is
-  never written, because any sender could write one too.
-- A message that can't be opened stays in the file as stored. The page counts
+  signature counts. A field of that name the message brought itself is taken out,
+  because any sender can write one. So no line means a valid signature, and a line with
+  a good result is never written.
+- A message that can't be opened stays in the file as stored, under that line. The page counts
   them by reason and `messages-still-encrypted.txt` in each zip lists them. At
   the end it shows how many messages the mailbox holds, how many were written and
   how many were not opened.
 - Files are `mail-<date>-<n>.zip`, stored without compression, with one mboxrd per
-  folder: about 250 MB each, 64 MB on a phone. One file at a time is put
+  folder: about 250 MB each, 64 MB on a phone. A folder's file has its name; when that
+  had to be changed to be a safe file name, or another folder's would be the same,
+  `~` and a number made from the whole folder name follow. One file at a time is put
   together in memory and handed to the browser's downloads; the page writes no
   mail to site storage.
 - A run that stops early saves what it read, whole messages only, and the file's
@@ -914,8 +922,17 @@ counted as closed: the page asks again, then stops where a later run can go on.
   gone). `messages-missing.txt` in it counts the missing messages by folder and
   names the last one the copy has. If the run stops right after a full file, that
   text comes in a file of its own.
-- Site storage holds how far the last saved file came (message ID and counts),
-  for each person and mailbox, until the next copy, a sign-out or "Forget it". A
+- A page can't learn whether the browser finished a download. A file the browser
+  refuses at once ends the run and doesn't count. For all others the page lists the
+  names and asks for the first missing one. "Continue" makes that file and
+  all after it again, or goes on after the last one when none is missing. A copy is
+  called complete only once the person has said that every file is there.
+- A copy of one folder can miss a message that was moved into it, or have one that was
+  moved out, while it was read. The page always says so and points to a copy of all
+  folders, which moves don't touch.
+- Site storage holds how far each file not confirmed yet came (its name, message ID and
+  counts), for each person and mailbox, until the person has confirmed the files, a
+  sign-out or "Forget it". A
   sign-out in any tab also ends a run in another. After a closed tab or an ended
   session "Continue" goes on there in the same browser.
 

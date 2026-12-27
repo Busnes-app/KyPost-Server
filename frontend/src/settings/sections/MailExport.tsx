@@ -9,8 +9,8 @@ import { PgpUnlockDialog } from "../../components/PgpUnlockDialog";
 import { dropExportKey, EXPORT_PAGE, hasPresentExportKey, openExportRing, signInFailure, startHostedSignIn } from "../../lib/hostedKeyring";
 import { openRing } from "../../lib/pgpClient";
 import type { ParsedKeyring } from "../../lib/pgpKeyring";
-import { loadPGPSession } from "../../lib/pgpSession";
-import { loadProgress, onSignOutElsewhere, storeProgress, type Progress } from "../../lib/exportProgress";
+import { loadPGPSession, lockPGPSession } from "../../lib/pgpSession";
+import { goOn, loadProgress, onSignOutElsewhere, storeProgress, type Progress } from "../../lib/exportProgress";
 import { exportSigners } from "../../lib/exportSigners";
 import { FILE_BYTES, opener, runReadableExport, STOP_AND_SAVE, WHY, type KeptMessage } from "../../lib/readableExport";
 import type { Kept } from "../../lib/readableMail";
@@ -24,6 +24,7 @@ type Run = { messages: number; total: number; files: number; waiting: "" | "orga
 const SHOWN = 200;
 /** How long after its end a run keeps the page from reloading, so the browser can take the last file. */
 const LAST_FILE_MS = 30_000;
+const COMPLETE = "Your copy is complete.";
 
 // The only URL the server mints; anything else is not followed.
 const exportURL = /^\/api\/export\/[0-9a-f]{64}$/;
@@ -67,7 +68,12 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
 
   // Leaving the page ends the run, and nothing readable is saved after a sign-out.
   useEffect(() => () => { running.current?.abort(); letReload.current?.(); }, []);
-  useEffect(() => onSignOutElsewhere(() => running.current?.abort()), []);
+  // The sign-out took the keys of the tab it was in; the ones in this page's memory go here.
+  useEffect(() => onSignOutElsewhere(() => {
+    running.current?.abort();
+    dropExportKey();
+    lockPGPSession();
+  }), []);
   useEffect(() => {
     if (!active) return;
     const ask = (e: BeforeUnloadEvent) => e.preventDefault();
@@ -133,7 +139,7 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
       setPassword("");
       const credential = ssoSession ? {} : credentialFields(await deriveCredential("", accountPassword));
       const only = from ? from.only : folder;
-      const at = from ?? { mailbox, only, after: 0, files: 0, messages: 0, kept: {} };
+      const at = from ?? { mailbox, only, after: 0, files: 0, messages: 0, kept: {}, unconfirmed: [] };
       const answer = await withSSOStepUp(headers => postJSON<{ url: string; messages: number; wrappedKey?: string }>("/api/export", { mailbox: at.mailbox, folder: only, format: "messages", ...credential }, headers));
       if (!exportURL.test(answer.url) || !Number.isSafeInteger(answer.messages)) throw new Error("The server answered with an unexpected download link.");
       if (auth.exportOnly && answer.wrappedKey) {
@@ -171,11 +177,14 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
     const mine = (mailboxes ?? []).flatMap(m => m.addresses.map(a => a.address));
     setRun(now);
     let shown = 0;
+    let last = from;
+    // What the person said about the files so far counts from here on, however this run ends.
+    if (from.after) storeProgress(userId, from.mailbox, from);
     try {
       const result = await runReadableExport({
         url, from, open: ring && opener(ring, exportSigners(ring.keys.map(k => k.armored), mine, auth.exportOnly === true)), fileBytes: FILE_BYTES(), get: getPart, save: saveFile, signal: control.signal,
         saved: p => {
-          storeProgress(userId, from.mailbox, p);
+          storeProgress(userId, from.mailbox, last = p);
           now = { ...now, files: p.files, kept: p.kept };
           setRun(now);
         },
@@ -188,19 +197,24 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
         kept: m => setKept(list => list.length < SHOWN ? [...list, m] : list),
       });
       if (control.signal.aborted && control.signal.reason !== STOP_AND_SAVE) return;
-      const stored = loadProgress(userId, from.mailbox);
-      if (result.why === "done" && stored) storeProgress(userId, from.mailbox, { ...stored, done: { inMailbox: result.inMailbox } });
+      const unsure = last.unconfirmed.length > 0;
+      if (result.why === "done" && last.files) {
+        if (unsure) last = { ...last, done: { inMailbox: result.inMailbox } };
+        storeProgress(userId, from.mailbox, unsure ? last : null);
+      }
       // The mark stays, should access come back, but this answer offers nothing to go on with.
-      else if (result.why !== "closed") setEarlier(stored);
+      if (result.why !== "closed") setEarlier(loadProgress(userId, from.mailbox));
       setRun({
         ...now, waiting: "", failed: result.why === "failed", inMailbox: result.why === "done" ? result.inMailbox : undefined,
-        end: result.why === "done" ? "Your copy is complete."
+        end: result.why === "done" ? unsure ? "The whole mailbox or folder was read. Check below that every file arrived." : COMPLETE
           : result.why === "ended" ? "Your sign-in or its confirmation ran out, so this copy is not complete yet. What was read is saved in a file marked to-be-continued. Sign in again if you are asked to, come back here and choose Continue."
           : result.why === "closed" ? "Your access has ended, so this copy is not complete and nothing can be added to it. What was read is saved in a file marked incomplete, with a list of what is missing."
           : result.why === "failed" ? `The export stopped: ${result.message}` : "Stopped. What was read is saved.",
       });
     } finally {
       window.setTimeout(release, LAST_FILE_MS);
+      // An export-only page needs its keys for the run alone, and nobody signs out of a page left open.
+      if (auth.exportOnly) dropExportKey();
       // The confirmation was for this run. One that can't be ended here ends within the hour.
       void deleteJSON(url).catch(() => {});
       void awake?.release().catch(() => {});
@@ -252,21 +266,22 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
       {run && <ReadableRun run={run} kept={kept} onStop={() => running.current?.abort(STOP_AND_SAVE)} onSaveAgain={lastFile.current ? () => saveFile(lastFile.current!.file, lastFile.current!.name) : undefined} />}
       {locked === "other-key" && <p role="status">Your {ACCOUNT_NAME} account's present key doesn't open your mail. It was probably encrypted with an earlier key, so unlocking again won't help. A browser in which you used {APP_NAME} before may still have that key, so try this page there. A copy exactly as stored needs no key.</p>}
       {locked === "no-key" && <>
-        <p role="status">Your mail is encrypted, and this browser doesn't have the key that opens it. Unlock it with your {ACCOUNT_NAME} account, then start the export again. A copy exactly as stored needs no key.</p>
+        <p role="status">Your mail is encrypted, and this page doesn't have the key that opens it. It forgets the key after each copy. Unlock it with your {ACCOUNT_NAME} account, then start the export again. A copy exactly as stored needs no key.</p>
         <button type="button" className="button secondary" onClick={() => void signInForKey()}>Unlock with {ACCOUNT_NAME} Account</button>
       </>}
-      {earlier?.done && !active && <div className="config-card">
-        <p>Your last readable copy is complete: {count(earlier.messages, "message")} in {count(earlier.files, "file")}. The {earlier.only ? "folder" : "mailbox"} held {count(earlier.done.inMailbox, "message")} when it ended.{Object.keys(earlier.kept).length > 0 && " Messages that could not be opened are listed in messages-still-encrypted.txt in each file."}</p>
-        <button type="button" className="button secondary" onClick={() => { storeProgress(userId, mailbox, null); setEarlier(null); }}>OK</button>
-      </div>}
-      {earlier && !earlier.done && !active && <div className="config-card">
-        <p>An earlier readable copy is not complete: {count(earlier.messages, "message")} in {count(earlier.files, "file")} so far. Continue goes on after them.</p>
-        {!ssoSession && <p>Enter your account password below first.</p>}
-        <div className="actions">
-          <button type="button" className="button" disabled={busy || !ready || (!ssoSession && !password)} onClick={() => void startReadable(earlier)}>Continue</button>
-          <button type="button" className="button secondary" disabled={busy} onClick={() => { storeProgress(userId, mailbox, null); setEarlier(null); }}>Forget it</button>
-        </div>
-      </div>}
+      {earlier && !active && <EarlierCopy
+        // Its answer belongs to these files only.
+        key={[earlier.mailbox, ...earlier.unconfirmed.map(u => u.name)].join()}
+        earlier={earlier} busy={busy} ready={ready && (ssoSession || password !== "")} needsPassword={!ssoSession}
+        onContinue={from => void startReadable(from)}
+        onForget={complete => {
+          storeProgress(userId, mailbox, null);
+          setEarlier(null);
+          if (!complete) return;
+          if (run) setRun({ ...run, end: COMPLETE });
+          else setNotice(COMPLETE);
+        }}
+      />}
       <fieldset className="config-card config-grid" disabled={busy}>
         <legend>What to export</legend>
         {mailboxes.length > 1 && <label>Mailbox
@@ -299,6 +314,38 @@ export function MailExport({ ready = true }: { ready?: boolean }) {
 
 const count = (n: number, what: string) => `${n} ${what}${n === 1 ? "" : "s"}`;
 
+/** A copy that ended here or in an earlier visit. No browser tells a page whether a download arrived, so the person has to look before it goes on or counts as complete. */
+function EarlierCopy({ earlier, busy, ready, needsPassword, onContinue, onForget }: { earlier: Progress; busy: boolean; ready: boolean; needsPassword: boolean; onContinue: (from: Progress) => void; onForget: (complete: boolean) => void }) {
+  const files = earlier.unconfirmed.map(u => u.name);
+  const [missing, setMissing] = useState(files.length ? "" : "none");
+  const goesOn = !earlier.done || missing !== "" && missing !== "none";
+  return <div className="config-card">
+    <p>{earlier.done
+      ? `Your last readable copy was read to the end: ${count(earlier.messages, "message")} in ${count(earlier.files, "file")}. The ${earlier.only ? "folder" : "mailbox"} held ${count(earlier.done.inMailbox, "message")} when it ended.`
+      : `An earlier readable copy is not complete: ${count(earlier.messages, "message")} in ${count(earlier.files, "file")} so far.`}
+    {Object.keys(earlier.kept).length > 0 && " Messages that could not be opened are listed in messages-still-encrypted.txt in each file."}</p>
+    {files.length > 0 && <>
+      <p>This page can't see whether your browser really saved a file. Check that these are in its downloads, where a number may have been added to a name, and that each one opens:</p>
+      <ul>{files.map(f => <li key={f}>{f}</li>)}</ul>
+      <label>First missing file
+        <select value={missing} disabled={busy} onChange={e => setMissing(e.target.value)}>
+          <option value="">Choose…</option>
+          <option value="none">None, all of them are there</option>
+          {files.map(f => <option key={f} value={f}>{f}</option>)}
+        </select>
+      </label>
+      {missing && missing !== "none" && <p>Continue makes this file and all after it again. Delete the later ones you already have, so that no message is there twice.</p>}
+    </>}
+    {goesOn && needsPassword && <p>Enter your account password below first.</p>}
+    <div className="actions">
+      {goesOn
+        ? <button type="button" className="button" disabled={busy || !ready || !missing} onClick={() => onContinue(goOn(earlier, missing))}>Continue</button>
+        : <button type="button" className="button" disabled={busy || !missing} onClick={() => onForget(true)}>OK</button>}
+      <button type="button" className="button secondary" disabled={busy} onClick={() => onForget(false)}>Forget it</button>
+    </div>
+  </div>;
+}
+
 function ReadableRun({ run, kept, onStop, onSaveAgain }: { run: Run; kept: KeptMessage[]; onStop: () => void; onSaveAgain?: () => void }) {
   const reasons = Object.entries(run.kept) as [Kept, number][];
   const closed = reasons.reduce((n, [, m]) => n + m, 0);
@@ -307,7 +354,7 @@ function ReadableRun({ run, kept, onStop, onSaveAgain }: { run: Run; kept: KeptM
       run.end ?? (run.waiting === "organization" ? "Another member of your plan is exporting or importing. This export goes on by itself when it is its turn."
         : run.waiting ? "Another export is running. This one goes on by itself when it is its turn." : "Reading and opening your mail…")
     }</p>
-    <p>{count(run.messages, "message")}{run.end ? "" : ` of about ${run.total}`}, {count(run.files, "file")} saved to your browser's downloads.</p>
+    <p>{count(run.messages, "message")}{run.end ? "" : ` of about ${run.total}`}, {count(run.files, "file")} sent to your browser's downloads.</p>
     {run.inMailbox !== undefined && <>
       <ul>
         <li>In the {run.folder ? "folder" : "mailbox"} now: {run.inMailbox}</li>
@@ -315,6 +362,7 @@ function ReadableRun({ run, kept, onStop, onSaveAgain }: { run: Run; kept: KeptM
         <li>Not opened: {closed}</li>
       </ul>
       {run.inMailbox !== run.messages && <p>The numbers differ because messages were {run.folder ? "moved to or from this folder, deleted or replaced" : "deleted or replaced"} since this copy began. Make a new copy if you need it to be exact.</p>}
+      {run.folder && <p>Messages that were moved into or out of this folder while it was read can be missing or extra, even if the numbers are the same. For an exact copy, export all folders.</p>}
     </>}
     {run.end !== undefined && closed > 0 && <>
       <p>{closed === 1 ? "1 message could not be opened. It is" : `${closed} messages could not be opened. They are`} in the files as stored:</p>

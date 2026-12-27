@@ -29,7 +29,7 @@ import (
 )
 
 // Optional proof of the readable copy in real browsers: mail this server encrypted comes out as
-// it arrived, byte for byte; what the key doesn't open stays as stored; and a copy whose session
+// it arrived, byte for byte under the signature line; what the key doesn't open stays as stored; and a copy whose session
 // ended halfway goes on in the next one with nothing missing or twice.
 // KYPOST_EXPORT_MB adds that much mail to one folder, to look at memory and the size of a file.
 func TestReadableExportBrowserProof(t *testing.T) {
@@ -61,6 +61,15 @@ func readableExportProof(t *testing.T, browser string, extraMB int) {
 	must1(srv.users.SetPGPIdentityClientProtected(me.ID, info.Fingerprint, info.KeyID, info.ArmoredPublicKey, wrapForBrowser(t, must1(mine.ExportArmoredPrivateKey()), proofPassword), "generated", "now", nil))
 	store := must1(mailbox.OpenExisting(filepath.Join(a.Dir(srv.stateDir), "mailbox"), a.Owner, a.Limits, a.Source))
 	defer store.Close()
+	// Mail is encrypted by the store itself, so that it knows what came.
+	key := ""
+	defer mailbox.InstallSeal(func(_ context.Context, _ mailbox.Owner, raw []byte) ([]byte, []string, func(), error) {
+		if key == "" {
+			return raw, nil, func() {}, nil
+		}
+		sealed, err := pgpmail.EncryptArrivalMIME(raw, key)
+		return sealed, nil, func() {}, err
+	})()
 	put := func(folder string, raw []byte) {
 		t.Helper()
 		var err error
@@ -79,27 +88,30 @@ func readableExportProof(t *testing.T, browser string, extraMB int) {
 	mail := func(subject, body string) []byte {
 		return []byte("Received: from mx.outside.test\r\nFrom: =?utf-8?q?J=C3=BCrgen?= <sender@outside.test>\r\nTo: " + a.Address + "\r\nSubject: " + subject + "\r\nDate: Tue, 01 Sep 2026 10:00:00 +0000\r\nMessage-ID: <" + subject + "@outside.test>\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: 8bit\r\n\r\nFrom gr\xfc\xdfe " + body + "\r\n--b\r\nContent-Type: application/pdf; name=a.pdf\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n--b--\r\n")
 	}
-	const unsigned = "X-KyPost-Signature: missing; the encryption was not signed, so it does not prove the sender\r\n"
+	const (
+		unsigned = "X-KyPost-Signature: missing; no signature over the whole message was found, so it does not prove the sender\r\n"
+		closed   = "X-KyPost-Signature: not checked; this message could not be opened\r\n"
+	)
 	want := map[string][][]byte{}
 	for _, folder := range []string{"INBOX", "Work/Client"} {
 		for i := range 3 {
 			raw := mail(fmt.Sprintf("%s-%d", strings.ReplaceAll(folder, "/", "."), i), "text")
-			stored := raw
+			note := unsigned
+			key = ""
 			switch i {
 			case 1:
-				stored = must1(pgpmail.EncryptArrivalMIME(raw, mine.ArmoredPublicKey))
-				raw = append([]byte(unsigned), raw...)
+				key = mine.ArmoredPublicKey
 			case 2:
-				stored = must1(pgpmail.EncryptStoredMIME(raw, stranger.ArmoredPublicKey))
-				raw = stored
+				raw, note = must1(pgpmail.EncryptStoredMIME(raw, stranger.ArmoredPublicKey)), closed
 			}
-			put(folder, stored)
-			want[folder] = append(want[folder], raw)
+			put(folder, raw)
+			want[folder] = append(want[folder], append([]byte(note), raw...))
 		}
 	}
 	for i := range extraMB / 8 {
 		raw := mail(fmt.Sprintf("big-%d", i), strings.Repeat(strings.Repeat("x", 70)+"\r\n", 8<<20/72))
-		put("INBOX", must1(pgpmail.EncryptArrivalMIME(raw, mine.ArmoredPublicKey)))
+		key = mine.ArmoredPublicKey
+		put("INBOX", raw)
 		want["INBOX"] = append(want["INBOX"], append([]byte(unsigned), raw...))
 	}
 
@@ -166,9 +178,7 @@ func readableExportProof(t *testing.T, browser string, extraMB int) {
 				continue
 			}
 			folder := strings.TrimSuffix(f.Name, ".mbox")
-			if i := strings.LastIndexByte(folder, '-'); i > 0 {
-				folder = folder[:i]
-			}
+			folder, _, _ = strings.Cut(folder, " (")
 			got[folder] = append(got[folder], readMboxrd(t, body)...)
 		}
 		z.Close()

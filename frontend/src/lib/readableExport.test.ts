@@ -5,19 +5,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { HttpError } from "../api/client";
-import type { Progress } from "./exportProgress";
+import { goOn, type Progress } from "./exportProgress";
 import { fileName, runReadableExport, STOP_AND_SAVE, type RunOptions } from "./readableExport";
-import { KeptError } from "./readableMail";
+import { KeptError, NOTES } from "./readableMail";
 
 type Stored = { id: number; raw: string; folder?: string };
-const fresh: Progress = { mailbox: "m", only: "", after: 0, files: 0, messages: 0, kept: {} };
+const fresh: Progress = { mailbox: "m", only: "", after: 0, files: 0, messages: 0, kept: {}, unconfirmed: [] };
+const line = (note: keyof typeof NOTES) => `X-KyPost-Signature: ${NOTES[note]}\r\n`;
 const plain = (n: number) => `From: a@b.test\r\nSubject: ${n}\r\n\r\nbody ${n}\r\n`;
 const locked = "From: a@b.test\r\nContent-Type: multipart/encrypted\r\n\r\n-----BEGIN PGP MESSAGE-----\nx\n-----END PGP MESSAGE-----";
 const stream = (parts: Uint8Array[]) => new Response(new ReadableStream({ start(c) { for (const p of parts) c.enqueue(p); c.close(); } }));
 
 /** A server's parts, sent in small pieces so no line or message arrives whole. */
 function part(messages: Stored[], more: boolean, cut = 0, left: Record<string, number> = {}): Response {
-  const text = `${JSON.stringify({ left })}\n` + messages.map(m => `${JSON.stringify({ id: m.id, folder: m.folder ?? "INBOX", sender: "s@b.test", at: "2026-09-01T10:00:00Z", size: m.raw.length })}\n${m.raw}`).join("") + JSON.stringify(more ? { end: true, more } : { end: true, more, messages: 42 }) + "\n";
+  const text = `${JSON.stringify({ left })}\n` + messages.map(m => `${JSON.stringify({ id: m.id, folder: m.folder ?? "INBOX", sender: "s@b.test", at: "2026-09-01T10:00:00Z", size: m.raw.length, digest: "" })}\n${m.raw}`).join("") + JSON.stringify(more ? { end: true, more } : { end: true, more, messages: 42 }) + "\n";
   const all = new TextEncoder().encode(text).slice(0, cut ? -cut : undefined);
   const pieces: Uint8Array[] = [];
   for (let i = 0; i < all.length; i += 37) pieces.push(all.slice(i, i + 37));
@@ -60,22 +61,22 @@ it("saves one mbox per folder and names what stayed encrypted", async () => {
   expect(r.files[0]!.name).toMatch(/^mail-\d{4}-\d\d-\d\d-001\.zip$/);
   const files = await unzip(r.files[0]!.blob);
   expect(Object.keys(files)).toEqual(["INBOX.mbox", "Work.mbox", "messages-still-encrypted.txt"]);
-  expect(files["INBOX.mbox"]).toContain(plain(1));
-  expect(files["INBOX.mbox"]).toContain(locked);
+  expect(files["INBOX.mbox"]).toContain(`\n${line("clear")}${plain(1)}`);
+  expect(files["INBOX.mbox"]).toContain(`\n${line("closed")}${locked}`);
   expect(files["messages-still-encrypted.txt"]).toMatch(/INBOX\t2026-09-01 10:00\ts@b\.test\tencrypted for a key/);
-  expect(r.saved).toEqual([{ ...fresh, after: 4, files: 1, messages: 3, kept: { "no-key": 1 } }]);
+  expect(r.saved).toEqual([{ ...fresh, after: 4, files: 1, messages: 3, kept: { "no-key": 1 }, unconfirmed: [{ name: r.files[0]!.name, after: 0, files: 0, messages: 0, kept: {} }] }]);
   expect(r.kept).toEqual(["INBOX no-key"]);
 });
 
 it("starts a new file at its size, and a later run goes on after the last saved one, whatever was moved", async () => {
   const mail: Stored[] = [1, 2, 3, 4, 5, 6].map(id => ({ id, raw: plain(id), folder: id % 2 ? "INBOX" : "Work" }));
   const serve = (after: number) => part(mail.filter(m => m.id > after), false);
-  const size = plain(1).length;
+  const size = line("clear").length + plain(1).length;
   const all = run(serve, { fileBytes: 2 * size });
   await all.result;
   const read = async (files: { blob: Blob }[]) => {
     const got: number[] = [];
-    for (const f of files) for (const [name, text] of Object.entries(await unzip(f.blob))) got.push(...ids(text)), expect(name).toMatch(/^(INBOX|Work)(-\d)?\.mbox$/);
+    for (const f of files) for (const [name, text] of Object.entries(await unzip(f.blob))) got.push(...ids(text)), expect(name).toMatch(/^(INBOX|Work)( \(\d\))?\.mbox$/);
     return got;
   };
   expect(await read(all.files)).toEqual([1, 2, 3, 4, 5, 6]);
@@ -88,6 +89,48 @@ it("starts a new file at its size, and a later run goes on after the last saved 
     await rest.result;
     expect((await read(rest.files)).sort()).toEqual([1, 2, 3, 4, 5, 6].slice(2 * (i + 1)));
   }
+  // Nor from the first file that never arrived, with the numbers of that point.
+  const names = all.files.map(f => f.name);
+  expect(all.saved[2]!.unconfirmed.map(u => u.name)).toEqual(names);
+  for (const [i, name] of names.entries()) {
+    const from = goOn({ ...all.saved[2]!, done: { inMailbox: 6 } }, name);
+    expect(from).toEqual({ ...fresh, after: 2 * i, files: i, messages: 2 * i });
+    const rest = run(serve, { fileBytes: 2 * size, from });
+    await rest.result;
+    expect((await read(rest.files)).sort()).toEqual([1, 2, 3, 4, 5, 6].slice(2 * i));
+    expect(rest.files.map(f => f.name)).toEqual(names.slice(i));
+  }
+  expect(goOn(all.saved[2]!)).toEqual({ ...all.saved[2]!, unconfirmed: [] });
+});
+
+it("ends at a file the browser refuses, and goes on after the one before it", async () => {
+  const serve = (after: number) => part([1, 2, 3].map(id => ({ id, raw: plain(id) })).filter(m => m.id > after), false);
+  let tries = 0;
+  const r = run(serve, { fileBytes: 1, save: () => { if (++tries === 2) throw new Error("quota"); } });
+  expect(await r.result).toEqual({ why: "failed", message: expect.stringMatching(/could not save mail-.*-002\.zip.*free space/) });
+  expect([tries, r.saved.map(p => [p.after, p.files])]).toEqual([2, [[1, 1]]]);
+  const rest = run(serve, { from: goOn(r.saved[0]!) });
+  await rest.result;
+  expect(ids(Object.values(await unzip(rest.files[0]!.blob)).join(""))).toEqual([2, 3]);
+  // The same for the file made at the end of a run.
+  const last = run(serve, { save: () => { throw new Error("quota"); } });
+  expect([(await last.result).why, last.saved]).toEqual(["failed", []]);
+});
+
+it("keeps folders apart whose names are the same file name", async () => {
+  const folders = ["a:b", "a?b", "Work", "work", "x.mbox/y", "x"];
+  const r = run(() => part(folders.map((folder, i) => ({ id: i + 1, raw: plain(i + 1), folder })), false));
+  await r.result;
+  const files = await unzip(r.files[0]!.blob);
+  expect(Object.keys(files)).toHaveLength(folders.length);
+  expect(new Set(Object.keys(files).map(n => n.normalize("NFC").toLowerCase())).size).toBe(folders.length);
+  expect(Object.values(files).map(ids).flat().sort()).toEqual(folders.map((_, i) => i + 1));
+  expect(Object.values(files).every(f => ids(f).length === 1)).toBe(true);
+  // One letter, written in two ways. Not every unzip writes such names, so they are read from the zip.
+  const letters = run(() => part(["\uac00", "\u1100\u1161"].map((folder, i) => ({ id: i + 1, raw: plain(i + 1), folder })), false));
+  await letters.result;
+  const names = [...(await letters.files[0]!.blob.text()).matchAll(/[\p{L}~\w]+\.mbox/gu)].map(m => m[0].normalize("NFC"));
+  expect(new Set(names).size).toBe(2);
 });
 
 it("asks for the next part, and again after one that was cut off", async () => {
@@ -177,6 +220,12 @@ it("ends rather than counting messages when opening fails for the page, not the 
 });
 
 it("makes safe file names", () => {
-  expect(["INBOX", "Work/Client A", "../../etc", "a:b?", "CON", "", "Über/日本"].map(f => fileName(f, 1))).toEqual(["INBOX.mbox", "Work/Client A.mbox", "_/_/etc.mbox", "a_b_.mbox", "_CON.mbox", "_.mbox", "Über/日本.mbox"]);
-  expect(fileName("INBOX", 3)).toBe("INBOX-3.mbox");
+  expect(["INBOX", "Work/Client A", "Über/日本"].map(f => fileName(f, 1))).toEqual(["INBOX.mbox", "Work/Client A.mbox", "Über/日本.mbox"]);
+  const changed = ["../../etc", "a:b?", "CON", "", "a.mbox/b", "Work~1", "Work (2)"].map(f => fileName(f, 1));
+  expect(changed.map(f => f.replace(/~[0-9a-f]{8}\.mbox$/, "~"))).toEqual(["_/_/etc~", "a_b_~", "_CON~", "_~", "a_mbox/b~", "Work_1~", "Work _2_~"]);
+  // The number is the folder's own, in every file.
+  expect(fileName("a:b", 1)).not.toBe(fileName("a?b", 1));
+  expect(fileName("a:b", 3)).toBe(fileName("a:b", 1).replace(".mbox", " (3).mbox"));
+  expect(fileName("INBOX", 3)).toBe("INBOX (3).mbox");
+  expect(fileName("Work", 1, true)).toMatch(/^Work~[0-9a-f]{8}\.mbox$/);
 });

@@ -1,17 +1,26 @@
 import type { Kept } from "./readableMail";
 
-/** How far a run came. The only thing about it this browser keeps: no address, subject or text. */
-export type Progress = {
-  mailbox: string;
-  /** The folder asked for, "" for all. */
-  only: string;
+/** A point between two saved files. */
+type Point = {
   /** The number of the last message in a saved file: everything up to it is done. */
   after: number;
   /** Files saved. */
   files: number;
   messages: number;
   kept: Partial<Record<Kept, number>>;
-  /** Set once the copy is complete: the page may be gone by then, and says so when it is opened again. */
+};
+
+/** How far a run came. The only thing about it this browser keeps: no address, subject or text. */
+export type Progress = Point & {
+  mailbox: string;
+  /** The folder asked for, "" for all. */
+  only: string;
+  /**
+   * Files handed to the browser that the person hasn't said are there: no browser tells a page
+   * whether a download arrived. Each with the point before it, where a copy goes on if it isn't.
+   */
+  unconfirmed: (Point & { name: string })[];
+  /** Set once the mailbox was read to its end: the page may be gone by then, and says so when it is opened again. */
   done?: { inMailbox: number };
 };
 
@@ -23,10 +32,16 @@ const key = (userId: string, mailbox: string) => `${PREFIX}${userId}:${mailbox}`
 export function loadProgress(userId: string, mailbox: string): Progress | null {
   try {
     const p = JSON.parse(localStorage.getItem(key(userId, mailbox)) ?? "null") as Progress | null;
-    return p && p.mailbox === mailbox && typeof p.only === "string" && Number.isSafeInteger(p.after) && Number.isSafeInteger(p.files) ? p : null;
+    return p && p.mailbox === mailbox && typeof p.only === "string" && Number.isSafeInteger(p.after) && Number.isSafeInteger(p.files) && Array.isArray(p.unconfirmed) ? p : null;
   } catch {
     return null;
   }
+}
+
+/** Where to go on: after the last file, or before the first one that is missing, with everything up to there confirmed. */
+export function goOn(p: Progress, missing?: string): Progress {
+  const point = p.unconfirmed.find(u => u.name === missing) ?? p;
+  return { mailbox: p.mailbox, only: p.only, after: point.after, files: point.files, messages: point.messages, kept: point.kept, unconfirmed: [] };
 }
 
 export function storeProgress(userId: string, mailbox: string, p: Progress | null): void {

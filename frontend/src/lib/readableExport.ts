@@ -100,8 +100,9 @@ export type RunOptions = {
   fileBytes: number;
   /** getStream (api/client). */
   get: (path: string, signal: AbortSignal) => Promise<Response>;
+  /** Hands a file to the browser. One that throws was not saved, and ends the run. */
   save: (file: Blob, name: string) => void;
-  /** After each saved file, with what to remember. */
+  /** After each file handed over, with what to remember. */
   saved: (p: Progress) => void;
   /** Often: messages read so far, and whether this run waits for another export. */
   progress: (messages: number, waiting: "" | "organization" | "server") => void;
@@ -112,7 +113,7 @@ export type RunOptions = {
 
 export const STOP_AND_SAVE = "stop";
 
-type Head = { id: number; folder: string; sender: string; at: string; size: number; end?: undefined };
+type Head = { id: number; folder: string; sender: string; at: string; size: number; digest: string; end?: undefined };
 type End = { end: true; more: boolean; messages?: number };
 type Left = { left: Record<string, number>; end?: undefined };
 
@@ -123,8 +124,19 @@ type Left = { left: Record<string, number>; end?: undefined };
  * complete messages read so far are saved first, so the next run goes on after them.
  */
 export async function runReadableExport(o: RunOptions): Promise<Stop> {
+  try {
+    return await run(o);
+  } catch (e) {
+    if (e instanceof NotSaved) return { why: "failed", message: e.message };
+    throw e;
+  }
+}
+
+async function run(o: RunOptions): Promise<Stop> {
   const at = { ...o.from, kept: { ...o.from.kept } };
-  let files: ZipFile[] = [];
+  let saved = o.from;
+  // By folder: two folders can have names that only differ in what a file name can't hold.
+  let files = new Map<string, ZipFile>();
   let size = 0;
   let encrypted: KeptMessage[] = [];
   // By folder, what the server counted at the start of the last part, less what was read since.
@@ -134,22 +146,30 @@ export async function runReadableExport(o: RunOptions): Promise<Stop> {
   // says whether another can follow, and a text in it what is missing. Without anything new to
   // save it holds only the text, as the files before it have ordinary names.
   const flush = (stopped: "" | "to-be-continued" | "incomplete" = "") => {
-    if (!files.length && (!stopped || at.files === o.from.files)) return;
-    at.files++;
+    if (!files.size && (!stopped || at.files === o.from.files)) return;
     const now = new Date();
+    const contents = [...files.values()];
     const text = (name: string, body: string) => {
       const file = new ZipFile(name);
       file.add(new TextEncoder().encode(body));
-      files.push(file);
+      contents.push(file);
     };
     if (encrypted.length) text("messages-still-encrypted.txt", keptList(encrypted));
     if (stopped) text("messages-missing.txt", missingList(missing, last, now, stopped === "to-be-continued"));
-    files.sort((a, b) => a.name < b.name ? -1 : 1);
-    o.save(zip(files, now), `mail-${now.toISOString().slice(0, 10)}-${String(at.files).padStart(3, "0")}${stopped && `-${stopped}`}.zip`);
-    files = [];
+    contents.sort((a, b) => a.name < b.name ? -1 : 1);
+    const name = `mail-${now.toISOString().slice(0, 10)}-${String(at.files + 1).padStart(3, "0")}${stopped && `-${stopped}`}.zip`;
+    try {
+      o.save(zip(contents, now), name);
+    } catch {
+      throw new NotSaved(name);
+    }
+    const { after, files: before, messages, kept } = saved;
+    at.files++;
+    at.unconfirmed = [...at.unconfirmed, { name, after, files: before, messages, kept }];
+    files = new Map();
     size = 0;
     encrypted = [];
-    o.saved({ ...at, kept: { ...at.kept } });
+    o.saved(saved = { ...at, kept: { ...at.kept } });
   };
   const stop = (s: Stop, goesOn = true): Stop => {
     flush(s.why === "done" ? "" : goesOn ? "to-be-continued" : "incomplete");
@@ -177,12 +197,15 @@ export async function runReadableExport(o: RunOptions): Promise<Stop> {
       }
       if (!response.ok || !response.body) throw new HttpError(`request failed: ${response.status}`, response.status, null);
       const end = await readPart(response.body, left => { missing = new Map(Object.entries(left)); }, async (head, raw) => {
-        const { bytes, kept } = await readableMessage(raw, o.open);
+        const { bytes, kept } = await readableMessage(raw, o.open, head.digest);
         o.signal.throwIfAborted();
         const sent = new Date(head.at);
-        const name = fileName(head.folder, at.files + 1);
-        let file = files.find(f => f.name === name);
-        if (!file) files.push(file = new ZipFile(name));
+        let file = files.get(head.folder);
+        if (!file) {
+          const name = fileName(head.folder, at.files + 1);
+          const taken = [...files.values()].some(f => sameFile(f.name) === sameFile(name));
+          files.set(head.folder, file = new ZipFile(taken ? fileName(head.folder, at.files + 1, true) : name));
+        }
         file.add(mboxEntry(bytes, head.sender, sent));
         size += bytes.length;
         at.after = head.id;
@@ -201,6 +224,7 @@ export async function runReadableExport(o: RunOptions): Promise<Stop> {
       if (!end.more) return stop({ why: "done", inMailbox: end.messages ?? at.messages });
       broken = 0;
     } catch (e) {
+      if (e instanceof NotSaved) throw e;
       if (o.signal.aborted) return cancelled();
       // Another account now holds this browser's sign-in: nothing of the first one's is saved.
       if (e instanceof HttpError && (e.body as { sessionChanged?: unknown } | null)?.sessionChanged) return { why: "failed", message: e.message };
@@ -222,6 +246,13 @@ export async function runReadableExport(o: RunOptions): Promise<Stop> {
 class CutOff extends Error {
   constructor(message = "The connection was interrupted. Check it, then continue.") {
     super(message);
+  }
+}
+
+/** The browser refused a file, so nothing after the one before it counts as saved. */
+class NotSaved extends Error {
+  constructor(name: string) {
+    super(`Your browser could not save ${name}. Check that there is enough free space, then try again.`);
   }
 }
 
@@ -286,13 +317,24 @@ function wait(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-/** A folder's mbox inside file number n: no name climbs out, is a Windows device, or repeats in the next file. */
-export function fileName(folder: string, n: number): string {
-  const path = folder.split("/").map(part => {
+/** Names some file systems take for the same file. */
+const sameFile = (name: string) => name.normalize("NFC").toLowerCase();
+
+/**
+ * A folder's mbox inside file number n: no name climbs out, is a Windows device, or repeats in
+ * the next file. A name that had to be changed, or has to be told apart, gets a "~" and a number
+ * made from the whole folder name. Neither "~" nor "(" is left of a folder's own name.
+ */
+export function fileName(folder: string, n: number, apart = false): string {
+  const path = folder.split("/").map((part, i, all) => {
     const clean = part.replace(/[^\p{L}\p{N} _.-]/gu, "_").slice(0, 60).replace(/^[. ]+|[. ]+$/g, "") || "_";
-    return /^(con|prn|aux|nul|com\d|lpt\d)( *\.|$)/i.test(clean) ? `_${clean}` : clean;
+    // A folder "a" is the file a.mbox, which can't also be a directory.
+    const open = i < all.length - 1 ? clean.replace(/\.mbox$/i, "_mbox") : clean;
+    return /^(con|prn|aux|nul|com\d|lpt\d)( *\.|$)/i.test(open) ? `_${open}` : open;
   }).join("/");
-  return `${path}${n > 1 ? `-${n}` : ""}.mbox`;
+  let hash = 0x811c9dc5; // FNV-1a
+  for (const byte of new TextEncoder().encode(folder)) hash = Math.imul(hash ^ byte, 0x01000193) >>> 0;
+  return `${path}${apart || path !== folder ? `~${hash.toString(16).padStart(8, "0")}` : ""}${n > 1 ? ` (${n})` : ""}.mbox`;
 }
 
 const minute = (at: Date) => at.toISOString().slice(0, 16).replace("T", " ");
@@ -309,5 +351,5 @@ function missingList(missing: Map<string, number>, last: Head | null, now: Date,
 
 function keptList(messages: KeptMessage[]): string {
   const rows = messages.map(m => `${m.folder}\t${minute(m.at)}\t${m.sender || "unknown sender"}\t${WHY[m.why]}`);
-  return `These messages are in the mbox files as they were stored, because they could not be opened.\r\n\r\nFolder\tDate (UTC)\tSender\tReason\r\n${rows.join("\r\n")}\r\n`;
+  return `These messages are in the mbox files as they were stored, under a line that says so, because they could not be opened.\r\n\r\nFolder\tDate (UTC)\tSender\tReason\r\n${rows.join("\r\n")}\r\n`;
 }

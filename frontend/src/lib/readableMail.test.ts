@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { createHash } from "node:crypto";
 import { beforeAll, expect, it } from "vitest";
 import { binaryString, mboxEntry, NOTES, readableMessage } from "./readableMail";
 import { opener } from "./readableExport";
@@ -14,7 +15,8 @@ beforeAll(async () => {
 });
 const ringOf = (keys: string[]) => ({ keys: keys.map(armored => ({ armored })), addressSecrets: [] }) as unknown as ParsedKeyring;
 const seal = (text: string, key = minePub, signingKey?: string) => wasmEngine.encrypt({ text, encryptionKeys: [key], signingKey });
-const unsigned = `X-KyPost-Signature: ${NOTES.none}\r\n`;
+const line = (note: keyof typeof NOTES) => `X-KyPost-Signature: ${NOTES[note]}\r\n`;
+const unsigned = line("none");
 const envelope = (armored: string, from = "Ann <ann@outside.test>", extra = "") => crlf(`From: ${from}
 To: me@example.test
 Subject: [Encrypted] Email Sent by KyPost
@@ -32,10 +34,12 @@ Content-Type: application/octet-stream
 ${armored.trim()}
 --b1--
 `);
-const readable = async (raw: string, keys: string[] | null = [mine, mineOld], signers: Record<string, string[]> = {}) => {
-  const { bytes: out, kept } = await readableMessage(bytes(raw), keys && opener(ringOf(keys), async address => signers[address] ?? []));
+/** came: the message as the server got it, whose digest it sends along. */
+const readable = async (raw: string, keys: string[] | null = [mine, mineOld], signers: Record<string, string[]> = {}, came = raw) => {
+  const { bytes: out, kept } = await readableMessage(bytes(raw), keys && opener(ringOf(keys), async address => signers[address] ?? []), createHash("sha256").update(bytes(came)).digest("hex"));
   return { text: binaryString(out), kept };
 };
+const as = (came: string) => [undefined, undefined, came] as const;
 
 it("gives mail this server encrypted on arrival back as it came, byte for byte under the signature line, with an old key too", async () => {
   const original = crlf(`Received: from mx.outside.test
@@ -61,13 +65,19 @@ Subject: The real subject
 
 --p
 `) + original + "\r\n--p--\r\n";
-  for (const key of [minePub, mineOldPub]) expect(await readable(envelope(await seal(wrapper, key)))).toEqual({ text: `X-KyPost-Signature: ${NOTES.beside}\r\n` + binaryString(bytes(original)), kept: undefined });
+  const want = line("beside") + binaryString(bytes(original));
+  for (const key of [minePub, mineOldPub]) expect(await readable(envelope(await seal(wrapper, key)), ...as(original))).toEqual({ text: want, kept: undefined });
   // Without a subject and a seal label the message lies there by itself.
-  expect((await readable(envelope(await seal(original)))).text).toBe(`X-KyPost-Signature: ${NOTES.beside}\r\n` + binaryString(bytes(original)));
-  // Someone who names another sender inside doesn't get a message from them.
-  const { text } = await readable(envelope(await seal(wrapper), "mallory@evil.test"));
-  expect(text.split("\r\n\r\n")[0]).toMatch(/^From: mallory@evil\.test$/m);
-  expect(text.split("\r\n\r\n")[0]).not.toContain("ann@");
+  expect((await readable(envelope(await seal(original)), ...as(original))).text).toBe(want);
+  // The server puts a line of its own over some mail after it has taken the digest.
+  const receipt = "X-KyPost-Receipt: v=1; x=y\r\n";
+  expect((await readable(envelope(await seal(wrapper.replace("Received:", `${receipt}Received:`))), ...as(original))).text).toBe(line("beside") + receipt + binaryString(bytes(original)));
+  // Without the server's digest anybody can have written it, whoever it names: sender, date and trace fields are the outside's.
+  for (const forged of [original, wrapper]) {
+    const { text } = await readable(envelope(await seal(forged.replaceAll("Date: Tue, 01", "Date: Wed, 02").replace("Ann <", "Your bank <"))));
+    expect(text.split("\r\n\r\n")[0]).toContain("\r\nFrom: Ann <ann@outside.test>\r\nTo: me@example.test\r\nDate: Tue, 01 Sep 2026 10:00:00 +0000\r\nSubject: The real subject\r\nMIME-Version: 1.0\r\nContent-Type: multipart/");
+    expect(text.split("\r\n\r\n")[0]).not.toMatch(/^(Received|DKIM-Signature)/m);
+  }
 });
 
 it("puts the real subject and the opened content under the stored headers, and leaves a signed part whole", async () => {
@@ -86,21 +96,20 @@ it("opens an encrypted text, encoded or not, and leaves one that only quotes a b
   expect((await readable(`${head}\r\n${armored}`)).text.trimEnd()).toBe(want);
   expect((await readable(`${head}Content-Transfer-Encoding: base64\r\n\r\n${btoa(armored)}`)).text.trimEnd()).toBe(want);
   const quote = `${head}\r\nLook at this:\r\n${armored}`;
-  expect(await readable(quote)).toEqual({ text: quote, kept: undefined });
+  expect(await readable(quote)).toEqual({ text: line("clear") + quote, kept: undefined });
 });
 
 it("opens what the sender encrypted inside what the server encrypted, as far as the keys go", async () => {
-  const seals = async (key: string) => envelope(await seal(envelope(await seal("Content-Type: text/plain\r\n\r\ninside", key), undefined, "Received: x\r\n")));
-  expect(await readable(await seals(minePub))).toMatchObject({ text: expect.stringMatching(/\r\n\r\ninside$/), kept: undefined });
-  const half = await readable(await seals(otherPub));
-  expect(half.kept).toBe("no-key");
-  expect(half.text).toContain("Received: x");
+  const inside = async (key: string) => envelope(await seal("Content-Type: text/plain\r\n\r\ninside", key), undefined, "Received: x\r\n");
+  const whole = await inside(minePub), closed = await inside(otherPub);
+  expect(await readable(envelope(await seal(whole)), ...as(whole))).toEqual({ text: expect.stringMatching(/^X-KyPost-Signature: missing; the encryption[^]*\r\n\r\ninside$/), kept: undefined });
+  expect(await readable(envelope(await seal(closed)), ...as(closed))).toEqual({ text: line("closed") + closed, kept: "no-key" });
 });
 
 it("says over an opened message when its signature was missing, wrong or could not be checked", async () => {
   const text = "Content-Type: text/plain\r\n\r\nsigned text";
-  const notes = async (raw: string, signers: Record<string, string[]> = { "ann@outside.test": [mineOldPub, otherPub] }) => {
-    const { text: out, kept } = await readable(raw, undefined, signers);
+  const notes = async (raw: string, signers: Record<string, string[]> = { "ann@outside.test": [mineOldPub, otherPub] }, came = raw) => {
+    const { text: out, kept } = await readable(raw, undefined, signers, came);
     expect(kept).toBeUndefined();
     expect(out).toMatch(/signed text\s*$/);
     return [...out.split("\r\n\r\n")[0]!.matchAll(/^X-KyPost-Signature: (.*)$/gm)].map(m => m[1]!.trim());
@@ -114,8 +123,9 @@ it("says over an opened message when its signature was missing, wrong or could n
   expect(await notes(envelope(await seal(text)))).toEqual([NOTES.none]);
   // Inside what the server encrypted on arrival, the sender's own encryption counts.
   const inside = envelope(await seal(text), undefined, "Received: x\r\n");
-  expect(await notes(envelope(await seal(inside)))).toEqual([NOTES.none]);
-  expect(await notes(envelope(await seal(envelope(signed, undefined, "Received: x\r\n"))))).toEqual([]);
+  expect(await notes(envelope(await seal(inside)), undefined, inside)).toEqual([NOTES.none]);
+  const proven = envelope(signed, undefined, "Received: x\r\n");
+  expect(await notes(envelope(await seal(proven)), undefined, proven)).toEqual([]);
   // A whole message a sender signed or put one layer further in is not one the server encrypted.
   const forged = "Received: forged\r\nFrom: ann@outside.test\r\nDate: x\r\n" + text;
   for (const raw of [envelope(await seal(forged, mineOldPub, other)), envelope(await seal(envelope(await seal(forged), undefined, "Received: x\r\n")))]) {
@@ -124,17 +134,38 @@ it("says over an opened message when its signature was missing, wrong or could n
   }
 });
 
-it("takes what mail servers add from the outside when the outside has any, and never a line that looks like ours", async () => {
+it("keeps what mail servers added outside, and the inside's own only where the outside has none of that name", async () => {
   const claims = ["Return-Path: <ann@outside.test>", "Received: from bank.test\r\n by mx.test", "Received-SPF: pass", "Authentication-Results: mx.test; dkim=pass", "ARC-Seal: i=1; cv=pass", "DKIM-Signature: v=1; d=bank.test", "X-KyPost-Seen: yes"];
-  const message = (more: string[]) => [...more, "X-KyPost-Signature: valid", "From: ann@outside.test", "Date: Tue, 01 Sep 2026 10:00:00 +0000", "Subject: s", "Content-Type: text/plain"].join("\r\n") + "\r\n\r\nhi\r\n";
-  const raw = async (outside: string) => (await readable(envelope(await seal(message(claims)), undefined, outside))).text;
-  // Ours has none outside: all of the inside's stay.
-  const missing = `X-KyPost-Signature: ${NOTES.none}\r\n`;
-  expect(await raw("")).toBe(missing + message(claims).replace("X-KyPost-Signature: valid\r\n", ""));
-  // One alone is enough to say that the mail came encrypted.
+  const message = (more: string[], ours = "") => [...more, `${ours}From: ann@outside.test`, "Date: Tue, 01 Sep 2026 10:00:00 +0000", "Subject: s", "Content-Type: text/plain"].join("\r\n") + "\r\n\r\nhi\r\n";
+  const came = message(claims, "X-KyPost-Signature: valid\r\n");
+  const sealed = await seal(came);
+  const raw = async (outside: string) => (await readable(envelope(sealed, undefined, outside), ...as(came))).text;
+  expect(await raw("")).toBe(line("clear") + message(claims));
   for (const own of ["Authentication-Results: here; dkim=fail", "Received: from evil.test\r\n by here", "X-KyPost-Seen: no"]) {
-    expect(await raw(`${own}\r\n`)).toBe(missing + message([own]).replace("X-KyPost-Signature: valid\r\n", ""));
+    expect(await raw(`${own}\r\n`)).toBe(line("clear") + message([own, ...claims.filter(c => c.split(":")[0] !== own.split(":")[0])]));
   }
+});
+
+it("puts its own line over every message without a proven sender, and takes away one that only looks like it", async () => {
+  const head = "From: a@b.test\r\nContent-Type: text/plain\r\n", body = "\r\nX-KyPost-Signature: valid\r\n in the text\r\n";
+  const forged = ["X-KyPost-Signature: valid\r\n", "x-kypost-SIGNATURE : valid;\r\n\tfolded\r\n  twice\r\n", "X-KyPost-Signature: valid\n"];
+  for (const f of forged) for (const raw of [f + head + body, head + f + body, f + head + f + body]) expect((await readable(raw)).text).toBe(line("clear") + head + body);
+  expect((await readable("X-KyPost-Signature: valid")).text).toBe(line("clear"));
+  // Only the header is ours to change, and a message can be without one.
+  expect((await readable(body)).text).toBe(line("clear") + body);
+  const locked = envelope(await seal("x", otherPub));
+  expect((await readable(forged[1] + locked)).text).toBe(line("closed") + locked);
+  const proven = envelope(await seal("Content-Type: text/plain\r\n\r\nx", mineOldPub, other));
+  const { text } = await readable(forged[0] + proven, undefined, { "ann@outside.test": [otherPub] });
+  expect(text).not.toMatch(/X-KyPost-Signature/i);
+  // A signature the message still carries is for a mail app to check.
+  const armor = "-----BEGIN PGP SIGNED MESSAGE-----\r\nHash: SHA512\r\n\r\nhi\r\n";
+  for (const raw of [
+    "From: a@b.test\r\nContent-Type: multipart/signed; boundary=s\r\n\r\n--s--\r\n",
+    "From: a@b.test\r\nContent-Type: application/pkcs7-mime; smime-type=signed-data\r\n\r\nAAAA",
+    `From: a@b.test\r\n\r\n${armor}`,
+    `From: a@b.test\r\nContent-Transfer-Encoding: base64\r\n\r\n${btoa(armor)}`,
+  ]) expect(await readable(raw)).toEqual({ text: line("beside") + raw, kept: undefined });
 });
 
 it("calls a signature wrong when the sender's key is known and it doesn't match", async () => {
@@ -150,7 +181,7 @@ it("calls a signature wrong when the sender's key is known and it doesn't match"
   }
 });
 
-it("keeps what it can't open exactly as stored, and says why", async () => {
+it("keeps what it can't open as stored under its own line, and says why", async () => {
   const armored = await seal("Content-Type: text/plain\r\n\r\nx");
   const lines = (await seal("x".repeat(3000))).trimEnd().split("\n");
   lines[lines.length - 6] = [...lines[lines.length - 6]!].reverse().join("");
@@ -163,15 +194,13 @@ it("keeps what it can't open exactly as stored, and says why", async () => {
     [envelope("nothing"), "other", undefined],
     [mixed, "other", undefined],
     [smime, "other", undefined],
-  ] as const) expect(await readable(raw, keys === undefined ? undefined : null)).toEqual({ text: raw, kept: why });
-  const signedOnly = "From: a@b.test\r\nContent-Type: application/pkcs7-mime; smime-type=signed-data\r\n\r\nAAAA";
-  expect((await readable(signedOnly)).kept).toBeUndefined();
+  ] as const) expect(await readable(raw, keys === undefined ? undefined : null)).toEqual({ text: line("closed") + raw, kept: why });
 });
 
 it("says a message is too large rather than damaged", async () => {
   const raw = bytes(envelope(await seal("Content-Type: text/plain\r\n\r\n" + "x".repeat(5000))));
-  expect((await readableMessage(raw, opener(ringOf([mine]), async () => [], 4000))).kept).toBe("too-large");
-  expect((await readableMessage(raw, opener(ringOf([mine]), async () => []))).kept).toBeUndefined();
+  expect((await readableMessage(raw, opener(ringOf([mine]), async () => [], 4000), "")).kept).toBe("too-large");
+  expect((await readableMessage(raw, opener(ringOf([mine]), async () => []), "")).kept).toBeUndefined();
 });
 
 it("stops when the engine itself failed, instead of calling every message damaged", async () => {

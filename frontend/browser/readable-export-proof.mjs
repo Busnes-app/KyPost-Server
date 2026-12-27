@@ -38,6 +38,7 @@ try {
     await expect(page.getByRole('option', { name: 'Work/Client' })).toBeAttached();
     await page.getByRole('group', { name: 'What to export' }).getByLabel('Account password').fill(input.Password);
     if (button === 'Export mail') await shot('start');
+    if (button === 'Continue') await page.getByLabel('First missing file').selectOption('none');
     await page.getByRole('button', { name: button, exact: true }).click();
     const dialog = page.getByRole('dialog');
     await dialog.locator('input[type=password]').fill(input.Password);
@@ -48,12 +49,17 @@ try {
   await shot('ended');
   await signIn(input.NextSession, input.NextCSRF);
   await run('Continue');
-  await expect(page.getByText('Your copy is complete.', { exact: true })).toBeVisible({ timeout: 30000 });
+  await expect(page.getByText(/^The whole mailbox or folder was read/)).toBeVisible({ timeout: 30000 });
   await expect(page.getByText('2 messages could not be opened. They are in the files as stored:')).toBeVisible();
   await shot('done');
-  const left = await page.evaluate(() => Object.entries(localStorage).filter(([k]) => k.startsWith('kypost-mail-export')));
+  const marks = () => page.evaluate(() => Object.entries(localStorage).filter(([k]) => k.startsWith('kypost-mail-export')));
+  const left = await marks();
   expect(left).toHaveLength(1);
   expect(left[0][1]).not.toMatch(/@|gr\u00fc/); // where it ended, and nothing of the mail
+  await page.getByLabel('First missing file').selectOption('none');
+  await page.getByRole('button', { name: 'OK', exact: true }).click();
+  await expect(page.getByText('Your copy is complete.', { exact: true })).toBeVisible();
+  expect(await marks()).toEqual([]);
   await Promise.all(saves);
   expect(violations).toEqual([]);
   console.log(`${input.Browser}: ${saves.length} files in ${Math.round((Date.now() - started) / 1000)} s`);

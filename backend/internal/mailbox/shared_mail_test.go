@@ -142,7 +142,26 @@ func TestSharedVerdictsExportAndReencrypt(t *testing.T) {
 	if n := e.Int(t, `SELECT count(*) FROM kypost_mail.messages WHERE mailbox_id = 'mbxA' AND id = $1 AND subject = 'sealed'`, b); n != 1 {
 		t.Fatal("the subject did not follow the new bytes")
 	}
+	exportedDigest(t, c, b, old)
 	usageMatches(t, e, "mbxA")
+}
+
+// exportedDigest: an export names the digest of the message as it came, whatever replaced its bytes.
+func exportedDigest(t *testing.T, c *mailbox.Client, id int64, original []byte) {
+	t.Helper()
+	sum := sha256.Sum256(original)
+	found := false
+	if err := c.ExportAfter(context.Background(), "", id-1, func(m mailbox.ExportMessage) error {
+		if m.ID == id {
+			found = true
+			if m.Digest != hex.EncodeToString(sum[:]) {
+				t.Errorf("message %d is exported with digest %q", id, m.Digest)
+			}
+		}
+		return nil
+	}); err != nil || !found {
+		t.Fatalf("export of %d: found %v, %v", id, found, err)
+	}
 }
 
 // Incoming encryption: prepare, replace (source expunged, retry recovered
@@ -173,6 +192,7 @@ func TestSharedIncomingEncryption(t *testing.T) {
 	if n := e.Int(t, `SELECT count(*) FROM kypost_mail.messages WHERE mailbox_id = 'mbxA' AND id = $1 AND is_pgp AND folder = 'INBOX'`, replacement); n != 1 {
 		t.Fatal("the replacement is not a PGP INBOX message")
 	}
+	exportedDigest(t, c, int64(replacement), source.Raw)
 	if err := c.ApplyIncomingAction(ctx, source, replacement, marker, encrypted, "read", ""); err != nil {
 		t.Fatal(err)
 	}

@@ -6,6 +6,7 @@ import { SignOutPending, type SignOutScreen } from "../components/SignOutPending
 import { SessionMovedNotice } from "../components/SessionMovedNotice";
 import { clearDraftSnapshot } from "../app/draftAutosave";
 import { bringUpExportKey, dropExportKey, wipeForSignOut } from "../lib/hostedKeyring";
+import { onSignOutElsewhere } from "../lib/exportProgress";
 import { holdReload, reloadHolds } from "../lib/reloadHold";
 import { AppMark } from "./read/icons";
 import { APP_NAME } from "../brand";
@@ -34,6 +35,8 @@ export function ExportOnlyPage({ auth }: { auth: AuthState }) {
   // A request that finds the session gone reloads the app elsewhere. Here that would take away
   // what the page says about the download it stopped.
   useEffect(() => holdReload(() => { dropExportKey(); setEnded(true); }), []);
+  // Signed out in another tab. MailExport drops the keys.
+  useEffect(() => onSignOutElsewhere(() => setEnded(true)), []);
   // Somebody who has just paid comes back to this page: once the organisation is active, the
   // server ends this session, and the way into the app is an ordinary sign-in, which /read starts
   // by itself. Not while a file is being made (reloadHolds: this page holds one itself), nor

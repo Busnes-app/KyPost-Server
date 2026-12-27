@@ -335,7 +335,9 @@ func (s *Store) exportPageShared(ctx context.Context, folder string, after int64
 	}
 	err := s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `SELECT m.id, m.folder, m.at_utc, COALESCE((SELECT r.envelope FROM kypost_mail.receipts AS r
-   WHERE r.org_id = $1 AND r.mailbox_id = $2 AND r.message_id = m.id LIMIT 1), '')
+   WHERE r.org_id = $1 AND r.mailbox_id = $2 AND r.message_id = m.id LIMIT 1), ''),
+  COALESCE((SELECT i.source_hash FROM kypost_mail.incoming_replacements AS i
+   WHERE i.org_id = $1 AND i.mailbox_id = $2 AND i.replacement_id = m.id), m.digest)
  FROM kypost_mail.messages AS m WHERE m.org_id = $1 AND m.mailbox_id = $2 AND `+where+`m.body_state > 0 AND m.id > $3
  ORDER BY m.id LIMIT $4`, args...)
 		if err != nil {
@@ -344,7 +346,7 @@ func (s *Store) exportPageShared(ctx context.Context, folder string, after int64
 		defer rows.Close()
 		for rows.Next() {
 			var r exportRow
-			if err := rows.Scan(&r.id, &r.folder, &r.at, &r.envelope); err != nil {
+			if err := rows.Scan(&r.id, &r.folder, &r.at, &r.envelope, &r.digest); err != nil {
 				return err
 			}
 			out = append(out, r)

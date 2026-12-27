@@ -16,13 +16,15 @@ import (
 )
 
 // ExportMessage is one stored message as an export writes it: the exact raw
-// bytes plus the envelope sender (empty when no delivery receipt holds one)
-// and the stored date.
+// bytes plus the envelope sender (empty when no delivery receipt holds one),
+// the stored date and the SHA-256 of the message as it came, which the raw bytes
+// no longer have once this server encrypted them.
 type ExportMessage struct {
 	ID     int64
 	Folder string
 	Sender string
 	At     time.Time
+	Digest string
 	Raw    []byte
 }
 
@@ -150,10 +152,10 @@ pages:
 	}
 }
 
-// exportRow is one exported message's ID, stored date and receipt envelope.
+// exportRow is one exported message's ID, stored date, receipt envelope and digest.
 type exportRow struct {
-	id                   int64
-	folder, at, envelope string
+	id                           int64
+	folder, at, envelope, digest string
 }
 
 func (s *Store) exportPage(ctx context.Context, folder string, after int64) ([]ExportMessage, error) {
@@ -169,7 +171,7 @@ func (s *Store) exportPage(ctx context.Context, folder string, after int64) ([]E
 	}
 	out := []ExportMessage{}
 	for _, row := range page {
-		m := ExportMessage{ID: row.id, Folder: row.folder}
+		m := ExportMessage{ID: row.id, Folder: row.folder, Digest: row.digest}
 		m.At, _ = time.Parse(time.RFC3339, row.at)
 		if row.envelope != "" {
 			var r Receipt
@@ -188,7 +190,7 @@ func (s *Store) exportRows(ctx context.Context, folder string, after int64) ([]e
 	if folder != "" {
 		where, args = "m.folder=? AND ", append([]any{folder}, args...)
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT m.id,m.folder,m.at_utc,coalesce((SELECT envelope FROM receipts WHERE message_id=m.id LIMIT 1),'') FROM messages m WHERE `+where+`m.raw IS NOT NULL AND m.id>? ORDER BY m.id LIMIT ?`, args...)
+	rows, err := s.db.QueryContext(ctx, `SELECT m.id,m.folder,m.at_utc,coalesce((SELECT envelope FROM receipts WHERE message_id=m.id LIMIT 1),''),coalesce((SELECT source_hash FROM incoming_replacements WHERE replacement_id=m.id),m.digest) FROM messages m WHERE `+where+`m.raw IS NOT NULL AND m.id>? ORDER BY m.id LIMIT ?`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -196,7 +198,7 @@ func (s *Store) exportRows(ctx context.Context, folder string, after int64) ([]e
 	var out []exportRow
 	for rows.Next() {
 		var r exportRow
-		if err = rows.Scan(&r.id, &r.folder, &r.at, &r.envelope); err != nil {
+		if err = rows.Scan(&r.id, &r.folder, &r.at, &r.envelope, &r.digest); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -246,9 +248,9 @@ func WriteMboxrd(w io.Writer, m ExportMessage) error {
 }
 
 // WriteFramed writes one message for a reader that decrypts it: a JSON line with its ID, folder,
-// sender, date and size, then exactly that many raw bytes.
+// sender, date, size and digest, then exactly that many raw bytes.
 func WriteFramed(w io.Writer, m ExportMessage) error {
-	head, err := json.Marshal(map[string]any{"id": m.ID, "folder": m.Folder, "sender": m.Sender, "at": m.At.UTC().Format(time.RFC3339), "size": len(m.Raw)})
+	head, err := json.Marshal(map[string]any{"id": m.ID, "folder": m.Folder, "sender": m.Sender, "at": m.At.UTC().Format(time.RFC3339), "size": len(m.Raw), "digest": m.Digest})
 	if err != nil {
 		return err
 	}

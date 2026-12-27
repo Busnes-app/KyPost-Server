@@ -16,12 +16,12 @@ vi.mock("../../api/auth", async (original) => ({
   deriveCredential: vi.fn(),
 }));
 vi.mock("../../api/stepup", () => ({ withSSOStepUp: vi.fn() }));
-const { runReadableExport, opener, loadPGPSession, openRing, openExportRing, startHostedSignIn, hasPresentExportKey, dropExportKey } = vi.hoisted(() => ({
-  hasPresentExportKey: vi.fn(() => false), dropExportKey: vi.fn(),
+const { runReadableExport, opener, loadPGPSession, openRing, openExportRing, startHostedSignIn, hasPresentExportKey, dropExportKey, lockPGPSession } = vi.hoisted(() => ({
+  hasPresentExportKey: vi.fn(() => false), dropExportKey: vi.fn(), lockPGPSession: vi.fn(),
   runReadableExport: vi.fn(), opener: vi.fn(), loadPGPSession: vi.fn(), openRing: vi.fn(), openExportRing: vi.fn(), startHostedSignIn: vi.fn(),
 }));
 vi.mock("../../lib/readableExport", async (original) => ({ ...await original<object>(), runReadableExport, opener, FILE_BYTES: () => 99 }));
-vi.mock("../../lib/pgpSession", async (original) => ({ ...await original<object>(), loadPGPSession }));
+vi.mock("../../lib/pgpSession", async (original) => ({ ...await original<object>(), loadPGPSession, lockPGPSession }));
 vi.mock("../../lib/pgpClient", async (original) => ({ ...await original<object>(), openRing }));
 vi.mock("../../lib/hostedKeyring", async (original) => ({ ...await original<object>(), openExportRing, startHostedSignIn, hasPresentExportKey, dropExportKey }));
 vi.mock("../../components/PgpUnlockDialog", () => ({ PgpUnlockDialog: ({ onUnlocked }: { onUnlocked: () => void }) => <button onClick={onUnlocked}>Unlock key</button> }));
@@ -155,6 +155,9 @@ const sso = { ...user, ssoSession: true };
 const readable = () => json({ url: `/api/export/${token}`, expiresInSeconds: 3600, messages: 5, wrappedKey: "sealed" });
 const press = async (name: string | RegExp) => { await screen.findByRole("option", { name: "Work" }); fireEvent.click(await screen.findByRole("button", { name })); };
 const asked = () => runReadableExport.mock.lastCall![0] as RunOptions;
+const files = (...names: string[]) => names.map((name, i) => ({ name, after: 20 * i, files: i, messages: 15 * i, kept: {} }));
+const button = (name: string) => screen.getByRole<HTMLButtonElement>("button", { name });
+const missing = (value: string) => fireEvent.change(screen.getByRole("combobox", { name: "First missing file" }), { target: { value } });
 /** A run that ends when the test says so. */
 function openRun() {
   let end = (_: Stop) => {};
@@ -183,13 +186,15 @@ it("makes a readable copy by default, with the keys of this browser, and shows h
   act(() => {
     asked().progress(5, "server");
     asked().kept({ folder: "Work", at: new Date(), sender: "a@b.test", why: "damaged" });
-    asked().saved({ ...asked().from, after: 7, files: 1, messages: 5, kept: { damaged: 1 } });
+    asked().saved({ ...asked().from, after: 7, files: 1, messages: 5, kept: { damaged: 1 }, unconfirmed: files("mail-001.zip") });
   });
   expect(loadProgress("user-1", "user-1")).toMatchObject({ after: 7 });
   expect(ended()).toBe(0);
   end({ why: "done", inMailbox: 6 });
-  expect(await screen.findByText("Your copy is complete.")).toBeTruthy();
-  expect(screen.getByText("5 messages, 1 file saved to your browser's downloads.")).toBeTruthy();
+  // Nobody told this page whether the file arrived.
+  expect(await screen.findByText(/^The whole mailbox or folder was read\. Check below that every file arrived/)).toBeTruthy();
+  expect(screen.queryByText("Your copy is complete.")).toBeNull();
+  expect(screen.getByText("5 messages, 1 file sent to your browser's downloads.")).toBeTruthy();
   for (const line of ["In the mailbox now: 6", "Written to the files: 5", "Not opened: 1"]) expect(screen.getByText(line)).toBeTruthy();
   expect(screen.getByText(/The numbers differ because messages were deleted or replaced/)).toBeTruthy();
   expect(ended()).toBe(1); // the confirmation ends with the run
@@ -197,13 +202,27 @@ it("makes a readable copy by default, with the keys of this browser, and shows h
   expect(screen.getByText("1: damaged, or encrypted in a way this page can't read")).toBeTruthy();
   expect(screen.getByText(/a@b\.test/)).toBeTruthy();
   expect(assign).not.toHaveBeenCalled();
-  // A page that was reloaded meanwhile still says so, and offers nothing to continue.
-  cleanup();
-  view(sso);
-  expect(await screen.findByText(/Your last readable copy is complete: 5 messages in 1 file\. The mailbox held 6 messages/)).toBeTruthy();
-  expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "OK" }));
-  expect(loadProgress("user-1", "user-1")).toBeNull();
+  // A page that was reloaded meanwhile still asks, and the person's answer completes the copy.
+  for (const reloaded of [true, false]) {
+    if (reloaded) {
+      cleanup();
+      view(sso);
+    } else {
+      await press("Export mail");
+      act(() => asked().saved({ ...asked().from, after: 7, files: 1, messages: 5, unconfirmed: files("mail-001.zip") }));
+    }
+    expect(await screen.findByText(/Your last readable copy was read to the end: 5 messages in 1 file\. The mailbox held 6 messages/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
+    expect(button("OK").disabled).toBe(true);
+    missing("none");
+    fireEvent.click(button("OK"));
+    expect(screen.getByText("Your copy is complete.")).toBeTruthy();
+    expect(loadProgress("user-1", "user-1")).toBeNull();
+    runReadableExport.mockImplementationOnce(async (o: RunOptions) => {
+      o.saved({ ...o.from, after: 7, files: 1, messages: 5, unconfirmed: files("mail-001.zip") });
+      return { why: "done", inMailbox: 6 };
+    });
+  }
 });
 
 it("keeps the page from reloading until the last file is taken, and not after the page was left", async () => {
@@ -295,7 +314,8 @@ it("says that the account's present key is another one, and drops the key once a
   runReadableExport.mockImplementation(async ({ get }: { get: (path: string) => Promise<Response> }) => { await get(`/api/export/${token}/1`); return { why: "ended" }; });
   const asked = vi.fn(), release = holdReload(asked), real = fetch;
   dropExportKey.mockClear();
-  for (const [status, ended, dropped] of [[410, 0, 0], [401, 1, 0], [403, 1, 1]] as const) {
+  // However a run ends, the keys go with it. On 403 at once.
+  for (const [status, ended, dropped] of [[410, 0, 1], [401, 1, 2], [403, 1, 4]] as const) {
     vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => url.endsWith("/1") ? new Response("", { status }) : real(url, init)));
     await press("Export mail");
     await waitFor(() => expect(asked).toHaveBeenCalledTimes(ended));
@@ -309,7 +329,7 @@ it("says that the account's present key is another one, and drops the key once a
 it("goes on after the last saved file, in the mailbox and folder of the earlier copy", async () => {
   exportAnswer = readable;
   loadPGPSession.mockResolvedValue({ bootstrap: { hasIdentity: false } });
-  const earlier = { mailbox: "mbx-1", only: "", after: 40, files: 2, messages: 30, kept: {} };
+  const earlier = { mailbox: "mbx-1", only: "", after: 40, files: 2, messages: 30, kept: {}, unconfirmed: files("a.zip", "b.zip") };
   storeProgress("user-1", "mbx-1", earlier);
   storeProgress("other", "user-1", { ...earlier, mailbox: "user-1", after: 1 });
   view(sso);
@@ -320,9 +340,12 @@ it("goes on after the last saved file, in the mailbox and folder of the earlier 
   await screen.findByRole("option", { name: "Work" });
   expect(screen.queryByRole("button", { name: "Continue" })).toBeNull(); // the other mailbox has none
   fireEvent.change(screen.getByRole("combobox", { name: "Mailbox" }), { target: { value: "mbx-1" } });
-  fireEvent.click(await screen.findByRole("button", { name: "Continue" }));
+  expect(button("Continue").disabled).toBe(true); // nobody has looked yet
+  missing("none");
+  fireEvent.click(button("Continue"));
   expect(await screen.findByText(/Your sign-in or its confirmation ran out.*to-be-continued.*come back here and choose Continue/)).toBeTruthy();
-  expect(asked().from).toEqual(earlier);
+  expect(asked().from).toEqual({ ...earlier, unconfirmed: [] });
+  expect(loadProgress("user-1", "mbx-1")).toEqual({ ...earlier, unconfirmed: [] }); // nor asks for them again
   expect(JSON.parse(String(posts()[0]![1]!.body))).toMatchObject({ mailbox: "mbx-1", folder: "" });
   fireEvent.click(await screen.findByRole("button", { name: "Forget it" }));
   expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
@@ -334,10 +357,43 @@ it("goes on after the last saved file, in the mailbox and folder of the earlier 
   expect(Object.keys(localStorage).filter(k => k.startsWith("kypost-mail-export"))).toEqual([]);
 });
 
+it("makes a file that never arrived again, and all after it, also of a copy read to the end", async () => {
+  exportAnswer = readable;
+  loadPGPSession.mockResolvedValue({ bootstrap: { hasIdentity: false } });
+  storeProgress("user-1", "user-1", { mailbox: "user-1", only: "Work", after: 60, files: 3, messages: 45, kept: { damaged: 1 }, unconfirmed: files("a.zip", "b.zip", "c.zip"), done: { inMailbox: 45 } });
+  view(sso);
+  await screen.findByRole("option", { name: "Work" });
+  expect(["a.zip", "b.zip", "c.zip"].map(f => screen.getAllByText(f).length)).toEqual([2, 2, 2]);
+  missing("b.zip");
+  expect(screen.queryByRole("button", { name: "OK" })).toBeNull();
+  expect(screen.getByText(/^Continue makes this file and all after it again/)).toBeTruthy();
+  // The answer counts as soon as the run begins: one that is cut short must not go on after c.zip.
+  runReadableExport.mockResolvedValueOnce({ why: "failed", message: "x" });
+  fireEvent.click(button("Continue"));
+  await screen.findByText("The export stopped: x");
+  const from = { mailbox: "user-1", only: "Work", after: 20, files: 1, messages: 15, kept: {}, unconfirmed: [] };
+  expect(asked().from).toEqual(from);
+  expect(loadProgress("user-1", "user-1")).toEqual(from);
+});
+
+it("says that the copy of one folder can miss what was moved meanwhile, even when the numbers fit", async () => {
+  exportAnswer = readable;
+  loadPGPSession.mockResolvedValue({ bootstrap: { hasIdentity: false } });
+  runReadableExport.mockResolvedValue({ why: "done", inMailbox: 0 });
+  view(sso);
+  await press("Export mail");
+  await screen.findByText("Your copy is complete.");
+  expect(screen.queryByText(/moved into or out of this folder/)).toBeNull();
+  await waitFor(() => expect(button("Export mail").disabled).toBe(false));
+  fireEvent.change(screen.getByLabelText("Folder"), { target: { value: "Work" } });
+  await press("Export mail");
+  expect(await screen.findByText(/moved into or out of this folder.*even if the numbers are the same.*export all folders/)).toBeTruthy();
+});
+
 it("offers no Continue once the right to export ended, and keeps how far the copy came", async () => {
   exportAnswer = readable;
   loadPGPSession.mockResolvedValue({ bootstrap: { hasIdentity: false } });
-  const so = { mailbox: "user-1", only: "", after: 40, files: 1, messages: 30, kept: {} };
+  const so = { mailbox: "user-1", only: "", after: 40, files: 1, messages: 30, kept: {}, unconfirmed: files("a.zip") };
   runReadableExport.mockImplementationOnce(async (o: RunOptions) => { o.saved(so); return { why: "closed" }; });
   view(sso);
   await press("Export mail");
@@ -346,7 +402,7 @@ it("offers no Continue once the right to export ended, and keeps how far the cop
   expect(loadProgress("user-1", "user-1")).toEqual(so);
 });
 
-it("stops without saving when another tab signs out", async () => {
+it("stops without saving and forgets the keys when another tab signs out", async () => {
   exportAnswer = readable;
   loadPGPSession.mockResolvedValue({ bootstrap: { hasIdentity: false } });
   openRun();
@@ -359,9 +415,13 @@ it("stops without saving when another tab signs out", async () => {
   heard.mockRestore();
   window.dispatchEvent(new StorageEvent("storage", { key: "kypost-theme", newValue: "x" }));
   expect(asked().signal.aborted).toBe(false);
+  dropExportKey.mockClear();
+  expect(lockPGPSession).not.toHaveBeenCalled();
   window.dispatchEvent(new StorageEvent("storage", { key, newValue })); // as the browser tells the other tabs
   expect(asked().signal.aborted).toBe(true);
   expect(asked().signal.reason).not.toBe(STOP_AND_SAVE);
+  expect(dropExportKey).toHaveBeenCalledTimes(1);
+  expect(lockPGPSession).toHaveBeenCalledTimes(1);
 });
 
 it("offers only mailboxes of one's own", async () => {
