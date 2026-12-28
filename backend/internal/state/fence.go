@@ -30,8 +30,8 @@ type Fence struct {
 }
 
 // fenceOrder is the fixed acquisition order by kind, confirmed against every call site
-// (MH4): the org fence is outermost; native outbound, relay and recovery take the SSO
-// settings fence after the domains and before the directory.
+// (MH4): the org fence is outermost; native outbound (shared), relay and recovery take
+// the SSO settings fence after the domains and before the directory.
 var fenceOrder = []string{"org", "settings", "native-domains", "sso", "sso-lifecycle", "sso-directory-read", "sso-subject", "mailbox", "quota", "backup-operation"}
 
 // fencePools holds one handle for fence sessions per schema, shared by every Store in the

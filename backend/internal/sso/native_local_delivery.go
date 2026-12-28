@@ -120,7 +120,7 @@ func (s NativeOutbound) storeLocal(ctx context.Context, c nativeOutboundClaim, r
 		}
 	}
 
-	// Canonical lock order: native-domains (shared) -> settings -> sso-lifecycle (shared) -> users -> recipient mailbox.
+	// Canonical lock order: native-domains (shared) -> settings (shared) -> sso-lifecycle (shared) -> users -> recipient mailbox.
 	deliverCtx, releaseDomains, err := vol.Lock(deliverCtx, filepath.Join(s.ConfigDir, NativeDomainsFile), vol.FenceNativeDomains, vol.Shared)
 	if err != nil {
 		return nil, &textproto.Error{Code: 451, Msg: "domain lock unavailable"}
@@ -137,7 +137,7 @@ func (s NativeOutbound) storeLocal(ctx context.Context, c nativeOutboundClaim, r
 		return nil, &textproto.Error{Code: 451, Msg: "recipient domain proof changed"}
 	}
 
-	settingsErr := s.Settings.WithCurrentSettings(deliverCtx, func(ctx context.Context, settings SSOSettings) error {
+	settingsErr := s.Settings.withCurrentSettingsShared(deliverCtx, func(ctx context.Context, settings SSOSettings) error {
 		if !settings.Enabled || settings.IssuerURL != current.Issuer {
 			result = &textproto.Error{Code: 451, Msg: "identity settings unavailable"}
 			return nil

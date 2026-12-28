@@ -169,7 +169,7 @@ func (s *Store) Save(cfg SSOSettings) error {
 
 	doc := vol.OpenDocument(s.path)
 	if doc.IsTable() {
-		return s.withSettingsFence(context.Background(), func(context.Context) error { return doc.Replace(data) })
+		return s.withSettingsFence(context.Background(), false, func(context.Context) error { return doc.Replace(data) })
 	}
 	release, err := doc.Lock()
 	if err != nil {
