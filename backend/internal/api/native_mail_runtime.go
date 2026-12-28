@@ -6,8 +6,10 @@ import (
 	"net/http"
 	"path/filepath"
 	"sync"
+	"time"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
@@ -19,24 +21,58 @@ type requestAdmissionKey struct{}
 type admittedEntry struct {
 	assignment sso.NativeAssignment
 	native     bool
+	at         time.Time // before the admission's first read
 }
 
 // requestAdmissionCache deduplicates sso.AdmitUserMailbox calls for the same
 // (userID, mailboxID) within a single HTTP request. It lives only on r.Context()
-// and is never shared across requests; OpenClient's held-storage admission
-// callback always runs sso.AdmitUserMailbox live.
+// and is never shared across requests, so a sign-out, a disabled account or a
+// changed role counts from the next request on.
 type requestAdmissionCache struct {
 	mu      sync.Mutex
 	entries map[[2]string]admittedEntry
+	once    bool // set by admittedOnce, before the handler starts
 }
+
+// admissionReuse is how long recentAdmission trusts an admission: a request
+// that outlives it is admitted again.
+const admissionReuse = 5 * time.Second
 
 func withRequestAdmissionCache(ctx context.Context) context.Context {
 	if ctx.Value(requestAdmissionKey{}) != nil {
 		return ctx
 	}
-	return context.WithValue(ctx, requestAdmissionKey{}, &requestAdmissionCache{
-		entries: map[[2]string]admittedEntry{},
-	})
+	return context.WithValue(ctx, requestAdmissionKey{}, &requestAdmissionCache{entries: map[[2]string]admittedEntry{}})
+}
+
+// admittedOnce marks a route, inside withMailAuth, that only answers from the mailbox: its
+// state store and its mailbox client keep the request's own admission instead of asking again.
+// Never for a route that changes mail or hands it out in parts, as an export does.
+func admittedOnce(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if c := requestAdmissionCacheFrom(r.Context()); c != nil {
+			c.once = true
+		}
+		next(w, r)
+	}
+}
+
+// recentAdmission is this request's own admission of the mailbox, if its route
+// is marked admittedOnce and it has a native one younger than admissionReuse.
+// Only shared_v2's admission checks the stored mailbox and state scope as well,
+// so today's layout never has one.
+func recentAdmission(ctx context.Context, userID, mailboxID string) (sso.NativeAssignment, bool) {
+	cache := requestAdmissionCacheFrom(ctx)
+	if cache == nil || !cache.once {
+		return sso.NativeAssignment{}, false
+	}
+	if shared, err := dbbackend.ServesShared(ctx); err != nil || !shared {
+		return sso.NativeAssignment{}, false
+	}
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	e, ok := cache.entries[[2]string{userID, mailboxID}]
+	return e.assignment, ok && e.native && time.Since(e.at) < admissionReuse
 }
 
 func requestAdmissionCacheFrom(ctx context.Context) *requestAdmissionCache {
@@ -51,9 +87,9 @@ func (c *requestAdmissionCache) get(userID, mailboxID string) (sso.NativeAssignm
 	return e.assignment, e.native, ok
 }
 
-func (c *requestAdmissionCache) put(userID, mailboxID string, a sso.NativeAssignment, native bool) {
+func (c *requestAdmissionCache) put(userID, mailboxID string, a sso.NativeAssignment, native bool, at time.Time) {
 	c.mu.Lock()
-	c.entries[[2]string{userID, mailboxID}] = admittedEntry{assignment: a, native: native}
+	c.entries[[2]string{userID, mailboxID}] = admittedEntry{assignment: a, native: native, at: at}
 	c.mu.Unlock()
 }
 
@@ -128,10 +164,11 @@ func (s *Server) nativeMailboxAssignment(ctx context.Context, userID, mailboxID 
 			return a, native, nil
 		}
 	}
+	at := time.Now()
 	a, native, err := sso.AdmitUserMailbox(ctx, s.nativeMail, s.ssoStore, s.ssoLifecycle, s.users, s.stateDir, userID, mailboxID, nil)
 	if err == nil {
 		if cache := requestAdmissionCacheFrom(ctx); cache != nil {
-			cache.put(userID, mailboxID, a, native)
+			cache.put(userID, mailboxID, a, native, at)
 		}
 	}
 	return a, native, err
@@ -150,6 +187,12 @@ func (s *Server) nativeMailboxClientContext(ctx context.Context, userID, mailbox
 		return entry.client, true, nil
 	}
 	client, err := mailbox.OpenClient(filepath.Join(a.Dir(s.stateDir), "mailbox"), a.Owner, a.Limits, a.Address, a.Source, func(ctx context.Context, held *mailbox.Prepared) error {
+		// A route marked admittedOnce keeps the request's own admission; every
+		// other one is admitted again right before each step, and a write
+		// inside a reading step always is.
+		if current, ok := recentAdmission(ctx, userID, mailboxID); ok && !mailbox.LiveAccess(ctx) && current.Source == a.Source {
+			return nil
+		}
 		current, _, err := sso.AdmitUserMailbox(ctx, s.nativeMail, s.ssoStore, s.ssoLifecycle, s.users, s.stateDir, userID, mailboxID, held)
 		if err != nil {
 			return err

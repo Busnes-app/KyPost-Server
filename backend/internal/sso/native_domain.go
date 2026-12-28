@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
+	"io"
 	"maps"
 	"net"
 	"os"
@@ -151,7 +152,10 @@ func NewNativeDomainStore(configDir string) *NativeDomainStore {
 // legacyNativeDomain reports whether native-domain.json is the v2 tombstone or
 // still holds version-1 data. Anything but the exact tombstone counts as data.
 func legacyNativeDomain(configDir string) (tombstone, data bool, err error) {
-	raw, err := vol.OpenDocument(filepath.Join(configDir, legacyNativeDomainFile)).Read()
+	return judgeLegacyDomain(vol.OpenDocument(filepath.Join(configDir, legacyNativeDomainFile)).Read())
+}
+
+func judgeLegacyDomain(raw []byte, err error) (tombstone, data bool, _ error) {
 	if errors.Is(err, os.ErrNotExist) {
 		return false, false, nil
 	}
@@ -168,11 +172,16 @@ func legacyNativeDomain(configDir string) (tombstone, data bool, err error) {
 // checkNativeFormat is the runtime refusal for unmigrated or half-migrated
 // storage: v3 (or a fresh install) only, with the domain tombstone rule.
 func checkNativeFormat(configDir string) error {
-	format, err := detectAuthority(configDir)
+	_, err := nativeFormatDocs(configDir)
+	return err
+}
+
+func nativeFormatDocs(configDir string) (*vol.PlatformSet, error) {
+	format, docs, err := detectAuthorityDocs(configDir)
 	if err == nil && format == authorityV2 {
 		err = ErrNativeMigration
 	}
-	return err
+	return docs, err
 }
 
 // v2NativeFormat is the v2 runtime's check, kept for the JSON backend
@@ -273,10 +282,23 @@ func (s *NativeDomainStore) SetLookupForTest(lookup func(context.Context, string
 // ReadSet is the choke point every native path passes: it refuses unmigrated
 // or half-migrated storage before returning the domain set.
 func (s *NativeDomainStore) ReadSet() (NativeDomainSet, error) {
-	if err := checkNativeFormat(filepath.Dir(s.path)); err != nil {
+	docs, err := nativeFormatDocs(filepath.Dir(s.path))
+	if err != nil {
 		return NativeDomainSet{}, err
 	}
-	return s.readSet()
+	if !vol.OpenDocument(s.path).IsTable() {
+		return s.readSet()
+	}
+	raw, err := docs.Read(NativeDomainsFile)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		raw = nil // no domain yet
+	case err != nil:
+		return NativeDomainSet{}, err
+	case len(raw) == 0:
+		return NativeDomainSet{}, io.ErrUnexpectedEOF // there, but unreadable
+	}
+	return decodeNativeDomainSetBytes(raw)
 }
 
 // Read returns the founding domain, which the single-domain API serves.

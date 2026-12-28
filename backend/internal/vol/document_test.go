@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sync"
@@ -219,4 +220,58 @@ func TestDirectoryBytesManyMatchesDirectoryBytes(t *testing.T) {
 	if many[dir("a")] != 6 || many[dir("u-other")] != 0 {
 		t.Fatalf("%v", many)
 	}
+}
+
+// A set answers for each name what its document answers alone, from the table and from files, and
+// never reads a user's document.
+func TestPlatformSetMatchesItsDocuments(t *testing.T) {
+	names := []string{"one.json", "empty.json", "absent.json"}
+	check := func(t *testing.T, dir string) {
+		t.Helper()
+		for name, body := range map[string]string{"one.json": `{"a":1}`, "empty.json": ""} {
+			if err := vol.OpenDocument(filepath.Join(dir, name)).Write([]byte(body)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		set, err := vol.ReadPlatformSet(t.Context(), dir, names...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range names {
+			want, wantErr := vol.OpenDocument(filepath.Join(dir, name)).Read()
+			got, err := set.Read(name)
+			if !bytes.Equal(got, want) || errors.Is(err, fs.ErrNotExist) != errors.Is(wantErr, fs.ErrNotExist) || (err == nil) != (wantErr == nil) {
+				t.Errorf("%s: %q %v, alone %q %v", name, got, err, want, wantErr)
+			}
+			there, err := set.Exists(name)
+			if err != nil || there != (wantErr == nil) {
+				t.Errorf("%s: exists %v %v, alone %v", name, there, err, wantErr)
+			}
+		}
+		if _, err := set.Read("other.json"); !errors.Is(err, vol.ErrPath) {
+			t.Error("read a name outside the set:", err)
+		}
+		if _, err := set.Exists("other.json"); !errors.Is(err, vol.ErrPath) {
+			t.Error("answered for a name outside the set:", err)
+		}
+	}
+	t.Run("files", func(t *testing.T) {
+		check(t, t.TempDir())
+		if _, err := vol.ReadPlatformSet(t.Context(), t.TempDir(), "bad\\name.json"); !errors.Is(err, vol.ErrPath) {
+			t.Error("a name that is no path:", err)
+		}
+	})
+	t.Run("table", func(t *testing.T) {
+		a, _, _ := twoTables(t, "config")
+		root := filepath.Join(t.TempDir(), "config")
+		release, err := vol.Mount(root, a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		check(t, root)
+		if _, err := vol.ReadPlatformSet(t.Context(), filepath.Join(root, "users", "a"), "settings.json"); err == nil {
+			t.Error("a user's document was read as the platform's")
+		}
+	})
 }

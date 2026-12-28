@@ -84,7 +84,7 @@ func (c *Client) GetRawMessage(ctx context.Context, folder string, uid int) ([]b
 	if errors.Is(err, ErrNotFound) {
 		return nil, imapadapter.ErrMessageNotFound
 	}
-	if err != nil && c.store.bodyLost(ctx, int64(uid), err) {
+	if err != nil && c.bodyLost(ctx, int64(uid), err) {
 		return nil, fmt.Errorf("%w: %w", imapadapter.ErrBodyLost, err)
 	}
 	return raw, err

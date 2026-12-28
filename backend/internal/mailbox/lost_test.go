@@ -139,6 +139,54 @@ func TestLostBody(t *testing.T) {
 	}
 }
 
+// A failed read is counted only with a live access check, and a recorded loss needs none.
+func TestLossIsCountedWithLiveAccess(t *testing.T) {
+	ctx := context.Background()
+	b, s, c, ids := lossMailbox(t, 3)
+	b.swap(objectPath(t, s, ids[1]), nil)
+	refuse, live := true, 0
+	c.admit = func(ctx context.Context, _ *Prepared) error {
+		if LiveAccess(ctx) {
+			if live++; refuse {
+				return errors.New("no longer admitted")
+			}
+		}
+		return nil
+	}
+	read := map[string]func() error{
+		"page":    func() error { _, err := c.GetMessageBodies(ctx, "INBOX", ids); return err },
+		"poll":    func() error { _, _, err := c.ListUnreadInbox(ctx, fmt.Sprint(ids[0])); return err },
+		"headers": func() error { _, err := c.FetchHeaderFields(ctx, "INBOX", ids, "X-Mark"); return err },
+		"search":  func() error { _, _, err := c.SearchCountingLost(ctx, "INBOX", "body", "needle", 50, 0); return err },
+		"raw":     func() error { _, err := c.GetRawMessage(ctx, "INBOX", ids[1]); return err },
+	}
+	tries := func() (n int) {
+		t.Helper()
+		must(t, s.db.QueryRow("SELECT max(missing_tries) FROM bodies").Scan(&n))
+		return n
+	}
+	for name, step := range read {
+		refuse, live = true, 0
+		_ = step() // the missing body is an error for some
+		if n := tries(); live != 1 || n != 0 {
+			t.Errorf("%s: %d live checks, %d tries counted without access", name, live, n)
+		}
+		refuse = false
+		_ = step()
+		if n := tries(); live != 2 || n != 1 {
+			t.Errorf("%s: %d live checks, %d tries counted with access", name, live, n)
+		}
+		_, err := s.db.Exec("UPDATE bodies SET missing_since=0,missing_tries=0")
+		must(t, err)
+	}
+	_, err := s.db.Exec("UPDATE bodies SET missing_since=1,missing_tries=? WHERE message_id=?", lostTries, ids[1])
+	must(t, err)
+	live = 0
+	if got, err := c.GetMessageBodies(ctx, "INBOX", ids); err != nil || !got[ids[1]].Lost || live != 0 {
+		t.Errorf("a recorded loss: %+v, %d live checks: %v", got[ids[1]], live, err)
+	}
+}
+
 // What only looks like a loss is never one, however long it lasts. Where the bucket says
 // "missing", LostBodies names it as waiting.
 func TestOutageAndWrongPrefixLoseNothing(t *testing.T) {

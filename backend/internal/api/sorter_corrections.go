@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"math"
 	"slices"
 	"strconv"
@@ -40,13 +41,13 @@ func labelForKeyword(keyword string, labels config.UserLabelSettings) string {
 // learnFromLabelAction records a correction for each message the user just
 // labelled with keyword through the reader. Label/unlabel act on the default
 // mailbox (see handleInboxActions), which is the INBOX window of the cache.
-func (s *Server) learnFromLabelAction(userID, keyword string, messageIDs []string) {
+func (s *Server) learnFromLabelAction(ctx context.Context, userID, keyword string, messageIDs []string) {
 	labels := s.userLabels(userID)
 	label := labelForKeyword(keyword, labels)
 	if label == "" {
 		return
 	}
-	store, cache, ok := s.sorterStores(userID)
+	store, cache, ok := s.sorterStores(ctx, userID)
 	if !ok {
 		return
 	}
@@ -73,12 +74,12 @@ func (s *Server) learnFromLabelAction(userID, keyword string, messageIDs []strin
 // ponytail: only seen when somebody opens the KyPost inbox; a relabel made on a
 // phone and never followed by a KyPost visit within the prediction retention
 // window is not learned.
-func (s *Server) learnFromSyncedKeywords(userID, cacheKey string, updated []mailcache.Entry) {
+func (s *Server) learnFromSyncedKeywords(ctx context.Context, userID, cacheKey string, updated []mailcache.Entry) {
 	if cacheKey != inboxCacheMailboxKey("") || len(updated) == 0 {
 		return
 	}
 	labels := s.userLabels(userID)
-	store, _, ok := s.sorterStores(userID)
+	store, _, ok := s.sorterStores(ctx, userID)
 	if !ok {
 		return
 	}
@@ -91,6 +92,7 @@ func (s *Server) learnFromSyncedKeywords(userID, cacheKey string, updated []mail
 		s.logger.Error("sorter: cannot read predictions", "user_id", userID, "error", err.Error())
 		return
 	}
+	checked := false
 	for i, e := range updated {
 		id := ids[i]
 		predicted, found := predictions[id]
@@ -104,19 +106,31 @@ func (s *Server) learnFromSyncedKeywords(userID, cacheKey string, updated []mail
 			}
 		}
 		others := slices.DeleteFunc(slices.Clone(present), func(l string) bool { return l == predicted })
+		label := ""
 		switch {
 		case len(others) == 1:
-			s.recordSorterCorrection(userID, store, id, e, others[0])
+			label = others[0]
 		case len(others) == 0 && slices.Contains(present, predicted):
 			// Back under the sorter's own label: withdraws an earlier correction.
-			s.recordSorterCorrection(userID, store, id, e, predicted)
+			label = predicted
+		default:
+			continue // several other labels at once is ambiguous: teach nothing
 		}
-		// Several other labels at once is ambiguous: teach nothing.
+		// Reading may lean on the request's own admission; a lesson is a change, so
+		// the storage is checked again right before the first.
+		if !checked {
+			if store, err = s.userStore(userID); err != nil {
+				s.logger.Error("sorter: cannot open user state", "user_id", userID, "error", err.Error())
+				return
+			}
+			checked = true
+		}
+		s.recordSorterCorrection(userID, store, id, e, label)
 	}
 }
 
-func (s *Server) sorterStores(userID string) (*state.Store, *mailcache.Store, bool) {
-	store, err := s.userStore(userID)
+func (s *Server) sorterStores(ctx context.Context, userID string) (*state.Store, *mailcache.Store, bool) {
+	store, err := s.userStoreFor(ctx, userID)
 	if err != nil {
 		s.logger.Error("sorter: cannot open user state", "user_id", userID, "error", err.Error())
 		return nil, nil, false

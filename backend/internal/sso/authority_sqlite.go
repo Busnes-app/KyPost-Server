@@ -46,13 +46,17 @@ const (
 )
 
 func stubFile(path string, stub map[string]any) (int, error) {
-	ok, err := jsonStub(path, stub)
+	raw, err := vol.OpenDocument(path).Read()
+	return judgeStub(raw, err, stub)
+}
+
+func judgeStub(raw []byte, err error, stub map[string]any) (int, error) {
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		return fileAbsent, nil
 	case err != nil:
 		return 0, ErrNativeMigration
-	case ok:
+	case isStub(raw, stub):
 		return fileStub, nil
 	}
 	return fileData, nil
@@ -61,7 +65,23 @@ func stubFile(path string, stub map[string]any) (int, error) {
 // detectAuthority is the format table of section 5 plus the domain
 // tombstone rule: any mix outside the table refuses with ErrNativeMigration.
 func detectAuthority(dir string) (authorityFormat, error) {
-	tombstone, data, err := legacyNativeDomain(dir)
+	format, _, err := detectAuthorityDocs(dir)
+	return format, err
+}
+
+// detectAuthorityDocs also returns the documents it judged, the domain set's among them.
+func detectAuthorityDocs(dir string) (authorityFormat, *vol.PlatformSet, error) {
+	docs, err := vol.ReadPlatformSet(context.Background(), dir, legacyNativeDomainFile, nativeLifecycleFile, nativeProvisioningFile, NativeDomainsFile)
+	if err != nil {
+		return 0, nil, ErrNativeMigration
+	}
+	format, err := judgeAuthority(dir, docs)
+	return format, docs, err
+}
+
+func judgeAuthority(dir string, docs *vol.PlatformSet) (authorityFormat, error) {
+	raw, err := docs.Read(legacyNativeDomainFile)
+	tombstone, data, err := judgeLegacyDomain(raw, err)
 	if err != nil || data {
 		return 0, ErrNativeMigration
 	}
@@ -69,11 +89,13 @@ func detectAuthority(dir string) (authorityFormat, error) {
 	if err != nil {
 		return 0, ErrNativeMigration
 	}
-	l, err := stubFile(filepath.Join(dir, nativeLifecycleFile), lifecycleStubV3)
+	raw, err = docs.Read(nativeLifecycleFile)
+	l, err := judgeStub(raw, err, lifecycleStubV3)
 	if err != nil {
 		return 0, err
 	}
-	p, err := stubFile(filepath.Join(dir, nativeProvisioningFile), ledgerStubV3)
+	raw, err = docs.Read(nativeProvisioningFile)
+	p, err := judgeStub(raw, err, ledgerStubV3)
 	if err != nil {
 		return 0, err
 	}
@@ -90,7 +112,7 @@ func detectAuthority(dir string) (authorityFormat, error) {
 	}
 	if tombstone {
 		for _, name := range []string{NativeDomainsFile, nativeProvisioningFile} {
-			if ok, err := vol.Exists(filepath.Join(dir, name)); err != nil || !ok {
+			if ok, err := docs.Exists(name); err != nil || !ok {
 				return 0, ErrNativeMigration
 			}
 		}

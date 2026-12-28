@@ -42,8 +42,10 @@ type lossRow struct {
 // again and again, so the hour starts when there is one and LostBodies can say that the
 // mailbox waits.
 //
+// access is asked again before anything is recorded, nil where the caller needs none.
+//
 // ponytail: a mailbox with no older body that reads waits for the operator, however long.
-func (s *Store) bodyLost(ctx context.Context, id int64, readErr error) bool {
+func (s *Store) bodyLost(ctx context.Context, id int64, readErr error, access func(context.Context) error) bool {
 	if !bodyGone(readErr) {
 		return false
 	}
@@ -55,6 +57,9 @@ func (s *Store) bodyLost(ctx context.Context, id int64, readErr error) bool {
 		return true
 	}
 	if r.now < r.since+r.tries*int64(lostStep/time.Second) {
+		return false
+	}
+	if access != nil && access(ctx) != nil {
 		return false
 	}
 	// The body may have been replaced since the read that failed: the row's own object counts.
@@ -199,7 +204,7 @@ func (s *Store) LostBodies(ctx context.Context) (lost, waiting int, err error) {
 		if _, err := s.lossRow(ctx, b.id); errors.Is(err, sql.ErrNoRows) {
 			continue // expunged since the list was read
 		}
-		if s.bodyLost(ctx, b.id, err) || b.tries >= lostTries {
+		if s.bodyLost(ctx, b.id, err, nil) || b.tries >= lostTries {
 			lost++
 		} else if bodyGone(err) {
 			waiting++

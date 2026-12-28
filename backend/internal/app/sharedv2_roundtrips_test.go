@@ -72,7 +72,7 @@ func TestRequestRoundTrips(t *testing.T) {
 				t.Error(err)
 			}
 		}()
-		do := func(method, path, body string) string {
+		ask := func(method, path, body string) (int, string) {
 			t.Helper()
 			for {
 				req, _ := http.NewRequestWithContext(t.Context(), method, "http://127.0.0.1:"+os.Getenv("WEB_PORT")+path, strings.NewReader(body))
@@ -89,11 +89,19 @@ func TestRequestRoundTrips(t *testing.T) {
 				}
 				answer, err := io.ReadAll(res.Body)
 				_ = res.Body.Close()
-				if err != nil || res.StatusCode != http.StatusOK {
-					t.Fatalf("%s %s: %d %s %v", method, path, res.StatusCode, answer, err)
+				if err != nil {
+					t.Fatal(err)
 				}
-				return string(answer)
+				return res.StatusCode, string(answer)
 			}
+		}
+		do := func(method, path, body string) string {
+			t.Helper()
+			code, answer := ask(method, path, body)
+			if code != http.StatusOK {
+				t.Fatalf("%s %s: %d %s", method, path, code, answer)
+			}
+			return answer
 		}
 		// quiet waits until the request's work is over, what follows its answer included: every
 		// connection has been back in its pool, reset, for 100 ms without a trip.
@@ -126,9 +134,9 @@ func TestRequestRoundTrips(t *testing.T) {
 			name, method, path, body string
 			budget                   int64
 		}{
-			{"the inbox list", http.MethodGet, "/api/inbox", "", 99},
-			{"opening a message", http.MethodGet, "/api/mail/body?messageId=" + url.QueryEscape(id), "", 49},
-			{"sending", http.MethodPost, "/api/mail/send", `{"to":"friend@example.org","subject":"hi","body":"hi","mode":"plain"}`, 310}, // with the delivery behind it: 291 to 304
+			{"the inbox list", http.MethodGet, "/api/inbox", "", 22},
+			{"opening a message", http.MethodGet, "/api/mail/body?messageId=" + url.QueryEscape(id), "", 18},
+			{"sending", http.MethodPost, "/api/mail/send", `{"to":"friend@example.org","subject":"hi","body":"hi","mode":"plain"}`, 245}, // with the delivery behind it: 226 to 241
 		} {
 			for range 12 { // every connection of the pools prepares the request's statements
 				do(c.method, c.path, c.body)
@@ -146,6 +154,46 @@ func TestRequestRoundTrips(t *testing.T) {
 				t.Errorf("%s takes %d round trips, more than %d", c.name, took[3], c.budget)
 			}
 		}
+		// What a request keeps ends with it: with every store and client warm, the very next
+		// request sees a changed role, a disabled account and a sign-out.
+		next := func(what string, want ...int) {
+			t.Helper()
+			for _, path := range []string{"/api/inbox", "/api/mail/body?messageId=" + url.QueryEscape(id)} {
+				if code, answer := ask(http.MethodGet, path, ""); !slices.Contains(want, code) {
+					t.Errorf("%s: %s answers %d %s, want %v", what, path, code, answer, want)
+				}
+			}
+		}
+		me := members[0].ID
+		set := func(_ users.User, err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		next("unchanged", http.StatusOK)
+		role := func(role users.Role) { // as the directory sets it: the store allows an administrator in the staff org only
+			t.Helper()
+			u, err := d.users.Get(me)
+			if err != nil {
+				t.Fatal(err)
+			}
+			u.Role = role
+			record, _ := json.Marshal(u)
+			if _, err := e.Super.Exec(t.Context(), `UPDATE kypost_volumes.accounts SET record = $2 WHERE id = $1`, me, record); err != nil {
+				t.Fatal(err)
+			}
+		}
+		role(users.RoleAdmin)
+		next("an administrator", http.StatusUnauthorized, http.StatusForbidden)
+		role(users.RoleUser)
+		next("a user again", http.StatusOK)
+		set(d.users.SetPaused(me, true))
+		next("paused", http.StatusUnauthorized, http.StatusForbidden)
+		set(d.users.SetPaused(me, false))
+		next("back", http.StatusOK)
+		do(http.MethodPost, "/api/auth/logout", "")
+		next("signed out", http.StatusUnauthorized)
 	})
 }
 
