@@ -88,7 +88,7 @@ var RestoredMeta = map[string]string{
 	"external_cell_budget_alert": "kept", "external_cell_budget_seeded": "kept", "last_cleanup_at": "kept", "last_poll_tick": "kept", "recipient_keys_unread_at": "kept", "lost_bodies": "kept",
 	"ollama_update_notified_version": "kept", "server_update_notified_version": "kept", "pull_seq": "kept", "sorter_generation": "kept",
 	// The browser push keys' scope stays with the push keys; every target is removed.
-	"push_auth_scope": "kept", "push_auth_scrub_pending": "kept", "push_auth_swept_at": "kept", "push_auth_checked_at": "kept",
+	"push_auth_scope": "kept", "push_auth_scrub_pending": "kept", "push_auth_swept_at": "kept", "push_auth_checked_at": "kept", "push_auth_rewritten_at": "kept",
 }
 
 // BackupSetting reports whether a meta key is a setting of KyPost's own backups. The backup

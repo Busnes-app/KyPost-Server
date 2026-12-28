@@ -38,6 +38,9 @@ const (
 	// it recorded swept_at without checking the rewrite, so such an install is
 	// swept once more; that release still finds the marker it knows.
 	metaPushAuthCheckedAt = "push_auth_checked_at"
+	// metaPushAuthRewrittenAt is set in each PostgreSQL store whose checked rewrite
+	// is done, so a sweep that another store holds up doesn't repeat it.
+	metaPushAuthRewrittenAt = "push_auth_rewritten_at"
 )
 
 // pushAuthRewriteTries is how often the sweep rewrites a store's tables before it
@@ -349,8 +352,8 @@ func sealStoredPushAuth(db *sql.DB) error {
 }
 
 // sealStoredPushAuthDB reports whether the store is clean: every row sealed and no
-// rewrite outstanding. recheck rewrites a PostgreSQL store's tables even when nothing
-// is known to be outstanding; tries bounds the rewrites, 0 leaves them for later.
+// rewrite outstanding. recheck rewrites a PostgreSQL store's tables once even when
+// nothing is known to be outstanding; tries bounds the rewrites, 0 leaves them for later.
 func sealStoredPushAuthDB(ctx context.Context, db *sql.DB, pg, recheck bool, tries int) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -421,12 +424,23 @@ func sealStoredPushAuthDB(ctx context.Context, db *sql.DB, pg, recheck bool, tri
 			}
 		}
 	}
+	recheck = recheck && pg
+	if recheck {
+		rewritten, err := metaString(db, metaPushAuthRewrittenAt)
+		if err != nil {
+			return false, err
+		}
+		recheck = rewritten == ""
+	}
 	// When an existing store upgraded plaintext rows (or a prior scrub did not
 	// complete), rewrite the affected tables/database so overwritten plaintext
 	// bytes do not remain in old pages, dead MVCC tuples, or WAL frames.
-	if updated > 0 || scrubPending != "" || (pg && recheck) {
+	if updated > 0 || scrubPending != "" || recheck {
 		if pg {
 			if clean, err := scrubPostgresPushAuthTables(ctx, db, tries); err != nil || !clean {
+				return false, err
+			}
+			if err := setMeta(db, metaPushAuthRewrittenAt, time.Now().UTC().Format(time.RFC3339)); err != nil {
 				return false, err
 			}
 		} else {
@@ -456,12 +470,8 @@ func scrubSQLitePushAuthDB(ctx context.Context, db *sql.DB) error {
 }
 
 // scrubPostgresPushAuthTables rewrites both tables and reports whether no older row
-// version was kept. VACUUM FULL copies a replaced version along while any transaction,
-// prepared transaction or replication slot in this database could still need it. The
-// cut-off it used becomes the table's relfrozenxid: only when that is not before next,
-// the first transaction ID unused after the rows were sealed, was every version they
-// replaced left behind. A table somebody holds is skipped instead of waited for, keeps
-// its old relfrozenxid and so counts as not rewritten.
+// version was kept. A table another session holds is left for later: it neither fails
+// the caller nor is it tried again here.
 //
 // This covers the tables' own files. It does not reach the write-ahead log, replicas'
 // copies of it or backups made earlier; those end with their own retention.
@@ -470,7 +480,6 @@ func scrubPostgresPushAuthTables(ctx context.Context, db *sql.DB, tries int) (bo
 	if err := db.QueryRowContext(ctx, `SELECT pg_snapshot_xmax(pg_current_snapshot())::text::bigint`).Scan(&next); err != nil {
 		return false, fmt.Errorf("read transaction ID after push auth seal: %w", err)
 	}
-	atomicCtx := pgdialect.AtomicWrite(ctx)
 	todo := []string{"notifications", "native_devices"}
 	for try := range tries {
 		if try > 0 {
@@ -482,15 +491,14 @@ func scrubPostgresPushAuthTables(ctx context.Context, db *sql.DB, tries int) (bo
 		}
 		var kept []string
 		for _, table := range todo {
-			if _, err := db.ExecContext(atomicCtx, `VACUUM (FULL, SKIP_LOCKED) `+table); err != nil {
-				return false, fmt.Errorf("vacuum full %s after push auth seal: %w", table, err)
+			clean, err := rewritePushAuthTable(ctx, db, table, next)
+			if dbbackend.IsLockWait(err) {
+				return false, nil // SKIP_LOCKED still waits for the table's indexes and TOAST table
 			}
-			var cutoff int64
-			if err := db.QueryRowContext(ctx, `SELECT relfrozenxid::text::bigint FROM pg_class WHERE oid = to_regclass(?)`, table).Scan(&cutoff); err != nil {
-				return false, fmt.Errorf("check rewrite of %s after push auth seal: %w", table, err)
+			if err != nil {
+				return false, fmt.Errorf("rewrite %s after push auth seal: %w", table, err)
 			}
-			// relfrozenxid is the low 32 bits, on a circle: compare as PostgreSQL does.
-			if int32(uint32(cutoff)-uint32(next)) < 0 {
+			if !clean {
 				kept = append(kept, table)
 			}
 		}
@@ -499,6 +507,38 @@ func scrubPostgresPushAuthTables(ctx context.Context, db *sql.DB, tries int) (bo
 		}
 	}
 	return false, nil
+}
+
+// afterPushAuthRewrite lets a test act between a rewrite and what follows it.
+var afterPushAuthRewrite = func(table string) {}
+
+// rewritePushAuthTable reports whether the table was rewritten without any row version
+// replaced before transaction ID next. VACUUM FULL copies such a version, its TOAST
+// values included, while a transaction, prepared transaction or replication slot in this
+// database could still need it. The table's relfrozenxid shows how far that is over: once
+// it is not before next, nothing can need one any more. But a plain vacuum moves it too
+// and leaves the bytes, so it proves nothing about the rewrite before it, only about one
+// that starts afterwards. Hence rewrite, look, and rewrite again. A table somebody holds
+// is skipped and keeps its file node.
+func rewritePushAuthTable(ctx context.Context, db *sql.DB, table string, next int64) (bool, error) {
+	look := func() (node int64, over bool, err error) {
+		var cutoff int64
+		err = db.QueryRowContext(ctx, `SELECT relfilenode::text::bigint, relfrozenxid::text::bigint FROM pg_class WHERE oid = to_regclass(?)`, table).Scan(&node, &cutoff)
+		// relfrozenxid is the low 32 bits, on a circle: compare as PostgreSQL does.
+		return node, int32(uint32(cutoff)-uint32(next)) >= 0, err
+	}
+	node, over, err := look()
+	for err == nil {
+		if _, err = db.ExecContext(pgdialect.AtomicWrite(ctx), `VACUUM (FULL, SKIP_LOCKED) `+table); err != nil {
+			break
+		}
+		afterPushAuthRewrite(table)
+		before, wasOver := node, over
+		if node, over, err = look(); err == nil && (wasOver || !over) {
+			return wasOver && node != before, nil
+		}
+	}
+	return false, err
 }
 
 func sealExistingStateDB(ctx context.Context, dbPath string, pg, recheck bool, tries int) (bool, error) {

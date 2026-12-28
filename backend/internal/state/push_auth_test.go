@@ -552,21 +552,23 @@ func TestPushAuthPostgresScrub(t *testing.T) {
 
 	// While another transaction could still need an older row version, the sweep seals the
 	// rows, does not fail or wait, and stays open. The first holds a snapshot and never
-	// touches the tables. The second holds one table and no snapshot, so only that table's
-	// rewrite is left out: the root store, swept before it, comes out clean.
+	// touches the tables. The others hold one table, or only its TOAST table, and no
+	// snapshot, so only that table's rewrite is left out: the root store, swept before it,
+	// comes out clean.
 	ctx := context.Background()
 	other, err := pgx.Connect(ctx, os.Getenv("KYPOST_TEST_DATABASE_URL"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer other.Close(ctx)
-	var table string
-	if err := userStore.db.QueryRow(`SELECT quote_ident(current_schema()) || '.notifications'`).Scan(&table); err != nil {
+	var table, toast string
+	if err := userStore.db.QueryRow(`SELECT quote_ident(current_schema()) || '.notifications', reltoastrelid::regclass::text FROM pg_class WHERE oid = to_regclass('notifications')`).Scan(&table, &toast); err != nil {
 		t.Fatal(err)
 	}
 	for _, hold := range []struct{ name, begin, stmt string }{
 		{"a snapshot", `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY`, `SELECT 1 FROM pg_class LIMIT 1`},
 		{"a held table", `BEGIN`, `LOCK TABLE ` + table + ` IN ACCESS SHARE MODE`},
+		{"a held TOAST table", `BEGIN`, `SELECT count(*) FROM ` + toast},
 	} {
 		name := hold.name
 		for _, q := range []string{hold.begin, hold.stmt} {
@@ -634,6 +636,79 @@ func TestPushAuthPostgresScrub(t *testing.T) {
 	}
 }
 
+// A plain vacuum between a rewrite that kept an older version and the look at the table
+// moves the cut-off and leaves the kept bytes. The sweep must not take that for clean.
+func TestPushAuthPostgresScrubPlainVacuumBetween(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	t.Setenv("SECRET_DIR", t.TempDir())
+	t.Setenv("TOTP_SECRET_KEY_FILE", "")
+	root, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	ctx := context.Background()
+	atomic := pgdialect.AtomicWrite(ctx)
+	// Long and stored outside the row, uncompressed: the bytes are in the TOAST table only.
+	secret := strings.Repeat("pg-scrub-toast-marker-", 200)
+	if _, err := root.db.ExecContext(atomic, `ALTER TABLE notifications ALTER auth SET STORAGE EXTERNAL`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := root.db.Exec(`INSERT INTO notifications(endpoint, auth, p256dh, seq) VALUES('https://push/pg-toast', ?, 'pk', 0)`, secret); err != nil {
+		t.Fatal(err)
+	}
+	stored := func() bool {
+		t.Helper()
+		if _, err := root.db.ExecContext(atomic, `CHECKPOINT`); err != nil {
+			t.Fatal(err)
+		}
+		var raw []byte
+		if err := root.db.QueryRow(`SELECT pg_read_binary_file(pg_relation_filepath(reltoastrelid)) FROM pg_class WHERE oid = to_regclass('notifications')`).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		return bytes.Contains(raw, []byte("pg-scrub-toast-marker-"))
+	}
+	if !stored() {
+		t.Fatal("the secret is not in the TOAST table")
+	}
+	other, err := pgx.Connect(ctx, os.Getenv("KYPOST_TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close(ctx)
+	for _, q := range []string{`BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY`, `SELECT 1 FROM pg_class LIMIT 1`} {
+		if _, err := other.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { afterPushAuthRewrite = func(string) {} })
+	rewrites := 0
+	afterPushAuthRewrite = func(table string) {
+		if rewrites++; rewrites > 1 || table != "notifications" {
+			return
+		}
+		if !stored() {
+			t.Error("the first rewrite kept nothing: the case proves nothing")
+		}
+		if _, err := other.Exec(ctx, `ROLLBACK`); err != nil {
+			t.Error(err)
+		}
+		if _, err := root.db.ExecContext(atomic, `VACUUM (FREEZE, PROCESS_TOAST FALSE) notifications`); err != nil {
+			t.Error(err)
+		}
+		if !stored() {
+			t.Error("the plain vacuum removed the bytes: the case proves nothing")
+		}
+	}
+	sweepUntilRecorded(t, root)
+	if rewrites == 0 {
+		t.Fatal("nothing was rewritten")
+	}
+	if stored() {
+		t.Fatal("completion was recorded with the plaintext still in the TOAST table")
+	}
+}
+
 // sweepUntilRecorded sweeps until completion is recorded. Other packages' tests share the
 // database, and a transaction of theirs may rightly keep a sweep open; whatever is
 // recorded must then hold, so the callers check the files once.
@@ -691,11 +766,26 @@ func TestPushAuthPostgresRechecksOlderSweep(t *testing.T) {
 	if after == before {
 		t.Fatal("a store recorded as swept by an older release was not rewritten")
 	}
+	// Once completion is recorded, no store is looked at again.
+	if err := setMeta(user.db, metaPushAuthRewrittenAt, ""); err != nil {
+		t.Fatal(err)
+	}
 	if err := root.SealAllPushAuth(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if node() != after {
 		t.Fatal("a checked store was rewritten again")
+	}
+	if err := setMeta(user.db, metaPushAuthRewrittenAt, "2026-12-01T00:00:00Z"); err != nil {
+		t.Fatal(err)
+	}
+	// Another store held the sweep up: this one's checked rewrite is not repeated.
+	if _, err := root.db.Exec(`DELETE FROM meta WHERE key = ?`, metaPushAuthCheckedAt); err != nil {
+		t.Fatal(err)
+	}
+	sweepUntilRecorded(t, root)
+	if node() != after {
+		t.Fatal("an open sweep rewrote a finished store again")
 	}
 }
 
