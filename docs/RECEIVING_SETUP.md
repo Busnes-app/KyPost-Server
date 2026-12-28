@@ -859,7 +859,7 @@ It waits for verifications that are under way and takes effect at commit; no rec
    It returns the number of keys it revoked, at most 1,000. **Repeat it until it returns 0.** The first call already ends the other server's signing.
    If it runs into the time limit, the other server may be holding a lock. End its sessions and try again; `client_addr` in `pg_stat_activity` tells the two servers apart.
 
-   Behind a connection pooler such as PgBouncer every session has the pooler's address, so you can't tell them apart there. Shut the other server down now, then end all sessions of the signer role and try again. The trusted server connects again by itself and keeps its key:
+   Behind a connection pooler such as PgBouncer every session has the pooler's address, so you can't tell them apart there. Shut the other server down now. Then end the signer role's client connections at every pooler ([below](#end-client-connections-at-a-pooler)), end its database sessions, and try again. The trusted server connects again by itself and keeps its key:
 
    ```sql
    SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'kypost_receipt_signer';
@@ -867,7 +867,18 @@ It waits for verifications that are under way and takes effect at commit; no rec
 
    Once it returned 0, nothing the other server signs verifies.
 3. Shut the other server down.
-4. It knew the passwords of the signer role and of the application role. Change both, and end its open sessions. Then repeat the set-up, which allows registering again, and restart the remaining servers with the new passwords. Replace its other credentials too, such as its enrolled keys.
+4. It knew the passwords of the signer role and of the application role. Change them, also where a pooler keeps a copy, and any other database password it had. Then end the open connections of these roles: behind a pooler first at every pooler ([below](#end-client-connections-at-a-pooler)), then their database sessions as in step 2. Only when no connection from before the change is left, repeat the set-up, which allows registering again, and restart the remaining servers with the new passwords. Replace its other credentials too, such as its enrolled keys.
+
+<a id="end-client-connections-at-a-pooler"></a>
+**End client connections at a pooler.** A pooler checks a password only when a client connects. A client that is already connected stays signed in when its database session is ended and when the password changes, so both are not enough. With PgBouncer 1.24 or later, on the admin console of every PgBouncer:
+
+```sql
+SHOW CLIENTS;       -- user, connect_time and id of each client
+KILL_CLIENT <id>;   -- for each client of these roles
+SHOW CLIENTS;       -- none of these roles may be left with a connect_time from before
+```
+
+If PgBouncer reads passwords from its `auth_file`, change them there and run `RELOAD` first. Without `KILL_CLIENT`, or if PgBouncer runs as several processes, restart all of them after the password change. That interrupts every application that uses them.
 
 ### Hosted per-cell feedback
 
