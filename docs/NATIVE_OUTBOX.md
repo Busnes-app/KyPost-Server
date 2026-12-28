@@ -153,7 +153,10 @@ and storage consistency do not authorize a send.
 Complete only that claim. A successful acceptance or accepted-then-QUIT failure
 becomes `accepted`. A definite 4xx can become `retryable` with exponential
 30-second–8-minute waits and at most six total attempts; the sixth refusal is
-terminal. Definite 5xx becomes `failed`. Lost final evidence and other ambiguous
+terminal. Mail whose customer's domain can't send now uses up no attempt. It is tried again after
+half the time it has been queued, within the same 30 seconds to 8 minutes
+(`DeferOutbound`), so it never keeps newer mail of its mailbox out of a pass.
+Definite 5xx becomes `failed`. Lost final evidence and other ambiguous
 failures become `uncertain`. Provider error text is never stored in queue state. API and daemon log a failed
 relay attempt with its outbox `correlation_id`, zero-based delivery sequence in
 `slot`, bounded `reason` (`smtp_400`–`smtp_599` or `transport_error`) and

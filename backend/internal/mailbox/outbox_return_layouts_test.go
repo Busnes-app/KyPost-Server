@@ -333,6 +333,38 @@ func CheckReturnedMail(t *testing.T, open func(t *testing.T) (a, b *Store, usage
 		finish(t, a, late)
 		state(ended...)
 	})
+	t.Run("deferred", func(t *testing.T) {
+		a, b, _ := start(t, returnJob("text"))
+		for sequence, answer := range []error{nil, &textproto.Error{Code: 451, Msg: "later"}} {
+			_, claim, err := b.ClaimOutbound(ctx, outboxMaster, outboxTestID, sequence, outboxGeneration)
+			must(t, err)
+			must(t, b.CompleteOutbound(ctx, outboxMaster, outboxTestID, sequence, claim, answer))
+		}
+		pauses := func(want ...int64) {
+			t.Helper()
+			_, statuses, _, err := a.ReadOutbound(ctx, outboxMaster, outboxTestID)
+			must(t, err)
+			for i, st := range statuses {
+				left := st.NextAttempt
+				if left != 0 {
+					left -= time.Now().Unix()
+				}
+				if left > want[i]+2 || left < want[i]-20 || st.Attempts != []int{1, 1, 0}[i] {
+					t.Errorf("%d: %+v, due in %d s, want %d", i, st, left, want[i])
+				}
+			}
+		}
+		must(t, a.DeferOutbound(ctx, outboxTestID, 4*time.Minute))
+		pauses(0, 240, 240)
+		must(t, b.DeferOutbound(ctx, outboxTestID, 30*time.Second)) // never earlier
+		pauses(0, 240, 240)
+		if _, _, err := b.ClaimOutbound(ctx, outboxMaster, outboxTestID, 2, outboxGeneration); !errors.Is(err, ErrOutbound) {
+			t.Errorf("claimed too early: %v", err)
+		}
+		if err := a.DeferOutbound(ctx, outboxTestID, 0); !errors.Is(err, ErrOutbound) {
+			t.Errorf("no pause: %v", err)
+		}
+	})
 	t.Run("somebody has it", func(t *testing.T) {
 		a, b, state := start(t, returnJob("text"))
 		for sequence, answer := range []error{nil, errors.New("the line went dead"), refusal} {

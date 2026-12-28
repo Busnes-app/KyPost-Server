@@ -700,11 +700,14 @@ What the gateway must do with it:
 - **Keep the platform's own domains apart.** The list must neither add nor remove them or their
   subdomains. Check each new domain's DKIM records in public DNS yourself, so that a broken-into
   replica cannot open the gateway for any domain it likes.
-- **Answer `450 4.7.1` with the word `KY-DOMAIN-NOT-LISTED`** at `MAIL FROM` or `RCPT TO` for a
-  sender's domain it does not hold. KyPost then keeps the message queued, tries again about every 30
-  seconds without using up an attempt, and returns it to its sender after 5 days. KyPost looks for
-  this answer only from its relay and only for mail from a customer's domain. Any other `4xx` is an
-  ordinary failed attempt, any `5xx` ends the delivery.
+- **Answer `450 4.7.1` with the word `KY-DOMAIN-NOT-LISTED`** at `MAIL FROM`, only for a
+  sender's domain it does not hold. KyPost then keeps the message queued, tries again after 30
+  seconds, later up to every 8 minutes, without using up an attempt, and returns it to its sender
+  after 5 days. Before every try it asks again whether the domain is still the organization's and may
+  send; mail from a removed domain goes back at the next try. KyPost looks for this answer only at
+  `MAIL FROM`, only from its relay over the verified TLS connection, and only for mail from a
+  customer's domain. Any other `4xx` is an ordinary failed attempt, any `5xx` ends the delivery.
+  Postfix answers at `RCPT TO` unless `smtpd_delay_reject = no`.
 
 A key does not expire. To replace one, add the new pin, restart the replicas, switch the gateway's
 remote file, then take the old pin out and restart them again.

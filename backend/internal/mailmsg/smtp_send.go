@@ -261,6 +261,14 @@ func (e smtpAcceptanceUncertainError) Unwrap() []error {
 	return []error{ErrSMTPAcceptanceUncertain, e.cause}
 }
 
+// ErrSMTPSenderRefused means the server refused MAIL FROM: it has seen no recipient and no content.
+var ErrSMTPSenderRefused = errors.New("smtp: sender refused")
+
+type smtpSenderRefusedError struct{ cause error }
+
+func (e smtpSenderRefusedError) Error() string   { return e.cause.Error() }
+func (e smtpSenderRefusedError) Unwrap() []error { return []error{ErrSMTPSenderRefused, e.cause} }
+
 // SMTPInvalidRecipientError is a definite RCPT refusal, before any DATA.
 // Keep the original SMTP code for retry classification without rendering the
 // provider's untrusted reply (which can echo credentials or other recipients).
@@ -300,7 +308,7 @@ func writeSMTPMessageReply(client *smtp.Client, from string, recipients []string
 		return "", err
 	}
 	if err := client.Mail(from); err != nil {
-		return "", err
+		return "", smtpSenderRefusedError{err}
 	}
 	for _, recipient := range recipients {
 		if err := client.Rcpt(recipient); err != nil {

@@ -159,6 +159,14 @@ func (s *Store) releaseOutboundShared(ctx context.Context, id string, sequence i
 	})
 }
 
+func (s *Store) deferOutboundShared(ctx context.Context, id string, seconds int64) error {
+	return s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE kypost_mail.outbox_deliveries SET next_attempt = `+sharedNow+` + $4::bigint
+ WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND state IN ('queued', 'retryable') AND next_attempt < `+sharedNow+` + $4::bigint`, s.org(), s.mbx(), id, seconds)
+		return err
+	})
+}
+
 func (s *Store) completeOutboundShared(ctx context.Context, master []byte, id string, sequence int, claim string, submission error, feedbackID string) error {
 	return s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
 		var state, token string
