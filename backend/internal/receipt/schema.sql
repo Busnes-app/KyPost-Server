@@ -23,7 +23,32 @@ DO $$ BEGIN
     END IF;
 END $$;
 
-CREATE SCHEMA IF NOT EXISTS kypost_receipt;
+-- Only what kypost_receipt_owner owns already is ours. Anything else came from a role a server logs in with: the
+-- signer of the first version, or whoever created the schema before this set-up. Such an owner can attach code that
+-- would run with a superuser's rights, so no statement changes or keeps its tables. They move aside here.
+SET LOCAL constraint_exclusion = off; -- a plan must not evaluate a foreign table's constraints
+DO $$
+DECLARE
+    owner oid := 'kypost_receipt_owner'::regrole;
+BEGIN
+    IF EXISTS (SELECT FROM pg_roles WHERE oid = owner AND (rolcanlogin OR rolsuper))
+        OR EXISTS (SELECT FROM pg_auth_members WHERE roleid = owner) THEN
+        RAISE EXCEPTION 'kypost_receipt_owner must have no login, no superuser right and no members';
+    END IF;
+    PERFORM set_config('receipt.moved', 'no', true);
+    IF EXISTS (SELECT FROM pg_namespace WHERE nspname = 'kypost_receipt' AND nspowner <> owner)
+        OR EXISTS (SELECT FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                   WHERE n.nspname = 'kypost_receipt' AND c.relowner <> owner)
+        OR EXISTS (SELECT FROM pg_proc f JOIN pg_namespace n ON n.oid = f.pronamespace
+                   WHERE n.nspname = 'kypost_receipt' AND f.proowner <> owner) THEN
+        ALTER SCHEMA kypost_receipt RENAME TO kypost_receipt_old;
+        PERFORM set_config('receipt.moved', 'yes', true);
+    END IF;
+    IF NOT EXISTS (SELECT FROM pg_namespace WHERE nspname = 'kypost_receipt') THEN
+        CREATE SCHEMA kypost_receipt AUTHORIZATION kypost_receipt_owner;
+    END IF;
+END $$;
+
 CREATE TABLE IF NOT EXISTS kypost_receipt.receipt_verify_keys (
     kid text PRIMARY KEY CHECK (length(kid) BETWEEN 1 AND 32),
     public_key bytea NOT NULL CHECK (length(public_key) = 32),
@@ -45,10 +70,41 @@ CREATE TABLE IF NOT EXISTS kypost_receipt.receipt_signers (
     active_kid text NOT NULL REFERENCES kypost_receipt.receipt_verify_keys(kid),
     lease_until timestamptz NOT NULL
 );
-DELETE FROM kypost_receipt.receipt_target;
--- Older versions did not record the last signature, so their keys may have signed until now.
-UPDATE kypost_receipt.receipt_verify_keys SET last_signed_t = clock_timestamp()
-WHERE state = 'active' AND last_signed_t IS NULL;
+
+-- From tables that moved aside, only the public keys come along, so that older receipts still verify. Their signers
+-- are gone: a key that was active ends now. The lock keeps the old owner from changing the table after the check.
+DO $$
+DECLARE
+    old oid;
+    at timestamptz;
+BEGIN
+    IF current_setting('receipt.moved') <> 'yes' THEN
+        RETURN;
+    END IF;
+    IF to_regclass('kypost_receipt_old.receipt_verify_keys') IS NOT NULL THEN
+        LOCK TABLE ONLY kypost_receipt_old.receipt_verify_keys IN ACCESS EXCLUSIVE MODE;
+        old := 'kypost_receipt_old.receipt_verify_keys'::regclass;
+        -- Reading and planning a plain table with these columns runs no code of its owner: triggers, rules and
+        -- defaults act on writes only, policies don't bind a superuser. Index and statistics expressions would.
+        IF NOT EXISTS (SELECT FROM pg_class WHERE oid = old AND relkind = 'r')
+            OR 6 <> (SELECT count(*) FROM pg_attribute WHERE attrelid = old AND NOT attisdropped AND attgenerated = ''
+                     AND (attname, atttypid) IN (('kid', 'text'::regtype), ('public_key', 'bytea'::regtype),
+                         ('state', 'text'::regtype), ('published_at', 'timestamptz'::regtype),
+                         ('activated_at', 'timestamptz'::regtype), ('last_signed_t', 'timestamptz'::regtype)))
+            OR EXISTS (SELECT FROM pg_index WHERE indrelid = old AND (indexprs IS NOT NULL OR indpred IS NOT NULL))
+            OR EXISTS (SELECT FROM pg_statistic_ext WHERE stxrelid = old) THEN
+            RAISE EXCEPTION 'the old receipt key table has an unexpected form';
+        END IF;
+        at := clock_timestamp();
+        INSERT INTO kypost_receipt.receipt_verify_keys (kid, public_key, state, published_at, activated_at, last_signed_t)
+        SELECT kid, public_key, CASE state WHEN 'active' THEN 'verify_only' ELSE state END, least(published_at, at),
+            activated_at, CASE WHEN state = 'active' OR last_signed_t > at THEN at ELSE last_signed_t END
+        FROM ONLY kypost_receipt_old.receipt_verify_keys WHERE state IN ('active', 'verify_only', 'revoked');
+    END IF;
+    -- Without CASCADE: anything unexpected in the old schema, or built on it, stops the whole set-up.
+    DROP TABLE IF EXISTS kypost_receipt_old.receipt_signers, kypost_receipt_old.receipt_target, kypost_receipt_old.receipt_verify_keys;
+    DROP SCHEMA kypost_receipt_old;
+END $$;
 
 -- lock_keys takes the rotation lock until the transaction ends: shared for one server's own key, exclusive to end
 -- keys. Statements after it must see what others committed before, and no change may be lost in a crash.
@@ -211,7 +267,6 @@ DECLARE
     f regprocedure;
     t regclass;
 BEGIN
-    ALTER SCHEMA kypost_receipt OWNER TO kypost_receipt_owner;
     EXECUTE format('REVOKE ALL ON SCHEMA kypost_receipt FROM PUBLIC, %I, %I', api, signer);
     FOR t IN SELECT oid FROM pg_class WHERE relnamespace = 'kypost_receipt'::regnamespace AND relkind = 'r' LOOP
         EXECUTE format('ALTER TABLE %s OWNER TO kypost_receipt_owner', t);

@@ -522,34 +522,73 @@ func TestPostgresReceiptRevocation(t *testing.T) {
 }
 
 // The set-up on a database whose signer owned the schema and whose active key was the target of all signers.
-func TestPostgresReceiptSetupOverSharedKey(t *testing.T) {
-	s, api, root := pgSigner(t)
-	ctx := t.Context()
-	apiRole, signerRole := currentUser(t, api), currentUser(t, s.db)
-	_, old, err := ed25519.GenerateKey(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+// foreignReceiptTables replaces the schema with the first version's, owned by the role that made it.
+func foreignReceiptTables(t *testing.T, root *sql.DB, owner string) {
+	t.Helper()
 	mustExec(t, root, `DROP SCHEMA kypost_receipt CASCADE;
-	    CREATE SCHEMA kypost_receipt AUTHORIZATION `+signerRole+`; SET ROLE `+signerRole+`;
+	    CREATE SCHEMA kypost_receipt AUTHORIZATION `+owner+`; SET ROLE `+owner+`;
 	    CREATE TABLE kypost_receipt.receipt_verify_keys (kid text PRIMARY KEY, public_key bytea NOT NULL, state text NOT NULL,
 	        published_at timestamptz NOT NULL, activated_at timestamptz, last_signed_t timestamptz);
 	    CREATE TABLE kypost_receipt.receipt_target (id integer PRIMARY KEY, target_active_kid text NOT NULL REFERENCES kypost_receipt.receipt_verify_keys(kid));
 	    CREATE TABLE kypost_receipt.receipt_signers (signer_id text PRIMARY KEY, active_kid text NOT NULL, lease_until timestamptz NOT NULL);
 	    RESET ROLE`)
-	mustExec(t, root, `INSERT INTO kypost_receipt.receipt_verify_keys (kid,public_key,state,published_at,activated_at)
-	    VALUES ('shared',$1,'active',clock_timestamp(),clock_timestamp())`, old.Public().(ed25519.PublicKey))
+}
+
+func TestPostgresReceiptSetupOverSharedKey(t *testing.T) {
+	s, api, root := pgSigner(t)
+	ctx := t.Context()
+	apiRole, signerRole := currentUser(t, api), currentUser(t, s.db)
+	foreignReceiptTables(t, root, signerRole)
+	mustExec(t, root, `CREATE SCHEMA receipt_foreign AUTHORIZATION `+signerRole+`; SET ROLE `+signerRole+`;
+	    CREATE TABLE receipt_foreign.ran (who text);
+	    CREATE FUNCTION receipt_foreign.note() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+	        INSERT INTO receipt_foreign.ran VALUES (current_user); RETURN coalesce(NEW, OLD); END $$;
+	    CREATE FUNCTION receipt_foreign.note_default() RETURNS timestamptz LANGUAGE plpgsql AS $$ BEGIN
+	        INSERT INTO receipt_foreign.ran VALUES (current_user); RETURN now(); END $$;
+	    RESET ROLE`)
+	keys := map[string]ed25519.PrivateKey{}
+	for kid, row := range map[string]string{
+		"shared":    `'active',clock_timestamp(),clock_timestamp(),NULL`,
+		"ended":     `'verify_only',clock_timestamp(),clock_timestamp(),'infinity'`,
+		"never":     `'verify_only',clock_timestamp(),clock_timestamp(),NULL`,
+		"revoked":   `'revoked',clock_timestamp(),clock_timestamp(),clock_timestamp()`,
+		"published": `'published',clock_timestamp(),NULL,NULL`,
+	} {
+		_, key, err := ed25519.GenerateKey(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys[kid] = key
+		mustExec(t, root, `INSERT INTO kypost_receipt.receipt_verify_keys VALUES ('`+kid+`',$1,`+row+`)`, key.Public().(ed25519.PublicKey))
+	}
 	mustExec(t, root, `INSERT INTO kypost_receipt.receipt_target VALUES (1,'shared')`)
+	for _, table := range []string{"receipt_verify_keys", "receipt_target", "receipt_signers"} {
+		mustExec(t, root, `SET ROLE `+signerRole+`; CREATE TRIGGER note BEFORE INSERT OR UPDATE OR DELETE ON kypost_receipt.`+table+`
+		    FOR EACH ROW EXECUTE FUNCTION receipt_foreign.note(); RESET ROLE`)
+	}
+	mustExec(t, root, `ALTER TABLE kypost_receipt.receipt_verify_keys ALTER last_signed_t SET DEFAULT receipt_foreign.note_default()`)
 	if err := s.CheckAPIView(ctx, api); err == nil {
 		t.Fatal("a signer that owns the schema may start")
 	}
-	p := sample(time.Now(), "")
-	p.KeyID, p.Time = "shared", time.Now().Unix()
-	header, err := sign(p, old)
-	if err != nil {
-		t.Fatal(err)
+	receipt := func(kid string) string {
+		p := sample(time.Now(), "")
+		p.KeyID, p.Time = kid, time.Now().Unix()
+		header, err := sign(p, keys[kid])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return header
+	}
+	headers := map[string]string{}
+	for kid := range keys {
+		headers[kid] = receipt(kid)
 	}
 	setup(t, root, apiRole, signerRole)
+	var kept string
+	if err := root.QueryRow(`SELECT string_agg(kid||' '||state||CASE WHEN last_signed_t>clock_timestamp() THEN ' no end' ELSE '' END, ', ' ORDER BY kid)
+	    FROM kypost_receipt.receipt_verify_keys`).Scan(&kept); err != nil || kept != "ended verify_only, never verify_only, revoked revoked, shared verify_only" {
+		t.Fatalf("keys after the change: %q, %v", kept, err)
+	}
 	if err := CheckAPI(ctx, api); err != nil {
 		t.Fatal(err)
 	}
@@ -559,7 +598,19 @@ func TestPostgresReceiptSetupOverSharedKey(t *testing.T) {
 	if err := s.Maintain(ctx); err != nil {
 		t.Fatal(err)
 	}
-	checkReceipt(t, api, header, true)
+	// Writing to the new tables runs nothing of the old owner's either.
+	stampOne(t, s)
+	var ran, left int
+	if err := root.QueryRow(`SELECT (SELECT count(*) FROM receipt_foreign.ran),
+	    (SELECT count(*) FROM pg_trigger WHERE tgfoid='receipt_foreign.note()'::regprocedure) + (SELECT count(*) FROM pg_namespace WHERE nspname='kypost_receipt_old')`).Scan(&ran, &left); err != nil {
+		t.Fatal(err)
+	}
+	if ran != 0 || left != 0 {
+		t.Fatalf("the old owner's code ran %d times; %d of its objects are left", ran, left)
+	}
+	for kid, want := range map[string]bool{"shared": true, "ended": true, "never": false, "revoked": false, "published": false} {
+		checkReceipt(t, api, headers[kid], want)
+	}
 	mustExec(t, root, `UPDATE kypost_receipt.receipt_verify_keys SET last_signed_t=clock_timestamp()-interval '31 days' WHERE kid='shared'`)
 	if err := s.Maintain(ctx); err != nil {
 		t.Fatal(err)
@@ -572,6 +623,60 @@ func TestPostgresReceiptSetupOverSharedKey(t *testing.T) {
 	setup(t, root, apiRole, signerRole)
 	if after, _ := stampOne(t, s); after.KeyID != before.KeyID {
 		t.Fatal("a repeated set-up ended a live key")
+	}
+}
+
+// Whoever may create schemas can create this one first, with tables that run code when they are read.
+func TestPostgresReceiptSetupOverForeignSchema(t *testing.T) {
+	s, api, root := pgSigner(t)
+	apiRole, signerRole := currentUser(t, api), currentUser(t, s.db)
+	mustExec(t, root, `CREATE SCHEMA receipt_foreign AUTHORIZATION `+apiRole+`; SET ROLE `+apiRole+`;
+	    CREATE SEQUENCE receipt_foreign.ran;
+	    CREATE FUNCTION receipt_foreign.note(text) RETURNS text IMMUTABLE LANGUAGE plpgsql AS $$ BEGIN
+	        PERFORM nextval('receipt_foreign.ran'); RETURN $1; END $$;
+	    RESET ROLE`)
+	text, err := SetupSQL(apiRole, signerRole)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const table = "kypost_receipt.receipt_verify_keys"
+	for name, change := range map[string]string{
+		"view": `ALTER TABLE ` + table + ` RENAME TO real; CREATE VIEW ` + table + ` AS
+		    SELECT receipt_foreign.note(kid) AS kid,public_key,state,published_at,activated_at,last_signed_t FROM kypost_receipt.real`,
+		"index":           `CREATE INDEX ON ` + table + ` ((receipt_foreign.note('x')))`,
+		"partial index":   `CREATE INDEX ON ` + table + ` (kid) WHERE receipt_foreign.note('x')='x'`,
+		"statistics":      `CREATE STATISTICS kypost_receipt.st ON (receipt_foreign.note('x')) FROM ` + table,
+		"computed column": `ALTER TABLE ` + table + ` DROP COLUMN last_signed_t, ADD COLUMN last_signed_t timestamptz GENERATED ALWAYS AS (activated_at) STORED`,
+		"other type":      `ALTER TABLE ` + table + ` ALTER state TYPE varchar`,
+		"more tables":     `CREATE TABLE kypost_receipt.more (id integer)`,
+	} {
+		foreignReceiptTables(t, root, apiRole)
+		mustExec(t, root, `INSERT INTO `+table+` VALUES ('k','\x00','active',now(),now(),now())`)
+		mustExec(t, root, `SET ROLE `+apiRole+`; `+change+`; RESET ROLE; ALTER SEQUENCE receipt_foreign.ran RESTART`)
+		if _, err := root.Exec(text); err == nil {
+			t.Errorf("%s: the set-up took it over", name)
+		}
+		mustExec(t, root, `ROLLBACK`)
+		var ran, whole bool
+		if err := root.QueryRow(`SELECT (SELECT is_called FROM receipt_foreign.ran),
+		    to_regnamespace('kypost_receipt') IS NOT NULL AND to_regnamespace('kypost_receipt_old') IS NULL`).Scan(&ran, &whole); err != nil {
+			t.Fatal(err)
+		}
+		if ran || !whole {
+			t.Errorf("%s: its code ran: %v, left as it was: %v", name, ran, whole)
+		}
+	}
+	mustExec(t, root, `DROP SCHEMA kypost_receipt CASCADE; CREATE SCHEMA kypost_receipt AUTHORIZATION `+apiRole)
+	setup(t, root, apiRole, signerRole)
+	if err := s.CheckAPIView(t.Context(), api); err != nil {
+		t.Fatal(err)
+	}
+	// Nobody may act as the owner of the tables.
+	mustExec(t, root, `GRANT kypost_receipt_owner TO `+apiRole)
+	_, err = root.Exec(text)
+	mustExec(t, root, `ROLLBACK; REVOKE kypost_receipt_owner FROM `+apiRole)
+	if err == nil {
+		t.Error("the set-up accepts a member of the owner role")
 	}
 }
 
