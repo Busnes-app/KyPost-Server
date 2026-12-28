@@ -64,7 +64,9 @@ CREATE TABLE IF NOT EXISTS kypost_receipt.receipt_verify_keys (
 -- seed_destroyed_at and receipt_target belong to the time when all signers shared one seed file. Nothing uses
 -- them now. They stay because existing cells have them and a restored database is compared with this list.
 ALTER TABLE kypost_receipt.receipt_verify_keys ADD COLUMN IF NOT EXISTS seed_destroyed_at timestamptz;
-CREATE TABLE IF NOT EXISTS kypost_receipt.receipt_target (
+-- The target is made anew, so that no old row keeps its key from being deleted. Unlike DELETE, DROP runs no trigger.
+DROP TABLE IF EXISTS kypost_receipt.receipt_target;
+CREATE TABLE kypost_receipt.receipt_target (
     id integer PRIMARY KEY CHECK (id = 1),
     target_active_kid text NOT NULL REFERENCES kypost_receipt.receipt_verify_keys(kid)
 );
@@ -164,6 +166,7 @@ BEGIN
     LOOP
         -- One that a verifier is using waits for the next run; never hold up signing for it.
         IF pg_try_advisory_xact_lock(kypost_receipt.key_lock_id(old)) THEN
+            DELETE FROM kypost_receipt.receipt_signers WHERE active_kid = old; -- only the first version left any
             DELETE FROM kypost_receipt.receipt_verify_keys WHERE kid = old;
             deleted := deleted + 1;
         END IF;

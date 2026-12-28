@@ -685,6 +685,32 @@ func TestPostgresReceiptSetupOverSharedKey(t *testing.T) {
 	}
 }
 
+// Tables of the first version may already belong to the owner role, so they stay where they are. What their rows
+// refer to must not keep an old key from being deleted: that would stop every new key as well.
+func TestPostgresReceiptSetupOverOwnTables(t *testing.T) {
+	s, api, root := pgSigner(t)
+	ctx := t.Context()
+	mustExec(t, root, `INSERT INTO kypost_receipt.receipt_verify_keys (kid,public_key,state,published_at,activated_at,last_signed_t)
+	    SELECT kid, decode(repeat('ab',32),'hex'), 'verify_only', at, at, at
+	    FROM (VALUES ('target'),('signer')) k(kid), (SELECT clock_timestamp()-interval '31 days' AS at) x;
+	    INSERT INTO kypost_receipt.receipt_target VALUES (1,'target');
+	    INSERT INTO kypost_receipt.receipt_signers VALUES ('old-server','signer',clock_timestamp()-interval '31 days');
+	    CREATE FUNCTION public.receipt_note() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'a trigger ran'; END $$;
+	    CREATE TRIGGER note BEFORE DELETE ON kypost_receipt.receipt_target FOR EACH ROW EXECUTE FUNCTION public.receipt_note()`)
+	if err := s.Maintain(ctx); err == nil {
+		t.Fatal("the old target row blocks nothing: this test proves nothing")
+	}
+	setup(t, root, currentUser(t, api), currentUser(t, s.db))
+	if err := s.Maintain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(t, api, "kid IN ('target','signer')"); n != 0 {
+		t.Fatalf("%d old keys are left", n)
+	}
+	_, header := stampOne(t, s)
+	checkReceipt(t, api, header, true)
+}
+
 // Whoever may create schemas can create this one first, with tables that run code when they are read.
 func TestPostgresReceiptSetupOverForeignSchema(t *testing.T) {
 	s, api, root := pgSigner(t)
