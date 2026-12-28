@@ -281,14 +281,15 @@ var keyPin = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // SendingGatewayPins reads SendingGatewayPinsEnv: none, or up to four SHA-256 pins of keys.
 func SendingGatewayPins() ([]string, error) {
-	pins := strings.FieldsFunc(os.Getenv(SendingGatewayPinsEnv), func(r rune) bool { return r == ',' || r == ' ' })
-	if len(pins) == 0 {
+	value := os.Getenv(SendingGatewayPinsEnv)
+	if strings.TrimSpace(value) == "" {
 		return nil, nil
 	}
+	pins := strings.FieldsFunc(value, func(r rune) bool { return r == ',' || r == ' ' })
 	if mode, _, err := Tenancy(); err != nil || mode != TenancyMulti {
 		return nil, errors.New(SendingGatewayPinsEnv + " requires KYPOST_TENANCY=multi")
 	}
-	if len(pins) > 4 || slices.ContainsFunc(pins, func(p string) bool { return !keyPin.MatchString(p) }) {
+	if len(pins) == 0 || len(pins) > 4 || slices.ContainsFunc(pins, func(p string) bool { return !keyPin.MatchString(p) }) {
 		return nil, errors.New(SendingGatewayPinsEnv + " must be 1 to 4 comma-separated SHA-256 key pins of 64 lowercase hex digits")
 	}
 	return pins, nil

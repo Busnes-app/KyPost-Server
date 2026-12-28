@@ -240,6 +240,8 @@ func TestSendingGatewayPins(t *testing.T) {
 		{a[1:], "multi", 0, false},
 		{a + "a", "multi", 0, false},
 		{a + ",x", "multi", 0, false},
+		{",", "multi", 0, false}, // set, so never "no gateway"
+		{" , ", "multi", 0, false},
 		{a + "\n", "multi", 0, false},
 	} {
 		t.Setenv("KYPOST_TENANCY", c.mode)
