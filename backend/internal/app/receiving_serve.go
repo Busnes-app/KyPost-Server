@@ -245,15 +245,22 @@ func (r *receivingRuntime) answer(conn net.Conn, protocol int) {
 	if !ok {
 		return
 	}
-	if args[0] == "config" || args[0] == "held" {
+	// One key, one role: a sending gateway only reads its list, and no MX host reads it.
+	if (args[0] == sendingDomainsCommand) != r.sendingGateway {
+		return
+	}
+	if args[0] == "config" || args[0] == "held" || args[0] == sendingDomainsCommand {
 		ctx, cancel := context.WithDeadline(context.Background(), deadline)
 		defer cancel()
 		if _, ok := readReceivingBody(in, "bind", length); !ok {
 			return
 		}
-		if args[0] == "config" {
+		switch args[0] {
+		case "config":
 			code, reply = r.configReply(ctx)
-		} else {
+		case sendingDomainsCommand:
+			code, reply = r.sendingDomainsReply(ctx)
+		default:
 			code = r.held(ctx, args[1], args[2:]...)
 		}
 		return
@@ -321,7 +328,7 @@ func parseReceivingRequest(line []byte, protocol int, limit time.Time) (args []s
 	dec := json.NewDecoder(bytes.NewReader(line))
 	dec.DisallowUnknownFields()
 	if dec.Decode(&req) != nil || req.V != receivingRemoteProtocol || req.BudgetMS < 1 || req.BudgetMS > 30_000 || len(req.Args) == 0 ||
-		(req.Args[0] != "bind" && req.Args[0] != "accept" && req.Args[0] != "feedback" && (req.Args[0] != "config" || len(req.Args) != 1) && (req.Args[0] != "held" || len(req.Args) < 2 || len(req.Args) > 3)) ||
+		(req.Args[0] != "bind" && req.Args[0] != "accept" && req.Args[0] != "feedback" && (req.Args[0] != "config" && req.Args[0] != sendingDomainsCommand || len(req.Args) != 1) && (req.Args[0] != "held" || len(req.Args) < 2 || len(req.Args) > 3)) ||
 		req.RBL != nil && (req.Args[0] != "accept" || !validReceivingRBLField(req.RBL)) {
 		return nil, time.Time{}, 0, nil, false
 	}

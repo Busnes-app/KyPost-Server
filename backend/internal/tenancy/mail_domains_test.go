@@ -703,3 +703,29 @@ func TestDomainFence(t *testing.T) {
 		t.Errorf("holder %q %v", got, err)
 	}
 }
+
+// The sending gateway's list: domains proven now, sorted by bytes, with the time of the copy.
+func TestSendingDomainsList(t *testing.T) {
+	g, now, ctx := openCache(t), time.Now(), context.Background()
+	if domains, polled, err := SendingDomains(ctx, g.DB); err != nil || len(domains) != 0 || !polled.IsZero() {
+		t.Fatalf("never read: %v %v %v", domains, polled, err)
+	}
+	applyDomains(t, g, now)
+	if domains, polled, err := SendingDomains(ctx, g.DB); err != nil || domains == nil || len(domains) != 0 || polled.Unix() != now.Unix() {
+		t.Fatalf("an empty copy: %v %v %v", domains, polled, err)
+	}
+	applyDomains(t, g, now.Add(time.Minute),
+		binding(1, orgOne, "z.example", DomainVerified, 1), binding(2, orgTwo, "ab.example", DomainVerified, 2), binding(3, orgOne, "a-b.example", DomainVerified, 3),
+		binding(4, orgOne, "pending.example", DomainPending, 4), binding(5, orgOne, "lapsed.example", DomainLapsed, 5),
+		binding(6, orgOne, "releasing.example", DomainReleasing, 6), binding(7, orgOne, "removed.example", DomainRemoved, 7))
+	domains, polled, err := SendingDomains(ctx, g.DB)
+	if err != nil || !slices.Equal(domains, []string{"a-b.example", "ab.example", "z.example"}) || polled.Unix() != now.Add(time.Minute).Unix() {
+		t.Fatalf("%v %v %v", domains, polled, err)
+	}
+	if err := apply(t, g, "deleted", 9, true, `{}`, now); err != nil {
+		t.Fatal(err)
+	}
+	if domains, _, err := SendingDomains(ctx, g.DB); err != nil || !slices.Equal(domains, []string{"ab.example"}) {
+		t.Fatalf("after an organisation was deleted: %v %v", domains, err)
+	}
+}

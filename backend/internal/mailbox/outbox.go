@@ -610,6 +610,35 @@ func (s *Store) ReleaseOutbound(ctx context.Context, id string, sequence int, cl
 	return tx.Commit()
 }
 
+// DeferOutbound keeps what is still to be sent of a message from being due again before pause has
+// passed. It never brings an attempt forward, and counts none.
+func (s *Store) DeferOutbound(ctx context.Context, id string, pause time.Duration) error {
+	seconds := int64(pause / time.Second)
+	if !outboundID(id) || seconds < 1 {
+		return ErrOutbound
+	}
+	if s.shared != nil {
+		return s.deferOutboundShared(ctx, id, seconds)
+	}
+	release, err := s.clearOutboundIdle()
+	if err != nil {
+		return err
+	}
+	defer release()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, "UPDATE outbox_deliveries SET next_attempt=unixepoch()+? WHERE job=? AND state IN ('queued','retryable') AND next_attempt<unixepoch()+?", seconds, id, seconds); err != nil {
+		return err
+	}
+	if err := touchOutboxStamp(ctx, tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // releaseSet restores the state before the claim. A delivery tried before keeps a claim: any but
 // a queued one needs it (checkOutbound), and only a submitting one is held by it.
 const releaseSet = "state=CASE WHEN attempts=1 THEN 'queued' ELSE 'retryable' END,claim=CASE WHEN attempts=1 THEN '' ELSE claim END,attempts=attempts-1"

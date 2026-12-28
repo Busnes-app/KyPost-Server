@@ -355,10 +355,32 @@ func LookupMailDomain(ctx context.Context, db *sql.DB, domain string) (d MailDom
 	return d, polled, err
 }
 
+// SendingDomains lists the domains that are proven now, sorted, and when the copy they come from
+// was read (the zero time: never). Whether one may send at a given moment is KyPost's decision at
+// each attempt (processor.DomainKeeper.SendGrant); this only bounds what the gateway passes on.
+func SendingDomains(ctx context.Context, db *sql.DB) (domains []string, polled time.Time, err error) {
+	// The time is read first: the rows are never older than it says. No domain has the name "".
+	if _, polled, err = LookupMailDomain(ctx, db, ""); err != nil {
+		return nil, time.Time{}, err
+	}
+	live, _, err := LiveMailDomains(ctx, db, "")
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	domains = []string{}
+	for _, d := range live {
+		if d.State == DomainVerified {
+			domains = append(domains, d.Domain)
+		}
+	}
+	slices.Sort(domains)
+	return domains, polled, nil
+}
+
 // LiveMailDomain is a domain whose addresses work: verified or lapsed. A lapsed one's
 // addresses stay as they are; what it receives is customDomains' decision (app).
 type LiveMailDomain struct {
-	Domain, Scope, Org string
+	Domain, Scope, Org, State string
 	// Holder is the subject of the organisation's account holder, "" when KyIdentity named none.
 	// HolderKnown is false from an organisation's new revision to its SetHolder: nobody can say.
 	Holder      string
@@ -369,7 +391,7 @@ type LiveMailDomain struct {
 // addresses may work again: a binding that waits, or one removed no longer than RelinkWithin ago.
 func LiveMailDomains(ctx context.Context, db *sql.DB, domain string) (live, dormant []LiveMailDomain, err error) {
 	query, args := `SELECT d.domain, d.scope, d.org_id, COALESCE(CASE WHEN o.holder_revision = o.revision THEN o.holder END, ''),
- COALESCE(o.holder_revision = o.revision, FALSE), d.state IN ('verified','lapsed')
+ COALESCE(o.holder_revision = o.revision, FALSE), d.state
  FROM mail_domains d LEFT JOIN orgs o ON o.id = d.org_id WHERE d.scope <> '' AND (d.state <> 'removed' OR d.removed_at >= ?)`, []any{time.Now().Add(-RelinkWithin).Unix()}
 	if domain != "" {
 		query, args = query+` AND d.domain = ?`, append(args, domain)
@@ -381,11 +403,10 @@ func LiveMailDomains(ctx context.Context, db *sql.DB, domain string) (live, dorm
 	defer rows.Close()
 	for rows.Next() {
 		var d LiveMailDomain
-		var works bool
-		if err := rows.Scan(&d.Domain, &d.Scope, &d.Org, &d.Holder, &d.HolderKnown, &works); err != nil {
+		if err := rows.Scan(&d.Domain, &d.Scope, &d.Org, &d.Holder, &d.HolderKnown, &d.State); err != nil {
 			return nil, nil, err
 		}
-		if works {
+		if d.State == DomainVerified || d.State == DomainLapsed {
 			live = append(live, d)
 		} else {
 			dormant = append(dormant, d)

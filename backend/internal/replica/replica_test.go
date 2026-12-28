@@ -701,6 +701,27 @@ func TestAppleAppIDIsSharedOnlyWhenSet(t *testing.T) {
 	}
 }
 
+// Which keys may read the list of customers' domains is one decision for all replicas.
+func TestSendingGatewayPinsAreSharedOnlyWhenSet(t *testing.T) {
+	key, a, b := fingerprintKey(t), strings.Repeat("a", 64), strings.Repeat("b", 64)
+	with := func(pins string) map[string]string {
+		got, err := Fingerprint(key, env(map[string]string{config.SendingGatewayPinsEnv: pins}), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if _, ok := with("")[config.SendingGatewayPinsEnv]; ok {
+		t.Error("an unset list is in the record")
+	}
+	if got := Diff(with(a+","+b), with(b+", "+a)); len(got) != 0 {
+		t.Errorf("the same keys in another order: %v", got)
+	}
+	if got := Diff(with(a+","+b), with(a)); !slices.Equal(got, []string{config.SendingGatewayPinsEnv}) {
+		t.Errorf("other keys: %v", got)
+	}
+}
+
 // A replica serving other cells than the deployment's record is refused at start.
 func TestReplicaWithOtherCellsRefused(t *testing.T) {
 	dbbackend.RequirePostgres(t)
