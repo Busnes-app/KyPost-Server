@@ -199,7 +199,7 @@ type crossOrgCase struct {
 	control   int
 	confirmed bool
 	// holder makes the caller its organisation's account holder and its grant that
-	// organisation's; {other} in the body is then its colleague's mailbox.
+	// organisation's; {own} and {other} in the body are then its own and its colleague's mailbox.
 	holder bool
 }
 
@@ -224,7 +224,7 @@ func (c crossOrgCase) request(fx *orgFixture, r crossOrgRoute, id string) *httpt
 		return nativeDeviceRequest(fx.srv, r.method, path, fx.bookDeviceID, fx.bookSecret, nil)
 	}
 	if c.holder {
-		return fx.holderCall(fx.a, r.method, path, strings.ReplaceAll(body, "{other}", fx.other.extra))
+		return fx.holderCall(fx.a, r.method, path, strings.NewReplacer("{own}", fx.a.extra, "{other}", fx.other.extra).Replace(body))
 	}
 	if c.confirmed {
 		return fx.staffCallGrant(fx.a.User, r.method, path, body, "", func(*ssoStepUp) {})
@@ -434,7 +434,7 @@ var crossOrgCases = map[string]crossOrgCase{
 	"POST /api/notifications/native/pending/{deviceId}/deny":    {seed: seedPending, missing: "dev-" + missingUUID, body: `{}`},
 	"PUT /api/rules/{id}":                                       {seed: seedRule, missing: missingUUID, body: `{"name":"changed","enabled":false,"match":{"op":"all","conditions":[{"field":"from","op":"contains","value":"x"}]},"actions":[{"type":"read"}]}`},
 	"DELETE /api/rules/{id}":                                    {seed: seedRule, missing: missingUUID},
-	"DELETE /api/domain-addresses/{address}":                    {seed: seedDomainAddress(false), missing: "never-issued@acme.example", body: `{}`, holder: true},
+	"POST /api/domain-addresses/{address}/release":              {seed: seedDomainAddress(false), missing: "never-issued@acme.example", body: `{"mailbox":"{own}","generation":1}`, holder: true},
 	"POST /api/domain-addresses/{address}/reassign":             {seed: seedDomainAddress(true), missing: "never-issued@acme.example", body: `{"mailbox":"{other}"}`, holder: true},
 	"GET /api/rules/{id}/sieve":                                 {seed: seedRule, missing: missingUUID, control: -1},
 	"PUT /api/rules/{id}/sieve":                                 {seed: seedRule, missing: missingUUID, body: `{"sieve":"keep;"}`, control: -1},

@@ -5,6 +5,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -122,7 +123,7 @@ func TestDomainAddressesAreTheHolders(t *testing.T) {
 	calls := []struct{ method, path, body string }{
 		{"GET", "/api/domain-addresses", ""},
 		{"POST", "/api/domain-addresses", `{"mailbox":"` + fx.a.extra + `","address":"info@acme.example"}`},
-		{"DELETE", "/api/domain-addresses/info@acme.example", `{}`},
+		{"POST", "/api/domain-addresses/info@acme.example/release", `{"mailbox":"` + fx.a.extra + `","generation":1}`},
 		{"POST", "/api/domain-addresses/info@acme.example/reassign", `{"mailbox":"` + fx.other.extra + `"}`},
 	}
 	every := func(what string, m orgMember, want int, text string) {
@@ -232,18 +233,33 @@ func TestDomainAddressesLifecycle(t *testing.T) {
 
 	// Release and reassign.
 	const info = "/api/domain-addresses/info@acme.example"
+	release := func(address, mailbox string, generation int) *httptest.ResponseRecorder {
+		return fx.holderCall(fx.a, "POST", "/api/domain-addresses/"+address+"/release", fmt.Sprintf(`{"mailbox":%q,"generation":%d}`, mailbox, generation))
+	}
 	refused("reassign to another organisation", fx.holderCall(fx.a, "POST", info+"/reassign", `{"mailbox":"`+fx.b.extra+`"}`), http.StatusNotFound)
-	refused("a platform alias", fx.holderCall(fx.a, "DELETE", "/api/domain-addresses/quiet@example.test", `{}`), http.StatusNotFound)
+	refused("a platform alias", release("quiet@example.test", fx.other.extra, 1), http.StatusNotFound)
 	x, err := fx.srv.ssoLifecycle.NativeAddress("info@acme.example")
 	if err != nil || x.Scope() == "" {
 		t.Fatal(x, err)
 	}
-	refused("the ledger's key", fx.holderCall(fx.a, "DELETE", "/api/domain-addresses/"+x.Key(), `{}`), http.StatusBadRequest)
-	refused("release", fx.holderCall(fx.a, "DELETE", info, `{}`), http.StatusOK)
+	refused("the ledger's key", release(x.Key(), fx.a.extra, 1), http.StatusBadRequest)
+	for _, body := range []string{`{}`, `{"mailbox":"` + fx.a.extra + `"}`, `{"generation":1}`} {
+		refused("a release that names too little: "+body, fx.holderCall(fx.a, "POST", info+"/release", body), http.StatusBadRequest)
+	}
+	refused("the route without either", fx.holderCall(fx.a, "DELETE", info, `{}`), http.StatusNotFound)
+	refused("release", release("info@acme.example", fx.a.extra, 1), http.StatusOK)
 	refused("reassign", fx.holderCall(fx.a, "POST", info+"/reassign", `{"mailbox":"`+fx.other.extra+`"}`), http.StatusOK)
-	if x, err = fx.srv.ssoLifecycle.NativeAddress("info@acme.example"); err != nil || x.Mailbox != fx.other.extra || x.State != "active" || x.Generation <= 1 {
+	if x, err = fx.srv.ssoLifecycle.NativeAddress("info@acme.example"); err != nil || x.Mailbox != fx.other.extra || x.State != "active" || x.Generation != 3 {
 		t.Errorf("reassigned: %+v %v", x, err)
 	}
+	// A page that still shows the former mailbox releases nothing.
+	refused("release at an earlier generation", release("info@acme.example", fx.a.extra, 1), http.StatusConflict)
+	if now, err := fx.srv.ssoLifecycle.NativeAddress("info@acme.example"); err != nil || now != x {
+		t.Errorf("after a refused release: %+v %v", now, err)
+	}
+	refused("release from another mailbox", release("info@acme.example", fx.a.extra, 3), http.StatusConflict)
+	refused("release at the present generation", release("info@acme.example", fx.other.extra, 3), http.StatusOK)
+	refused("reassign after it", fx.holderCall(fx.a, "POST", info+"/reassign", `{"mailbox":"`+fx.other.extra+`"}`), http.StatusOK)
 
 	// Staff neither see nor change these addresses; their own routes serve every other one.
 	const admin = "/api/admin/mail-addresses"
@@ -251,7 +267,7 @@ func TestDomainAddressesLifecycle(t *testing.T) {
 		refused("staff add on "+domain, fx.staffCall(staff, "POST", admin, `{"mailbox":"`+fx.a.extra+`","address":"desk@`+domain+`"}`, orgA), http.StatusConflict)
 	}
 	refused("staff release", fx.staffCall(staff, "DELETE", admin+"/info@acme.example", `{}`, orgA), http.StatusNotFound)
-	refused("release for staff", fx.holderCall(fx.a, "DELETE", "/api/domain-addresses/admin@acme.example", `{}`), http.StatusOK)
+	refused("release for staff", release("admin@acme.example", fx.a.extra, 1), http.StatusOK)
 	refused("staff reassign", fx.staffCall(staff, "POST", admin+"/admin@acme.example/reassign", `{"mailbox":"`+fx.other.extra+`"}`, orgA), http.StatusNotFound)
 	w := fx.staffCall(staff, "GET", admin, "", orgA)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "quiet@example.test") || strings.Contains(w.Body.String(), "acme.example") {
@@ -351,7 +367,7 @@ func TestDomainAddressesOfARemovedDomain(t *testing.T) {
 	if page.Domains == nil || len(page.Domains) != 0 || strings.Contains(raw, "acme.example") {
 		t.Errorf("page: %s", raw)
 	}
-	if w := fx.holderCall(fx.a, "DELETE", "/api/domain-addresses/"+address, `{}`); w.Code != http.StatusNotFound {
+	if w := fx.holderCall(fx.a, "POST", "/api/domain-addresses/"+address+"/release", `{"mailbox":"`+fx.a.extra+`","generation":1}`); w.Code != http.StatusNotFound {
 		t.Errorf("release: %d %s", w.Code, w.Body)
 	}
 }

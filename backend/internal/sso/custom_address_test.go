@@ -514,6 +514,15 @@ func TestCustomAddressPurge(t *testing.T) {
 	if x := f.add(t, "two", "info@acme.example"); x.Key() != key || x.State != "active" {
 		t.Error("a colleague's", x)
 	}
+	// Its turns count from 1 again, so a release meant for the erased member names both the
+	// same address and the same generation: the mailbox tells them apart.
+	before, ctx := f.address(t, key), f.holder(t.Context(), "info@acme.example")
+	if _, err := f.life.ReleaseNativeAliasFrom(ctx, f.root, "info@acme.example", f.ids["one"], before.Generation); before.Generation != 1 || !errors.Is(err, ErrNativeAddressConflict) || f.address(t, key) != before {
+		t.Error("released for the erased member", before, err)
+	}
+	if x, err := f.life.ReleaseNativeAliasFrom(ctx, f.root, "info@acme.example", f.ids["two"], before.Generation); err != nil || x.State != "reserved" {
+		t.Error("the colleague's own release", x, err)
+	}
 	if got := f.found(t, "sales@acme.example"); got != "two active" {
 		t.Error("the colleague's address after the purge", got)
 	}
