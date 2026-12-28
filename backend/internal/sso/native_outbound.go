@@ -118,7 +118,7 @@ type nativeOutboundClaim struct {
 
 func (s NativeOutbound) keyPath() string { return filepath.Join(s.SecretDir, "native-relay.key") }
 
-// DNS precedes every disk fence. Lock order is domain -> settings -> directory
+// DNS precedes every disk fence. Lock order is domain -> settings (both shared) -> directory
 // -> users -> device SQLite -> mailbox SQLite. Network never runs in action.
 // A lapsed proof does not skip the staleness checks: action still runs with
 // unproven set, so a stale job is quarantined even while DNS is down, and
@@ -177,7 +177,7 @@ func (s NativeOutbound) withAuthority(ctx context.Context, mailboxID, from strin
 	} else if unproven == nil && !current.CurrentProof(proof) {
 		return ErrNativeDomain
 	}
-	return s.Settings.WithCurrentSettings(ctx, func(ctx context.Context, settings SSOSettings) error {
+	return s.Settings.withCurrentSettingsShared(ctx, func(ctx context.Context, settings SSOSettings) error {
 		if !settings.Enabled || settings.IssuerURL != current.Issuer {
 			return ErrNativeDomain
 		}

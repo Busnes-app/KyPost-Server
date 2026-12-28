@@ -113,7 +113,7 @@ All volume locks go through `fsutil` (`fsutil/lock.go:29` `WithFileLock`, `:42` 
 | `quota-<mailbox>` | `app/receiving.go:63` | The mailbox quota check against its write. RX PR 4 also uses it as the fence between an import write and the purge (RX "Import leased per mailbox"). | A fence named `fence:quota:<mailbox>`. The purge's safety must not depend on it alone: see "The purge and a lost fence". |
 | `native-relay.json` (relay profile and every DKIM private key) | `api/native_relay_handlers.go:291`; `mailmsg/domain_relay.go:304,326` | Relay settings and key writes | The document's revision (CAS). DKIM rotation's fence is below. |
 | DKIM rotation (`r.Fence` gated, then `r.Path`) | `mailmsg/dkim_rotation.go:47,52` | A rotation against the domain fence and the relay file | `r.Fence` is the domain fence above. `r.Path` is the relay document's CAS. |
-| `sso.json`, the current-settings read | `sso/sso.go:123`; `sso/current_settings.go:16` | SSO settings writes | The document's CAS. `WithCurrentSettings` takes a fence named `fence:sso`, because its action runs under the lock. |
+| `sso.json`, the current-settings read | `sso/sso.go:123`; `sso/current_settings.go:16` | SSO settings writes | The document's CAS. `WithCurrentSettings` takes a fence named `fence:sso`, because its action runs under the lock. Sends and local deliveries take it shared. |
 | Per-user JSON stores | `contacts/store.go:144,163,213,315,481,508,630,709,862,952`; `groups/store.go:104,188,264`; `rules/store.go:107,164,191`; `sendas/store.go:98`; `pgpdiscovery/atomic.go:58`, `pgpdiscovery/suppress.go:76,107`; `kycalendar/flags.go:54`, `kycalendar/invitations.go:53`; `api/dav_auth.go:353`, `api/contacts_handlers.go:532,543`, `api/server_userscope.go:1009` (CardDAV password); `api/contacts_photo.go:173` (the photo directory) | Read-modify-write of one file | The document's CAS in one transaction (MH2). There is no separate lock. |
 | Per-mailbox `mailcache.json` | `mailcache/store.go:179,333,652,788,805,870,894`; `mailcache/keygen.go:23` | Read-modify-write of one file | The document's CAS (MH2). |
 | Mailbox preparation (the target directory) | `mailbox/prepare.go:70,638` | Creating and converging one mailbox's storage and `native-mailbox.json` | A fence named `fence:mailbox:<mailbox>`, together with the document's CAS (MH4). |
@@ -993,7 +993,8 @@ practice. MH8 (self-hosted migration), MH9 (cells) and MH10 (cross-region relay 
      **Superseded (owner direction, 2026-11-28):** per-schema fence pools and per-store pools
      are gone. Fence sessions borrow from the process's one shared pool, capped at a quarter of it across
      every schema, so the starvation above still cannot happen. See the tenancy spec, "Database
-     connections".
+     connections". One more session is kept for a change of the sign-on settings, so that sends waiting
+     for theirs cannot hold it up.
    - **The bounded wait** covers the whole set: 10 s (`fenceWait`), enforced by the context and by
      a session `lock_timeout`. A lock timeout (`55P03`) and a deadlock that PostgreSQL detects
      (`40P01`) are reported as `ErrFenceWait` too. The error names only the kind.

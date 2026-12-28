@@ -137,7 +137,7 @@ func TestFenceWriterNotStarvedByReaders(t *testing.T) {
 	dbbackend.RequirePostgres(t)
 	a, b := twoReplicas(t)
 	// Seven sessions wait at once: two replicas' worth, in one process.
-	if _, err := fenceSlots(); err != nil {
+	if _, err := fenceSlots(false); err != nil {
 		t.Fatal(err)
 	}
 	fencePools.Lock()
@@ -324,7 +324,7 @@ func TestFenceCycleEndsInABoundedWait(t *testing.T) {
 
 // Fence sessions take at most a quarter of the process's shared pool, across every schema:
 // once it is full, another set on any Store, of this schema or another org's, is a bounded
-// wait, and the store's own queries still run.
+// wait, and the store's own queries still run. A settings change has a session of its own.
 func TestFenceSessionsDoNotStarveTheStore(t *testing.T) {
 	dbbackend.RequirePostgres(t)
 	shortFenceWait(t, 500*time.Millisecond)
@@ -350,8 +350,11 @@ func TestFenceSessionsDoNotStarveTheStore(t *testing.T) {
 		}
 	}()
 	for _, s := range []*Store{a, b, other} {
-		if err := s.WithFences(context.Background(), []Fence{{Name: vol.FenceSSO}}, nop); !errors.Is(err, ErrFenceWait) {
+		if err := s.WithFences(context.Background(), []Fence{{Name: vol.FenceSSO, Shared: true}}, nop); !errors.Is(err, ErrFenceWait) {
 			t.Fatalf("a set past the process's session cap: %v", err)
+		}
+		if err := s.WithFences(context.Background(), []Fence{{Name: vol.FenceSSO}}, nop); err != nil {
+			t.Fatalf("a settings change with every other fence session held: %v", err)
 		}
 	}
 	if _, _, _, err := a.TakeAttempt(context.Background(), "fence-test", 1, time.Minute); err != nil {

@@ -15,11 +15,24 @@ import (
 // process. Load remains lock-free to avoid settings/directory lock inversion.
 // The callback must not reenter settings mutations or perform network I/O.
 func (s *Store) WithCurrentSettings(ctx context.Context, action func(context.Context, SSOSettings) error) error {
+	return s.withCurrentSettings(ctx, false, action)
+}
+
+// withCurrentSettingsShared is WithCurrentSettings for sends and local deliveries, which only
+// read the settings: in table mode they run beside each other, and still exclude Save and
+// WithCurrentSettings. PostgreSQL queues later ones behind a waiting writer, so sends cannot
+// starve it. The callback must not call either of those two: a shared holder cannot upgrade.
+// A settings file keeps its exclusive lock.
+func (s *Store) withCurrentSettingsShared(ctx context.Context, action func(context.Context, SSOSettings) error) error {
+	return s.withCurrentSettings(ctx, true, action)
+}
+
+func (s *Store) withCurrentSettings(ctx context.Context, shared bool, action func(context.Context, SSOSettings) error) error {
 	if action == nil {
 		return ErrNativeProvisioning
 	}
 	if vol.OpenDocument(s.path).IsTable() {
-		return s.withSettingsFence(ctx, func(owned context.Context) error {
+		return s.withSettingsFence(ctx, shared, func(owned context.Context) error {
 			s.loads.Add(1)
 			var settings SSOSettings
 			raw, err := vol.OpenDocument(s.path).Read()
@@ -45,13 +58,13 @@ func (s *Store) WithCurrentSettings(ctx context.Context, action func(context.Con
 
 // The instance store already exists in table mode. Opening it read-only gives
 // the fence its logical namespace without creating state or changing authority.
-func (s *Store) withSettingsFence(ctx context.Context, action func(context.Context) error) error {
+func (s *Store) withSettingsFence(ctx context.Context, shared bool, action func(context.Context) error) error {
 	root, err := state.OpenReadOnly(s.stateDir)
 	if err != nil {
 		return err
 	}
 	defer root.Close()
-	return root.WithFences(ctx, []state.Fence{{Name: vol.FenceSSO}}, func(owned context.Context) error {
+	return root.WithFences(ctx, []state.Fence{{Name: vol.FenceSSO, Shared: shared}}, func(owned context.Context) error {
 		err := action(owned)
 		if err == nil && owned.Err() != nil {
 			return context.Cause(owned)
