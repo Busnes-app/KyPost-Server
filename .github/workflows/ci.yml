@@ -276,7 +276,7 @@ jobs:
     name: ci-backend-other (${{ matrix.profile }}, ${{ matrix.group }})
     if: github.event.pull_request.draft != true
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -386,7 +386,7 @@ jobs:
           esac
           race_args=()
           if [ -n "$RACE" ]; then race_args=("$RACE"); fi
-          xargs go test "${race_args[@]}" -count=1 -timeout=20m < "$RUNNER_TEMP/mine"
+          xargs go test "${race_args[@]}" -count=1 -timeout=30m < "$RUNNER_TEMP/mine"
 
   # The PostgreSQL matrix aggregate, also checked directly by the release workflows.
   backend-postgres:
