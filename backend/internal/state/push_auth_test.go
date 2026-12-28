@@ -3,13 +3,14 @@ package state
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
@@ -549,45 +550,62 @@ func TestPushAuthPostgresScrub(t *testing.T) {
 	defer rootStore.Close()
 	defer userStore.Close()
 
-	// Hold an open read-only transaction on notifications so UPDATE can seal the
-	// rows and set push_auth_scrub_pending, while VACUUM FULL cannot acquire
-	// ACCESS EXCLUSIVE during the first attempt; sweep must fail, retain the
-	// pending scrub marker, and refuse to record global completion.
-	holdTx, err := userStore.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	// While another transaction could still need an older row version, the sweep seals the
+	// rows, does not fail or wait, and stays open. The first holds a snapshot and never
+	// touches the tables. The second holds one table and no snapshot, so only that table's
+	// rewrite is left out: the root store, swept before it, comes out clean.
+	ctx := context.Background()
+	other, err := pgx.Connect(ctx, os.Getenv("KYPOST_TEST_DATABASE_URL"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var cnt int
-	if err := holdTx.QueryRow(`SELECT COUNT(*) FROM notifications`).Scan(&cnt); err != nil || cnt != 1 {
-		_ = holdTx.Rollback()
-		t.Fatalf("holdTx count=%d err=%v", cnt, err)
+	defer other.Close(ctx)
+	var table string
+	if err := userStore.db.QueryRow(`SELECT quote_ident(current_schema()) || '.notifications'`).Scan(&table); err != nil {
+		t.Fatal(err)
+	}
+	for _, hold := range []struct{ name, begin, stmt string }{
+		{"a snapshot", `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY`, `SELECT 1 FROM pg_class LIMIT 1`},
+		{"a held table", `BEGIN`, `LOCK TABLE ` + table + ` IN ACCESS SHARE MODE`},
+	} {
+		name := hold.name
+		for _, q := range []string{hold.begin, hold.stmt} {
+			if _, err := other.Exec(ctx, q); err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+		}
+		if _, err := userStore.db.Exec(`UPDATE notifications SET auth = ?`, notifMarker); err != nil {
+			t.Fatal(err)
+		}
+		short, cancel := context.WithTimeout(ctx, 30*time.Second)
+		sweepErr := rootStore.SealAllPushAuth(short)
+		cancel()
+		_, raw := readRelFile("notifications")
+		if _, err := other.Exec(ctx, `ROLLBACK`); err != nil {
+			t.Fatal(err)
+		}
+		if sweepErr != nil {
+			t.Fatalf("%s: SealAllPushAuth = %v, want the sweep left open", name, sweepErr)
+		}
+		if !bytes.Contains(raw, []byte(notifMarker)) {
+			t.Fatalf("%s kept no older row version: the case proves nothing", name)
+		}
+		for _, key := range []string{metaPushAuthSweptAt, metaPushAuthCheckedAt} {
+			if v, err := metaString(rootStore.db, key); err != nil || v != "" {
+				t.Fatalf("%s: %s = %q (err=%v), want empty", name, key, v, err)
+			}
+		}
+		if pending, err := metaString(userStore.db, metaPushAuthScrubPending); err != nil || pending != "1" {
+			t.Fatalf("%s: push_auth_scrub_pending = %q (err=%v), want 1", name, pending, err)
+		}
+		if sealed := rawAuth(t, userStore, "notifications", "endpoint", "https://push/pg-scrub"); !strings.HasPrefix(sealed, pushAuthPrefix) {
+			t.Fatalf("%s: the row was not sealed", name)
+		}
 	}
 
-	shortCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	err = rootStore.SealAllPushAuth(shortCtx)
-	cancel()
-	if err == nil {
-		_ = holdTx.Rollback()
-		t.Fatal("SealAllPushAuth succeeded despite blocked PostgreSQL table rewrite")
-	}
-	if swept, err := metaString(rootStore.db, metaPushAuthSweptAt); err != nil || swept != "" {
-		_ = holdTx.Rollback()
-		t.Fatalf("push_auth_swept_at = %q (err=%v), want empty after blocked rewrite", swept, err)
-	}
-	if pending, err := metaString(userStore.db, metaPushAuthScrubPending); err != nil || pending != "1" {
-		_ = holdTx.Rollback()
-		t.Fatalf("push_auth_scrub_pending = %q (err=%v), want 1 after blocked rewrite", pending, err)
-	}
-	_ = holdTx.Rollback()
-
-	// Retry once the blocking reader closes: rows are already sealed (updated == 0),
-	// so the pending scrub marker must drive the table rewrite before recording completion.
-	if err := rootStore.SealAllPushAuth(context.Background()); err != nil {
-		t.Fatalf("retry SealAllPushAuth: %v", err)
-	}
-	if swept, err := metaString(rootStore.db, metaPushAuthSweptAt); err != nil || swept == "" {
-		t.Fatalf("push_auth_swept_at = %q (err=%v), want recorded after rewrite", swept, err)
-	}
+	// Nobody holds anything here any more: rows are already sealed (updated == 0), so the
+	// pending marker must drive the rewrite before completion is recorded.
+	sweepUntilRecorded(t, rootStore)
 	if pending, err := metaString(userStore.db, metaPushAuthScrubPending); err != nil || pending != "" {
 		t.Fatalf("push_auth_scrub_pending = %q (err=%v), want cleared after rewrite", pending, err)
 	}
@@ -613,6 +631,71 @@ func TestPushAuthPostgresScrub(t *testing.T) {
 	}
 	if devs, err := userStore.ListNativeDevicesStrict(); err != nil || len(devs) != 1 || devs[0].Auth != devMarker {
 		t.Fatalf("devs after postgres scrub = %+v, %v", devs, err)
+	}
+}
+
+// sweepUntilRecorded sweeps until completion is recorded. Other packages' tests share the
+// database, and a transaction of theirs may rightly keep a sweep open; whatever is
+// recorded must then hold, so the callers check the files once.
+func sweepUntilRecorded(t *testing.T, root *Store) {
+	t.Helper()
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(100 * time.Millisecond) {
+		if err := root.SealAllPushAuth(context.Background()); err != nil {
+			t.Fatalf("SealAllPushAuth: %v", err)
+		}
+		checked, err := metaString(root.db, metaPushAuthCheckedAt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if checked != "" {
+			if swept, err := metaString(root.db, metaPushAuthSweptAt); err != nil || swept == "" {
+				t.Fatalf("push_auth_swept_at = %q (err=%v), want it recorded for an older release", swept, err)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the sweep never completed")
+		}
+	}
+}
+
+// An install an older release recorded as swept is swept once more, its sealed stores included.
+func TestPushAuthPostgresRechecksOlderSweep(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	t.Setenv("SECRET_DIR", t.TempDir())
+	t.Setenv("TOTP_SECRET_KEY_FILE", "")
+	rootDir := t.TempDir()
+	user, err := New(filepath.Join(rootDir, "users", "pg-recheck"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer user.Close()
+	root, err := New(rootDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := setMeta(root.db, metaPushAuthSweptAt, "2026-12-01T00:00:00Z"); err != nil {
+		t.Fatal(err)
+	}
+	node := func() (n uint32) {
+		t.Helper()
+		if err := user.db.QueryRow(`SELECT relfilenode FROM pg_class WHERE oid = to_regclass('native_devices')`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	before := node()
+	sweepUntilRecorded(t, root)
+	after := node()
+	if after == before {
+		t.Fatal("a store recorded as swept by an older release was not rewritten")
+	}
+	if err := root.SealAllPushAuth(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if node() != after {
+		t.Fatal("a checked store was rewritten again")
 	}
 }
 
