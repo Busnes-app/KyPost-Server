@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -47,7 +48,7 @@ func TestRequestRoundTrips(t *testing.T) {
 	dbbackend.SetURLsForTest(t, relayDatabase(t, e.RoleURL("kypost_system"), count), relayDatabase(t, e.RoleURL("kypost"), count))
 	runSharedCell(t, e, func(d runDeps, deliver func(users.User, string), members []users.User) {
 		paid := suitedir.Org{ID: "1a2b3c4d-0000-4000-8000-000000000001", Status: suitedir.OrgActive, Revision: 2, Enabled: true, Quotas: json.RawMessage(`{}`), HomeRegion: "test-1"}
-		if err := tenancy.ApplyOrg(t.Context(), d.tenancy, paid, time.Now(), tenancy.ExternalSend{State: "plan", Since: time.Now().Add(-30 * 24 * time.Hour).Unix()}); err != nil {
+		if err := tenancy.ApplyOrg(t.Context(), d.tenancy, paid, time.Now(), tenancy.ExternalSend{State: "plan", PerHour: 30, Since: time.Now().Add(-30 * 24 * time.Hour).Unix()}); err != nil {
 			t.Fatal(err)
 		}
 		for i := range 5 {
@@ -94,16 +95,20 @@ func TestRequestRoundTrips(t *testing.T) {
 				return string(answer)
 			}
 		}
-		// quiet waits for the resets, which run after the answer.
+		// quiet waits until the request's work is over, what follows its answer included: every
+		// connection has been back in its pool, reset, for 100 ms without a trip.
 		quiet := func() int64 {
-			for n := trips.Load(); ; {
-				time.Sleep(100 * time.Millisecond)
-				now := trips.Load()
-				if now == n {
-					return n
+			t.Helper()
+			n, since := trips.Load(), time.Now()
+			for deadline := since.Add(30 * time.Second); time.Since(since) < 100*time.Millisecond; time.Sleep(time.Millisecond) {
+				if now := trips.Load(); now != n || !dbbackend.PoolsIdleForTest() {
+					n, since = now, time.Now()
 				}
-				n = now
+				if time.Now().After(deadline) {
+					t.Fatal("the server never came to rest")
+				}
 			}
+			return n
 		}
 		var inbox struct {
 			ByTab map[string][]struct{ MessageID string }
@@ -121,19 +126,24 @@ func TestRequestRoundTrips(t *testing.T) {
 			name, method, path, body string
 			budget                   int64
 		}{
-			{"the inbox list", http.MethodGet, "/api/inbox", "", 94},
-			{"opening a message", http.MethodGet, "/api/mail/body?messageId=" + url.QueryEscape(id), "", 44},
-			{"sending", http.MethodPost, "/api/mail/send", `{"to":"friend@example.org","subject":"hi","body":"hi","mode":"plain"}`, 310}, // with the delivery behind it: 294 to 302
+			{"the inbox list", http.MethodGet, "/api/inbox", "", 99},
+			{"opening a message", http.MethodGet, "/api/mail/body?messageId=" + url.QueryEscape(id), "", 49},
+			{"sending", http.MethodPost, "/api/mail/send", `{"to":"friend@example.org","subject":"hi","body":"hi","mode":"plain"}`, 310}, // with the delivery behind it: 291 to 304
 		} {
-			least := int64(1 << 40) // the first also opens connections and prepares statements
-			for range 4 {
+			for range 12 { // every connection of the pools prepares the request's statements
+				do(c.method, c.path, c.body)
+			}
+			var took []int64
+			for range 5 {
 				before := quiet()
 				do(c.method, c.path, c.body)
-				least = min(least, quiet()-before)
+				took = append(took, quiet()-before)
 			}
-			t.Logf("%s: %d round trips", c.name, least)
-			if least > c.budget {
-				t.Errorf("%s takes %d round trips, more than %d", c.name, least, c.budget)
+			t.Logf("%s: %d round trips", c.name, took)
+			// One of the five may have met a connection the pool opened meanwhile, with everything to prepare.
+			slices.Sort(took)
+			if took[3] > c.budget {
+				t.Errorf("%s takes %d round trips, more than %d", c.name, took[3], c.budget)
 			}
 		}
 	})

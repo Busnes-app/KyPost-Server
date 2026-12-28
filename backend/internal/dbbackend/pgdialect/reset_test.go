@@ -40,6 +40,33 @@ func TestIsCleanReadQuery(t *testing.T) {
 	}
 }
 
+func TestCleanReadCallsOnlyKnownFunctions(t *testing.T) {
+	for q, want := range map[string]bool{
+		"SELECT id FROM t WHERE a IN ($1,$2) AND (b = $3 OR EXISTS (SELECT 1 FROM u))": true,
+		"SELECT COALESCE(max(id), 0), Count (*) FROM t":                                true,
+		"SELECT 'evil(1)', \"odd(name\" FROM t -- evil(1)":                             true,
+		"SELECT evil(1)":                       false,
+		"SELECT EVIL (1)":                      false,
+		"SELECT evil -- a comment\n (1)":       false,
+		"SELECT evil/* a comment */(1)":        false,
+		"SELECT public.evil(1)":                false,
+		"SELECT public . lower(a) FROM t":      false,
+		"SELECT public.\"lower\"(a) FROM t":    false,
+		"SELECT \"lower\"(a) FROM t":           false,
+		"SELECT évil(1)":                       false,
+		"SELECT E'\\'' || evil(1) || E'\\''":   false,
+		"SELECT 1 /* open":                     false,
+		"SELECT nextval('s')":                  false,
+		"SELECT pg_notify('a', 'b')":           false,
+		"SELECT set_config('a.b', 'c', false)": false,
+		"DELETE FROM t":                        false,
+	} {
+		if got := CleanRead(q); got != want {
+			t.Errorf("CleanRead(%q) = %v, want %v", q, got, want)
+		}
+	}
+}
+
 func TestAfterReleaseLightVsFullReset(t *testing.T) {
 	rawURL := os.Getenv("KYPOST_TEST_DATABASE_URL")
 	if rawURL == "" {

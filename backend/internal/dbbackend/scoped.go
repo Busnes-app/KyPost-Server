@@ -351,13 +351,10 @@ const BootstrapBegin = "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY"
 // in SQL, and returns it (read it with ResolvedScope); the runtime cannot
 // bind a bootstrap transaction to anything else. fn ends the transaction with
 // ROLLBACK, so resolving costs no round trip of its own. Until a resolver
-// matches, RLS admits no tenant row. fn runs plain reads, transaction-local settings and
-// transaction locks only, all gone with its transaction: the connection is fully reset on
-// release unless fn succeeded and ended it.
+// matches, RLS admits no tenant row. The connection is fully reset on release.
 func BootstrapConn(ctx context.Context, fn func(context.Context, *pgx.Conn) error) error {
 	return onSharedPool(ctx, "bootstrap transactions", func(ctx context.Context, c *pgx.Conn, _ string) (bool, error) {
-		err := fn(ctx, c)
-		return idle(ctx, c) && err == nil, err
+		return false, fn(ctx, c)
 	})
 }
 

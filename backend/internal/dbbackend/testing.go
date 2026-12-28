@@ -284,6 +284,18 @@ func OneConnectionForTest(t testing.TB) {
 	t.Cleanup(func() { poolSizeForTest.Store(0) })
 }
 
+// PoolsIdleForTest reports whether every connection is back in its pool, its reset included.
+func PoolsIdleForTest() bool {
+	mu.Lock()
+	defer mu.Unlock()
+	for _, p := range pools {
+		if s := p.Stat(); s.IdleConns() != s.TotalConns() {
+			return false
+		}
+	}
+	return true
+}
+
 // SetURLsForTest is SetURLForTest with the shared_v2 layout's two roles: the stores' handles
 // as system and scoped transactions as tenant.
 func SetURLsForTest(t testing.TB, system, tenant string) {

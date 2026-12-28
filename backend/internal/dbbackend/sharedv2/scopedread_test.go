@@ -72,6 +72,10 @@ func TestOrganisationsTakeTurnsOnOneConnection(t *testing.T) {
 	ctx := t.Context()
 	dbbackend.OneConnectionForTest(t)
 	dbbackend.SetURLForTest(t, e.roleURL("kypost"))
+	if _, err := e.super.Exec(ctx, `CREATE FUNCTION public.leaves_a_setting() RETURNS text LANGUAGE sql AS
+ $$ SELECT set_config('kypost.org_id', 'orgB', false) $$`); err != nil {
+		t.Fatal(err)
+	}
 	refused := errors.New("refused")
 	read := func(ctx context.Context, s dbbackend.Scope, q string, then error) error {
 		return dbbackend.ScopedRead(ctx, s, func(ctx context.Context, r dbbackend.Reader) error {
@@ -91,6 +95,9 @@ func TestOrganisationsTakeTurnsOnOneConnection(t *testing.T) {
 		},
 		"a session setting": func(s dbbackend.Scope) error {
 			return read(ctx, s, `SELECT set_config('kypost.org_id', 'orgB', false)`, nil)
+		},
+		"a setting made by a function": func(s dbbackend.Scope) error {
+			return read(ctx, s, `SELECT public.leaves_a_setting()`, nil)
 		},
 		"a cancelled request": func(s dbbackend.Scope) error {
 			ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
@@ -142,7 +149,7 @@ func TestOrganisationsTakeTurnsOnOneConnection(t *testing.T) {
 				t.Errorf("after %s, %s sees %q (%v)", what, org, got, err)
 			}
 			_ = end(turn.first)
-			if kept := left(what) == before; kept != (what != "a cancelled request") {
+			if kept := left(what) == before; kept != (what != "a cancelled request" && what != "a sign-in left open") {
 				t.Errorf("after %s the connection was kept: %t", what, kept)
 			}
 		}

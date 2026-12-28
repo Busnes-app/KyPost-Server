@@ -17,13 +17,14 @@ type Reader interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-// ErrOneQuery refuses a second query in a ScopedRead: its transaction has already ended.
+// ErrOneQuery refuses a second query in a ScopedRead: the COMMIT went out with the first.
 var ErrOneQuery = errors.New("dbbackend: a scoped read runs one query")
 
 // ScopedRead is a read-only ScopedTx whose fn runs exactly one query. BEGIN, the capability,
-// the query and COMMIT go out in one round trip, so the capability has ended with its
-// transaction before fn sees the first row. The connection goes back without a session reset
-// when the query is a plain read and its transaction committed; otherwise it is fully reset.
+// the query and COMMIT go out in one round trip, so nothing fn does runs under the capability.
+// fn may read rows before COMMIT has answered; a COMMIT that fails is ScopedRead's error. The
+// connection goes back without a session reset when the query is a plain read that calls only
+// known functions (pgdialect.CleanRead) and its transaction committed; otherwise it is fully reset.
 func ScopedRead(ctx context.Context, s Scope, fn func(context.Context, Reader) error) error {
 	if err := s.check(); err != nil {
 		return err
