@@ -672,11 +672,45 @@ func TestPostgresReceiptSetupOverForeignSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Nobody may act as the owner of the tables.
-	mustExec(t, root, `GRANT kypost_receipt_owner TO `+apiRole)
+	_, err = root.Exec(`BEGIN; GRANT kypost_receipt_owner TO ` + apiRole + `;` + text)
+	mustExec(t, root, `ROLLBACK`)
+	if err == nil || !strings.Contains(err.Error(), "no members") {
+		t.Error("the set-up accepts a member of the owner role:", err)
+	}
+	// Nor may anybody still be signed in as it, from a time when it had a login. Other test
+	// packages share the real role, so this one is another.
+	owner := "test_owner_" + randomID()[:12]
+	mustExec(t, root, `CREATE ROLE `+owner+` LOGIN PASSWORD 'receipt-fixture'`)
+	t.Cleanup(func() { mustExec(t, root, `DROP OWNED BY `+owner+` CASCADE; DROP ROLE `+owner) })
+	u, err := url.Parse(os.Getenv(dbbackend.EnvTestURL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.User = url.UserPassword(owner, "receipt-fixture")
+	session, err := sql.Open("pgx", u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	if err := session.Ping(); err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, root, `ALTER ROLE `+owner+` NOLOGIN`)
+	text = strings.ReplaceAll(text, "kypost_receipt_owner", owner)
 	_, err = root.Exec(text)
-	mustExec(t, root, `ROLLBACK; REVOKE kypost_receipt_owner FROM `+apiRole)
-	if err == nil {
-		t.Error("the set-up accepts a member of the owner role")
+	mustExec(t, root, `ROLLBACK`)
+	if err == nil || !strings.Contains(err.Error(), "no open session") {
+		t.Error("the set-up accepts an open session of the owner role:", err)
+	}
+	session.Close()
+	mustExec(t, root, `DROP SCHEMA kypost_receipt CASCADE`)
+	waitUntil := time.Now().Add(10 * time.Second)
+	for err = errors.New("not tried"); err != nil && time.Now().Before(waitUntil); time.Sleep(50 * time.Millisecond) {
+		_, err = root.Exec(text)
+		mustExec(t, root, `ROLLBACK`)
+	}
+	if err != nil {
+		t.Error("the set-up refuses after the session ended:", err)
 	}
 }
 

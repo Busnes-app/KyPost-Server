@@ -4,6 +4,9 @@
 --
 -- A receiving server may be taken over. Its role therefore has no right on any table and owns nothing. It may only
 -- call register_key, lease_key and maintain_keys, which run as the owner and each do one narrow thing.
+--
+-- A function that is added, renamed or gets other arguments also goes on the list in sharedv2/sql/08_fixed.sql.
+-- Servers on the shared-table layout refuse to start with one that isn't there.
 SET LOCAL search_path = pg_catalog, pg_temp;
 SET LOCAL synchronous_commit = on;
 SELECT pg_advisory_xact_lock(5438468620439349616);
@@ -32,8 +35,9 @@ DECLARE
     owner oid := 'kypost_receipt_owner'::regrole;
 BEGIN
     IF EXISTS (SELECT FROM pg_roles WHERE oid = owner AND (rolcanlogin OR rolsuper))
-        OR EXISTS (SELECT FROM pg_auth_members WHERE roleid = owner) THEN
-        RAISE EXCEPTION 'kypost_receipt_owner must have no login, no superuser right and no members';
+        OR EXISTS (SELECT FROM pg_auth_members WHERE roleid = owner)
+        OR EXISTS (SELECT FROM pg_stat_activity WHERE usesysid = owner) THEN
+        RAISE EXCEPTION 'kypost_receipt_owner must have no login, no superuser right, no members and no open session';
     END IF;
     PERFORM set_config('receipt.moved', 'no', true);
     IF EXISTS (SELECT FROM pg_namespace WHERE nspname = 'kypost_receipt' AND nspowner <> owner)
