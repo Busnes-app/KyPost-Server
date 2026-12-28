@@ -51,6 +51,13 @@ const pushAuthRewriteTries = 3
 // for the next one. A variable for tests.
 var pushAuthRewriteBudget = 20 * time.Second
 
+// pushAuthHeldStores is how many held stores one start waits for, each up to the
+// session's lock timeout, before it leaves all further stores for the next one.
+const pushAuthHeldStores = 3
+
+// errPushAuthHeld: a table was held past the session's lock timeout.
+var errPushAuthHeld = errors.New("push auth table is held")
+
 var pushAuthFileSpecs = []struct{ field, table, idField string }{
 	{"notifications", "notifications", "endpoint"},
 	{"nativeDevices", "native_devices", "deviceId"},
@@ -352,6 +359,9 @@ func PreflightPushAuthKey(ctx context.Context, baseDir string) error {
 // what is left and never double-seals, and a concurrent re-registration wins.
 func sealStoredPushAuth(db *sql.DB) error {
 	_, err := sealStoredPushAuthDB(context.Background(), db, dbbackend.Postgres(), false, 1)
+	if errors.Is(err, errPushAuthHeld) {
+		return nil // a later open or sweep goes on
+	}
 	return err
 }
 
@@ -359,7 +369,8 @@ func sealStoredPushAuth(db *sql.DB) error {
 // rewrite outstanding. recheck rewrites a PostgreSQL store's tables once even when
 // nothing is known to be outstanding; tries bounds the rewrites, 0 leaves them for later.
 // A table somebody holds past the session's lock timeout, such as another replica's
-// rewrite, is left for later too: a row not sealed yet stays readable.
+// rewrite, ends in errPushAuthHeld. The caller leaves the store for later: a row not
+// sealed yet stays readable.
 func sealStoredPushAuthDB(ctx context.Context, db *sql.DB, pg, recheck bool, tries int) (clean bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -376,7 +387,7 @@ func sealStoredPushAuthDB(ctx context.Context, db *sql.DB, pg, recheck bool, tri
 	}
 	defer func() { // after the key check, which must not be passed over
 		if dbbackend.IsLockWait(err) {
-			clean, err = false, nil
+			clean, err = false, errPushAuthHeld
 		}
 	}()
 	scrubPending, err := metaString(db, metaPushAuthScrubPending)
@@ -647,8 +658,11 @@ func (s *Store) SealAllPushAuth(ctx context.Context) error {
 	}
 
 	began := time.Now()
+	held := 0
 	clean, err := sealStoredPushAuthDB(ctx, s.db, pg, true, pushAuthRewriteTries)
-	if err != nil {
+	if errors.Is(err, errPushAuthHeld) {
+		held++
+	} else if err != nil {
 		return err
 	}
 
@@ -673,10 +687,14 @@ func (s *Store) SealAllPushAuth(ctx context.Context) error {
 				tries = 0
 			}
 			ok, err := sealExistingStateDB(ctx, dbPath, true, true, tries)
-			if err != nil {
+			clean = clean && ok
+			if errors.Is(err, errPushAuthHeld) {
+				if held++; held == pushAuthHeldStores {
+					break
+				}
+			} else if err != nil {
 				return err
 			}
-			clean = clean && ok
 		}
 	} else {
 		for _, root := range trees {

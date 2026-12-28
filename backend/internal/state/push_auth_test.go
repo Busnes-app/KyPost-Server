@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -859,6 +860,91 @@ func TestPushAuthPostgresHeldByAnotherReplica(t *testing.T) {
 	sweepUntilRecorded(t, root)
 	if raw := rawAuth(t, user, "notifications", "endpoint", "https://push/pg-held"); !strings.HasPrefix(raw, pushAuthPrefix) {
 		t.Fatal("the row was not sealed once the lock was gone")
+	}
+}
+
+// Each held store costs a start the lock timeout: after a few the rest waits for the next one.
+func TestPushAuthPostgresManyHeldStores(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	t.Setenv("SECRET_DIR", t.TempDir())
+	t.Setenv("TOTP_SECRET_KEY_FILE", "")
+	rootDir := t.TempDir()
+	root, err := New(rootDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if _, err := sealPushAuth("scope", "notifications", "id", "x"); err != nil { // creates the key
+		t.Fatal(err)
+	}
+	for i := range pushAuthHeldStores + 2 {
+		s, err := New(filepath.Join(rootDir, "users", fmt.Sprintf("pg-many-%d", i)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+	}
+	paths, err := dbbackend.StoresUnder(context.Background(), Kind, filepath.Join(rootDir, "users"))
+	if err != nil || len(paths) != pushAuthHeldStores+2 {
+		t.Fatalf("stores = %v, %v", paths, err)
+	}
+	var stores []*Store // in the sweep's order
+	for _, p := range paths {
+		s, err := New(filepath.Dir(p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		stores = append(stores, s)
+	}
+	last := stores[len(stores)-1]
+	const id, secret = "https://push/pg-many", "pg-many-plaintext"
+	plain := func() {
+		t.Helper()
+		if _, err := last.db.Exec(`INSERT INTO notifications(endpoint, auth, p256dh, seq) VALUES(?, ?, 'pk', 0) ON CONFLICT(endpoint) DO UPDATE SET auth = excluded.auth`, id, secret); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := context.Background()
+	other, err := pgx.Connect(ctx, os.Getenv("KYPOST_TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close(ctx)
+	for _, c := range []struct {
+		held   int
+		sealed bool
+	}{{pushAuthHeldStores - 1, true}, {pushAuthHeldStores, false}} {
+		plain()
+		if _, err := other.Exec(ctx, `BEGIN`); err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range stores[:c.held] {
+			var table string
+			if err := s.db.QueryRow(`SELECT quote_ident(current_schema()) || '.notifications'`).Scan(&table); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := other.Exec(ctx, `LOCK TABLE `+table+` IN ACCESS EXCLUSIVE MODE`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		sweepErr := root.SealAllPushAuth(ctx)
+		if _, err := other.Exec(ctx, `ROLLBACK`); err != nil {
+			t.Fatal(err)
+		}
+		if sweepErr != nil {
+			t.Fatalf("%d held stores: SealAllPushAuth = %v, want the work left open", c.held, sweepErr)
+		}
+		if raw := rawAuth(t, last, "notifications", "endpoint", id); strings.HasPrefix(raw, pushAuthPrefix) != c.sealed {
+			t.Fatalf("%d held stores: last store sealed = %v, want %v", c.held, !c.sealed, c.sealed)
+		}
+		if checked, err := metaString(root.db, metaPushAuthCheckedAt); err != nil || checked != "" {
+			t.Fatalf("%d held stores: push_auth_checked_at = %q (err=%v), want empty", c.held, checked, err)
+		}
+	}
+	sweepUntilRecorded(t, root)
+	if raw := rawAuth(t, last, "notifications", "endpoint", id); !strings.HasPrefix(raw, pushAuthPrefix) {
+		t.Fatal("the row was not sealed once the locks were gone")
 	}
 }
 
