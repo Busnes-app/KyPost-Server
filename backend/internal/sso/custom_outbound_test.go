@@ -4,7 +4,10 @@ package sso
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
+	"net/textproto"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -12,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
@@ -118,6 +122,32 @@ func (f *customOutbound) authority(t *testing.T, from string) (x NativeAddress, 
 }
 
 const customID = "00000001-0000-4000-8000-000000000000"
+
+// due makes the next attempt possible now and returns the pause it had left.
+func (f *customOutbound) due(t *testing.T, id string) time.Duration {
+	t.Helper()
+	a, _, err := f.life.NativeMailboxAssignment(f.u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(a.Dir(f.StateRoot), "mailbox", "mailbox.db")
+	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(5000)")
+	if dbbackend.Postgres() {
+		db, err = dbbackend.Open(path, dbbackend.Options{})
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var next int64
+	if err := db.QueryRow("SELECT next_attempt FROM outbox_deliveries WHERE job=?", id).Scan(&next); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("UPDATE outbox_deliveries SET next_attempt=0 WHERE job=?", id); err != nil {
+		t.Fatal(err)
+	}
+	return time.Until(time.Unix(next, 0))
+}
 
 func (f *customOutbound) state(t *testing.T) string {
 	t.Helper()
@@ -252,9 +282,28 @@ func TestCustomDomainWaits(t *testing.T) {
 			t.Errorf("%s: %d notices, want %d", what, len(got), notices)
 		}
 	}
+	// The pause grows with the age, from 30 seconds to 8 minutes.
+	paused := func(what string, want time.Duration) {
+		t.Helper()
+		if got := f.due(t, customID); got > want+5*time.Second || got < want-20*time.Second {
+			t.Errorf("%s: paused for %v, want %v", what, got, want)
+		}
+	}
+	queued := f.clock
 	expect("at first", "queued", 0)
-	f.clock = f.clock.Add(customerDomainWait - time.Minute)
+	paused("at first", 30*time.Second)
+	f.clock = queued.Add(8 * time.Minute)
+	expect("after 8 minutes", "queued", 0)
+	paused("after 8 minutes", 4*time.Minute)
+	f.fake.err = errors.New("can't ask")
+	if err := f.Recover(ctx, f.u.ID, customID); !errors.Is(err, errCustomerUnknown) {
+		t.Fatal(err)
+	}
+	paused("while nobody can tell", 4*time.Minute)
+	f.fake.err = ErrCustomerDomainWaits
+	f.clock = queued.Add(customerDomainWait - time.Minute)
 	expect("almost five days later", "queued", 0)
+	paused("almost five days later", 8*time.Minute)
 	f.clock = f.clock.Add(2 * time.Minute)
 	f.Orgs.(*servedOrgs).err = errors.New("suspended")
 	expect("five days later, the organisation suspended", "queued", 0)
@@ -320,6 +369,7 @@ func TestCustomDomainsSwitchedOff(t *testing.T) {
 		if err := f.Recover(ctx, f.u.ID, customID); err != nil || f.state(t) != want {
 			t.Errorf("%s, want %s (%v)", f.state(t), want, err)
 		}
+		f.due(t, customID)
 		f.clock = f.clock.Add(customerDomainWait + time.Minute)
 	}
 	if got := folderTexts(t, f.NativeOutbound, f.u.ID, "Drafts"); len(got) != 1 {
@@ -445,6 +495,9 @@ func TestCustomDomainFirstWeekCap(t *testing.T) {
 	if got := f.state(t); got != "queued" {
 		t.Errorf("over the cap: %s", got)
 	}
+	if got := f.due(t, customID); got < 10*time.Second {
+		t.Errorf("over the cap, tried again after %v", got)
+	}
 	const other = "00000002-0000-4000-8000-000000000000"
 	if err := f.Queue(ctx, f.u.ID, other, f.job("info@acme.example")); !errors.Is(err, state.ErrNewDomainQuota) {
 		t.Error("taken over the cap:", err)
@@ -462,6 +515,44 @@ func TestCustomDomainFirstWeekCap(t *testing.T) {
 }
 
 // Once the domain isn't the organisation's any more, queued mail comes back at once.
+// Waiting mail does not keep newer mail of the same mailbox out of the worker's passes, which take
+// the oldest messages that are due, up to a limit.
+func TestCustomDomainWaitsHoldsNothingUp(t *testing.T) {
+	ctx := t.Context()
+	f := customOutboundFixture(t)
+	id := func(i int) string { return fmt.Sprintf("%08d-0000-4000-8000-000000000000", i) }
+	const waiting, limit = 6, 5
+	for i := range waiting {
+		if err := f.Queue(ctx, f.u.ID, id(i+1), f.job("info@acme.example")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	platform := id(waiting + 1)
+	if err := f.Queue(ctx, f.u.ID, platform, f.job("two@example.test")); err != nil {
+		t.Fatal(err)
+	}
+	f.fake.err = ErrCustomerDomainWaits
+	pass := func() []string {
+		ids, err := f.Pending(ctx, f.u.ID, limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ids
+	}
+	first := pass()
+	if len(first) != limit || slices.Contains(first, platform) {
+		t.Fatalf("%d due at first", len(first))
+	}
+	for _, id := range first {
+		if err := f.Recover(ctx, f.u.ID, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := pass(); len(got) != 2 || !slices.Contains(got, platform) {
+		t.Errorf("due in the next pass: %v", got)
+	}
+}
+
 func TestCustomDomainGone(t *testing.T) {
 	ctx := t.Context()
 	f := customOutboundFixture(t)
@@ -628,4 +719,89 @@ func (f *unboundOnce) RecordDomainMessage(ctx context.Context, messageID, userID
 		}
 	}
 	return f.Store.RecordDomainMessage(ctx, messageID, userID, orgID, domain, recipients, now)
+}
+
+// Our own gateway does not hold the domain yet: the message waits without using up an attempt, and
+// goes back after the usual five days. Every other temporary refusal is an ordinary retry.
+func TestCustomDomainNotListedAtTheGateway(t *testing.T) {
+	const own, platform = "info@acme.example", "two@example.test"
+	unlisted := &textproto.Error{Code: 450, Msg: "4.7.1 <info@acme.example>: Sender address rejected: KY-DOMAIN-NOT-LISTED"}
+	sender := func(answer error) error { return errors.Join(mailmsg.ErrSMTPSenderRefused, answer) } // at MAIL FROM
+	for name, tc := range map[string]struct {
+		from, mode string
+		answer     error
+		waits      bool
+	}{
+		"not listed":          {own, "", sender(unlisted), true},
+		"after MAIL FROM":     {own, "", unlisted, false},
+		"another 450":         {own, "", sender(&textproto.Error{Code: 450, Msg: "4.7.1 try again later"}), false},
+		"another code":        {own, "", sender(&textproto.Error{Code: 451, Msg: unlisted.Msg}), false},
+		"the platform's mail": {platform, "", sender(unlisted), false},
+		"a recipient's MX":    {own, "direct", sender(unlisted), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			f := customOutboundFixture(t)
+			if tc.mode == "direct" {
+				f.Feedback = f.SendLedger
+				if _, err := mailmsg.SaveDomainRelay(ctx, filepath.Join(f.ConfigDir, "native-relay.json"), f.keyPath(), mailmsg.DomainRelay{Mode: "direct", Domains: []string{"example.test"}, Issuer: nativeIssuer, Host: "mail.example.test", SourceIP: "8.8.4.4", FeedbackDomain: "feedback.example.test"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tries := 0
+			mailmsg.SetRelayTransportForTest(func(string, []string, []byte) (string, error) {
+				tries++
+				return "", fmt.Errorf("relay: %w", tc.answer)
+			})
+			mailmsg.SetDirectTransportForTest(func(string, []string, []byte) error { tries++; return fmt.Errorf("mx: %w", tc.answer) })
+			t.Cleanup(func() { mailmsg.SetRelayTransportForTest(nil); mailmsg.SetDirectTransportForTest(nil) })
+			result, err := f.Send(ctx, f.u.ID, customID, f.job(tc.from))
+			want, attempts := "retryable", 1
+			if tc.waits {
+				want, attempts = "queued", 0
+			}
+			if errors.Is(err, ErrCustomerDomainWaits) != tc.waits || result.Accepted || result.NotStored || tries != 1 {
+				t.Errorf("%+v, %v after %d tries", result, err, tries)
+			}
+			if statuses, _, err := f.Status(ctx, f.u.ID, customID); err != nil || len(statuses) != 1 || statuses[0].State != want || statuses[0].Attempts != attempts {
+				t.Errorf("%+v, %v, want %s with %d attempts", statuses, err, want, attempts)
+			}
+			if !tc.waits {
+				return
+			}
+			// Every try asks again whether the domain is still the organisation's.
+			f.due(t, customID)
+			f.fake.org = orgB
+			if err := f.Recover(ctx, f.u.ID, customID); err != nil || f.state(t) != "failed" || tries != 1 {
+				t.Errorf("the domain is gone: %v, %s after %d tries", err, f.state(t), tries)
+			}
+			f.fake.org = heldOrg
+			const early, late = "00000002-0000-4000-8000-000000000000", "00000003-0000-4000-8000-000000000000"
+			for _, id := range []string{early, late} {
+				if err := f.Queue(ctx, f.u.ID, id, f.job(own)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, step := range []struct {
+				id, state string
+				after     time.Duration
+				drafts    int
+			}{{early, "queued", customerDomainWait - time.Minute, 1}, {late, "failed", customerDomainWait + time.Minute, 2}} {
+				f.clock = time.Now().Add(step.after)
+				if err := f.Recover(ctx, f.u.ID, step.id); err != nil {
+					t.Fatal(err)
+				}
+				statuses, _, err := f.Status(ctx, f.u.ID, step.id)
+				if err != nil || len(statuses) != 1 || statuses[0].State != step.state {
+					t.Errorf("after %v: %+v, %v, want %s", step.after, statuses, err, step.state)
+				}
+				if got := folderTexts(t, f.NativeOutbound, f.u.ID, "Drafts"); len(got) != step.drafts {
+					t.Errorf("after %v: %d drafts, want %d", step.after, len(got), step.drafts)
+				}
+			}
+			if tries != 3 {
+				t.Errorf("%d tries, want 3", tries)
+			}
+		})
+	}
 }

@@ -503,8 +503,10 @@ domain belongs to; the platform's own domain set above never holds one.
   for all mail, the organization has paid, and platform staff do not hold
   it. Otherwise a new message is refused and nothing is stored.
   Mail already queued waits up to 5 days and then goes back to its sender with the reason; if the
-  domain no longer belongs to the organization, it goes back at once. A scheduled message waits a
-  while too, then returns to Drafts. A suspended or unpaid organization comes first: its mail waits
+  domain no longer belongs to the organization, it goes back at once. Queued mail
+  also waits while the outbound gateway [does not list the domain
+  yet](RECEIVING_SETUP.md#the-sending-gateways-list). A scheduled message waits a while too, then
+  returns to Drafts. A suspended or unpaid organization comes first: its mail waits
   like any other. Calendar invitations go from the platform's address only. While
   `KYPOST_CUSTOMER_DOMAINS` is off, or the server can't tell whether the domain may send, queued mail
   from these addresses waits the same 5 days. Keep the clocks of the servers and the database in

@@ -843,6 +843,18 @@ func (s NativeOutbound) checkCustomer(ctx context.Context, c nativeOutboundClaim
 	return nil
 }
 
+// gatewayDomainMarker is in the outbound gateway's 450 answer for a customer's domain that its own
+// list does not name yet, or no longer (docs/RECEIVING_SETUP.md, "The sending gateway's list"). It
+// answers so to MAIL FROM.
+const gatewayDomainMarker = "KY-DOMAIN-NOT-LISTED"
+
+// unlisted reports that answer. Only our own gateway's counts, never a recipient's server.
+func (c nativeOutboundClaim) unlisted(submission error) bool {
+	var reply *textproto.Error
+	return c.relay.Binding != "" && c.relay.Mode != "direct" && !c.delivery.Local && errors.Is(submission, mailmsg.ErrSMTPSenderRefused) &&
+		errors.As(submission, &reply) && reply.Code == 450 && strings.Contains(reply.Msg, gatewayDomainMarker)
+}
+
 func (s NativeOutbound) deliver(ctx context.Context, c nativeOutboundClaim) (NativeOutboundResult, error) {
 	if err := s.checkCustomer(ctx, c); err != nil {
 		s.giveBack(c)
@@ -852,6 +864,15 @@ func (s NativeOutbound) deliver(ctx context.Context, c nativeOutboundClaim) (Nat
 	// real outcome even if the HTTP caller disconnected after the durable claim.
 	messageID, directID, submission := s.submitDelivery(ctx, c)
 	result := NativeOutboundResult{Accepted: submission == nil || errors.Is(submission, mailmsg.ErrSMTPAcceptedThenFailed), Independent: c.independent, Deliveries: c.deliveries}
+	if !result.Accepted && c.unlisted(submission) {
+		// Refused before the message was handed over. It waits like any other message from a domain
+		// that can't send now: six attempts would be used up within minutes.
+		if s.Logger != nil {
+			s.Logger.Warn("the outbound gateway does not list the sender's domain; the message waits", "correlation_id", c.id, "slot", strconv.Itoa(c.sequence))
+		}
+		s.giveBack(c)
+		return result, ErrCustomerDomainWaits
+	}
 	if result.Accepted && messageID != "" && s.Feedback != nil {
 		if directID != "" {
 			if s.recordRelayDirectMessage(ctx, c, messageID, directID) {
@@ -1209,6 +1230,18 @@ func (s NativeOutbound) Recover(ctx context.Context, mailboxID, id string) error
 	return errors.Join(filingErr, err)
 }
 
+// postpone sets when a message whose customer's domain can't send now is tried again: after half
+// the time it has been queued, within the same 30 seconds to 8 minutes as after a refusal.
+func (s NativeOutbound) postpone(ctx context.Context, mailboxID, id string) error {
+	pause := min(max(s.queuedFor(ctx, mailboxID, id, s.now())/2, 30*time.Second), 8*time.Minute)
+	box, _, err := s.openStorage(mailboxID)
+	if err != nil {
+		return err
+	}
+	defer box.Close()
+	return box.DeferOutbound(ctx, id, pause)
+}
+
 // recoverDeliveries tries what is due, and lists what ends here instead of being sent: what
 // the send rule no longer allows, and what waited too long for keys that can't be read.
 func (s NativeOutbound) recoverDeliveries(ctx context.Context, mailboxID, id string, job mailbox.OutboundJob, statuses []mailbox.OutboundStatus, primaryAccepted bool) (refused map[int]returnReason, failed error) {
@@ -1254,6 +1287,15 @@ func (s NativeOutbound) recoverDeliveries(ctx context.Context, mailboxID, id str
 				if status.State == "queued" || status.State == "retryable" {
 					refused[status.Sequence] = why
 				}
+			}
+			return refused, failed
+		}
+		if unknown := errors.Is(submitErr, errCustomerUnknown); unknown || errors.Is(submitErr, ErrCustomerDomainWaits) || errors.Is(submitErr, state.ErrNewDomainQuota) {
+			// All of it waits. Still due, it would keep newer mail of its mailbox out of the worker's
+			// passes (Pending).
+			failed = errors.Join(failed, s.postpone(ctx, mailboxID, id))
+			if unknown {
+				failed = errors.Join(failed, submitErr)
 			}
 			return refused, failed
 		}

@@ -13,6 +13,12 @@ import (
 // scriptedSMTP answers one MAIL/RCPT/DATA transaction with dataReply after the body.
 func scriptedSMTP(t *testing.T, dataReply string) *smtp.Client {
 	t.Helper()
+	return refusingSMTP(t, "", "", dataReply)
+}
+
+// refusingSMTP answers the commands that begin with refuse with refusal.
+func refusingSMTP(t *testing.T, refuse, refusal, dataReply string) *smtp.Client {
+	t.Helper()
 	client, server := net.Pipe()
 	t.Cleanup(func() { _ = client.Close(); _ = server.Close() })
 	go func() {
@@ -25,6 +31,8 @@ func scriptedSMTP(t *testing.T, dataReply string) *smtp.Client {
 				return
 			}
 			switch cmd := strings.ToUpper(strings.TrimSpace(line)); {
+			case refuse != "" && strings.HasPrefix(cmd, refuse):
+				say(refusal)
 			case strings.HasPrefix(cmd, "EHLO"), strings.HasPrefix(cmd, "HELO"):
 				say("250 relay.test")
 			case cmd == "DATA":
@@ -74,5 +82,29 @@ func TestWriteSMTPMessageReplyReadsSESMessageID(t *testing.T) {
 	}
 	if _, err := writeSMTPMessageReply(scriptedSMTP(t, ""), "a@example.test", []string{"b@example.test"}, msg); !errors.Is(err, ErrSMTPAcceptanceUncertain) {
 		t.Fatalf("lost answer: %v", err)
+	}
+}
+
+// Only a refusal of MAIL FROM is ErrSMTPSenderRefused, with the server's answer kept.
+func TestSMTPSenderRefused(t *testing.T) {
+	msg := []byte("From: a@example.test\r\nTo: b@example.test\r\nSubject: x\r\n\r\nbody\r\n")
+	const refusal = "450 4.7.1 not listed"
+	for name, tc := range map[string]struct {
+		refuse, data string
+		sender       bool
+	}{
+		"MAIL FROM":      {"MAIL FROM", "250 ok", true},
+		"RCPT TO":        {"RCPT TO", "250 ok", false},
+		"DATA":           {"DATA", "250 ok", false},
+		"after the data": {"", refusal, false},
+	} {
+		_, err := writeSMTPMessageReply(refusingSMTP(t, tc.refuse, refusal, tc.data), "a@example.test", []string{"b@example.test"}, msg)
+		var reply *textproto.Error
+		if !errors.As(err, &reply) || reply.Code != 450 || errors.Is(domainRelaySubmissionError{err}, ErrSMTPSenderRefused) != tc.sender {
+			t.Errorf("%s: %v", name, err)
+		}
+		if tc.sender && err.Error() != reply.Error() {
+			t.Errorf("the text changed to %q", err)
+		}
 	}
 }
