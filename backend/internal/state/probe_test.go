@@ -89,7 +89,7 @@ func TestProbeWaitsForItsPingBeforeRelease(t *testing.T) {
 			returned := make(chan struct{})
 			go func() {
 				defer close(returned)
-				probe(owned, conn, cancel, &busy, tc.timeout, 0)
+				probe(owned, conn, cancel, &busy, tc.timeout, 0, time.Now())
 			}()
 			<-gc.entered
 			if tc.ownerQuits {
@@ -136,7 +136,7 @@ func TestLateAnswerDoesNotStretchTheRoleBound(t *testing.T) {
 	returned := make(chan struct{})
 	go func() {
 		defer close(returned)
-		probe(owned, conn, cancel, nil, timeout, interval+timeout)
+		probe(owned, conn, cancel, nil, timeout, interval+timeout, time.Now())
 	}()
 	<-gc.entered
 	asked := time.Now()

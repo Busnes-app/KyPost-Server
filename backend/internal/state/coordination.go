@@ -250,6 +250,7 @@ func (s *Store) withLock(ctx context.Context, name string, probeTimeout, bound t
 	}
 	acquire, cancelAcquire := context.WithTimeout(ctx, lockAcquireTimeout)
 	defer cancelAcquire()
+	asked := time.Now() // the answer may be late too
 	conn, won, err := s.tryLock(acquire, spaceLock, name)
 	if err != nil || !won {
 		if err != nil && acquire.Err() != nil && ctx.Err() == nil {
@@ -262,7 +263,7 @@ func (s *Store) withLock(ctx context.Context, name string, probeTimeout, bound t
 	probeDone := make(chan struct{})
 	go func() {
 		defer close(probeDone)
-		probe(owned, conn, cancel, nil, probeTimeout, bound)
+		probe(owned, conn, cancel, nil, probeTimeout, bound, asked)
 	}()
 	err = work(owned)
 	cancel(nil)
@@ -313,10 +314,10 @@ func (s *Store) tryLock(ctx context.Context, space int, name string) (*sql.Conn,
 // busy, if set, is held by a fence set waiting on conn: that tick is skipped. bound, if set, is
 // the longest from one ping that was answered to the end of the next one: an answer only
 // proves the lock at the time of its ping, so one that came late leaves the next less time.
-func probe(owned context.Context, conn *sql.Conn, cancel context.CancelCauseFunc, busy *sync.Mutex, timeout, bound time.Duration) {
+// proven is when the lock was asked for: it stands for the ping before the first.
+func probe(owned context.Context, conn *sql.Conn, cancel context.CancelCauseFunc, busy *sync.Mutex, timeout, bound time.Duration, proven time.Time) {
 	ticker := time.NewTicker(lockProbeInterval)
 	defer ticker.Stop()
-	proven := time.Now()
 	for {
 		select {
 		case <-owned.Done():
