@@ -81,9 +81,11 @@ func TestHybrid_ConfidentMailSkipsTheLLMAndItsBudget(t *testing.T) {
 			t.Fatalf("decision %s detail %q does not say which engine labelled it", d.MessageID, d.Detail)
 		}
 	}
-	check, predicted, found, err := store.SorterPrediction("1")
-	if err != nil || !found || predicted != "Updates" || check != state.SorterCheck("orders@shop.example", "Your order has shipped") {
-		t.Fatalf("prediction not remembered: %q %q %v %v", check, predicted, found, err)
+	if got, err := store.SorterPredictions([]string{"1"}); err != nil || got["1"] != "Updates" {
+		t.Fatalf("prediction not remembered: %v %v", got, err)
+	}
+	if learned, err := store.RecordSorterCorrection("1", state.SorterCheck("orders@shop.example", "Your order has shipped"), "Primary"); err != nil || !learned {
+		t.Fatalf("prediction remembered under another check: %v %v", learned, err)
 	}
 }
 
@@ -111,8 +113,8 @@ func TestHybrid_UnsureMailGoesToTheLLMAndRespectsTheBudget(t *testing.T) {
 		t.Fatalf("checkpoint = %q, want it held below the rate-deferred message", got)
 	}
 	// The LLM's answer is remembered too: a user relabelling it is a lesson.
-	if _, predicted, found, _ := store.SorterPrediction("1"); !found || predicted != "Primary" {
-		t.Fatalf("LLM-labelled prediction not remembered: %q %v", predicted, found)
+	if got, err := store.SorterPredictions([]string{"1"}); err != nil || got["1"] != "Primary" {
+		t.Fatalf("LLM-labelled prediction not remembered: %v %v", got, err)
 	}
 }
 

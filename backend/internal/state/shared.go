@@ -812,7 +812,7 @@ const (
  VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
  ON CONFLICT (org_id, scope_id, message_id) DO UPDATE SET check_hash = excluded.check_hash, model = excluded.model,
  vec = excluded.vec, predicted = excluded.predicted, at_unix = excluded.at_unix`
-	sharedPrediction       = `SELECT check_hash, predicted FROM kypost_user_state.sorter_predictions WHERE org_id = $1 AND scope_id = $2 AND message_id = $3`
+	sharedPredictions      = `SELECT message_id, predicted FROM kypost_user_state.sorter_predictions WHERE org_id = $1 AND scope_id = $2 AND message_id = ANY($3)`
 	sharedForgetPrediction = `DELETE FROM kypost_user_state.sorter_predictions WHERE org_id = $1 AND scope_id = $2 AND message_id = $3`
 	sharedFailedDecisions  = `SELECT count(*) FROM kypost_user_state.decisions WHERE org_id = $1 AND scope_id = $2
  AND status = 'failed' AND at_unix >= $3`

@@ -696,7 +696,7 @@ func TestMCPOrganizeLimits(t *testing.T) {
 	if msg := callTool(t, cs, "apply_label", map[string]any{"message_ids": []string{id}, "label": "Work"}, nil); msg != "" {
 		t.Fatal(msg)
 	}
-	if _, _, found, _ := store.SorterPrediction(internal); found {
+	if got, err := store.SorterPredictions([]string{internal}); err != nil || len(got) != 0 {
 		t.Error("an agent label left the sorter prediction for the inbox sync to learn from")
 	}
 	if msg := callTool(t, cs, "apply_label", map[string]any{"message_ids": []string{id}, "label": "AgentInvented"}, nil); msg != msgUnknownLabel {
