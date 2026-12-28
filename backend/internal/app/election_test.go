@@ -20,8 +20,8 @@ func TestElectionGraceOutlivesTheProbe(t *testing.T) {
 		}
 		return
 	}
-	if o.Grace <= state.ProbeBound() {
-		t.Fatalf("election grace %v does not outlive the lock probe bound %v", o.Grace, state.ProbeBound())
+	if o.Grace <= state.RoleProbeBound() {
+		t.Fatalf("election grace %v does not outlive the lock probe bound %v", o.Grace, state.RoleProbeBound())
 	}
 }
 

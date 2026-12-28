@@ -14,6 +14,9 @@ github.com/Busnes-app/kypost-server/backend/internal/state.FenceSlotsForTest
 github.com/Busnes-app/kypost-server/backend/internal/users.SetHashParamsForTest
 github.com/Busnes-app/kypost-server/backend/internal/users.HashParams
 
+# The time other packages' tests give a lost settings or backup fence to show.
+github.com/Busnes-app/kypost-server/backend/internal/state.ProbeBound
+
 # Lowers PBKDF2 cost for other packages' test suites; panics outside tests.
 github.com/Busnes-app/kypost-server/backend/internal/users.SetLoginIterationsForTest
 

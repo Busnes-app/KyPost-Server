@@ -539,7 +539,7 @@ through two servers sharing one database and asserts the total.
 ## Elected roles and split brain
 
 The roles are `daemon`, `mail-runtime` and `api-sweepers` (`app/app.go:380-381,473`), each
-elected by `worker.Run` (`worker/worker.go:44-60`) over `WithLock`. A new owner waits a `Grace`
+elected by `worker.Run` (`worker/worker.go:44-60`) over `WithRole` (`WithLock` with a 3 s probe). A new owner waits a `Grace`
 longer than the probe bound before its first job (`app/replica.go:68-75`). The election promises
 single ownership, not exactly-once delivery: "jobs keep their own fences (claims, leases, CAS
 moves)" (`worker/worker.go:44-46`).
@@ -555,7 +555,7 @@ Across hosts, three things can happen that one host did not see often:
      `tcp_keepalives_count`, about 30 s in total;
    - **a socket with unacknowledged data:** `tcp_user_timeout` (PostgreSQL 12 or later), 30 s.
      Keepalives do not run on such a socket, so without this Linux falls back to retransmission
-     timeouts (`tcp_retries2`, about 15 minutes). The holder's 1 s probe makes this the likely
+     timeouts (`tcp_retries2`, about 15 minutes). The holder's probe makes this the likely
      case in a partition. (`client_connection_check_interval` does not help here: it checks only during a
    running query, and a lock holder's connection is idle.)
 2. **A holder paused longer than `Grace`** (VM freeze or GC). PostgreSQL drops it, a new owner

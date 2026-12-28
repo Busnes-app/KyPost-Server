@@ -450,6 +450,45 @@ func TestFrozenDatabaseBoundsTheLock(t *testing.T) {
 	}
 }
 
+// A database that pauses for longer than another lock's probe waits does not end a role; one
+// that stays away ends it within RoleProbeBound, which is what a new owner waits out.
+func TestRoleOutlivesAPause(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	dir := t.TempDir()
+	if _, err := New(dir); err != nil {
+		t.Fatal(err)
+	}
+	a, relay := relayedStore(t, dir)
+	inside, ended := make(chan context.Context, 1), make(chan time.Time, 1)
+	go func() {
+		_, _ = a.WithRole(context.Background(), "role:paused", func(owned context.Context) error {
+			inside <- owned
+			<-owned.Done()
+			ended <- time.Now()
+			return nil
+		})
+	}()
+	owned := <-inside
+	relay.Freeze()
+	time.Sleep(ProbeBound() + 200*time.Millisecond) // an ordinary lock is lost by now
+	relay.Thaw()
+	time.Sleep(ProbeBound())
+	if owned.Err() != nil {
+		t.Fatal("a pause ended the role", context.Cause(owned))
+	}
+	relay.Freeze()
+	defer relay.Thaw()
+	frozen := time.Now()
+	select {
+	case at := <-ended:
+		if d := at.Sub(frozen); d > RoleProbeBound()+time.Second {
+			t.Fatalf("the role ended %v after the freeze, want at most %v", d, RoleProbeBound())
+		}
+	case <-time.After(RoleProbeBound() + 5*time.Second):
+		t.Fatal("a role behind a frozen database never ended")
+	}
+}
+
 // AC25: a restore clears the old deployment's live records and keeps only refusals still in
 // their window.
 func TestResetReplicaStateKeepsOnlyLiveRefusals(t *testing.T) {

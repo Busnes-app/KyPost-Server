@@ -197,9 +197,17 @@ var (
 	lockProbeTimeout   = time.Second
 )
 
-// ProbeBound is the longest a lost lock goes unnoticed: one probe interval plus its timeout. A
-// new owner waits longer than this before its first job.
+// roleProbeTimeout is lockProbeTimeout for WithRole: a database that pauses for a moment does
+// not end a role. Only a role may wait this long, because its next owner waits RoleProbeBound
+// before its first job. The next holder of any other lock starts at once.
+var roleProbeTimeout = 3 * time.Second
+
+// ProbeBound is the longest a lost lock goes unnoticed: one probe interval plus its timeout.
 func ProbeBound() time.Duration { return lockProbeInterval + lockProbeTimeout }
+
+// RoleProbeBound is ProbeBound for a role taken with WithRole. A new owner waits longer than
+// this before its first job.
+func RoleProbeBound() time.Duration { return lockProbeInterval + roleProbeTimeout }
 
 var (
 	// ErrLockAcquire is a lock attempt that could not reach the database in time.
@@ -227,6 +235,16 @@ func advisoryKey(space int) string {
 // lockProbeTimeout cancels work's context with ErrOwnershipLost. Release order: cancel, wait
 // for work, stop the probe, discard the connection. SQLite: a flock beside state.db.
 func (s *Store) WithLock(ctx context.Context, name string, work func(context.Context) error) (bool, error) {
+	return s.withLock(ctx, name, lockProbeTimeout, 0, work)
+}
+
+// WithRole is WithLock for an elected role: a probe may take roleProbeTimeout. Its caller must
+// wait longer than RoleProbeBound before it does anything as the owner (worker.Run's Grace).
+func (s *Store) WithRole(ctx context.Context, name string, work func(context.Context) error) (bool, error) {
+	return s.withLock(ctx, name, roleProbeTimeout, RoleProbeBound(), work)
+}
+
+func (s *Store) withLock(ctx context.Context, name string, probeTimeout, bound time.Duration, work func(context.Context) error) (bool, error) {
 	if !dbbackend.Postgres() {
 		return withFlock(ctx, s.lockBase(), name, work)
 	}
@@ -244,7 +262,7 @@ func (s *Store) WithLock(ctx context.Context, name string, work func(context.Con
 	probeDone := make(chan struct{})
 	go func() {
 		defer close(probeDone)
-		probe(owned, conn, cancel, nil)
+		probe(owned, conn, cancel, nil, probeTimeout, bound)
 	}()
 	err = work(owned)
 	cancel(nil)
@@ -292,10 +310,13 @@ func (s *Store) tryLock(ctx context.Context, space int, name string) (*sql.Conn,
 	}
 }
 
-// busy, if set, is held by a fence set waiting on conn: that tick is skipped.
-func probe(owned context.Context, conn *sql.Conn, cancel context.CancelCauseFunc, busy *sync.Mutex) {
+// busy, if set, is held by a fence set waiting on conn: that tick is skipped. bound, if set, is
+// the longest from one ping that was answered to the end of the next one: an answer only
+// proves the lock at the time of its ping, so one that came late leaves the next less time.
+func probe(owned context.Context, conn *sql.Conn, cancel context.CancelCauseFunc, busy *sync.Mutex, timeout, bound time.Duration) {
 	ticker := time.NewTicker(lockProbeInterval)
 	defer ticker.Stop()
+	proven := time.Now()
 	for {
 		select {
 		case <-owned.Done():
@@ -305,7 +326,12 @@ func probe(owned context.Context, conn *sql.Conn, cancel context.CancelCauseFunc
 		if busy != nil && !busy.TryLock() {
 			continue
 		}
-		ping, stop := context.WithTimeout(owned, lockProbeTimeout)
+		asked := time.Now()
+		end := asked.Add(timeout)
+		if last := proven.Add(bound); bound > 0 && last.Before(end) {
+			end = last
+		}
+		ping, stop := context.WithDeadline(owned, end)
 		res := make(chan error, 1)
 		go func() { res <- conn.PingContext(ping) }()
 		var err error
@@ -328,6 +354,7 @@ func probe(owned context.Context, conn *sql.Conn, cancel context.CancelCauseFunc
 			cancel(fmt.Errorf("%w: %v", ErrOwnershipLost, err))
 			return
 		}
+		proven = asked
 	}
 }
 

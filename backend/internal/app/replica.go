@@ -110,7 +110,7 @@ var electionRetry = 5 * time.Second
 // than the lock's probe bound before its first job; a flock cannot be lost.
 func electionOptions() worker.Options {
 	if dbbackend.Postgres() {
-		return worker.Options{Retry: electionRetry, Grace: state.ProbeBound() + time.Second}
+		return worker.Options{Retry: electionRetry, Grace: state.RoleProbeBound() + time.Second}
 	}
 	return worker.Options{Retry: electionRetry}
 }
