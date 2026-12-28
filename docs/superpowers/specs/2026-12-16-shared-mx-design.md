@@ -49,8 +49,8 @@ This note's recommendations, in one paragraph each:
 2. **Reach each cell over a dedicated cross-cell WireGuard link plus the existing pinned hybrid
    mTLS.** The MX host is its own one-host mesh "cell" in ky-cells. Each cell exposes its
    receiving tier on two gateway nodes' `wg0` addresses, TCP 2600 only, and only to the MX's
-   `wg0` address, through a systemd relay whose outbound filter names only the receiving Service's ClusterIP and
-   the ready receiving pods (proved on k3s, ky-kubernetes #121). The MX's gateway key
+   `wg0` address, through a systemd relay whose outbound filter lets it reach only the ready receiving pods on
+   that port (first proved on k3s in ky-kubernetes #121, built in ky-cells #97). The MX's gateway key
    is enrolled in each cell (RS:520-523).
 3. **Route as MH10 already does, and keep the MX stateless when a cell is down.** A cell that
    cannot bind answers `451` at `RCPT TO`; the sender's MTA does the queueing. No spool on the
@@ -282,45 +282,62 @@ project. A rebuild runs the same rows (Ops, "Backups").
 
   | Relay form | For | Against |
   |---|---|---|
-  | **systemd service on the gateway node (recommended)** | `systemd-socket-proxyd` behind a `.socket` bound to the node's `wg0` IP:2600, with `DynamicUser=` and no capabilities. Kernel-enforced address filters per unit (below). It's installed by ky-cells `bootstrap.sh` for hosts marked `gateway` in the inventory. | The egress limit doesn't depend on Kubernetes policy, which can't identify host-network processes (CN:1480-1488). No Pod Security exception is needed. | One more host unit outside the render, plus an endpoint refresher that keeps its filter in step with the receiving pods. |
+  | **systemd service on the gateway node (recommended)** | `systemd-socket-proxyd` behind a `.socket` bound to the node's `wg0` IP:2600, with its own user `ky-relay` and no capabilities. A kernel filter for that user (below). ky-cells `relay/install.sh` installs it on each gateway node. | The egress limit doesn't depend on Kubernetes policy, which can't identify host-network processes (CN:1480-1488). No Pod Security exception is needed. | Host units outside the render, among them an endpoint refresher that keeps the filter in step with the receiving pods. |
   | Host-network Kubernetes workload | Everything in the render | NetworkPolicy can't restrict a host-network pod's egress or tell it apart from other host processes (CN:880-888, CN:1480-1488). The namespace's Pod Security level must admit `hostNetwork`, which widens what else could be admitted. |
 
-  **Address filters (proved by the step 4a run, ky-kubernetes #121).** The proxy dials the
-  `kypost-receiving` ClusterIP and kube-proxy picks a pod. The unit's egress filter sees the
-  **pod** address on the way out, and conntrack undoes the DNAT before the reply reaches the
-  socket, so the reply arrives from the **ClusterIP**. Both must be allowed. The filters:
-  - **`.socket` unit** (the inherited listening socket and its accepted connections):
-    `IPAddressDeny=any`, `IPAddressAllow=` the two MX hosts' `wg0` `/32`s. Held as designed.
-  - **`.service` unit** (the sockets the proxy creates): `IPAddressDeny=any`,
-    `IPAddressAllow=` the receiving **ClusterIP `/32`** plus **each ready receiving endpoint's
-    `/32`**, and nothing else.
+  **What the step 4a run showed (ky-kubernetes #121).** The proxy dials the `kypost-receiving`
+  ClusterIP and kube-proxy picks a pod. The filter sees the **pod** address on the way out, and
+  conntrack undoes the DNAT before the reply reaches the socket, so for systemd's filter the reply
+  arrives from the **ClusterIP**. A filter with the cell pod range alone carries no call. The pod
+  range plus the ClusterIP works, but is too wide as the only filter: from the relay's cgroup it
+  reached other app pods and pg-router on its own node (kube-router exempts the node from pod
+  ingress policy) and pods on the other node that admit node addresses (KyIdentity).
 
-  What the proof ruled out:
-  - **The cell pod range alone** carries no call: the ClusterIP reply is dropped.
-  - **The pod range plus the ClusterIP** works but is too wide. From the relay's cgroup it
-    reached other app pods and pg-router on its own node (kube-router exempts the node from pod
-    ingress policy) and pods on the other node that admit node addresses (KyIdentity).
+  **The relay as built (ky-cells #97, `relay/README.md` there).** The first plan was to rewrite
+  the unit's `IPAddressAllow` with `systemctl set-property`. It became an nftables table instead,
+  because a list there can end by itself, name the port, and be replaced in one step.
+  - **Units.** `ky-relay.socket` (listens on the node's `wg0` address, port 2600),
+    `ky-relay.service` (the proxy, user `ky-relay`), and `ky-relay-sync.service` (the refresher).
+    The relay stops with the refresher. The socket opens only after the mesh firewall and the
+    relay's own filter are loaded, and past the mesh's guard.
+  - **First filter:** the table `inet ky_relay`. Only the configured callers (the MX hosts, and
+    out1 where it fetches the sending domains) reach the listener, and only over `wg0`. The user
+    `ky-relay` may call the ready receiving pods on TCP 2600 and answer the callers. The kernel
+    refuses it everything else, services of its own node included. The rule looks after
+    kube-proxy has chosen the pod, so the ClusterIP leads only to a listed pod.
+  - **Calls to a pod on another node** pass the filter again inside flannel's VXLAN and inside
+    WireGuard, still with the relay's user on them. The first pass marks a call to a listed pod,
+    and the VXLAN packet must carry that mark; the relay has no right to set one. The WireGuard
+    packet must go from WireGuard's own port to a known endpoint of a mesh peer. That port is
+    reserved in the kernel, and the relay may not bind any port itself, so it can't take the port
+    while `wg0` is down.
+  - **Second filter:** systemd's address filters, fixed at installation. `.socket`: the callers.
+    `.service`: the ClusterIP and the cell's pod range. They need BPF; the first filter doesn't.
+  - **A probe before each start** checks as the relay's user that the refusal is in force.
+    Without it the relay doesn't start.
 
-  **Endpoint refresher.** Each gateway node runs a refresher with read-only access to the
-  `kypost-receiving` EndpointSlice. When the slice changes, it rewrites the running unit's list
-  with `systemctl set-property --runtime ky-relay.service IPAddressAllow= IPAddressAllow=<ClusterIP>/32 <endpoint>/32…`.
-  The relay never restarts. Requirements for the C5 build:
-  - **Fail closed for new pods.** A new receiving pod is unreachable until the refresher names it.
-    The proof shows a stale list refusing the new pod.
-  - **Fail closed on lost sync.** A removed endpoint is dropped at once, because its address can
-    be reused by another pod. If the refresher loses its watch for longer than a short bound
-    (recommended: 60 s), it sets the list to empty, which stops that relay. The cell's other
-    gateway carries the mail; with both stopped, the MX answers `451` and senders queue.
-  - **Least privilege.** A dedicated ServiceAccount with `get`/`list`/`watch` on EndpointSlices in
-    the KyPost namespace only, its token readable only by the refresher's own user on that node.
-  - **Alerts.** Refresher out of sync: digest; both gateways of a cell out of sync: page (the
-    existing "both gateway nodes stale" row covers the mail impact).
-  - **Re-review.** The relay unit (build plan C5) is built only to this design, and the revised
-    design is re-reviewed before the unit is built.
+  **Endpoint refresher.** It has two parts. A process with the user `ky-relay-sync` holds the
+  token and asks the node's own Kubernetes API address once a second for the list of
+  `kypost-receiving` EndpointSlices. It asks again each time instead of keeping a watch, so there
+  is no lost watch to notice. The other part runs as root with three capabilities, never talks to
+  Kubernetes, checks each address again and loads the table. The relay never restarts for a change.
+  - **Fail closed for new pods.** A new receiving pod is unreachable until the list names it.
+  - **Fail closed without an answer.** Every pod address stays in the kernel for 60 seconds and is
+    renewed every 15 while Kubernetes answers. A removed pod goes with the next answer. With no
+    answer, a wrong one, or a refresher that is stuck or dead, the relay reaches nothing after a
+    minute at most. The cell's other gateway carries the mail; with both stopped, the MX answers
+    `451` and senders queue.
+  - **What counts as a pod:** an address in the cell's pod range, from a slice owned by the
+    Service, for a pod of the namespace, on port 2600, ready and not ending; at most 8. One slice
+    that breaks a rule refuses the whole answer.
+  - **Least privilege.** A dedicated ServiceAccount that may only `list` EndpointSlices in the
+    KyPost namespace. Only the user `ky-relay-sync` can read its token on the node.
+  - **Alerts.** One gateway's relay not working: digest. None of a cell's relays working: page.
+    Both also fire when the numbers or the node are missing.
 
-  Residual: `IPAddressAllow` is per address, not per port, so the relay can reach a receiving
-  pod's other TCP ports. A receiving pod listens on nothing but 2600 on its pod address (Rspamd
-  is loopback-only).
+  Residual: whoever may write EndpointSlices in the namespace, or takes over `ky-relay-sync`,
+  chooses which pod in the pod range gets the connection on port 2600. That pod still can't pass
+  for a receiving server, because it lacks the pinned key.
 
   On the cell side, `kypost-receiving-ingress` (CN:175-179) must admit the gateway nodes'
   addresses as seen by the pod. The proof measured them: a receiving pod on **another** node
@@ -335,8 +352,9 @@ project. A rebuild runs the same rows (Ops, "Backups").
 
   **Proof status.** The step 4a proof (ky-kubernetes #121, a CI job on a two-node k3s with the
   cell's flannel and kube-router, KyPost's real pinned transport and the rendered Services and
-  NetworkPolicies) passed twice on Major with the filter above; its CI job runs on #121. It
-  covered:
+  NetworkPolicies) passed twice on Major. It ran the first form of the relay, whose filter was
+  systemd's alone: the ClusterIP plus the ready endpoints. The relay as built has its own tests in
+  ky-cells; neither was tried on a real gateway node yet. The step 4a proof covered:
   - MX 1 and MX 2 through both gateways, receiving pods on the gateway node and on the other node;
   - an endpoint replacement with the relay's main PID unchanged, and a stale list refusing the
     new pod until refreshed;
@@ -353,10 +371,11 @@ project. A rebuild runs the same rows (Ops, "Backups").
     - from the MX, `<gateway wg_ip>:2600` completes a pinned handshake, and every other port on
       the gateway node is refused;
     - from the relay's unit, pg-router, the API pods, KyIdentity and the public internet are
-      unreachable, and the unit's live `IPAddressAllow` equals the ClusterIP plus the ready
-      receiving endpoints;
-    - after a receiving pod is replaced, the refresher's list follows within its bound;
-    - a mutation that drops `IPAddressDeny`, or widens the list to the pod range, fails the test.
+      unreachable, and the live set `pods` of `inet ky_relay` equals the ready receiving
+      endpoints;
+    - after a receiving pod is replaced, the set follows with the refresher's next answer.
+
+    ky-cells `relay/test.sh mutate` breaks each protection once and expects a failing check.
 - **Egress least privilege on the MX** (Owner decision 6). nftables `output` allows:
   - `wg0` to the gateway nodes' `/32`s on TCP 2600;
   - **WireGuard itself:** UDP from the MX's own listen port (inventory `port`, default 51820) to
@@ -1005,7 +1024,7 @@ reject only when both lists agree.**
 | Internet sender | Exhaust one cell's capacity via another | Per-cell cap and circuit (second cell onward) | One cell at launch |
 | Compromised MX | Read mail in transit | It terminates STARTTLS, so it sees what it receives. It holds no stored mail and has no route to mailboxes | **Now every cell's inbound mail**, not one cell's. Inherent in a shared MX |
 | Compromised MX | Forge deliveries | Gateway protocol only (`bind`, `accept`, `held`, `config`, `feedback`; `receiving_serve.go:305`); cannot acknowledge, release or import (RX:560). Revoke per cell with `receiving gateway retire` | It can inject mail into every cell as a sender could, and spoof the peer IP it reports to `bind`, which sidesteps the probe budget. Mitigation: a per-gateway `bind` rate in each cell, independent of the reported peer IP (follow-up) |
-| Compromised MX | Pivot into a cell | Port-scoped link: TCP 2600 to two relay nodes only; the relay unit can reach only the receiving ClusterIP and the ready receiving pods (systemd `IPAddressAllow`, kept current by the endpoint refresher; proved in step 4a); no `wg0` transit (MESH:108-118); no DB, object storage or HTTPS route | A bug in `receiving serve --tls` reachable after the pin check |
+| Compromised MX | Pivot into a cell | Port-scoped link: TCP 2600 to two relay nodes only; the relay's user can reach only the ready receiving pods on that port (nftables for the relay's user, kept current by the endpoint refresher; ky-cells #97); no `wg0` transit (MESH:108-118); no DB, object storage or HTTPS route | A bug in `receiving serve --tls` reachable after the pin check |
 | Compromised gateway node in a cell | Reach the MX | MX `wg0` input admits established only | — |
 | Stolen cell server key | Impersonate a cell to the MX | MX pins each cell's SPKI separately | — |
 | Network observer | Read MX ↔ cell traffic | Hybrid TLS 1.3 inside WireGuard with a PSK (record-now-decrypt-later defence, MESH:10-24) | — |
@@ -1067,7 +1086,7 @@ Today nothing receives hosted mail: heuc1 renders `kypost_mx: null` and no recei
 | 2 | Maddy fork artifact built, signed and admitted through the hosted pipeline (maddy #1, then ky-kubernetes #103) | Maddy worker | `admit.py --verify-only` passes; digest and SHA-256 in the pins file |
 | 2a | Owner resources: the Floating IPv4 for MX 1 and its PTR; the challenge-only DNS zone and its scoped Cloudflare token (stored on the renewer host); the GHCR push identity for `krotri-mx-cert`; Barracuda BRBL registration of both MX hosts' addresses; the DNS records in "DNS" marked "before go" | Owner | Each exists; the token can edit only the challenge zone |
 | 3 | KyPost PR: `docker-compose.mx-host.yml`, its compose check, `KYPOST_MADDY_SHA256` (hosted MX only) in place of the hard-coded hash; the read-only `receiving gateway list <id>` command (pins and expiry only) that resumable rotation needs; the proxy's admit, refuse and release log lines (counts only) and the collector test for the Ops counters; the DNS blocklist check and its scoring field ("DNS blocklists"); no feedback partition on a host without `--feedback`; a check that the fork binary's hash equals the 0.9.5 release (so RS's actual-Maddy proofs carry over; re-run them only if it differs) | KyPost | CI |
-| 4 | ky-cells PRs: port-scoped links, a non-k3s `mx` host kind, the three-state `smtp` directive, `cells/heuc-email-<site>.inv`. The `gateway` host relay only after step 4a | ky-cells | `tests/run.sh`; `tests/mutate.sh` with new mutations: an unscoped MX link, 2600 from another peer, `smtp` open by default, a relay without `IPAddressDeny` |
+| 4 | ky-cells PRs: port-scoped links, a non-k3s `mx` host kind, the three-state `smtp` directive, `cells/heuc-email-<site>.inv`. The `gateway` host relay only after step 4a | ky-cells | `tests/run.sh`; `tests/mutate.sh` with new mutations: an unscoped MX link, 2600 from another peer, `smtp` open by default; `relay/test.sh mutate` for the relay |
 | 4a | **Relay proof** on a disposable k3s with the cell's CNI and policies: the systemd relay against receiving pods on the gateway node and on another node, endpoint replacement, both gateways, and a real pinned `bind`/`accept` from a stand-in MX. It also shows which destinations are excluded (Cell links) | ky-kubernetes + ky-cells | Permitted and excluded destinations both shown. **Result (#121):** shown only with the ClusterIP + ready-endpoints filter and an endpoint refresher ("Address filters"); the relay design is revised to that and re-reviewed before the C5 relay unit is built. Step 5 admits each gateway's flannel `.0/32` on 2600 |
 | 4b | Renewer (ky-cells, C2) merged and deployed on docker.urlxl.us with its challenge-zone token and GHCR push identity. No MX is involved yet: the MX keys, CSRs and pull timer come in step 6 | ky-cells, then Usagi | The renewer's tests refuse a CSR outside its allowlist; the MX side refuses a certificate for another key, wrong names, a bad chain or an older expiry (test) |
 | 5 | ky-kubernetes PR: the receiving tier without an in-cell MX, and ingress policy for the gateway nodes. The **receipt signer** goes from verification-only to signing (below). The DB budget is recomputed with the signer (69 of 72 on shared tables). Close #101 | ky-kubernetes | `test-check-cell-apps.sh`; `check-cell-db-sizing.py` counting the signer; the relay's k3s integration proof (Cell links) |
@@ -1229,12 +1248,12 @@ firewall admits 9100 from that address only.
 | `receiving gateway list` | KyPost (step 3) | PR | Lists an ID's live pins and expiry, read-only; prints no keys; refuses on a non-hosted install |
 | Proxy session events and collector | KyPost (step 3) | PR | A scripted run of admits, refusals and releases gives the expected counters; no address, domain or IP appears in the output |
 | Direct-port drop | ky-cells (step 4) | PR | In `qualify` and `open`, direct connections to 2525/2526 are dropped on both families; a mutation without `ct original proto-dst 25` fails |
-| Port-scoped link and relay mutations | ky-cells `tests/mutate.sh` | PR | MX link admits only TCP 2600 to gateway nodes; unscoped MX link refused; `smtp` never open by default; relay without `IPAddressDeny` fails |
+| Port-scoped link and relay mutations | ky-cells `tests/mutate.sh`, `relay/test.sh mutate` | PR | MX link admits only TCP 2600 to gateway nodes; unscoped MX link refused; `smtp` never open by default; a relay with one of its protections removed fails |
 | Receiving tier with signer | ky-kubernetes render checks | PR | Signer role and pool rendered; DB sizing counts them |
 | Existing routing tests | KyPost `TestCrossCell*`, `TestRelayCodeTable*` | PR | Unchanged MH10 routing |
 | Relay proof | ky-kubernetes #121 (step 4a), CI | PR | Passed twice on Major on 17 Dec with the ClusterIP + ready endpoints filter (CI job pending on #121); the pod-range filter and pod range plus ClusterIP fail it |
-| Endpoint refresher | ky-cells (C5) | PR | The unit's list follows EndpointSlice changes without a relay restart; a new pod is refused until listed; a removed endpoint is dropped at once; lost sync past the bound empties the list |
-| Relay isolation | Live, step 8 | Before go | From the MX only 2600 answers; from the relay unit, pg-router, API pods, KyIdentity and the internet are unreachable; the live allow list equals the ClusterIP plus ready endpoints; receiving pods on both nodes and after endpoint replacement are reachable |
+| Endpoint refresher | ky-cells `relay/test.sh` in CI; `relay/test-k3s.sh` by hand | PR | The set follows EndpointSlice changes without a relay restart; a new pod is refused until listed; a removed endpoint goes with the next answer; without an answer the set is empty after 60 s |
+| Relay isolation | Live, step 8 | Before go | From the MX only 2600 answers; from the relay unit, pg-router, API pods, KyIdentity and the internet are unreachable; the live set equals the ready endpoints; receiving pods on both nodes and after endpoint replacement are reachable |
 | out1 held rehearsal and open | Migration O3, O6 | Before send opens | Held copy signed and unchanged; at open, aligned `dkim=pass` and the expected source IP at an outside receiver |
 | Signer and receipts | Live, step 7 | Before go | Both replicas start; receipts verify |
 | Open state survives a re-check | Staging (ky-cells tests and a staging MX) | Before go | Sequence `open` → 10a-style public re-check → any `qualify` expiry timer firing: an unrelated SMTP sender connects and gets a greeting the whole time; applying a `qualify` ruleset on a host whose live ruleset is `open` is refused by the host; a `qualify` window entered from `closed` expires back to `closed` |
