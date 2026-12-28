@@ -248,6 +248,12 @@ func TestPlatformSetMatchesItsDocuments(t *testing.T) {
 				t.Errorf("%s: exists %v %v, alone %v", name, there, err, wantErr)
 			}
 		}
+		if _, err := set.Read("other.json"); !errors.Is(err, vol.ErrPath) {
+			t.Error("read a name outside the set:", err)
+		}
+		if _, err := set.Exists("other.json"); !errors.Is(err, vol.ErrPath) {
+			t.Error("answered for a name outside the set:", err)
+		}
 	}
 	t.Run("files", func(t *testing.T) {
 		check(t, t.TempDir())

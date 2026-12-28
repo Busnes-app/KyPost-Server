@@ -188,8 +188,9 @@ func (s *Server) nativeMailboxClientContext(ctx context.Context, userID, mailbox
 	}
 	client, err := mailbox.OpenClient(filepath.Join(a.Dir(s.stateDir), "mailbox"), a.Owner, a.Limits, a.Address, a.Source, func(ctx context.Context, held *mailbox.Prepared) error {
 		// A route marked admittedOnce keeps the request's own admission; every
-		// other one is admitted again right before each step.
-		if current, ok := recentAdmission(ctx, userID, mailboxID); ok && current.Source == a.Source {
+		// other one is admitted again right before each step, and a write
+		// inside a reading step always is.
+		if current, ok := recentAdmission(ctx, userID, mailboxID); ok && !mailbox.LiveAccess(ctx) && current.Source == a.Source {
 			return nil
 		}
 		current, _, err := sso.AdmitUserMailbox(ctx, s.nativeMail, s.ssoStore, s.ssoLifecycle, s.users, s.stateDir, userID, mailboxID, held)

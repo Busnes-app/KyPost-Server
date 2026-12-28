@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"io/fs"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -13,13 +14,15 @@ import (
 // call reads its own file, as OpenDocument does.
 type PlatformSet struct {
 	dir   string
+	names []string
 	table bool
 	body  map[string][]byte
 }
 
-// ReadPlatformSet reads names in dir. A document that belongs to a user is refused.
+// ReadPlatformSet reads names in dir, and the set answers for no other name. From the table a
+// document that belongs to a user is refused; files record no owner, so there dir decides.
 func ReadPlatformSet(ctx context.Context, dir string, names ...string) (*PlatformSet, error) {
-	set := &PlatformSet{dir: dir, body: make(map[string][]byte, len(names))}
+	set := &PlatformSet{dir: dir, names: names, body: make(map[string][]byte, len(names))}
 	var table *Table
 	byPath := make(map[string]string, len(names))
 	args := make([]any, 1, len(names)+1)
@@ -61,6 +64,9 @@ func ReadPlatformSet(ctx context.Context, dir string, names ...string) (*Platfor
 
 // Read is Document.Read of one of the set's names.
 func (s *PlatformSet) Read(name string) ([]byte, error) {
+	if !slices.Contains(s.names, name) {
+		return nil, ErrPath
+	}
 	if !s.table {
 		return OpenDocument(filepath.Join(s.dir, name)).Read()
 	}
@@ -73,6 +79,9 @@ func (s *PlatformSet) Read(name string) ([]byte, error) {
 
 // Exists is Exists of one of the set's names.
 func (s *PlatformSet) Exists(name string) (bool, error) {
+	if !slices.Contains(s.names, name) {
+		return false, ErrPath
+	}
 	if !s.table {
 		return Exists(filepath.Join(s.dir, name))
 	}

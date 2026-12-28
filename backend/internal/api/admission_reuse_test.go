@@ -14,6 +14,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailcache"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -66,6 +67,9 @@ func TestAdmissionReuseWithinARequest(t *testing.T) {
 	must1(e.Super.Exec(t.Context(), `UPDATE kypost_volumes.accounts SET record = $2 WHERE id = $1`, id, must1(json.Marshal(u))))
 	if _, step := use(once); step != nil {
 		t.Error("the request was admitted a second time:", step)
+	}
+	if _, step := use(mailbox.WithLiveAccess(once)); step == nil {
+		t.Error("a write inside a reading request was not admitted again")
 	}
 	for what, ctx := range map[string]context.Context{"a request of another route": other, "a request that lasts": late, "the next request": requestContext(t, true)} {
 		if _, step := use(ctx); step == nil {
