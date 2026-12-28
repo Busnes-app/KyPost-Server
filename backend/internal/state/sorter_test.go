@@ -2,6 +2,7 @@ package state
 
 import (
 	"fmt"
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -76,6 +77,32 @@ func TestSorterCorrectionLifecycle(t *testing.T) {
 	}
 	if got := correctionLabels(t, s); len(got) != 0 {
 		t.Fatalf("withdrawn correction still stored: %v", got)
+	}
+}
+
+func TestSorterPredictionsReadsManyAtOnce(t *testing.T) {
+	s := newSorterStore(t)
+	want := map[string]string{}
+	var ids []string
+	for i := range 300 {
+		id := fmt.Sprint(i)
+		ids = append(ids, id)
+		if i%3 == 0 {
+			continue // no prediction: not in the answer
+		}
+		want[id] = "L" + id
+		if err := s.RecordSorterPrediction(id, "c", "m1", []float32{1}, want[id]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.RecordSorterPrediction("not asked for", "c", "m1", []float32{1}, "x"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.SorterPredictions(ids); err != nil || !maps.Equal(got, want) {
+		t.Fatalf("SorterPredictions = %v, %v", got, err)
+	}
+	if got, err := s.SorterPredictions(nil); err != nil || len(got) != 0 {
+		t.Fatalf("SorterPredictions(nil) = %v, %v", got, err)
 	}
 }
 

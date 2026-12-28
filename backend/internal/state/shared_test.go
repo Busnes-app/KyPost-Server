@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -389,12 +390,23 @@ func TestSharedStateDevices(t *testing.T) {
 func TestSharedStateSorterSnoozesCleanup(t *testing.T) {
 	e := sharedv2test.Setup(t)
 	ctx := context.Background()
-	a, b := openScope(t, e, "orgA", "userA"), openScope(t, e, "orgA", "userB")
+	a, b, other := openScope(t, e, "orgA", "userA"), openScope(t, e, "orgA", "userB"), openScope(t, e, "orgB", "userC")
 
 	check := state.SorterCheck("s", "subj")
 	must(t, a.RecordSorterPrediction("m1", check, "mdl", []float32{1, 2}, "Work"))
-	if c, p, ok, err := a.SorterPrediction("m1"); err != nil || !ok || c != check || p != "Work" {
-		t.Fatalf("SorterPrediction = %q, %q, %v, %v", c, p, ok, err)
+	// The same message IDs in another mailbox of the organisation and in another organisation.
+	must(t, b.RecordSorterPrediction("m1", check, "mdl", []float32{1, 2}, "B"))
+	must(t, b.RecordSorterPrediction("m2", check, "mdl", []float32{1, 2}, "B"))
+	must(t, other.RecordSorterPrediction("m1", check, "mdl", []float32{1, 2}, "C"))
+	must(t, other.RecordSorterPrediction("m3", check, "mdl", []float32{1, 2}, "C"))
+	ids := []string{"m1", "m2", "m3", "unknown"}
+	for _, c := range []struct {
+		s    *state.Store
+		want map[string]string
+	}{{a, map[string]string{"m1": "Work"}}, {b, map[string]string{"m1": "B", "m2": "B"}}, {other, map[string]string{"m1": "C", "m3": "C"}}} {
+		if got, err := c.s.SorterPredictions(ids); err != nil || !maps.Equal(got, c.want) {
+			t.Fatalf("SorterPredictions = %v, %v, want %v", got, err, c.want)
+		}
 	}
 	if changed, err := a.RecordSorterCorrection("m1", check, "Home"); err != nil || !changed {
 		t.Fatalf("RecordSorterCorrection = %v, %v", changed, err)

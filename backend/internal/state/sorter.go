@@ -1,10 +1,12 @@
 package state
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -50,19 +52,41 @@ func (s *Store) RecordSorterPrediction(messageID, check, model string, vec []flo
 	return err
 }
 
-// SorterPrediction returns the recorded check and label for messageID.
-func (s *Store) SorterPrediction(messageID string) (check, predicted string, found bool, err error) {
+// SorterPredictions returns the recorded labels of those messageIDs that have
+// a prediction, in one query.
+func (s *Store) SorterPredictions(messageIDs []string) (map[string]string, error) {
+	predicted := make(map[string]string, len(messageIDs))
+	if len(messageIDs) == 0 {
+		return predicted, nil
+	}
+	var id, label string
 	if s.shared != nil {
-		err = s.row(sharedPrediction,
-			[]any{messageID}, &check, &predicted)
-	} else {
-		err = s.db.QueryRow(`SELECT check_hash, predicted FROM sorter_predictions WHERE message_id = ?`, messageID).
-			Scan(&check, &predicted)
+		err := s.stx(context.Background(), true, false, func(ctx context.Context, tx pgx.Tx) error {
+			rows, err := tx.Query(ctx, sharedPredictions, s.org(), s.sid(), messageIDs)
+			if err != nil {
+				return err
+			}
+			_, err = pgx.ForEachRow(rows, []any{&id, &label}, func() error { predicted[id] = label; return nil })
+			return err
+		})
+		return predicted, err
 	}
-	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, pgx.ErrNoRows) {
-		return "", "", false, nil
+	ids, err := json.Marshal(messageIDs)
+	if err != nil {
+		return nil, err
 	}
-	return check, predicted, err == nil, err
+	rows, err := s.db.Query(`SELECT message_id, predicted FROM sorter_predictions WHERE message_id IN (SELECT value FROM `+eachID()+`)`, string(ids))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		if err := rows.Scan(&id, &label); err != nil {
+			return nil, err
+		}
+		predicted[id] = label
+	}
+	return predicted, rows.Err()
 }
 
 // ForgetSorterPrediction drops messageID's prediction, so a later keyword

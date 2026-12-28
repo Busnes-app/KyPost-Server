@@ -82,13 +82,18 @@ func (s *Server) learnFromSyncedKeywords(userID, cacheKey string, updated []mail
 	if !ok {
 		return
 	}
-	for _, e := range updated {
-		id := strconv.Itoa(e.UID)
-		_, predicted, found, err := store.SorterPrediction(id)
-		if err != nil {
-			s.logger.Error("sorter: cannot read prediction", "user_id", userID, "message_id", id, "error", err.Error())
-			return
-		}
+	ids := make([]string, len(updated))
+	for i, e := range updated {
+		ids[i] = strconv.Itoa(e.UID)
+	}
+	predictions, err := store.SorterPredictions(ids)
+	if err != nil {
+		s.logger.Error("sorter: cannot read predictions", "user_id", userID, "error", err.Error())
+		return
+	}
+	for i, e := range updated {
+		id := ids[i]
+		predicted, found := predictions[id]
 		if !found {
 			continue
 		}
