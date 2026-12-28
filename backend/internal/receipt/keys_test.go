@@ -1110,6 +1110,18 @@ func TestPostgresReceiptLockID(t *testing.T) {
 	}
 }
 
+// A cell without receiving servers has the empty tables only, made by its operator: no functions and no signer.
+func TestPostgresReceiptReaderWithoutSigner(t *testing.T) {
+	_, api, root := pgSigner(t)
+	mustExec(t, root, `DO $$ DECLARE f regprocedure; BEGIN
+	    FOR f IN SELECT oid FROM pg_proc WHERE pronamespace='kypost_receipt'::regnamespace LOOP
+	        EXECUTE 'DROP FUNCTION ' || f;
+	    END LOOP; END $$`)
+	if err := CheckAPI(t.Context(), api); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestVerifyLocal(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "receipt-signer")
 	now := time.Now()
