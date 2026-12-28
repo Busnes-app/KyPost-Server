@@ -827,7 +827,38 @@ docker compose run --rm --no-deps --entrypoint /usr/local/bin/kypost-server rece
   receiving receipt-keys rotate --confirm
 ```
 
-The API checks the login and grants at startup. Connect directly as `kypost_app`. For an existing preview installation of receipt signing, stop the old receiving processes and repeat `init --confirm kypost_app` with the updated image before starting receiving again. This adds the seed-destruction marker and preserves existing keys.
+On the [shared-table layout](OPERATIONS.md#shared-table-postgresql-foundation-pre-release) the stores
+sign in as `kypost_system`, so that role reads the receipt keys, and the signer must not own the
+tables. Provision the database first. Then make a role for the owner, which signs in for `init` only, and
+the signer, a login role of its own and none of KyPost's six. As the PostgreSQL administrator, in that
+database:
+
+```sql
+CREATE ROLE kypost_receipt_signer LOGIN NOSUPERUSER NOCREATEROLE;
+CREATE ROLE kypost_receipt_owner LOGIN NOSUPERUSER NOCREATEROLE;
+GRANT CREATE ON DATABASE <database> TO kypost_receipt_owner;
+```
+
+Set both passwords with `\password`. Run `receiving receipt-keys init --confirm kypost_system` once, with
+`KYPOST_RECEIPT_SIGNER_DATABASE_URL` naming `kypost_receipt_owner`. Then close that role and give the
+signer its rights:
+
+```sql
+REVOKE CREATE ON DATABASE <database> FROM kypost_receipt_owner;
+ALTER ROLE kypost_receipt_owner NOLOGIN PASSWORD NULL;
+SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'kypost_receipt_owner';
+GRANT USAGE ON SCHEMA kypost_receipt TO kypost_receipt_signer;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA kypost_receipt TO kypost_receipt_signer;
+```
+
+`rotate`, `revoke` and the receiving containers use the signer's URL. A server refuses to start on that
+layout while any role has a right on the database besides `CONNECT`, one of KyPost's roles has a right on
+the receipt tables besides that read right, `receipt_verify_keys` has row security, or the owner of the
+schema or of that table can sign in, is still signed in or has members (a superuser may own them). It also
+refuses while anybody but a superuser and KyPost's own roles owns something other than schemas and tables in
+the database, such as a function or a type.
+
+The API checks the login and grants at startup. On the older layout, connect directly as `kypost_app`. For an existing preview installation of receipt signing, stop the old receiving processes and there repeat `init --confirm kypost_app` with the updated image before starting receiving again. This adds the seed-destruction marker and preserves existing keys.
 
 Receiving requires an active key whose seed matches the database's public key. To rotate later, run the same `rotate --confirm` command. The receiving processes acknowledge the target at most every 10 seconds during normal operation. An offline instance's lease expires after 45 seconds. Once all live instances acknowledge, maintenance commits the former key's verification cutoff and retains the public key for verification for 30 days and 5 minutes from that transition. It then deletes the former seed, syncs the directory and records destruction in PostgreSQL. If a maintenance tick logs `receipt signer seed destruction pending`, check the signer volume and database. Later ticks retry the cleanup automatically.
 

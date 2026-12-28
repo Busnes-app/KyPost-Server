@@ -4,6 +4,7 @@ package app
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -38,6 +39,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
+	"github.com/Busnes-app/kypost-server/backend/internal/receipt"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
@@ -697,5 +699,104 @@ func fenceSharedCell(t *testing.T, e *sharedv2test.Env, members []users.User) {
 		if said := fmt.Sprint(left(), err); !strings.Contains(said, c.want) {
 			t.Errorf("after %s: %s", c.change, said)
 		}
+	}
+}
+
+// A hosted server starts only if it can read the receipt keys and can't change them, and on
+// this layout only if nobody has a right that provisioning did not give. Both must hold at once,
+// and a receipt must then verify over the stores' connection, as a report's does.
+func TestHostedReceiptKeysOnTheSharedLayout(t *testing.T) {
+	e := sharedv2test.Setup(t)
+	e.Serve(t)
+	exec := func(sql string) {
+		t.Helper()
+		if _, err := e.Super.Exec(context.Background(), sql); err != nil {
+			t.Fatal(sql, err)
+		}
+	}
+	signer := "kt_signer_" + strings.ToLower(rand.Text()[:12])
+	owner := signer + "_owner"
+	database := func(right string) {
+		t.Helper()
+		exec(`DO $$ BEGIN EXECUTE format('` + right + ` ` + owner + `', current_database()); END $$`)
+	}
+	exec(`CREATE ROLE ` + owner + ` LOGIN; CREATE ROLE ` + signer + ` LOGIN`)
+	t.Cleanup(func() {
+		exec(`DROP OWNED BY ` + owner + `, ` + signer + ` CASCADE; DROP ROLE ` + owner + `, ` + signer)
+	})
+	if err := checkHostedReceiptAPI(t.Context()); err == nil {
+		t.Fatal("started without receipt tables")
+	}
+	database(`GRANT CREATE ON DATABASE %I TO`)
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// As docs/RECEIVING_SETUP.md: the tables' owner is only signed in for this one step.
+	made, err := receipt.OpenSigner(e.RoleURL(owner), dir)
+	if err == nil {
+		err = errors.Join(made.Install(t.Context(), "kypost_system"), made.Close())
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	database(`REVOKE CREATE ON DATABASE %I FROM`)
+	start := func() error {
+		dbbackend.ResetPoolsForTest()
+		dbbackend.Inspecting(false) // Check answers from the first start otherwise
+		unlock, err := sharedv2test.LockRoles(t.Context())
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		return errors.Join(checkHostedReceiptAPI(t.Context()), dbbackend.Check(t.Context()))
+	}
+	if err := start(); !errors.Is(err, dbbackend.ErrRoleRights) {
+		t.Fatal("started although the owner of the receipt tables can sign in:", err)
+	}
+	open, err := pgx.Connect(t.Context(), e.RoleURL(owner))
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec(`ALTER ROLE ` + owner + ` NOLOGIN PASSWORD NULL`)
+	if err := start(); !errors.Is(err, dbbackend.ErrRoleRights) {
+		t.Fatal("started although the owner of the receipt tables is still signed in:", err)
+	}
+	exec(`SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE usename = '` + owner + `'`)
+	_ = open.Close(context.Background())
+	exec(`GRANT USAGE ON SCHEMA kypost_receipt TO ` + signer + `;
+		GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA kypost_receipt TO ` + signer)
+	if err := start(); err != nil {
+		t.Fatal(err)
+	}
+	// Those rights are all that a signer's work takes.
+	s, err := receipt.OpenSigner(e.RoleURL(signer), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for range 2 {
+		if err := errors.Join(s.Rotate(t.Context()), s.Heartbeat(t.Context()), s.Maintain(t.Context())); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stores, err := dbbackend.Pool("", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stores.Close()
+	if err := s.CheckAPIView(t.Context(), stores); err != nil {
+		t.Fatal("the stores don't see the active key:", err)
+	}
+	var active string
+	if err := e.Super.QueryRow(t.Context(), `SELECT target_active_kid FROM kypost_receipt.receipt_target`).Scan(&active); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Revoke(t.Context(), active); err != nil {
+		t.Fatal(err)
+	}
+	exec(`GRANT INSERT ON kypost_receipt.receipt_verify_keys TO kypost_system`)
+	if err := start(); !errors.Is(err, dbbackend.ErrRoleRights) {
+		t.Fatal("started although Mail may write receipt keys:", err)
 	}
 }
