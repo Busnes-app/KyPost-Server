@@ -51,7 +51,7 @@ import { listContacts, type Contact } from "../../../api/contacts";
 
 import { useAuth } from "../../../auth";
 import { lastRecoveryDrill, recordRecoveryDrill } from "../../../lib/recoveryDrill";
-import { ACCOUNT_NAME, APP_NAME } from "../../../brand";
+import { ACCOUNT_NAME, APP_NAME, TRUST_TEXT } from "../../../brand";
 
 export type PreparedRecoveryBackup = { backup: RecoveryBackup; expectedRevision: number };
 
@@ -803,6 +803,7 @@ export function MailKeys({
           <p className="sec-eyebrow">Encryption</p>
           <h3>Email encryption (PGP)</h3>
         </div>
+        <p className="sec-muted">{TRUST_TEXT}</p>
         {pgpLoading ? (
           <p className="sec-muted">Loading...</p>
         ) : pgpIdentity ? (

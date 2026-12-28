@@ -604,7 +604,7 @@ func TestCustomDomainFeedback(t *testing.T) {
 	}
 }
 
-// unboundOnce fails the first fails BindDomainMessage calls.
+// unboundOnce fails the first fails attempts to count a message for its domain.
 type unboundOnce struct {
 	*state.Store
 	fails, calls int
@@ -617,4 +617,15 @@ func (f *unboundOnce) BindDomainMessage(ctx context.Context, messageID, domain s
 		return errors.New("transient")
 	}
 	return f.Store.BindDomainMessage(ctx, messageID, domain)
+}
+
+func (f *unboundOnce) RecordDomainMessage(ctx context.Context, messageID, userID, orgID, domain string, recipients int, now int64) error {
+	if domain != "" {
+		f.calls++
+		if f.fails > 0 {
+			f.fails--
+			return errors.New("transient")
+		}
+	}
+	return f.Store.RecordDomainMessage(ctx, messageID, userID, orgID, domain, recipients, now)
 }

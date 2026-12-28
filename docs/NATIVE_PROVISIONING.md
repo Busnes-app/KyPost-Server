@@ -487,7 +487,7 @@ recorded as `address_conflict`.
 
 ## Addresses on customers' own domains
 
-Hosted only, and off unless `KYPOST_CUSTOM_DOMAINS=true`. KyIdentity proves which organization a
+Hosted only, and off unless `KYPOST_CUSTOMER_DOMAINS=true`. KyIdentity proves which organization a
 domain belongs to; the platform's own domain set above never holds one.
 
 - **Who gives them out.** Only the organization's account holder, as KyIdentity names them, under
@@ -506,7 +506,7 @@ domain belongs to; the platform's own domain set above never holds one.
   domain no longer belongs to the organization, it goes back at once. A scheduled message waits a
   while too, then returns to Drafts. A suspended or unpaid organization comes first: its mail waits
   like any other. Calendar invitations go from the platform's address only. While
-  `KYPOST_CUSTOM_DOMAINS` is off, or the server can't tell whether the domain may send, queued mail
+  `KYPOST_CUSTOMER_DOMAINS` is off, or the server can't tell whether the domain may send, queued mail
   from these addresses waits the same 5 days. Keep the clocks of the servers and the database in
   step: more than 5 minutes apart, these domains send nothing, and `/readyz` and the log say so
   ([RUNNING.md](RUNNING.md#drain-and-readiness)).
@@ -520,7 +520,8 @@ domain belongs to; the platform's own domain set above never holds one.
 - **Bounces and complaints** are counted for each domain too, with the limits of an organization:
   more than 2% hard bounces, or 0.1% complaints from at least two people, over at least 50
   recipients in 30 days. Above them the domain stops sending, like a hold by staff, until platform
-  staff lift the pause with [`/api/admin/send-pauses/lift`](API.md). Receiving goes on. The same
+  staff lift the pause with [`/api/admin/send-pauses/lift`](API.md). The count then starts again with
+  what leaves after the lift, queued mail included. Receiving goes on. The same
   mail also counts for the account and the organization, which have their own pauses. The
   count and an open pause belong to the domain's name: they stay when the domain is added again,
   moves to another organization, or its organization is deleted.

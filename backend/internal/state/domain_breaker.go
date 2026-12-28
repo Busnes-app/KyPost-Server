@@ -2,6 +2,7 @@ package state
 
 import (
 	"context"
+	"database/sql"
 	"strings"
 	"time"
 
@@ -35,9 +36,16 @@ func domainScope(domain string) sesScope {
 }
 
 // BindDomainMessage counts a recorded message for the breaker of the domain it is from. A retry
-// changes nothing.
+// changes nothing. It is for a direct attempt, which leaves only once this is done; relayed mail
+// has left already and takes RecordDomainMessage.
 func (s *Store) BindDomainMessage(ctx context.Context, messageID, domain string) error {
-	_, err := s.db.ExecContext(pgdialect.AtomicWrite(ctx), `INSERT INTO domain_messages(message_id,domain) VALUES(?,?) ON CONFLICT(message_id) DO NOTHING`, messageID, domain)
+	return bindDomain(pgdialect.AtomicWrite(ctx), s.db, messageID, domain)
+}
+
+func bindDomain(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, messageID, domain string) error {
+	_, err := db.ExecContext(ctx, `INSERT INTO domain_messages(message_id,domain) VALUES(?,?) ON CONFLICT(message_id) DO NOTHING`, messageID, domain)
 	return err
 }
 

@@ -11,7 +11,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 	"github.com/Busnes-app/kypost-server/backend/internal/captcha"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/health"
@@ -45,7 +44,7 @@ func TestAppShellIntegrityPolicy(t *testing.T) {
 }
 
 // The client-sealed pickup page runs key-handling code too: the hosted build pins its script to
-// the served bytes, sends the policy and the notice; other builds render it as before.
+// the served bytes and sends the policy; other builds render it as before.
 func TestPickupDecryptPageIntegrity(t *testing.T) {
 	js := "console.log(1)\n"
 	frontendFixture(t, map[string]string{"pickup-decrypt.js": js})
@@ -64,8 +63,7 @@ func TestPickupDecryptPageIntegrity(t *testing.T) {
 	}
 	const tag = `<script src="/pickup-decrypt.js" data-pickup-id="id" data-pickup-token="tok"></script>`
 	if !config.HostedBuild {
-		if rec := render(appShellIntegrityPolicy); rec.Header().Get("Integrity-Policy") != "" || !strings.Contains(rec.Body.String(), "</p>\n"+tag) ||
-			strings.Contains(rec.Body.String(), "Code not verified") {
+		if rec := render(appShellIntegrityPolicy); rec.Header().Get("Integrity-Policy") != "" || !strings.Contains(rec.Body.String(), "</p>\n"+tag) {
 			t.Fatalf("self-hosted pickup page changed:\n%s", rec.Body)
 		}
 	}
@@ -73,8 +71,7 @@ func TestPickupDecryptPageIntegrity(t *testing.T) {
 	rec := render("blocked-destinations=(script)")
 	body := rec.Body.String()
 	if rec.Code != http.StatusOK || rec.Header().Get("Integrity-Policy") != "blocked-destinations=(script)" ||
-		!strings.Contains(body, `<script src="/pickup-decrypt.js" integrity="sha384-`+base64.StdEncoding.EncodeToString(sum[:])+`" crossorigin="anonymous" data-pickup-id="id"`) ||
-		!strings.Contains(body, `<p class="muted" role="note">Code not verified: you&#39;re trusting `+brand.Suite()+`&#39;s server for this page.</p>`) {
+		!strings.Contains(body, `<script src="/pickup-decrypt.js" integrity="sha384-`+base64.StdEncoding.EncodeToString(sum[:])+`" crossorigin="anonymous" data-pickup-id="id"`) {
 		t.Fatalf("hosted pickup page: %d %v\n%s", rec.Code, rec.Header(), body)
 	}
 	frontendFixture(t, map[string]string{})
@@ -83,8 +80,8 @@ func TestPickupDecryptPageIntegrity(t *testing.T) {
 	}
 }
 
-// The KySignOn step-up success page loads stepup-done.js: pinned, with the policy and the
-// notice, in the hosted build; unchanged elsewhere.
+// The KySignOn step-up success page loads stepup-done.js: pinned, with the policy,
+// in the hosted build; unchanged elsewhere.
 func TestStepUpDonePageIntegrity(t *testing.T) {
 	if config.HostedBuild {
 		t.Skip("the hosted build refuses the test SSO issuer")
@@ -105,8 +102,7 @@ func TestStepUpDonePageIntegrity(t *testing.T) {
 		hosted := policy != ""
 		if rec.Code != http.StatusOK || rec.Header().Get("Integrity-Policy") != policy ||
 			strings.Contains(body, `<script src="/stepup-done.js" integrity="`+pin+`" crossorigin=anonymous></script>`) != hosted ||
-			strings.Contains(body, `<script src="/stepup-done.js"></script>`) == hosted ||
-			strings.Contains(body, "<p role=note>Code not verified: you&#39;re trusting "+brand.Suite()+"&#39;s server for this page.</p>") != hosted {
+			strings.Contains(body, `<script src="/stepup-done.js"></script>`) == hosted {
 			t.Fatalf("policy %q: %d %v\n%s", policy, rec.Code, rec.Header(), body)
 		}
 	}

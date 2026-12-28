@@ -11,8 +11,10 @@ export const LEGAL_LINKS = footer.legal;
 /** The build's profile: 'krotri' only when vite.config.ts selected it from KY_BRAND. */
 export const profile = __KY_BRAND__;
 
-/** The hosted (Krotri) build's notice, where the server also serves the key pages' code; undefined in every other build. */
-export const CODE_NOTICE = profile !== "ky" ? `Code not verified: you're trusting ${footer.suite}'s server for this page.` : undefined;
+/** Said in the encryption settings: whose code a browser runs, and how the phone apps differ. */
+export const TRUST_TEXT = [brand.strings.browserTrustLine, brand.strings.phoneAppsLine, brand.strings.phoneSignInLine]
+  .filter(Boolean)
+  .join(" ");
 
 /**
  * The mail domain of the hosted service's own addresses (owner's decision of 2 Dec 2026);

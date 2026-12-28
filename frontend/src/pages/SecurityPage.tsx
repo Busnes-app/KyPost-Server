@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { useSearchParams } from "react-router";
-import { ACCOUNT_NAME } from "../brand";
+import { ACCOUNT_NAME, TRUST_TEXT } from "../brand";
 import { useAuth } from "../auth";
 import { getJSON, toErrorMessage } from "../api/client";
 import { listNativeDevices, type NativeDeliveryMode, type NativeDevice } from "../api/devices";
@@ -301,6 +301,8 @@ export function SecurityPage() {
             .
           </p>
         ) : null}
+        {/* Hosted accounts have no Encryption tab, so MailKeys' copy of this never reaches them. */}
+        {hosted ? <p className="sec-muted">{TRUST_TEXT}</p> : null}
 
         {hosted ? null : <Tabs.Panel value="signin" className="sec-layout">
           <SignIn

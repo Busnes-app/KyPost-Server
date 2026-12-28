@@ -127,18 +127,18 @@ func TestNativeOutboundRetryRechecksSESFeedback(t *testing.T) {
 	})
 }
 
-// flakyFeedback fails the first fails RecordSESMessage calls.
+// flakyFeedback fails the first fails RecordDomainMessage calls.
 type flakyFeedback struct {
 	*state.Store
 	fails int
 }
 
-func (f *flakyFeedback) RecordSESMessage(ctx context.Context, messageID, userID, orgID string, recipients int, now int64) error {
+func (f *flakyFeedback) RecordDomainMessage(ctx context.Context, messageID, userID, orgID, domain string, recipients int, now int64) error {
 	if f.fails > 0 {
 		f.fails--
 		return errors.New("transient")
 	}
-	return f.Store.RecordSESMessage(ctx, messageID, userID, orgID, recipients, now)
+	return f.Store.RecordDomainMessage(ctx, messageID, userID, orgID, domain, recipients, now)
 }
 
 // A transient failure to map an accepted message is retried, so its feedback still maps.

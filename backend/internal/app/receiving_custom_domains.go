@@ -19,7 +19,7 @@ import (
 
 // Customers' own mail domains at RCPT TO (KyIdentity-server
 // docs/superpowers/specs/2026-12-02-hosted-custom-domains-design.md, "Receiving"). They run
-// only in multi mode with KYPOST_CUSTOM_DOMAINS=true.
+// only in multi mode with KYPOST_CUSTOMER_DOMAINS=true.
 
 const (
 	// domainCopyLimit: an older copy could still name a domain's former org, so no customer
