@@ -111,8 +111,9 @@ func readMetaFromStateDB(t *testing.T, dir, key string) string {
 
 // startUntilSwept opens and closes the stores as starts do, until completion of the sweep is
 // recorded. On PostgreSQL other packages' tests share the database, and a transaction of theirs
-// may rightly leave a sweep open for the next start. With SQLite one start has to do. The
-// accounts' local files wait for nobody: the first start must leave none of fileSecrets in them.
+// may rightly hold up a table rewrite until a later start. Nothing else waits for them, so the
+// first start must seal every row and the accounts' local files (none of fileSecrets left), and
+// only a missing rewrite excuses a missing record. With SQLite one start has to do.
 func startUntilSwept(t *testing.T, logger *logging.Logger, configDir, stateDir string, fileSecrets ...string) {
 	t.Helper()
 	for deadline := time.Now().Add(time.Minute); ; time.Sleep(100 * time.Millisecond) {
@@ -138,6 +139,38 @@ func startUntilSwept(t *testing.T, logger *logging.Logger, configDir, stateDir s
 		if !dbbackend.Postgres() || time.Now().After(deadline) {
 			t.Fatal("push_auth_swept_at was never recorded")
 		}
+		requireRewriteHeldUp(t, stateDir)
+	}
+}
+
+// requireRewriteHeldUp fails unless every push auth row is sealed and a table rewrite is all
+// that a start left open.
+func requireRewriteHeldUp(t *testing.T, stateDir string) {
+	t.Helper()
+	paths, err := dbbackend.StoresUnder(context.Background(), state.Kind, stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := 0
+	for _, path := range paths {
+		db, err := dbbackend.Open(path, dbbackend.Options{Kind: state.Kind, Create: false})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var plain, rewritten int
+		err = db.QueryRow(`SELECT (SELECT COUNT(*) FROM notifications WHERE auth <> '' AND auth NOT LIKE 'kpps1:%')
+			+ (SELECT COUNT(*) FROM native_devices WHERE auth <> '' AND auth NOT LIKE 'kpps1:%'),
+			(SELECT COUNT(*) FROM meta WHERE key = 'push_auth_rewritten_at')`).Scan(&plain, &rewritten)
+		_ = db.Close()
+		if err != nil || plain != 0 {
+			t.Fatalf("%s: %d rows not sealed by the first start: %v", path, plain, err)
+		}
+		if rewritten == 0 {
+			open++
+		}
+	}
+	if open == 0 {
+		t.Fatalf("all %d stores rewritten, but push_auth_swept_at not recorded", len(paths))
 	}
 }
 
