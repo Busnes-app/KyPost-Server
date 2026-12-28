@@ -59,6 +59,7 @@ func TestTableCurrentSettingsFencesAnotherHostSave(t *testing.T) {
 		})
 	}()
 	<-entered
+	state.FenceSlotsForTest(t, 4) // the other host has sessions of its own
 	saved := make(chan error, 1)
 	go func() { saved <- b.Save(SSOSettings{}) }()
 	observer, err := dbbackend.Open(filepath.Join(stateDir, "state.db"), dbbackend.Options{Kind: "state"})

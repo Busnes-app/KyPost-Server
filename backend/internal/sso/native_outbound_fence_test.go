@@ -267,20 +267,22 @@ func TestCommittedChangeStopsAWaitingSend(t *testing.T) {
 	}
 }
 
-// A steady stream of sends, never without one inside, does not hold up a settings change:
-// it waits only for those that came before it.
+// A steady stream of sends, never without one inside and with many more waiting for a session,
+// does not hold up a settings change: it waits only for those already inside.
 func TestSettingsSaveIsNotStarvedBySends(t *testing.T) {
-	sender, u, job, _ := fencedOutbound(t)
-	const holds = 300 * time.Millisecond
+	sender, _, _, _ := fencedOutbound(t)
+	const slots, streams, holds = 3, 45, 300 * time.Millisecond // the last in line waits 4.5 s
+	state.FenceSlotsForTest(t, slots)
 	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
 	var stream sync.WaitGroup
 	var inside, passed, gaps atomic.Int64
-	for i := range 3 {
+	for i := range streams {
 		s := NewStore(sender.ConfigDir)
 		stream.Go(func() {
-			time.Sleep(time.Duration(i) * holds / 3)
+			time.Sleep(time.Duration(min(i, slots)) * holds / slots)
 			for ctx.Err() == nil {
-				if err := s.withCurrentSettingsShared(context.Background(), func(context.Context, SSOSettings) error {
+				if err := s.withCurrentSettingsShared(ctx, func(context.Context, SSOSettings) error {
 					inside.Add(1)
 					time.Sleep(holds)
 					if inside.Add(-1) == 0 {
@@ -288,13 +290,13 @@ func TestSettingsSaveIsNotStarvedBySends(t *testing.T) {
 					}
 					passed.Add(1)
 					return nil
-				}); err != nil {
+				}); err != nil && ctx.Err() == nil {
 					t.Error(err)
 				}
 			}
 		})
 	}
-	until(t, "the stream run", func() bool { return passed.Load() >= 6 })
+	until(t, "the stream run", func() bool { return passed.Load() >= 2*slots })
 	if gaps.Load() != 0 {
 		t.Fatal("the stream was not steady, so this shows nothing")
 	}
@@ -303,11 +305,10 @@ func TestSettingsSaveIsNotStarvedBySends(t *testing.T) {
 		if err := NewStore(sender.ConfigDir).Save(SSOSettings{Enabled: i%2 == 0, IssuerURL: nativeIssuer}); err != nil {
 			t.Fatal("a settings change gave up behind the sends", err)
 		}
-		if took := time.Since(start); took > 3*time.Second {
+		if took := time.Since(start); took > 2*time.Second {
 			t.Fatalf("a settings change waited %v behind sends of %v", took, holds)
 		}
 	}
-	queueSend(t, sender, u, job) // a real one, in the stream
 	stop()
 	stream.Wait()
 }

@@ -41,17 +41,26 @@ var fenceOrder = []string{"org", "settings", "native-domains", "sso", "sso-lifec
 // statement), so fence sessions across every schema may take at most a quarter of that pool
 // (fenceSlots): fenced requests cannot take every connection and wait on each other for one
 // more. A set that cannot get a session within fenceWait is ErrFenceWait.
-var fencePools struct {
+//
+// A change of the sign-on settings takes the one session of settings instead: sends waiting
+// for a slot must not keep it from PostgreSQL's queue, where it comes before later ones. Its
+// holders exclude each other anyway.
+var fencePools = struct {
 	sync.Mutex
 	bySchema map[string]*sql.DB
 	slots    *dbbackend.Slots
-}
+	settings *dbbackend.Slots
+}{settings: dbbackend.NewSlots(1)}
 
 // fenceSlots is the process's semaphore of fence sessions: a quarter of the pool, at least 1,
 // one org at most half of it (dbbackend.Slots, KyPost H6).
-func fenceSlots() (*dbbackend.Slots, error) {
+// settings asks for the one session of a settings change.
+func fenceSlots(settings bool) (*dbbackend.Slots, error) {
 	fencePools.Lock()
 	defer fencePools.Unlock()
+	if settings {
+		return fencePools.settings, nil
+	}
 	if fencePools.slots == nil {
 		size, err := dbbackend.StorePoolSize()
 		if err != nil {
@@ -230,7 +239,7 @@ func (s *Store) HoldFences(ctx context.Context, fences []Fence) (context.Context
 	if err != nil {
 		return nil, nil, err
 	}
-	slots, err := fenceSlots()
+	slots, err := fenceSlots(len(set) == 1 && set[0] == Fence{Name: vol.FenceSSO})
 	if err != nil {
 		return nil, nil, err
 	}

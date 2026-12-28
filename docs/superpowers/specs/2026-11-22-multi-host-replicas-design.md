@@ -993,7 +993,8 @@ practice. MH8 (self-hosted migration), MH9 (cells) and MH10 (cross-region relay 
      **Superseded (owner direction, 2026-11-28):** per-schema fence pools and per-store pools
      are gone. Fence sessions borrow from the process's one shared pool, capped at a quarter of it across
      every schema, so the starvation above still cannot happen. See the tenancy spec, "Database
-     connections".
+     connections". One more session is kept for a change of the sign-on settings, so that sends waiting
+     for theirs cannot hold it up.
    - **The bounded wait** covers the whole set: 10 s (`fenceWait`), enforced by the context and by
      a session `lock_timeout`. A lock timeout (`55P03`) and a deadlock that PostgreSQL detects
      (`40P01`) are reported as `ErrFenceWait` too. The error names only the kind.
