@@ -10,9 +10,9 @@ Runs each background role (`daemon`, `api-sweepers`, `mail-runtime`) on one proc
 
 ## Local Contracts
 
-- The locker is `state.Store.WithLock` on the global state store: a PostgreSQL session advisory lock named `role:<role>` on a dedicated, discarded connection, or a flock beside `state.db` on SQLite.
+- The locker is `state.Store.WithRole` on the global state store: a PostgreSQL session advisory lock named `role:<role>` on a dedicated, discarded connection, or a flock beside `state.db` on SQLite.
 - Losing the lock cancels every job's context; `Run` waits for every job to return before it competes again, so one process never runs a job beside a later owner's.
-- On PostgreSQL a new owner waits `Grace` (callers pass `state.ProbeBound()+1s`) before its first job, so a predecessor whose session the database dropped has already seen its lock lost. SQLite passes 0: a flock cannot be lost while the process lives.
+- On PostgreSQL a new owner waits `Grace` (callers pass `state.RoleProbeBound()+1s`, 5 s) before its first job, so a predecessor whose session the database dropped has already seen its lock lost. A longer probe needs a longer grace on every server at once: never raise `roleProbeTimeout` for servers that run beside ones with the old grace. SQLite passes 0: a flock cannot be lost while the process lives.
 - Single ownership is not exactly-once. Each job keeps its own fence: ingress leases, outbox claim tokens, scheduled-send claims with claimant liveness, idempotent deletes.
 
 ## Verification

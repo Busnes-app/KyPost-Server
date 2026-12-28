@@ -442,7 +442,7 @@ func receiptKeys(ctx context.Context) ([]RestoredReceiptKey, error) {
 // server that starts meanwhile sends nothing of the restored mail, however short it lives.
 // alone, which gives a session time to go, only finds one that is still there. accept gets
 // the report before the first change; its error ends the run without one.
-func (r *RestoredDatabase) Run(ctx context.Context, locks worker.Locker, alone func(context.Context) error, accept func(*RestoreReport) error) error {
+func (r *RestoredDatabase) Run(ctx context.Context, locks roleLocks, alone func(context.Context) error, accept func(*RestoreReport) error) error {
 	return withRoles(ctx, locks, []string{worker.RoleRestore, worker.RoleDaemon, worker.RoleAPISweepers, worker.RoleMailRuntime}, func(ctx context.Context) error {
 		if err := alone(ctx); err != nil {
 			return err
@@ -458,8 +458,14 @@ func (r *RestoredDatabase) Run(ctx context.Context, locks worker.Locker, alone f
 	})
 }
 
+// roleLocks is state.Store's WithLock, not the WithRole of an elected server: who comes next
+// here, a server waiting for the end of this run, starts at once, so a lost lock must show soon.
+type roleLocks interface {
+	WithLock(ctx context.Context, name string, work func(context.Context) error) (bool, error)
+}
+
 // withRoles runs work as the holder of every role. Losing one cancels work's context.
-func withRoles(ctx context.Context, locks worker.Locker, roles []string, work func(context.Context) error) error {
+func withRoles(ctx context.Context, locks roleLocks, roles []string, work func(context.Context) error) error {
 	if len(roles) == 0 {
 		return work(ctx)
 	}

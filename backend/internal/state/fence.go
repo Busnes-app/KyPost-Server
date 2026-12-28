@@ -295,7 +295,7 @@ func (s *Store) HoldFences(ctx context.Context, fences []Fence) (context.Context
 	probeDone := make(chan struct{})
 	go func() {
 		defer close(probeDone)
-		probe(owned, conn, cancel, &session.mu)
+		probe(owned, conn, cancel, &session.mu, lockProbeTimeout, 0, time.Time{})
 	}()
 	var once sync.Once
 	return context.WithValue(owned, heldFencesKey{}, heldFences{session, top}), func() {

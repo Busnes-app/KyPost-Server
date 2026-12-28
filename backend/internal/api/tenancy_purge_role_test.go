@@ -49,7 +49,7 @@ func TestOrgPurgeInterruptedByRoleSwitchFinishesOnNextOwner(t *testing.T) {
 
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
-	opts := worker.Options{Retry: 50 * time.Millisecond, Grace: state.ProbeBound() + time.Second}
+	opts := worker.Options{Retry: 50 * time.Millisecond, Grace: state.RoleProbeBound() + time.Second}
 	interrupted := make(chan error, 1)
 	finished := make(chan struct{})
 	var wg sync.WaitGroup

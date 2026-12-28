@@ -26,9 +26,9 @@ type Job struct {
 	Run   func(context.Context)
 }
 
-// Locker elects the owner: state.Store's WithLock.
+// Locker elects the owner: state.Store's WithRole.
 type Locker interface {
-	WithLock(ctx context.Context, name string, work func(context.Context) error) (bool, error)
+	WithRole(ctx context.Context, name string, work func(context.Context) error) (bool, error)
 }
 
 // Options are the election's timings.
@@ -49,7 +49,7 @@ type Options struct {
 // ownership, not exactly-once: jobs keep their own fences (claims, leases, CAS moves).
 func Run(ctx context.Context, locks Locker, role string, o Options, jobs []Job) {
 	for ctx.Err() == nil {
-		won, err := locks.WithLock(ctx, "role:"+role, func(owned context.Context) error {
+		won, err := locks.WithRole(ctx, "role:"+role, func(owned context.Context) error {
 			slog.Info("elected", "role", role)
 			if o.Grace > 0 {
 				select {

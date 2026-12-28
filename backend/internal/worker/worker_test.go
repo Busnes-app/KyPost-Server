@@ -73,7 +73,7 @@ type fakeLocker struct {
 	lose       chan struct{} // closed by the test: the database drops the owner's session
 }
 
-func (f *fakeLocker) WithLock(ctx context.Context, _ string, work func(context.Context) error) (bool, error) {
+func (f *fakeLocker) WithRole(ctx context.Context, _ string, work func(context.Context) error) (bool, error) {
 	f.mu.Lock()
 	if f.held {
 		f.mu.Unlock()
@@ -162,7 +162,7 @@ func TestTakeoverAfterTheOwnerSessionEnds(t *testing.T) {
 	var wg sync.WaitGroup
 	defer func() { cancelA(); cancelB(); wg.Wait() }()
 	var ranA, ranB atomic.Int64
-	opts := Options{Retry: 200 * time.Millisecond, Grace: state.ProbeBound() + time.Second}
+	opts := Options{Retry: 200 * time.Millisecond, Grace: state.RoleProbeBound() + time.Second}
 	wg.Go(func() {
 		Run(ctxA, a, RoleDaemon, opts, []Job{{Name: "a", Every: 50 * time.Millisecond, Run: func(context.Context) { ranA.Add(1) }}})
 	})

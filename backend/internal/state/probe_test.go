@@ -89,7 +89,7 @@ func TestProbeWaitsForItsPingBeforeRelease(t *testing.T) {
 			returned := make(chan struct{})
 			go func() {
 				defer close(returned)
-				probe(owned, conn, cancel, &busy)
+				probe(owned, conn, cancel, &busy, tc.timeout, 0, time.Now())
 			}()
 			<-gc.entered
 			if tc.ownerQuits {
@@ -120,4 +120,40 @@ func TestProbeWaitsForItsPingBeforeRelease(t *testing.T) {
 			s.unlockAndDiscard(conn, spaceLock, "role:x")
 		})
 	}
+}
+
+// An answer proves the lock at the time of its ping, not at its own: after one that came late
+// the next ping has only the rest of the bound, or a role would end after its next owner's
+// grace.
+func TestLateAnswerDoesNotStretchTheRoleBound(t *testing.T) {
+	const interval, timeout = 100 * time.Millisecond, 2 * time.Second
+	old := lockProbeInterval
+	lockProbeInterval = interval
+	t.Cleanup(func() { lockProbeInterval = old })
+	conn, gc := gatedLockConn(t)
+	owned, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		probe(owned, conn, cancel, nil, timeout, interval+timeout, time.Now())
+	}()
+	<-gc.entered
+	asked := time.Now()
+	time.Sleep(timeout * 3 / 4)
+	gc.gate <- struct{}{} // answered, late
+	<-gc.entered          // the next one is never answered
+	if owned.Err() != nil {
+		t.Fatal("a late answer within the timeout ended the role", context.Cause(owned))
+	}
+	select {
+	case <-owned.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("a ping without an answer did not end the role")
+	}
+	if took, most := time.Since(asked), interval+timeout+500*time.Millisecond; took > most {
+		t.Fatalf("the role ended %v after the last ping that was answered, want at most %v", took, most)
+	}
+	gc.open()
+	<-returned
 }
