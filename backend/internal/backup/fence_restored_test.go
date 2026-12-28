@@ -60,8 +60,8 @@ func TestRestoredInventoryIsComplete(t *testing.T) {
 		t.Fatal(err)
 	}
 	compare("catalog", append(strings.Fields(catalog), "releases")) // which only the shared_v2 layout has
-	// Its installer needs a second role, so its statements are read instead.
-	src, err := os.ReadFile("../receipt/keys.go")
+	// Only the database administrator can run its set-up, so its statements are read instead.
+	src, err := os.ReadFile("../receipt/schema.sql")
 	if err != nil {
 		t.Fatal(err)
 	}

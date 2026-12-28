@@ -384,8 +384,6 @@ What the check cannot detect:
 - a restore to a time before this version first ran, if the bucket never got a mark;
 - a mark that was deleted from the bucket, or a restored copy that is started with
   another bucket or prefix;
-- `receiving receipt-keys`, which works with its own database role: do not run it
-  before the restored database is fenced;
 - a dump loaded into the database without ending its connections: a running process
   notices within about a minute.
 

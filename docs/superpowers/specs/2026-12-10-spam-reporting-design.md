@@ -156,8 +156,10 @@ X-KyPost-Receipt: v=1; p=<base64url(canonical_payload)>; s=<base64url(64-byte Ed
     volume; that needs both receiving servers on one host, and a cell runs them on two nodes. (In
     single-container self-hosted installs, edge and API share one process and one `local.key`; custody
     separation applies to the hosted multi-container profile.)
-  - **Separate PostgreSQL privilege:** The `receipt_verify_keys` table is writable **only** by the dedicated
-    `kypost_receipt_signer` database role (separate credentials for `receiving` and the API replicas). The API replica database role holds `SELECT`-only privilege on
+  - **Separate PostgreSQL privilege:** `receipt_verify_keys` belongs to a role without a login. The
+    dedicated `kypost_receipt_signer` role (separate credentials for `receiving` and the API replicas) has no
+    right on the table: it may only call `register_key`, `lease_key` and `maintain_keys`
+    (`backend/internal/receipt/schema.sql`). The API replica database role holds `SELECT`-only privilege on
     `receipt_verify_keys`, preventing a compromised API replica from either reading the signing key or
     publishing an attacker-controlled verification key.
 - **Key states:** Each row in `receipt_verify_keys` persists `kid`, `public_key`, `state ∈ {'published',
@@ -165,13 +167,15 @@ X-KyPost-Receipt: v=1; p=<base64url(canonical_payload)>; s=<base64url(64-byte Ed
 - **One key per process, kept active by its lease:**
   - A process commits its public key (`state = 'active'`, `activated_at = DB now()`) together with its row in
     `receipt_signers(signer_id, active_kid, lease_until)`, durably, and uses the key only after that commit.
-  - Signing takes the shared advisory lock `receipt_key_rotation` and renews the 45-second lease only while
-    the key is still `active`. Otherwise the process makes a new key.
+  - Signing takes the shared advisory lock `receipt_key_rotation`, renews the 10-minute lease only while it is
+    live and the key still `active`, and records `last_signed_t = DB now()`, all in one transaction that commits
+    before the receipt leaves. Otherwise the process makes a new key. It also does so if the database clock is
+    more than 5 minutes before `activated_at`.
   - Maintenance runs in every receiving process under the exclusive lock. An `active` key without a live
-    lease becomes `verify_only` with `last_signed_t = DB now()`. Its row is deleted at `last_signed_t +
-    30 days + 5 minutes`; an unknown `kid` is refused like a `retired` one. `published` and `retired` are
-    no longer written. The table `receipt_target` and the column `seed_destroyed_at` of the first version
-    stay unused.
+    lease becomes `verify_only`; its last signature is its cutoff. Its row is deleted at `last_signed_t +
+    30 days + 5 minutes`, one that never signed at once; an unknown `kid` is refused like a `retired` one.
+    `published` and `retired` are no longer written. The table `receipt_target` and the column
+    `seed_destroyed_at` of the first version stay unused.
 - **Linearizable verification & revocation under `READ COMMITTED` (zero cache, advisory lock fence):**
   - Public API replicas do **not** cache `receipt_verify_keys` across requests.
   - Because `pgdialect` uses `READ COMMITTED` (`driver.go:426`) and the API DB role is `SELECT`-only on
@@ -180,7 +184,7 @@ X-KyPost-Receipt: v=1; p=<base64url(canonical_payload)>; s=<base64url(64-byte Ed
     - **Verifier transaction (API `SELECT`-only role):** acquires
       `pg_advisory_xact_lock_shared(receipt_key_lock_id(kid))` FIRST (held until `COMMIT`), then reads
       `receipt_verify_keys` by `kid`, checks signature/state/interval, and commits the intent transaction.
-    - **Revocation / state-transition transaction (rotation role):** acquires exclusive
+    - **Revocation transaction (database administrator, `revoke_key`):** acquires exclusive
       `pg_advisory_xact_lock(receipt_key_lock_id(kid))` FIRST (waiting for every in-flight verifier that
       observed the old state to commit or roll back, and blocking all new verifiers until revocation commits),
       runs `UPDATE receipt_verify_keys SET state = 'revoked' WHERE kid = $1`, and commits before returning.
@@ -189,7 +193,7 @@ X-KyPost-Receipt: v=1; p=<base64url(canonical_payload)>; s=<base64url(64-byte Ed
 - **Strict per-key interval verification:** The verifier MUST require:
   - `key.state IN ('active', 'verify_only')` (refusing `published`, `retired`, and `revoked` keys);
   - `receipt.t >= key.activated_at - 5 minutes` (no backdated receipts before activation);
-  - when `key.state = 'verify_only'`: `receipt.t <= key.last_signed_t + 5 minutes` (a retired key cannot
+  - when `key.state = 'verify_only'`: `receipt.t <= key.last_signed_t` (a retired key cannot
     validate newly minted timestamps during its 30-day verification tail);
   - global window: `receipt.t >= DB now() - 30 days` and `receipt.t <= DB now() + 5 minutes` (matching
     `direct_feedback.go:119`).
@@ -1285,12 +1289,13 @@ None of these can be done by agents.
     re-executing effects or double-counting; authorized `429` retry after `arf_next_eligible_at` re-attempts
     only `arf_state` once under the same attempt key.
   - Hosted custody test: API containers do not get the signer credential, and the API DB role is refused
-    `INSERT`/`UPDATE`/`DELETE` on `receipt_verify_keys`.
+    `INSERT`/`UPDATE`/`DELETE` on `receipt_verify_keys`. The signer role is refused every table and all but
+    its three functions.
   - Linearizable revocation interleaving test under `READ COMMITTED`: a verifier holding
     `pg_advisory_xact_lock_shared(kid)` blocks revocation until commit, and no verifier can commit an intent
     after revocation returns; `published`, `retired`, and `revoked` keys are rejected; `receipt.t <
-    activated_at - 5m` is rejected; `verify_only` key rejects `receipt.t > last_signed_t + 5m`; a key
-    without a live `receipt_signers` lease gets its cutoff, and its server cannot sign with it again.
+    activated_at - 5m` is rejected; `verify_only` key rejects `receipt.t > last_signed_t`; a key
+    without a live `receipt_signers` lease ends at its last signature, and its server cannot sign with it again.
   - An incoming copy of the header never survives receipt; multi-recipient fan-out stamps distinct receipts
     per bound mailbox copy; messages with large (65–128 KiB) header sections and 25 MiB bodies stamp and
     report cleanly via the ≤16 KiB JSON API.

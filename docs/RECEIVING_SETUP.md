@@ -813,25 +813,51 @@ For the hosted Compose profile, configure `KY_CELLS` with the receiving cell's r
 ```sql
 CREATE ROLE kypost_app LOGIN NOSUPERUSER NOCREATEROLE;
 CREATE ROLE kypost_receipt_signer LOGIN NOSUPERUSER NOCREATEROLE;
-GRANT CONNECT, CREATE ON DATABASE kypost TO kypost_app, kypost_receipt_signer;
+GRANT CONNECT, CREATE ON DATABASE kypost TO kypost_app;
+GRANT CONNECT ON DATABASE kypost TO kypost_receipt_signer;
 ```
 
 On an existing cell, transfer ownership of the application catalog and stores to the ordinary role before changing its credentials. Leave the database administrator and the receipt schema with their separate roles.
 
-Create the protected schema from a one-shot receiving container.
+Then create the receipt schema. `receipt-keys setup` only prints SQL and opens no database. The PostgreSQL administrator runs it, here the Compose user `kypost`:
 
 ```sh
-docker compose run --rm --no-deps --entrypoint /usr/local/bin/kypost-server receiving-a \
-  receiving receipt-keys init --confirm kypost_app
+docker compose run --rm --no-deps -T --entrypoint /usr/local/bin/kypost-server receiving-a \
+  receiving receipt-keys setup kypost_app kypost_receipt_signer > receipt-setup.sql
+docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U kypost -d kypost < receipt-setup.sql
 ```
 
-The API checks the login and grants at startup. Connect directly as `kypost_app`. A receiving server uses at most 2 connections of the signer role.
+The schema belongs to a role without a login, `kypost_receipt_owner`. The signer role can't read or change any table. It may only call three functions: register a new key, renew and use its own key, and clean up. The API may only read the public keys. Both check their rights at start and refuse any more. Connect directly as `kypost_app` and `kypost_receipt_signer`. A receiving server uses at most 2 connections of the signer role.
 
-A preview installation that still shares one key between its receiving servers changes over like this: stop both receiving servers, repeat `init --confirm kypost_app` with the new image, start them, and remove the volume `kypost_receipt_signer`. `init` keeps the existing public keys, so older receipts still verify.
+You can repeat the set-up at any time; keys and leases stay. A preview installation that still shares one key between its receiving servers, or whose signer role owns the receipt schema, changes over like this: stop both receiving servers, repeat the set-up with the new image, take the old right away with `REVOKE CREATE ON DATABASE kypost FROM kypost_receipt_signer`, start the servers, and remove the volume `kypost_receipt_signer` if there is one. Older receipts still verify.
 
-A receiving server renews its lease on its key every 10 seconds and with every delivery. A lease ends after 45 seconds without that, for example after the server was stopped. Another receiving server then ends the key: receipts dated up to that moment still verify for 30 days, and the public key is deleted after 30 days and 5 minutes. A server that was only paused makes a new key and carries on. To change a server's key, restart it.
+A receiving server renews its key's lease every 10 seconds and with every delivery. A lease ends after 10 minutes without that, for example after the server was stopped or lost its database. Another receiving server then ends the key: receipts up to its last signature still verify for 30 days, and the public key is deleted 5 minutes after that. A key that never signed is deleted at once. A server that comes back later makes a new key and carries on. To change a server's key, restart it.
 
-To invalidate a key, run `receiving receipt-keys revoke --confirm <kid>` from a receiving container. A server logs the ID of its key as `receipt signing key activated`. Revocation waits for existing verification transactions and takes effect at commit; every receipt signed with that key then stops verifying. A running server whose key is revoked makes a new one at once, so revoking doesn't stop it. If you no longer trust a server, stop it first and change the password of the signer role, then revoke its keys.
+After a database restore, a server whose key is missing from the restored copy registers a new one with its next delivery or renewal. Receipts signed with a missing key no longer verify. All others do.
+
+**Revoke a key.** Run this as the PostgreSQL administrator. A server logs the ID of its key as `receipt signing key activated`.
+
+```sql
+SET lock_timeout = '10s';
+SELECT kypost_receipt.revoke_key('<kid>');
+```
+
+It waits for verifications that are under way and takes effect at commit; no receipt of that key verifies afterwards. The server itself makes a new key at once, so this doesn't stop it.
+
+**Stop a receiving server that was taken over.** The other one keeps receiving:
+
+1. Find the ID of the trusted server's current key in its log. Don't restart that server until step 4: it couldn't register a new key.
+2. Block registering and revoke the other server's keys, also those that signed since the given time. Choose a time before the attack. This also revokes the trusted server's older keys from that time.
+
+   ```sql
+   SET lock_timeout = '10s';
+   SELECT kypost_receipt.contain_signers('<trusted kid>', '2026-01-31 08:00+00');
+   ```
+
+   If it runs into the time limit, the other server may be holding a lock. End its sessions and try again; `client_addr` in `pg_stat_activity` tells the two servers apart.
+   From the commit on, the other server can't sign anything that verifies.
+3. Shut the other server down.
+4. It knew the passwords of the signer role and of the application role. Change both, and end its open sessions. Then repeat the set-up, which allows registering again, and restart the remaining servers with the new passwords. Replace its other credentials too, such as its enrolled keys.
 
 ### Hosted per-cell feedback
 

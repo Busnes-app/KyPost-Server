@@ -16,6 +16,34 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 )
 
+// setup runs what the database administrator runs.
+func setup(t *testing.T, root *sql.DB, api, signer string) {
+	t.Helper()
+	text, err := SetupSQL(api, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, root, text)
+}
+
+func openSigner(t *testing.T, raw string) *Signer {
+	t.Helper()
+	s, err := OpenSigner(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
+func currentUser(t *testing.T, db *sql.DB) (name string) {
+	t.Helper()
+	if err := db.QueryRow("SELECT current_user").Scan(&name); err != nil {
+		t.Fatal(err)
+	}
+	return name
+}
+
 func pgSigner(t *testing.T) (*Signer, *sql.DB, *sql.DB) {
 	t.Helper()
 	raw := dbbackend.FreshDatabaseForTest(t)
@@ -39,18 +67,12 @@ func pgSigner(t *testing.T) (*Signer, *sql.DB, *sql.DB) {
 			}
 		})
 	}
-	if _, err := root.Exec("GRANT CREATE ON DATABASE " + strings.TrimPrefix(u.Path, "/") + " TO " + signerRole + ", " + apiRole); err != nil {
+	if _, err := root.Exec("GRANT CREATE ON DATABASE " + strings.TrimPrefix(u.Path, "/") + " TO " + apiRole); err != nil {
 		t.Fatal(err)
 	}
+	setup(t, root, apiRole, signerRole)
 	u.User = url.UserPassword(signerRole, "receipt-fixture")
-	s, err := OpenSigner(u.String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
-	if err := s.Install(t.Context(), apiRole); err != nil {
-		t.Fatal(err)
-	}
+	s := openSigner(t, u.String())
 	u.User = url.UserPassword(apiRole, "receipt-fixture")
 	dbbackend.SetURLForTest(t, u.String())
 	if err := dbbackend.Check(t.Context()); err != nil {
@@ -71,7 +93,7 @@ func pgSigner(t *testing.T) (*Signer, *sql.DB, *sql.DB) {
 }
 
 func TestPostgresReceiptCustodyAndVerification(t *testing.T) {
-	s, db, _ := pgSigner(t)
+	s, db, root := pgSigner(t)
 	ctx := t.Context()
 	table := "kypost_receipt.receipt_verify_keys"
 	for _, stmt := range []string{
@@ -86,17 +108,15 @@ func TestPostgresReceiptCustodyAndVerification(t *testing.T) {
 		}
 	}
 	// A stray right to change any receipt table, even one column, stops the start.
-	var apiRole string
-	if err := db.QueryRow("SELECT current_user").Scan(&apiRole); err != nil {
-		t.Fatal(err)
-	}
+	apiRole := currentUser(t, db)
 	for _, right := range []string{"INSERT ON kypost_receipt.receipt_signers", "DELETE ON kypost_receipt.receipt_target",
-		"UPDATE (lease_until) ON kypost_receipt.receipt_signers", "UPDATE (state) ON " + table} {
-		mustExec(t, s.db, "GRANT "+right+" TO "+apiRole)
+		"UPDATE (lease_until) ON kypost_receipt.receipt_signers", "UPDATE (state) ON " + table,
+		"EXECUTE ON FUNCTION kypost_receipt.lease_key", "EXECUTE ON FUNCTION kypost_receipt.revoke_key"} {
+		mustExec(t, root, "GRANT "+right+" TO "+apiRole)
 		if err := CheckAPI(ctx, db); err == nil {
 			t.Fatalf("accepted an API role with %s", right)
 		}
-		mustExec(t, s.db, "REVOKE "+right+" FROM "+apiRole)
+		mustExec(t, root, "REVOKE "+right+" FROM "+apiRole)
 	}
 	if err := s.CheckAPIView(ctx, db); err != nil {
 		t.Fatal(err)
@@ -142,7 +162,7 @@ func TestPostgresReceiptCustodyAndVerification(t *testing.T) {
 	}
 	exec := func(query string, args ...any) {
 		t.Helper()
-		if _, err := s.db.Exec(query, args...); err != nil {
+		if _, err := root.Exec(query, args...); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -193,20 +213,9 @@ func TestPostgresReceiptRefusesRoleSwitchedLogin(t *testing.T) {
 	}
 }
 
-// cellSigner is another receiving server, whose role has only what a cell grants: it owns nothing.
-func cellSigner(t *testing.T, root *sql.DB) *Signer {
+// cellSigner is another receiving server. All of a cell's servers use the same login.
+func cellSigner(t *testing.T, s *Signer, root *sql.DB) *Signer {
 	t.Helper()
-	role := "test_cell_" + randomID()[:12]
-	if _, err := root.Exec("CREATE ROLE " + role + ` LOGIN PASSWORD 'receipt-fixture';
-	    GRANT USAGE ON SCHEMA kypost_receipt TO ` + role + `;
-	    GRANT SELECT,INSERT,UPDATE,DELETE ON kypost_receipt.receipt_verify_keys, kypost_receipt.receipt_signers TO ` + role); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if _, err := root.Exec("DROP OWNED BY " + role + "; DROP ROLE " + role); err != nil {
-			t.Error(err)
-		}
-	})
 	u, err := url.Parse(os.Getenv("KYPOST_TEST_DATABASE_URL"))
 	if err != nil {
 		t.Fatal(err)
@@ -214,13 +223,16 @@ func cellSigner(t *testing.T, root *sql.DB) *Signer {
 	if err := root.QueryRow("SELECT '/' || current_database()").Scan(&u.Path); err != nil {
 		t.Fatal(err)
 	}
-	u.User = url.UserPassword(role, "receipt-fixture")
-	s, err := OpenSigner(u.String())
-	if err != nil {
+	u.User = url.UserPassword(currentUser(t, s.db), "receipt-fixture")
+	return openSigner(t, u.String())
+}
+
+func count(t *testing.T, db *sql.DB, where string) (n int) {
+	t.Helper()
+	if err := db.QueryRow(`SELECT count(*) FROM kypost_receipt.receipt_verify_keys WHERE ` + where).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = s.Close() })
-	return s
+	return n
 }
 
 func stampOne(t *testing.T, s *Signer) (Payload, string) {
@@ -273,7 +285,7 @@ func mustExec(t *testing.T, db *sql.DB, query string, args ...any) {
 
 func TestPostgresReceiptKeyPerServer(t *testing.T) {
 	first, api, root := pgSigner(t)
-	second := cellSigner(t, root)
+	second := cellSigner(t, first, root)
 	ctx := t.Context()
 	// No change may be lost in a crash, whatever the role's default is. The fixture's own changes obey it too.
 	root.SetMaxOpenConns(1)
@@ -309,17 +321,13 @@ func TestPostgresReceiptKeyPerServer(t *testing.T) {
 
 	// The second server stops answering. Any server ends its key; its earlier receipts still verify.
 	stale := append(ed25519.PrivateKey(nil), second.key...)
-	mustExec(t, root, `UPDATE kypost_receipt.receipt_signers SET lease_until=clock_timestamp() WHERE signer_id=$1`, second.id)
+	mustExec(t, root, `UPDATE kypost_receipt.receipt_signers SET lease_until=clock_timestamp() WHERE signer_id=$1`, b.KeyID)
 	if err := first.Maintain(ctx); err != nil {
 		t.Fatal(err)
 	}
 	state, cutoff := keyState(t, api, b.KeyID)
-	var now time.Time
-	if err := api.QueryRow(`SELECT clock_timestamp()`).Scan(&now); err != nil {
-		t.Fatal(err)
-	}
-	if state != "verify_only" || !cutoff.Valid || cutoff.Time.After(now) || cutoff.Time.Before(now.Add(-time.Minute)) {
-		t.Fatalf("a key without a live server is %q, cutoff %v at %v", state, cutoff, now)
+	if state != "verify_only" || !cutoff.Valid || cutoff.Time.Unix() != b.Time {
+		t.Fatalf("a key without a live server is %q, cutoff %v, last signature %d", state, cutoff, b.Time)
 	}
 	checkReceipt(t, api, fromSecond, true)
 	// Just past the cutoff: a stolen key gets no allowance.
@@ -352,21 +360,18 @@ func TestPostgresReceiptKeyPerServer(t *testing.T) {
 	checkReceipt(t, api, fromFirst, true)
 
 	// A lease that ran out is not revived, even before anybody noticed: its key still says active.
-	mustExec(t, root, `UPDATE kypost_receipt.receipt_signers SET lease_until=clock_timestamp() WHERE signer_id=$1`, first.id)
+	mustExec(t, root, `UPDATE kypost_receipt.receipt_signers SET lease_until=clock_timestamp() WHERE signer_id=$1`, a.KeyID)
 	if d, _ := stampOne(t, first); d.KeyID == a.KeyID {
 		t.Fatal("a server went on with an expired lease")
 	}
 	checkReceipt(t, api, fromFirst, true)
-	if err := first.Revoke(ctx, a.KeyID); err != nil {
-		t.Fatal(err)
-	}
+	mustExec(t, root, `SELECT kypost_receipt.revoke_key($1)`, a.KeyID)
 	checkReceipt(t, api, fromFirst, false)
 }
 
 // A server gets its key and its lease together or not at all, and never signs with an unpublished key.
 func TestPostgresReceiptKeyNeedsItsLease(t *testing.T) {
-	_, api, root := pgSigner(t)
-	s := cellSigner(t, root)
+	s, api, root := pgSigner(t)
 	mustExec(t, root, `CREATE FUNCTION public.no_lease() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE 'no lease'; END $$;
 	    CREATE TRIGGER no_lease BEFORE INSERT ON kypost_receipt.receipt_signers FOR EACH ROW EXECUTE FUNCTION public.no_lease()`)
 	if headers, err := s.Stamp(t.Context(), []Payload{sample(time.Now(), "")}); err == nil || len(headers) != 0 {
@@ -421,7 +426,7 @@ func TestPostgresReceiptConcurrentStamps(t *testing.T) {
 
 func TestPostgresReceiptRevocation(t *testing.T) {
 	first, api, root := pgSigner(t)
-	operator := cellSigner(t, root)
+	second := cellSigner(t, first, root)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	old, header := stampOne(t, first)
@@ -447,8 +452,8 @@ func TestPostgresReceiptRevocation(t *testing.T) {
 	}
 	// A key does not change state during a signature.
 	maintained := make(chan error, 1)
-	if err := first.withActive(ctx, func(string, ed25519.PrivateKey, time.Time) error {
-		go func() { maintained <- operator.Maintain(ctx) }()
+	if err := first.withActive(ctx, true, func(string, ed25519.PrivateKey, time.Time) error {
+		go func() { maintained <- second.Maintain(ctx) }()
 		waitForLock("ExclusiveLock", maintained)
 		return nil
 	}); err != nil {
@@ -467,7 +472,10 @@ func TestPostgresReceiptRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	revoked := make(chan error, 1)
-	go func() { revoked <- operator.Revoke(ctx, old.KeyID) }()
+	go func() {
+		_, err := root.ExecContext(ctx, `SELECT kypost_receipt.revoke_key($1)`, old.KeyID)
+		revoked <- err
+	}()
 	waitForLock("ExclusiveLock", revoked)
 	// This verifier commits before revocation. One that started already
 	// but has not seen the key yet must see revoked after the exclusive lock.
@@ -501,35 +509,39 @@ func TestPostgresReceiptRevocation(t *testing.T) {
 		t.Fatal("signed with a revoked key")
 	}
 	checkReceipt(t, api, fresh, true)
-	if err := operator.Maintain(ctx); err != nil {
+	if err := second.Maintain(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if state, _ := keyState(t, api, old.KeyID); state != "revoked" {
 		t.Fatalf("revoked key became %q", state)
 	}
 	checkReceipt(t, api, header, false)
-	if err := operator.Revoke(ctx, "no-such-key"); !errors.Is(err, ErrInvalid) {
+	if _, err := root.Exec(`SELECT kypost_receipt.revoke_key('no-such-key')`); err == nil {
 		t.Fatalf("revoking an unknown key: %v", err)
 	}
 }
 
-// A preview database from the time of the shared seed: its active key was the target of all signers.
-func TestPostgresReceiptInstallOverSharedKey(t *testing.T) {
-	s, api, _ := pgSigner(t)
+// The set-up on a database whose signer owned the schema and whose active key was the target of all signers.
+func TestPostgresReceiptSetupOverSharedKey(t *testing.T) {
+	s, api, root := pgSigner(t)
 	ctx := t.Context()
+	apiRole, signerRole := currentUser(t, api), currentUser(t, s.db)
 	_, old, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	mustExec(t, s.db, `INSERT INTO kypost_receipt.receipt_verify_keys (kid,public_key,state,published_at,activated_at)
+	mustExec(t, root, `DROP SCHEMA kypost_receipt CASCADE;
+	    CREATE SCHEMA kypost_receipt AUTHORIZATION `+signerRole+`; SET ROLE `+signerRole+`;
+	    CREATE TABLE kypost_receipt.receipt_verify_keys (kid text PRIMARY KEY, public_key bytea NOT NULL, state text NOT NULL,
+	        published_at timestamptz NOT NULL, activated_at timestamptz, last_signed_t timestamptz);
+	    CREATE TABLE kypost_receipt.receipt_target (id integer PRIMARY KEY, target_active_kid text NOT NULL REFERENCES kypost_receipt.receipt_verify_keys(kid));
+	    CREATE TABLE kypost_receipt.receipt_signers (signer_id text PRIMARY KEY, active_kid text NOT NULL, lease_until timestamptz NOT NULL);
+	    RESET ROLE`)
+	mustExec(t, root, `INSERT INTO kypost_receipt.receipt_verify_keys (kid,public_key,state,published_at,activated_at)
 	    VALUES ('shared',$1,'active',clock_timestamp(),clock_timestamp())`, old.Public().(ed25519.PublicKey))
-	mustExec(t, s.db, `INSERT INTO kypost_receipt.receipt_target VALUES (1,'shared')`)
-	var apiRole string
-	if err := api.QueryRow(`SELECT current_user`).Scan(&apiRole); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Install(ctx, apiRole); err != nil {
-		t.Fatal(err)
+	mustExec(t, root, `INSERT INTO kypost_receipt.receipt_target VALUES (1,'shared')`)
+	if err := s.CheckAPIView(ctx, api); err == nil {
+		t.Fatal("a signer that owns the schema may start")
 	}
 	p := sample(time.Now(), "")
 	p.KeyID, p.Time = "shared", time.Now().Unix()
@@ -537,16 +549,375 @@ func TestPostgresReceiptInstallOverSharedKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	setup(t, root, apiRole, signerRole)
+	if err := CheckAPI(ctx, api); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CheckAPIView(ctx, api); err != nil {
+		t.Fatal(err)
+	}
 	if err := s.Maintain(ctx); err != nil {
 		t.Fatal(err)
 	}
 	checkReceipt(t, api, header, true)
-	mustExec(t, s.db, `UPDATE kypost_receipt.receipt_verify_keys SET last_signed_t=clock_timestamp()-interval '31 days' WHERE kid='shared'`)
+	mustExec(t, root, `UPDATE kypost_receipt.receipt_verify_keys SET last_signed_t=clock_timestamp()-interval '31 days' WHERE kid='shared'`)
 	if err := s.Maintain(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if state, _ := keyState(t, api, "shared"); state != "" {
 		t.Fatalf("the shared key was not deleted: %q", state)
+	}
+	// A repeat leaves running servers alone.
+	before, _ := stampOne(t, s)
+	setup(t, root, apiRole, signerRole)
+	if after, _ := stampOne(t, s); after.KeyID != before.KeyID {
+		t.Fatal("a repeated set-up ended a live key")
+	}
+}
+
+func TestSetupSQLNamesTwoRoles(t *testing.T) {
+	for _, names := range [][2]string{{"", "signer"}, {"api", ""}, {"same", "same"}, {"api'; DROP TABLE x; --", "signer"}, {"api", "sig ner"}} {
+		if text, err := SetupSQL(names[0], names[1]); err == nil || text != "" {
+			t.Errorf("accepted roles %q", names)
+		}
+	}
+}
+
+// A receiving server that was taken over has the signer's login. That login reaches nothing but its functions.
+func TestPostgresReceiptSignerRights(t *testing.T) {
+	s, api, root := pgSigner(t)
+	other := cellSigner(t, s, root)
+	mine, _ := stampOne(t, s)
+	theirs, header := stampOne(t, other)
+	denied := func(query string, args ...any) {
+		t.Helper()
+		if _, err := s.db.Exec(query, args...); err == nil || !strings.Contains(err.Error(), "42501") {
+			t.Errorf("%s: %v", query, err)
+		}
+	}
+	for _, table := range []string{"receipt_verify_keys", "receipt_signers", "receipt_target"} {
+		table = "kypost_receipt." + table
+		denied("SELECT * FROM " + table)
+		denied("DELETE FROM " + table)
+		denied("TRUNCATE " + table)
+		denied("INSERT INTO " + table + " DEFAULT VALUES")
+		denied("ALTER TABLE " + table + " ADD COLUMN x text")
+	}
+	denied("UPDATE kypost_receipt.receipt_verify_keys SET state='revoked'")
+	denied("CREATE TABLE kypost_receipt.x (id integer)")
+	denied("CREATE OR REPLACE FUNCTION kypost_receipt.lock_keys(p_exclusive boolean) RETURNS void LANGUAGE sql AS ''")
+	denied("SELECT kypost_receipt.revoke_key($1)", theirs.KeyID)
+	denied("SELECT kypost_receipt.contain_signers($1, clock_timestamp())", mine.KeyID)
+	denied("SELECT kypost_receipt.lock_keys(true)")
+	denied("SET ROLE kypost_receipt_owner")
+
+	// The functions take the key of another server only together with its public key, and never replace it.
+	call := func(query string, args ...any) (at sql.NullTime) {
+		t.Helper()
+		if err := s.db.QueryRow(query, args...).Scan(&at); err != nil {
+			t.Fatal(err)
+		}
+		return at
+	}
+	if at := call(`SELECT kypost_receipt.lease_key($1,$2,true)`, theirs.KeyID, s.key.Public().(ed25519.PublicKey)); at.Valid {
+		t.Error("used another server's key ID with the wrong public key")
+	}
+	for name, args := range map[string][]any{
+		"existing key": {theirs.KeyID, s.key.Public().(ed25519.PublicKey)}, "short key": {randomID(), []byte("short")},
+		"free text": {"not a key ID", s.key.Public().(ed25519.PublicKey)}, "no ID": {nil, s.key.Public().(ed25519.PublicKey)},
+	} {
+		if _, err := s.db.Exec(`SELECT kypost_receipt.register_key($1,$2)`, args...); err == nil {
+			t.Errorf("registered with %s", name)
+		}
+	}
+	if _, err := s.db.Exec(`BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT kypost_receipt.maintain_keys(); COMMIT`); err == nil {
+		t.Error("ran with an old snapshot")
+	}
+	if again, _ := stampOne(t, other); again.KeyID != theirs.KeyID {
+		t.Error("the other server lost its key")
+	}
+	checkReceipt(t, api, header, true)
+
+	// Any further right stops a receiving server's start.
+	role := currentUser(t, s.db)
+	if err := s.CheckAPIView(t.Context(), api); err != nil {
+		t.Fatal(err)
+	}
+	for _, right := range []string{"SELECT (kid) ON kypost_receipt.receipt_verify_keys", "SELECT ON kypost_receipt.receipt_signers", "UPDATE (state) ON kypost_receipt.receipt_verify_keys",
+		"DELETE ON kypost_receipt.receipt_target", "CREATE ON SCHEMA kypost_receipt", "EXECUTE ON FUNCTION kypost_receipt.contain_signers"} {
+		mustExec(t, root, "GRANT "+right+" TO "+role)
+		if err := s.CheckAPIView(t.Context(), api); err == nil {
+			t.Errorf("a signer with %s may start", right)
+		}
+		mustExec(t, root, "REVOKE "+right+" FROM "+role)
+	}
+}
+
+// A signature that is under way keeps its key until its commit, even if its lease runs out meanwhile, and the key
+// then ends exactly at that signature. A look at the key without a signature does not count as one.
+func TestPostgresReceiptSlowSignature(t *testing.T) {
+	slow, api, root := pgSigner(t)
+	other := cellSigner(t, slow, root)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	if err := slow.CheckAPIView(ctx, api); err != nil {
+		t.Fatal(err)
+	}
+	if err := slow.Heartbeat(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(t, api, "last_signed_t IS NULL"); n != 1 {
+		t.Fatal("a check or a heartbeat counted as a signature")
+	}
+	stampOne(t, slow)
+	maintained := make(chan error, 1)
+	var header string
+	var signed Payload
+	err := slow.withActive(ctx, true, func(kid string, key ed25519.PrivateKey, now time.Time) error {
+		go func() {
+			for { // until the lease is over
+				if _, err := root.ExecContext(ctx, `SELECT pg_sleep(0.05)`); err != nil {
+					maintained <- err
+					return
+				}
+				if err := other.Maintain(ctx); err != nil {
+					maintained <- err
+					return
+				}
+				var state string
+				if err := root.QueryRowContext(ctx, `SELECT state FROM kypost_receipt.receipt_verify_keys WHERE kid=$1`, kid).Scan(&state); err != nil || state != "active" {
+					maintained <- err
+					return
+				}
+				if _, err := root.ExecContext(ctx, `UPDATE kypost_receipt.receipt_signers SET lease_until=clock_timestamp() WHERE signer_id=$1`, kid); err != nil {
+					maintained <- err
+					return
+				}
+			}
+		}()
+		time.Sleep(300 * time.Millisecond)
+		if state, _ := keyState(t, api, kid); state != "active" {
+			t.Errorf("the key became %q during a signature", state)
+		}
+		signed = sample(now, "")
+		signed.KeyID, signed.Time = kid, now.Unix()
+		var err error
+		header, err = sign(signed, key)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-maintained; err != nil {
+		t.Fatal(err)
+	}
+	state, cutoff := keyState(t, api, signed.KeyID)
+	if state != "verify_only" || cutoff.Time.Unix() != signed.Time {
+		t.Fatalf("key is %q until %v, last signature %d", state, cutoff.Time, signed.Time)
+	}
+	checkReceipt(t, api, header, true)
+	if next, _ := stampOne(t, slow); next.KeyID == signed.KeyID {
+		t.Fatal("signed with an ended key")
+	}
+}
+
+// Point by point: revoking alone does not stop a server that was taken over; contain_signers does.
+func TestPostgresReceiptContainment(t *testing.T) {
+	trusted, api, root := pgSigner(t)
+	bad := cellSigner(t, trusted, root)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	good, fromGood := stampOne(t, trusted)
+	stolen, fromBad := stampOne(t, bad)
+	mustExec(t, root, `SELECT kypost_receipt.revoke_key($1)`, stolen.KeyID)
+	ended, before := stampOne(t, bad) // it just registers another
+	if ended.KeyID == stolen.KeyID {
+		t.Fatal("signed with a revoked key")
+	}
+	checkReceipt(t, api, before, true)
+	// One of its keys has ended already. It still has the private key and could date a receipt back.
+	mustExec(t, root, `UPDATE kypost_receipt.receipt_signers SET lease_until=clock_timestamp() WHERE signer_id=$1`, ended.KeyID)
+	if err := trusted.Maintain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, fromLast := stampOne(t, bad)
+
+	// It has one registration under way that waits for the lock behind the operator.
+	hold, err := root.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = hold.Rollback() }()
+	if _, err := hold.ExecContext(ctx, `SELECT kypost_receipt.contain_signers($1, clock_timestamp() - interval '1 hour')`, "nobody"); err == nil {
+		t.Fatal("contained without a trusted server")
+	}
+	if err := hold.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	hold, err = root.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var revoked int
+	if err := hold.QueryRowContext(ctx, `SELECT kypost_receipt.contain_signers($1, clock_timestamp() - interval '1 hour')`, good.KeyID).Scan(&revoked); err != nil || revoked != 2 {
+		t.Fatalf("revoked %d keys: %v", revoked, err)
+	}
+	late := make(chan error, 1)
+	go func() {
+		_, err := bad.db.ExecContext(ctx, `SELECT kypost_receipt.register_key($1,$2)`, randomID(), make([]byte, 32))
+		late <- err
+	}()
+	for waiting := false; !waiting; time.Sleep(10 * time.Millisecond) {
+		if err := root.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted
+		    AND database=(SELECT oid FROM pg_database WHERE datname=current_database()))`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := hold.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-late; err == nil || !strings.Contains(err.Error(), "registering receipt keys is blocked") {
+		t.Fatalf("a waiting registration: %v", err)
+	}
+	if headers, err := bad.Stamp(ctx, []Payload{sample(time.Now(), "")}); err == nil || len(headers) != 0 {
+		t.Fatalf("the contained server signed %d receipts: %v", len(headers), err)
+	}
+	for _, header := range []string{fromBad, before, fromLast} {
+		checkReceipt(t, api, header, false)
+	}
+	if n := count(t, api, "state='active'"); n != 1 {
+		t.Fatalf("%d active keys", n)
+	}
+	// The other server signs on without a break, and its earlier receipts count.
+	if again, header := stampOne(t, trusted); again.KeyID != good.KeyID {
+		t.Fatal("the trusted server changed its key")
+	} else {
+		checkReceipt(t, api, header, true)
+	}
+	checkReceipt(t, api, fromGood, true)
+	// After the password change the set-up lets servers register again.
+	setup(t, root, currentUser(t, api), currentUser(t, trusted.db))
+	_, header := stampOne(t, bad)
+	checkReceipt(t, api, header, true)
+	checkReceipt(t, api, fromBad, false)
+}
+
+// A server that starts again and again neither fills the table nor keeps another server out.
+func TestPostgresReceiptCrashLoop(t *testing.T) {
+	s, api, root := pgSigner(t)
+	ctx := t.Context()
+	used, header := stampOne(t, s)
+	fill := func(n int, signed string) {
+		t.Helper()
+		mustExec(t, root, `WITH k AS (INSERT INTO kypost_receipt.receipt_verify_keys (kid,public_key,state,published_at,activated_at,last_signed_t)
+		    SELECT md5($1 || n), decode(repeat('ab',32),'hex'), 'active', clock_timestamp(), clock_timestamp(), `+signed+`
+		    FROM generate_series(1,$2::integer) n RETURNING kid)
+		    INSERT INTO kypost_receipt.receipt_signers SELECT kid, kid, clock_timestamp()+interval '10 minutes' FROM k`, randomID(), n)
+	}
+	fill(100, "NULL")
+	loop := cellSigner(t, s, root)
+	for range 3 {
+		if err := loop.renew(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := count(t, api, "last_signed_t IS NULL"); n != 64 {
+		t.Fatalf("%d unused keys", n)
+	}
+	if again, _ := stampOne(t, s); again.KeyID != used.KeyID {
+		t.Fatal("a crash loop took a live server's key")
+	}
+	// Without its lease an unused key goes at once: it signed nothing.
+	mustExec(t, root, `UPDATE kypost_receipt.receipt_signers SET lease_until=clock_timestamp() WHERE signer_id=$1`, loop.kid)
+	if err := s.Maintain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if state, _ := keyState(t, api, loop.kid); state != "" {
+		t.Fatalf("an unused key without a lease is %q", state)
+	}
+	// A server whose unused key was dropped just registers again.
+	for range 2 {
+		if err := loop.renew(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	idle := cellSigner(t, s, root)
+	if err := idle.Heartbeat(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, root, `UPDATE kypost_receipt.receipt_verify_keys SET published_at=published_at-interval '1 minute' WHERE kid=$1`, idle.kid)
+	if err := loop.renew(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if state, _ := keyState(t, api, idle.kid); state != "" {
+		t.Fatalf("the oldest unused key is %q", state)
+	}
+	_, fresh := stampOne(t, idle)
+	checkReceipt(t, api, fresh, true)
+
+	fill(50_000, "clock_timestamp()-interval '1 day'")
+	if err := loop.renew(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(t, api, "true"); n != 50_000 {
+		t.Fatalf("%d keys", n)
+	}
+	checkReceipt(t, api, header, true)
+	checkReceipt(t, api, fresh, true)
+}
+
+// A database that was restored to an earlier moment, and a clock that was set back.
+func TestPostgresReceiptRestoreAndClock(t *testing.T) {
+	s, api, root := pgSigner(t)
+	other := cellSigner(t, s, root)
+	_, kept := stampOne(t, other)
+	lost, header := stampOne(t, s)
+	mustExec(t, root, `DELETE FROM kypost_receipt.receipt_signers WHERE signer_id=$1`, lost.KeyID)
+	mustExec(t, root, `DELETE FROM kypost_receipt.receipt_verify_keys WHERE kid=$1`, lost.KeyID)
+	if err := s.Heartbeat(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	next, fresh := stampOne(t, s)
+	if next.KeyID == lost.KeyID {
+		t.Fatal("signed with a key that the restored copy lacks")
+	}
+	checkReceipt(t, api, header, false)
+	checkReceipt(t, api, kept, true)
+	checkReceipt(t, api, fresh, true)
+
+	// An operator may also have changed the row by hand, with the lease still there.
+	mustExec(t, root, `UPDATE kypost_receipt.receipt_verify_keys SET state='revoked' WHERE kid=$1`, next.KeyID)
+	if p, _ := stampOne(t, s); p.KeyID == next.KeyID {
+		t.Fatal("signed with a key that isn't active")
+	} else {
+		next = p
+	}
+
+	// Seen from the key, the clock went back: within the verifier's tolerance it goes on, beyond it a new key signs.
+	for _, tc := range []struct {
+		ahead string
+		same  bool
+	}{{"4 minutes", true}, {"6 minutes", false}} {
+		mustExec(t, root, `UPDATE kypost_receipt.receipt_verify_keys SET activated_at=clock_timestamp()+$2::interval,
+		    last_signed_t=clock_timestamp()+$2::interval WHERE kid=$1`, next.KeyID, tc.ahead)
+		p, header := stampOne(t, s)
+		if same := p.KeyID == next.KeyID; same != tc.same {
+			t.Fatalf("clock back by %s: same key %t", tc.ahead, same)
+		}
+		checkReceipt(t, api, header, true)
+		if _, last := keyState(t, api, next.KeyID); last.Time.Before(time.Now().Add(time.Minute)) {
+			t.Fatal("a clock step back shortened the time that earlier receipts count")
+		}
+	}
+}
+
+func TestPostgresReceiptLockID(t *testing.T) {
+	_, _, root := pgSigner(t)
+	for _, kid := range []string{"shared", randomID(), randomID(), randomID(), randomID()} {
+		var id int64
+		if err := root.QueryRow(`SELECT kypost_receipt.key_lock_id($1)`, kid).Scan(&id); err != nil || id != keyLockID(kid) {
+			t.Fatalf("lock of %s: %d, want %d: %v", kid, id, keyLockID(kid), err)
+		}
 	}
 }
 

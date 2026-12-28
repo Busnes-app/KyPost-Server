@@ -177,27 +177,16 @@ func checkHostedReceiptAPI(ctx context.Context) error {
 	return receipt.CheckAPI(ctx, db)
 }
 
+// runReceiptKeys prints the set-up for the database administrator. It opens no database: a KyPost process never
+// has the rights to change this schema.
 func runReceiptKeys(args []string) error {
-	if len(args) != 3 || args[0] != "init" && args[0] != "revoke" || args[1] != "--confirm" {
-		return errors.New("usage: receiving receipt-keys init --confirm <api-db-role> | revoke --confirm <kid>")
+	if len(args) != 3 || args[0] != "setup" {
+		return errors.New("usage: receiving receipt-keys setup <api-db-role> <signer-db-role>")
 	}
-	if _, err := hostedReceiptCell(); err != nil {
-		return err
-	}
-	s, err := receipt.OpenSigner(os.Getenv(receipt.SignerDatabaseEnv))
+	setup, err := receipt.SetupSQL(args[1], args[2])
 	if err != nil {
 		return err
 	}
-	defer s.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	if args[0] == "init" {
-		err = s.Install(ctx, args[2])
-	} else {
-		err = s.Revoke(ctx, args[2])
-	}
-	if err != nil {
-		return errors.New("receipt key operation failed; check the dedicated role and the key ID")
-	}
-	return nil
+	_, err = os.Stdout.WriteString(setup)
+	return err
 }

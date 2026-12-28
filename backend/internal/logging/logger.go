@@ -136,6 +136,7 @@ var (
 	_ = kylog.DeclareString("renamed_to")
 	_ = kylog.DeclareString("role")
 	_ = kylog.DeclareString("scheme")
+	_ = kylog.DeclareString("ended")
 	_ = kylog.DeclareString("engine")
 	_ = kylog.DeclareString("confidence")
 	_ = kylog.DeclareString("sent")

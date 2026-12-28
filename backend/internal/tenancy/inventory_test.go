@@ -390,10 +390,14 @@ func TestEveryStoreIsClassified(t *testing.T) {
 		checkTables(t, k.Name, tables, classes)
 	}
 	// These dedicated SQL schemas are outside dbbackend's store catalog.
-	standalone := map[string]string{"catalog": "dbbackend/dbbackend.go", "receipt": "receipt/keys.go"}
+	standalone := map[string]string{"catalog": "dbbackend/dbbackend.go", "receipt": "receipt/schema.sql"}
 	for kind, file := range standalone {
+		ddl, err := os.ReadFile(filepath.Join("..", file))
+		if err != nil {
+			t.Fatal(err)
+		}
 		tables := map[string]bool{}
-		for _, m := range ddlTable.FindAllStringSubmatch(sources[filepath.Join("..", file)], -1) {
+		for _, m := range ddlTable.FindAllStringSubmatch(string(ddl), -1) {
 			tables[m[1]] = true
 		}
 		checkTables(t, kind, tables, tableClass[kind])
