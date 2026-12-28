@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 )
@@ -53,7 +54,7 @@ func TestRequestAdmissionCacheScopedToRequest(t *testing.T) {
 		t.Fatal("missing request admission cache on ctx1")
 	}
 	want := sso.NativeAssignment{Address: "alice@example.test", Source: "native:src"}
-	c1.put("u1", "", want, true)
+	c1.put("u1", "", want, true, time.Now())
 
 	got, native, ok := requestAdmissionCacheFrom(ctx1).get("u1", "")
 	if !ok || !native || got.Address != want.Address || got.Source != want.Source {

@@ -573,8 +573,12 @@ func jsonStub(path string, want map[string]any) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	return isStub(raw, want), nil
+}
+
+func isStub(raw []byte, want map[string]any) bool {
 	var got map[string]any
-	return json.Unmarshal(raw, &got) == nil && reflect.DeepEqual(got, want), nil
+	return json.Unmarshal(raw, &got) == nil && reflect.DeepEqual(got, want)
 }
 
 // historicalAuthority reads a snapshot's lifecycle and ledger in either

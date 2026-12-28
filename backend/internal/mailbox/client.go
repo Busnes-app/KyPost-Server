@@ -93,6 +93,23 @@ func (c *Client) checkAccess(ctx context.Context) error {
 	return nil
 }
 
+type liveAccessKey struct{}
+
+// WithLiveAccess marks the access check right before a write inside a reading operation.
+func WithLiveAccess(ctx context.Context) context.Context {
+	return context.WithValue(ctx, liveAccessKey{}, true)
+}
+
+// LiveAccess reports whether admit must ask live, whatever its caller keeps for the request.
+func LiveAccess(ctx context.Context) bool { return ctx.Value(liveAccessKey{}) != nil }
+
+// bodyLost is Store.bodyLost, which may record the failed read, with a live access check.
+func (c *Client) bodyLost(ctx context.Context, id int64, readErr error) bool {
+	return c.store.bodyLost(ctx, id, readErr, func(ctx context.Context) error {
+		return c.checkAccess(WithLiveAccess(ctx))
+	})
+}
+
 func normalizeFolder(folder string) (string, error) {
 	folder = strings.TrimSpace(folder)
 	if folder == "" {
@@ -246,7 +263,7 @@ func (c *Client) GetMessageBodies(ctx context.Context, folder string, uids []int
 		}
 		// One body the bucket does not give must not cost the caller the others.
 		if errors.Is(err, errUnavailable) && ctx.Err() == nil {
-			out[uid] = imapadapter.MessageContent{Unavailable: true, Lost: c.store.bodyLost(ctx, int64(uid), err)}
+			out[uid] = imapadapter.MessageContent{Unavailable: true, Lost: c.bodyLost(ctx, int64(uid), err)}
 			continue
 		}
 		if err != nil && !errors.Is(err, imapadapter.ErrMalformedMIME) && !errors.Is(err, mailmsg.ErrMessageTooLarge) {
@@ -360,7 +377,7 @@ func (c *Client) ListUnreadInbox(ctx context.Context, checkpoint string) ([]imap
 		if errors.Is(err, ErrNotFound) {
 			continue
 		}
-		lost := err != nil && c.store.bodyLost(ctx, m.ID, err)
+		lost := err != nil && c.bodyLost(ctx, m.ID, err)
 		// Hand over the mail before an unreadable body; the checkpoint stays before it.
 		if errors.Is(err, errUnavailable) && !lost && len(out) > 0 {
 			break
@@ -437,7 +454,7 @@ func (c *Client) FetchHeaderFields(ctx context.Context, folder string, uids []in
 			continue
 		}
 		raw, err := read(i, batchBytes-used)
-		if errors.Is(err, ErrNotFound) || errors.Is(err, mailmsg.ErrMessageTooLarge) || err != nil && c.store.bodyLost(ctx, int64(uid), err) {
+		if errors.Is(err, ErrNotFound) || errors.Is(err, mailmsg.ErrMessageTooLarge) || err != nil && c.bodyLost(ctx, int64(uid), err) {
 			continue
 		}
 		if err != nil {
@@ -591,7 +608,7 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit,
 				if vol.NoAnswer(err) {
 					unanswered++
 				}
-				if c.store.bodyLost(ctx, m.ID, err) {
+				if c.bodyLost(ctx, m.ID, err) {
 					*lost++
 				} else {
 					incomplete = fmt.Errorf("%w: %w", imapadapter.ErrIncomplete, err)

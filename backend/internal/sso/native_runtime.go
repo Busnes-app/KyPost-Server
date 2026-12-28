@@ -57,6 +57,6 @@ func AdmitUserMailbox(ctx context.Context, nativeMode bool, settings *Store, lif
 	if !current.Enabled {
 		return NativeAssignment{}, true, ErrNativeProvisioning
 	}
-	a, err = life.AdmitOpenMailbox(ctx, stateRoot, current.IssuerURL, userID, cmp.Or(mailboxID, userID), accounts, held)
+	a, err = life.admitOpenMailbox(ctx, stateRoot, current.IssuerURL, userID, cmp.Or(mailboxID, userID), accounts, &u, held)
 	return a, true, err
 }

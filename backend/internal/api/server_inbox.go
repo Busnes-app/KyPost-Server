@@ -814,7 +814,7 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 	// this caller first saw it arrives as New.
 	// Sorter state is the primary's; extra mailbox IDs would collide in it.
 	if !selectedExtraMailbox(ctx) {
-		s.learnFromSyncedKeywords(userID, cacheKey, append(slices.Clone(result.New), result.Updated...))
+		s.learnFromSyncedKeywords(ctx, userID, cacheKey, append(slices.Clone(result.New), result.Updated...))
 	}
 
 	needBodies := make([]int, 0, len(result.New))
@@ -1448,7 +1448,7 @@ func (s *Server) handleInboxActions(w http.ResponseWriter, r *http.Request) {
 	// would collide in it.
 	inbox := mailbox == "" || strings.EqualFold(mailbox, "INBOX")
 	if ac, ok := authFromContext(r); ok && len(labelled) > 0 && ac.Mailbox == "" && inbox {
-		s.learnFromLabelAction(ac.UserID, keyword, labelled)
+		s.learnFromLabelAction(r.Context(), ac.UserID, keyword, labelled)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{

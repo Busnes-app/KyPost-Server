@@ -126,7 +126,7 @@ func (s *Store) ReplacedDuringLossCheckForTest(ctx context.Context, replace func
 	if err := s.clearLoss(ctx, missing[0]); err != nil {
 		return err
 	}
-	s.bodyLost(ctx, missing[0].id, fmt.Errorf("%w: %w", errUnavailable, fs.ErrNotExist))
+	s.bodyLost(ctx, missing[0].id, fmt.Errorf("%w: %w", errUnavailable, fs.ErrNotExist), nil)
 	return nil
 }
 

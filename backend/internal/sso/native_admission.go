@@ -43,17 +43,26 @@ var admitFenceHook func(released bool)
 // fence on ctx, primary-mailbox admission runs inside a single READ COMMITTED
 // READ ONLY transaction holding pg_advisory_xact_lock_shared(fence:sso-lifecycle).
 func (s *LifecycleStore) AdmitOpenMailbox(ctx context.Context, stateRoot, issuer, userID, mailboxID string, accounts *users.Store, held *mailbox.Prepared) (NativeAssignment, error) {
+	return s.admitOpenMailbox(ctx, stateRoot, issuer, userID, mailboxID, accounts, nil, held)
+}
+
+// hint is the account's own row as the caller has just read it from accounts, nil to read it
+// here. Only admitOpenMailboxShared uses it, which checks it against the live row.
+func (s *LifecycleStore) admitOpenMailbox(ctx context.Context, stateRoot, issuer, userID, mailboxID string, accounts *users.Store, hint *users.User, held *mailbox.Prepared) (NativeAssignment, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if shared, err := dbbackend.ServesShared(ctx); err != nil {
 		return NativeAssignment{}, err
 	} else if shared && !s.offline && mailboxID == userID && !state.HasHeldFence(ctx) {
-		// The sign-in identity comes from the account's own row, never from the caller.
-		u, err := accounts.Get(userID)
-		if err != nil {
-			return NativeAssignment{}, err
+		// The sign-in identity comes from the account's own row, never from a request.
+		if hint == nil {
+			u, err := accounts.Get(userID)
+			if err != nil {
+				return NativeAssignment{}, err
+			}
+			hint = &u
 		}
-		return s.admitOpenMailboxShared(ctx, stateRoot, issuer, u, mailboxID)
+		return s.admitOpenMailboxShared(ctx, stateRoot, issuer, *hint, mailboxID)
 	}
 	if a, handled, err := s.admitOpenMailboxTablePG(ctx, stateRoot, issuer, userID, mailboxID); handled {
 		return a, err
