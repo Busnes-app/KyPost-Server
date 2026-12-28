@@ -85,6 +85,19 @@ func TestPostgresReceiptCustodyAndVerification(t *testing.T) {
 			t.Fatalf("API privilege check for %q: %v", stmt, err)
 		}
 	}
+	// A stray right to change any receipt table, even one column, stops the start.
+	var apiRole string
+	if err := db.QueryRow("SELECT current_user").Scan(&apiRole); err != nil {
+		t.Fatal(err)
+	}
+	for _, right := range []string{"INSERT ON kypost_receipt.receipt_signers", "DELETE ON kypost_receipt.receipt_target",
+		"UPDATE (lease_until) ON kypost_receipt.receipt_signers", "UPDATE (state) ON " + table} {
+		mustExec(t, s.db, "GRANT "+right+" TO "+apiRole)
+		if err := CheckAPI(ctx, db); err == nil {
+			t.Fatalf("accepted an API role with %s", right)
+		}
+		mustExec(t, s.db, "REVOKE "+right+" FROM "+apiRole)
+	}
 	if err := s.CheckAPIView(ctx, db); err != nil {
 		t.Fatal(err)
 	}
@@ -148,8 +161,8 @@ func TestPostgresReceiptCustodyAndVerification(t *testing.T) {
 	check(at(now.Add(-30*24*time.Hour-time.Second), correct), message.Binding, false)
 	check(at(now.Add(6*time.Minute), correct), message.Binding, false)
 	exec("UPDATE "+table+" SET state='verify_only', last_signed_t=$1", now.Add(-10*time.Minute))
-	check(at(now.Add(-6*time.Minute), correct), message.Binding, true)
-	check(at(now.Add(-4*time.Minute), correct), message.Binding, false)
+	check(at(now.Add(-10*time.Minute), correct), message.Binding, true)
+	check(at(now.Add(-10*time.Minute+2*time.Second), correct), message.Binding, false)
 	for _, state := range []string{"published", "retired", "revoked"} {
 		exec("UPDATE "+table+" SET state=$1", state)
 		check(headers[0], message.Binding, false)
@@ -262,10 +275,14 @@ func TestPostgresReceiptKeyPerServer(t *testing.T) {
 	first, api, root := pgSigner(t)
 	second := cellSigner(t, root)
 	ctx := t.Context()
-	// Neither the new key nor its cutoff may be lost in a crash, whatever the role's default is.
+	// No change may be lost in a crash, whatever the role's default is. The fixture's own changes obey it too.
+	root.SetMaxOpenConns(1)
+	mustExec(t, root, `SET synchronous_commit = on`)
 	mustExec(t, root, `CREATE FUNCTION public.receipt_durable() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
 	    IF current_setting('synchronous_commit') <> 'on' THEN RAISE 'key change without a durable commit'; END IF; RETURN NEW; END $$;
 	    CREATE TRIGGER receipt_durable BEFORE INSERT OR UPDATE ON kypost_receipt.receipt_verify_keys
+	    FOR EACH ROW EXECUTE FUNCTION public.receipt_durable();
+	    CREATE TRIGGER receipt_durable BEFORE INSERT OR UPDATE ON kypost_receipt.receipt_signers
 	    FOR EACH ROW EXECUTE FUNCTION public.receipt_durable()`)
 	for _, s := range []*Signer{first, second} {
 		s.db.SetMaxOpenConns(1)
@@ -305,10 +322,10 @@ func TestPostgresReceiptKeyPerServer(t *testing.T) {
 		t.Fatalf("a key without a live server is %q, cutoff %v at %v", state, cutoff, now)
 	}
 	checkReceipt(t, api, fromSecond, true)
-	// Past the cutoff but inside the general future window: only the cutoff can refuse it.
+	// Just past the cutoff: a stolen key gets no allowance.
 	mustExec(t, root, `UPDATE kypost_receipt.receipt_verify_keys SET last_signed_t=last_signed_t-interval '10 seconds' WHERE kid=$1`, b.KeyID)
 	late := b
-	late.Time = cutoff.Time.Add(clockSkew - 5*time.Second).Unix()
+	late.Time = cutoff.Time.Add(-8 * time.Second).Unix()
 	header, err := sign(late, stale)
 	if err != nil {
 		t.Fatal(err)
@@ -333,6 +350,17 @@ func TestPostgresReceiptKeyPerServer(t *testing.T) {
 	}
 	checkReceipt(t, api, fromSecond, false)
 	checkReceipt(t, api, fromFirst, true)
+
+	// A lease that ran out is not revived, even before anybody noticed: its key still says active.
+	mustExec(t, root, `UPDATE kypost_receipt.receipt_signers SET lease_until=clock_timestamp() WHERE signer_id=$1`, first.id)
+	if d, _ := stampOne(t, first); d.KeyID == a.KeyID {
+		t.Fatal("a server went on with an expired lease")
+	}
+	checkReceipt(t, api, fromFirst, true)
+	if err := first.Revoke(ctx, a.KeyID); err != nil {
+		t.Fatal(err)
+	}
+	checkReceipt(t, api, fromFirst, false)
 }
 
 // A server gets its key and its lease together or not at all, and never signs with an unpublished key.

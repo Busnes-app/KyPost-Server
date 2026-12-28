@@ -124,9 +124,7 @@ func (s *Signer) Install(ctx context.Context, apiRole string) error {
 	})
 }
 
-const writable = `pg_catalog.has_table_privilege(%s,'kypost_receipt.receipt_verify_keys','INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER,REFERENCES')`
-
-// CheckAPI rejects roles with a path to change receipt keys. Hosted KyPost
+// CheckAPI rejects roles with a path to change receipt keys or leases. Hosted KyPost
 // calls it at startup using the same credential as its future intent writes.
 func CheckAPI(ctx context.Context, db *sql.DB) error {
 	var safe bool
@@ -138,9 +136,12 @@ func CheckAPI(ctx context.Context, db *sql.DB) error {
 	    AND NOT EXISTS (
 	        SELECT 1 FROM pg_catalog.pg_roles r
 	        WHERE pg_catalog.pg_has_role(current_user,r.oid,'SET')
-	          AND (r.rolsuper OR r.rolcreaterole OR `+fmt.Sprintf(writable, "r.oid")+`
-	            OR pg_catalog.has_any_column_privilege(r.oid,'kypost_receipt.receipt_verify_keys','INSERT,UPDATE,REFERENCES')
-	            OR pg_catalog.has_schema_privilege(r.oid,'kypost_receipt','CREATE'))
+	          AND (r.rolsuper OR r.rolcreaterole
+	            OR pg_catalog.has_schema_privilege(r.oid,'kypost_receipt','CREATE')
+	            OR EXISTS (SELECT 1 FROM pg_catalog.pg_class c
+	                WHERE c.relnamespace='kypost_receipt'::pg_catalog.regnamespace AND c.relkind='r'
+	                  AND (pg_catalog.has_table_privilege(r.oid,c.oid,'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER,REFERENCES')
+	                    OR pg_catalog.has_any_column_privilege(r.oid,c.oid,'INSERT,UPDATE,REFERENCES'))))
 	    )`).Scan(&safe)
 	if err != nil || !safe {
 		return errors.New("hosted receipt verification requires a direct login as a SELECT-only key-table role and installed signer schema")
@@ -168,6 +169,11 @@ func (s *Signer) transaction(ctx context.Context, shared bool, f func(*sql.Tx) e
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	// No key, lease, cutoff or revocation may be lost in a crash after this commit returned, even when the
+	// signer role has a weaker default.
+	if _, err := tx.ExecContext(ctx, `SET LOCAL synchronous_commit = on`); err != nil {
+		return err
+	}
 	if err := lock(ctx, tx, rotationLock, shared); err != nil {
 		return err
 	}
@@ -304,10 +310,6 @@ func (s *Signer) renew(ctx context.Context) error {
 	}
 	kid := randomID()
 	err = s.transaction(ctx, true, func(tx *sql.Tx) error {
-		// No receipt may outlive the row that verifies it, even when the signer role has a weaker default.
-		if _, err := tx.ExecContext(ctx, `SET LOCAL synchronous_commit = on`); err != nil {
-			return err
-		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO kypost_receipt.receipt_verify_keys (kid,public_key,state,published_at,activated_at)
 		    VALUES ($1,$2,'active',clock_timestamp(),clock_timestamp())`, kid, public); err != nil {
 			return err
@@ -326,13 +328,15 @@ func (s *Signer) renew(ctx context.Context) error {
 	return nil
 }
 
+// use renews the lease and signs. A lease that has expired is never revived: that key may end at any time.
+// The shared lock keeps the key as it is until the commit, and without that commit no signature leaves.
 func (s *Signer) use(ctx context.Context, stamp func(string, ed25519.PrivateKey, time.Time) error) error {
 	return s.transaction(ctx, true, func(tx *sql.Tx) error {
 		var now time.Time
-		err := tx.QueryRowContext(ctx, `INSERT INTO kypost_receipt.receipt_signers (signer_id,active_kid,lease_until)
-		    SELECT $1,kid,clock_timestamp()+$3*interval '1 second' FROM kypost_receipt.receipt_verify_keys
-		    WHERE kid=$2 AND public_key=$4 AND state='active'
-		    ON CONFLICT (signer_id) DO UPDATE SET active_kid=excluded.active_kid,lease_until=excluded.lease_until
+		err := tx.QueryRowContext(ctx, `UPDATE kypost_receipt.receipt_signers s SET lease_until=clock_timestamp()+$3*interval '1 second'
+		    FROM kypost_receipt.receipt_verify_keys k
+		    WHERE s.signer_id=$1 AND s.active_kid=$2 AND s.lease_until > clock_timestamp()
+		      AND k.kid=s.active_kid AND k.public_key=$4 AND k.state='active'
 		    RETURNING clock_timestamp()`, s.id, s.kid, leaseSeconds, s.key.Public().(ed25519.PublicKey)).Scan(&now)
 		if errors.Is(err, sql.ErrNoRows) {
 			return errNoKey
@@ -348,11 +352,6 @@ func (s *Signer) use(ctx context.Context, stamp func(string, ed25519.PrivateKey,
 func (s *Signer) Maintain(ctx context.Context) error {
 	var actions []struct{ kid, state string }
 	err := s.transaction(ctx, false, func(tx *sql.Tx) error {
-		// Never let this commit return before the cutoff reaches durable WAL,
-		// even when the signer role has a weaker session default.
-		if _, err := tx.ExecContext(ctx, `SET LOCAL synchronous_commit = on`); err != nil {
-			return err
-		}
 		_, err := tx.ExecContext(ctx, `DELETE FROM kypost_receipt.receipt_signers WHERE lease_until <= clock_timestamp()`)
 		if err != nil {
 			return err
@@ -456,7 +455,8 @@ func verify(ctx context.Context, tx *sql.Tx, header string, binding Binding, fre
 	}
 	if !active.Valid || state != "active" && state != "verify_only" ||
 		time.Unix(p.Time, 0).Before(active.Time.Add(-clockSkew)) ||
-		state == "verify_only" && (!last.Valid || time.Unix(p.Time, 0).After(last.Time.Add(clockSkew))) ||
+		// Signing times and the cutoff come from the same database clock, so the cutoff needs no allowance.
+		state == "verify_only" && (!last.Valid || time.Unix(p.Time, 0).After(last.Time)) ||
 		!verifySignature(p.Time, now, fresh, public, raw, sig) {
 		return Payload{}, ErrInvalid
 	}
