@@ -401,12 +401,21 @@ func (s *Server) applyVerifiedSync(w http.ResponseWriter, r *http.Request, setti
 		if err != nil || event.Type != "user.mfa_reset" {
 			return fence, err
 		}
+		// Whoever signed in again since the reset keeps that sign-in, unless the same event also
+		// changes their role, ends their access or pauses it.
+		cutoff, newer := time.Now().Unix()+31, newerSignIn(nil)
+		if at, ok := resetTime(body); ok && !fence && *u.Active && !paused {
+			cutoff = at + resetClockSkew + 1 // the first second that is kept
+			newer = func(id sso.SessionIdentity) bool {
+				return id.Issuer == settings.IssuerURL && id.Subject == u.ID && id.IssuedAt.Unix() >= cutoff
+			}
+		}
 		existing, err := s.users.GetBySSOSubIssuer(settings.IssuerURL, u.ID)
 		if errors.Is(err, users.ErrNotFound) {
-			if err := s.ssoLifecycle.RaiseDirectoryTokenFenceHeld(ctx, settings.IssuerURL, u.ID, *u.Active, time.Now().Unix()+31); err != nil {
+			if err := s.ssoLifecycle.RaiseDirectoryTokenFenceHeld(ctx, settings.IssuerURL, u.ID, *u.Active, cutoff); err != nil {
 				return false, err
 			}
-			return true, nil // retain the token fence even before local provisioning
+			return newer == nil, nil // retain the token fence even before local provisioning
 		}
 		if errors.Is(err, users.ErrNativeAccountConflict) {
 			return false, &syncRefusal{http.StatusUnprocessableEntity, errIssuerConflict}
@@ -420,7 +429,7 @@ func (s *Server) applyVerifiedSync(w http.ResponseWriter, r *http.Request, setti
 		// Persist the ID-token revocation fence durably before revoking credentials
 		// so that a request cancellation or partial cleanup failure still leaves
 		// pre-reset ID tokens rejected before any retry.
-		if err := s.ssoLifecycle.RaiseDirectoryTokenFenceHeld(ctx, settings.IssuerURL, u.ID, *u.Active, time.Now().Unix()+31); err != nil {
+		if err := s.ssoLifecycle.RaiseDirectoryTokenFenceHeld(ctx, settings.IssuerURL, u.ID, *u.Active, cutoff); err != nil {
 			return false, err
 		}
 		// Reset transport credentials; the directory identity remains a sign-in path.
@@ -428,13 +437,14 @@ func (s *Server) applyVerifiedSync(w http.ResponseWriter, r *http.Request, setti
 		if why == credentialsChanged {
 			why = credentialsResetRemotely
 		}
-		if err := s.revokeUserCredentialsHeld(ctx, existing, "", true, why, false, nil, nil); err != nil {
+		if err := s.revokeUserCredentialsHeld(ctx, existing, "", true, why, newer, false, nil, nil); err != nil {
 			return false, err
 		}
 		if s.afterMFAResetCleanup != nil {
 			s.afterMFAResetCleanup()
 		}
-		return true, nil
+		// true raises the fence once more, to now + 31. With the reset's own time it stands already.
+		return newer == nil, nil
 	})
 	var refusal *syncRefusal
 	switch {
@@ -450,6 +460,20 @@ func (s *Server) applyVerifiedSync(w http.ResponseWriter, r *http.Request, setti
 	}
 	s.logger.Info("directory event "+status, "event_id", event.ID, "revision", strconv.FormatInt(revision, 10))
 	return status, true
+}
+
+// resetClockSkew is how many seconds after a reset a sign-in still counts as older, since each
+// KyIdentity server dates by its own clock (KyIdentity's docs/PROVISIONING.md).
+const resetClockSkew = 10
+
+// resetTime is when a two-step reset took place, by KyIdentity's clock (ky_event_at). false: an
+// older KyIdentity sent none, or it is no time a reset can have; then everything ends.
+func resetTime(body []byte) (int64, bool) {
+	var event struct {
+		At int64 `json:"ky_event_at"`
+	}
+	err := json.Unmarshal(body, &event)
+	return event.At, err == nil && event.At > 0 && event.At <= time.Now().Unix()+resetClockSkew
 }
 
 // verifySyncEvent checks the syncauth signature against the pairing secret and
