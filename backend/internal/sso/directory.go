@@ -527,8 +527,11 @@ func (s *LifecycleStore) ApplyDirectoryErasureHeld(
 			return "", err
 		}
 	}
-	// The erasure is recorded, so the directory entry keeps only the revision fence.
-	status, err := s.applyDirectoryHeld(ctx, issuer, removal, resource.ID, revision, digest, *resource.Active, nil, func() (bool, error) {
+	stored := &resource
+	if resource.Erased { // it is recorded now, so the entry keeps only the revision fence
+		stored = nil
+	}
+	status, err := s.applyDirectoryHeld(ctx, issuer, removal, resource.ID, revision, digest, *resource.Active, stored, func() (bool, error) {
 		return apply(ctx)
 	})
 	if errors.Is(err, ErrDirectoryConflict) {

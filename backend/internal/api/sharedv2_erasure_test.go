@@ -471,7 +471,11 @@ func TestSharedOrgErasureWithLatePeople(t *testing.T) {
 				if !known || d.Resource != nil || d.Active || d.Revision == 0 || subjectOrgRow(t, x.srv, x.db, sub) != c.org {
 					t.Errorf("%s: known %v, %+v, org %q", sub, known, d, subjectOrgRow(t, x.srv, x.db, sub))
 				}
-				if n := x.e.Int(t, `SELECT (SELECT count(*) FROM kypost_native_authority.directory_primary_emails WHERE subject = $1) + (SELECT count(*) FROM kypost_native_authority.accounts WHERE subject = $1) + (SELECT count(*) FROM kypost_volumes.accounts WHERE subject = $1)`, sub); n != 0 {
+				var kept int64
+				if sub == x.a.SSOSub {
+					kept = 1 // the ledger's inactive account, which stays
+				}
+				if n := x.e.Int(t, `SELECT (SELECT count(*) FROM kypost_native_authority.directory_primary_emails WHERE subject = $1) + (SELECT count(*) FROM kypost_native_authority.accounts WHERE subject = $1) + (SELECT count(*) FROM kypost_volumes.accounts WHERE subject = $1)`, sub); n != kept {
 					t.Errorf("%s: %d rows are left", sub, n)
 				}
 			}
@@ -495,10 +499,19 @@ func TestSharedOrgErasureWithLatePeople(t *testing.T) {
 			scrubbed("late")
 			// As an event was stored before: with everything that it says.
 			event("user.updated", "stored", true)
-			_, err := x.e.Super.Exec(ctx, `UPDATE kypost_native_authority.directory SET resource = (SELECT resource FROM kypost_native_authority.directory WHERE subject = $1) WHERE subject = 'stored'`, x.b.SSOSub)
-			check(x.orgFixture, err)
-			_, err = x.e.Super.Exec(ctx, `INSERT INTO kypost_native_authority.directory_primary_emails (fold, issuer, subject) VALUES ('stored@signin.test', $1, 'stored')`, issuer)
-			check(x.orgFixture, err)
+			people := []string{"late", "late-gone", "stored"}
+			if c.org == orgA {
+				people = append(people, x.a.SSOSub) // somebody whom the order names
+			}
+			for _, sub := range people[2:] {
+				tag, err := x.e.Super.Exec(ctx, `UPDATE kypost_native_authority.directory SET resource = (SELECT resource FROM kypost_native_authority.directory WHERE subject = $1) WHERE subject = $2`, x.b.SSOSub, sub)
+				check(x.orgFixture, err)
+				if tag.RowsAffected() != 1 {
+					t.Fatal("no directory entry of", sub)
+				}
+				_, err = x.e.Super.Exec(ctx, `INSERT INTO kypost_native_authority.directory_primary_emails (fold, issuer, subject) VALUES ($2 || '@signin.test', $1, $2)`, issuer, sub)
+				check(x.orgFixture, err)
+			}
 
 			// Nobody may erase an account without an order that names it.
 			check(x.orgFixture, tenancy.BindUser(ctx, x.db, "unsigned", c.org))
@@ -508,14 +521,14 @@ func TestSharedOrgErasureWithLatePeople(t *testing.T) {
 			if _, done := state(); done || userOrgRow(t, x.db, "unsigned") != c.org {
 				t.Fatal("the erasure went on with an account that the order doesn't name")
 			}
-			_, err = x.e.Super.Exec(ctx, `DELETE FROM kypost_tenancy.user_orgs WHERE user_id = 'unsigned'`)
+			_, err := x.e.Super.Exec(ctx, `DELETE FROM kypost_tenancy.user_orgs WHERE user_id = 'unsigned'`)
 			check(x.orgFixture, err)
 
 			check(x.orgFixture, x.srv.runPurges(ctx, time.Now()))
 			if _, done := state(); !done {
 				t.Fatal("the erasure doesn't end")
 			}
-			for _, sub := range []string{"late", "late-gone", "stored"} {
+			for _, sub := range people {
 				scrubbed(sub)
 			}
 			// The same after the end.

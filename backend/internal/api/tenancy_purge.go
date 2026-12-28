@@ -384,28 +384,25 @@ func (s *Server) purgePass(ctx context.Context, scope tenancy.PurgeScope) error 
 // purgeLatePeople finishes what came after the order was signed, on the shared_v2 layout. The
 // signed entries are fixed, so nothing is added to them. A directory event may still name
 // somebody of the organisation for the first time: it binds them to it for good
-// (subject_orgs) and stores their directory entry, but makes no account and no mailbox.
-// Their entry is scrubbed here, and they count in the final check. An account or a mailbox
-// that the order doesn't name is an error: nobody may erase it without an order.
+// (subject_orgs) and stores their directory entry, but makes no account and no mailbox. An
+// event of an earlier version may also have stored the entry of somebody whom the order names
+// again, after the daemon's pass. So everybody's entry is scrubbed here, and all count in the
+// final check. An account or a mailbox that the order doesn't name is an error: nobody may
+// erase it without an order.
 func (s *Server) purgeLatePeople(ctx context.Context, scope tenancy.PurgeScope, snap, fresh tenancy.PurgeSnapshot) (tenancy.PurgeSnapshot, error) {
 	signed := snap
 	signed.Subjects = fresh.Subjects
 	if !snapshotContains(signed, fresh) || scope.Subject != "" && !snapshotContains(snap, fresh) {
 		return snap, errPurgeUnsigned
 	}
-	var late []tenancy.Subject
 	for _, subject := range fresh.Subjects {
 		if !slices.Contains(snap.Subjects, subject) {
-			late = append(late, subject)
+			snap.Subjects = append(snap.Subjects, subject)
 		}
 	}
-	if len(late) == 0 {
-		return snap, nil
-	}
-	if err := s.ssoLifecycle.PurgeLatePeople(ctx, purgeOwners(late, false)); err != nil && !errors.Is(err, sso.ErrNoNativeLedger) {
+	if err := s.ssoLifecycle.PurgeLatePeople(ctx, purgeOwners(snap.Subjects, false)); err != nil && !errors.Is(err, sso.ErrNoNativeLedger) {
 		return snap, err
 	}
-	snap.Subjects = slices.Concat(snap.Subjects, late)
 	return snap, nil
 }
 
@@ -1006,6 +1003,7 @@ func (s *Server) eraseMember(w http.ResponseWriter, r *http.Request, issuer stri
 
 		var beginFailed bool
 		scope := tenancy.PurgeScope{Org: org, Subject: u.ID}
+		u.Erased = org != s.staffOrg // beginPurgeHeld records nothing for the staff org
 		status, err := s.ssoLifecycle.ApplyDirectoryErasureHeld(fctx, issuer, event, u, digest,
 			func(ctx context.Context) error {
 				if eraseBeforePurgeHook != nil {

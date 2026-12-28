@@ -70,6 +70,23 @@ func TestDeletedOrgStoresNoProfile(t *testing.T) {
 	}
 }
 
+// TestStaffErasureKeepsTheEntry: nobody of the staff organisation is purged, so a
+// user.erased for one of them ends their access and changes no more than a removal does.
+func TestStaffErasureKeepsTheEntry(t *testing.T) {
+	px := newPurgeFixture(t)
+	if w := postDirectory(t, px.srv, testSyncKey, "user.erased", "ev-staff-erased", 9, orgUser("staff-gone", staffOrg, false)); w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body)
+	}
+	d, known, err := px.srv.ssoLifecycle.Directory(px.srv.ssoStore.Load().IssuerURL, "staff-gone")
+	check(px.orgFixture, err)
+	if !known || d.Active || d.Resource == nil {
+		t.Errorf("known %v, %+v", known, d)
+	}
+	if done, err := tenancy.Purged(t.Context(), px.db, staffOrg, "staff-gone"); err != nil || done {
+		t.Error("a purge is recorded for the staff organisation", err)
+	}
+}
+
 func checkMemberErasure(t *testing.T, px *purgeFixture, purge func(context.Context) error) {
 	t.Helper()
 	ctx := context.Background()
