@@ -10,6 +10,8 @@ import (
 	"errors"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 )
 
 // MaxAddressKeys is how many records an account can ever have. Webmail's MAX_ANSWER counts on it.
@@ -116,7 +118,7 @@ func (s *Store) PublishedAddressKey(ctx context.Context, address string) (k Addr
 }
 
 func (s *Store) addressKeys(ctx context.Context, q string, args ...any) (out []AddressKey, err error) {
-	err = s.stx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+	err = s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		rows, err := tx.Query(ctx, q, append([]any{s.org(), s.sid()}, args...)...)
 		if err != nil {
 			return err

@@ -40,7 +40,7 @@ func TestIsCleanReadQuery(t *testing.T) {
 	}
 }
 
-func TestAfterReleaseLightVsFullReset(t *testing.T) {
+func TestAfterReleaseResets(t *testing.T) {
 	rawURL := os.Getenv("KYPOST_TEST_DATABASE_URL")
 	if rawURL == "" {
 		t.Skip("KYPOST_TEST_DATABASE_URL not set")
@@ -71,16 +71,19 @@ func TestAfterReleaseLightVsFullReset(t *testing.T) {
 		}
 	}
 
-	// Clean standalone read on both read-only and read-write connectors uses lightResetSQL.
+	// A connection's first plain read is reset like any borrow; the next takes its reset along.
 	for name, db := range map[string]*sql.DB{"ro": roDB, "rw": rwDB} {
-		beforeLight, beforeFull := lightResetCount.Load(), fullResetCount.Load()
-		var n int
-		if err := db.QueryRowContext(ctx, "SELECT 1").Scan(&n); err != nil || n != 1 {
-			t.Fatalf("%s clean read: n=%d err=%v", name, n, err)
-		}
-		waitIdle()
-		if gotLight, gotFull := lightResetCount.Load()-beforeLight, fullResetCount.Load()-beforeFull; gotLight != 1 || gotFull != 0 {
-			t.Fatalf("%s clean read: light=%d full=%d, want 1 and 0", name, gotLight, gotFull)
+		read := "SELECT 1 -- " + name
+		for i := range int64(2) {
+			beforeNone, beforeFull := noResetCount.Load(), fullResetCount.Load()
+			var n int
+			if err := db.QueryRowContext(ctx, read).Scan(&n); err != nil || n != 1 {
+				t.Fatalf("%s clean read: n=%d err=%v", name, n, err)
+			}
+			waitIdle()
+			if gotNone, gotFull := noResetCount.Load()-beforeNone, fullResetCount.Load()-beforeFull; gotNone != i || gotFull != 1-i {
+				t.Fatalf("%s clean read %d: none=%d full=%d, want %d and %d", name, i+1, gotNone, gotFull, i, 1-i)
+			}
 		}
 		// Verify session returned unscoped and read-write.
 		raw, err := p.Acquire(ctx)
@@ -93,18 +96,18 @@ func TestAfterReleaseLightVsFullReset(t *testing.T) {
 		raw.Release()
 		waitIdle()
 		if err1 != nil || err2 != nil || sp != Unscoped || ro != "off" {
-			t.Fatalf("%s after light reset: search_path=%q ro=%q errs=(%v,%v)", name, sp, ro, err1, err2)
+			t.Fatalf("%s after the reset: search_path=%q ro=%q errs=(%v,%v)", name, sp, ro, err1, err2)
 		}
 	}
 
 	// Non-clean paths MUST fall back to full resetSQL.
 	assertFull := func(name string, fn func()) {
 		t.Helper()
-		beforeLight, beforeFull := lightResetCount.Load(), fullResetCount.Load()
+		beforeNone, beforeFull := noResetCount.Load(), fullResetCount.Load()
 		fn()
 		waitIdle()
-		if gotLight, gotFull := lightResetCount.Load()-beforeLight, fullResetCount.Load()-beforeFull; gotLight != 0 || gotFull < 1 {
-			t.Fatalf("%s: light=%d full=%d, want 0 and >=1", name, gotLight, gotFull)
+		if gotNone, gotFull := noResetCount.Load()-beforeNone, fullResetCount.Load()-beforeFull; gotNone != 0 || gotFull < 1 {
+			t.Fatalf("%s: none=%d full=%d, want 0 and >=1", name, gotNone, gotFull)
 		}
 	}
 

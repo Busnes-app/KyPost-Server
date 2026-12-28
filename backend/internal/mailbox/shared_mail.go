@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 )
@@ -32,7 +33,7 @@ func noRows(err error) error {
 }
 
 func (s *Store) reportCopyShared(ctx context.Context, id int64) (cid string, err error) {
-	err = s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+	err = s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		return noRows(tx.QueryRow(ctx, `SELECT copy_id FROM kypost_mail.messages
  WHERE org_id = $1 AND mailbox_id = $2 AND id = $3 AND body_state > 0`, s.org(), s.mbx(), id).Scan(&cid))
 	})
@@ -130,7 +131,7 @@ func (s *Store) moveShared(ctx context.Context, tx pgx.Tx, id int64, folder, tar
 }
 
 func (s *Store) sharedJunkRevisionShared(ctx context.Context, member, folder string, id int64) (rev int64, err error) {
-	err = s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+	err = s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		return noRows(tx.QueryRow(ctx, `SELECT (SELECT COALESCE(max(revision), 0) FROM kypost_mail.changes WHERE org_id = $1 AND mailbox_id = $2)
  FROM kypost_mail.messages AS m
  JOIN kypost_mail.shared_reads AS r ON r.org_id = m.org_id AND r.mailbox_id = m.mailbox_id AND r.message_id = m.id
@@ -146,7 +147,7 @@ const sharedGrantJoin = ` FROM kypost_mail.shared_reads AS r
 
 func (s *Store) listSharedShared(ctx context.Context, member, folder string, before int64, limit int) ([]Message, error) {
 	out := []Message{}
-	err := s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		rows, err := tx.Query(ctx, `SELECT m.id, m.sender, m.at_utc, m.seen`+sharedGrantJoin+`
  AND m.folder = $4 AND ($5::bigint = 0 OR r.message_id < $5) ORDER BY r.message_id DESC LIMIT $6`,
 			s.org(), s.mbx(), member, folder, before, limit)
@@ -167,7 +168,7 @@ func (s *Store) listSharedShared(ctx context.Context, member, folder string, bef
 }
 
 func (s *Store) sharedFoldersShared(ctx context.Context, member string) (out []string, err error) {
-	err = s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+	err = s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		rows, err := tx.Query(ctx, `SELECT DISTINCT m.folder`+sharedGrantJoin+` ORDER BY m.folder LIMIT 1000`, s.org(), s.mbx(), member)
 		if err != nil {
 			return err
@@ -196,7 +197,7 @@ func (s *Store) dropReadsShared(ctx context.Context, member string) error {
 }
 
 func (s *Store) readGrantsShared(ctx context.Context, member string) (n int, err error) {
-	err = s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+	err = s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		return tx.QueryRow(ctx, `SELECT count(*) FROM kypost_mail.shared_reads WHERE org_id = $1 AND mailbox_id = $2 AND member = $3`, s.org(), s.mbx(), member).Scan(&n)
 	})
 	return n, err
@@ -207,7 +208,7 @@ func (s *Store) readGrantsShared(ctx context.Context, member string) (n int, err
 func (s *Store) rawSharedShared(ctx context.Context, member, folder string, id int64) ([]byte, error) {
 	limit := s.limits.MessageBytes
 	var b storedBody
-	err := s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		var size int64
 		var err error
 		b, size, err = scanBody(tx.QueryRow(ctx, `SELECT m.id, m.copy_id, m.size_bytes,
@@ -241,7 +242,7 @@ func (s *Store) importVerdictsShared(ctx context.Context, id int64) ([]ImportVer
 		where = ` AND v.message_id = $3`
 	}
 	includePlainMeta := s.objects == nil && id == 0
-	err := s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		args := []any{s.org(), s.mbx()}
 		if id > 0 {
 			args = append(args, id)
@@ -297,7 +298,7 @@ func (s *Store) clearImportVerdictShared(ctx context.Context, id int64) error {
 }
 
 func (s *Store) exportCountShared(ctx context.Context, folders []string) (n int, err error) {
-	err = s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+	err = s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		return tx.QueryRow(ctx, `SELECT count(*) FROM kypost_mail.messages
  WHERE org_id = $1 AND mailbox_id = $2 AND folder = ANY ($3) AND body_state > 0`, s.org(), s.mbx(), folders).Scan(&n)
 	})
@@ -306,7 +307,7 @@ func (s *Store) exportCountShared(ctx context.Context, folders []string) (n int,
 
 func (s *Store) exportLeftShared(ctx context.Context, folder string, after int64) (map[string]int, error) {
 	left := map[string]int{}
-	err := s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		clear(left)
 		rows, err := tx.Query(ctx, `SELECT folder, count(*) FROM kypost_mail.messages
  WHERE org_id = $1 AND mailbox_id = $2 AND id > $3 AND body_state > 0 AND ($4 = '' OR folder = $4) GROUP BY folder`, s.org(), s.mbx(), after, folder)
@@ -333,7 +334,7 @@ func (s *Store) exportPageShared(ctx context.Context, folder string, after int64
 	if folder != "" {
 		where, args = "m.folder = $5 AND ", append(args, folder)
 	}
-	err := s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		rows, err := tx.Query(ctx, `SELECT m.id, m.folder, m.at_utc, COALESCE((SELECT r.envelope FROM kypost_mail.receipts AS r
    WHERE r.org_id = $1 AND r.mailbox_id = $2 AND r.message_id = m.id LIMIT 1), ''),
   COALESCE((SELECT i.source_hash FROM kypost_mail.incoming_replacements AS i
@@ -365,7 +366,7 @@ type incomingShared struct {
 }
 
 func (s *Store) replaceableObjectsShared(ctx context.Context, id int64) (out []storedBody, err error) {
-	err = s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+	err = s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		rows, err := tx.Query(ctx, `SELECT object, size, sha256 FROM kypost_mail.bodies
  WHERE org_id = $1 AND mailbox_id = $2 AND (message_id = $3 OR message_id = (SELECT replacement_id FROM kypost_mail.incoming_replacements
   WHERE org_id = $1 AND mailbox_id = $2 AND source_id = $3))`, s.org(), s.mbx(), id)
@@ -572,7 +573,7 @@ func (c *Client) applyIncomingActionShared(ctx context.Context, source imapadapt
 }
 
 func (s *Store) listFolderIDsShared(ctx context.Context, folder string, after int64, limit int) (out []int, err error) {
-	err = s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+	err = s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		rows, err := tx.Query(ctx, `SELECT id FROM kypost_mail.messages
  WHERE org_id = $1 AND mailbox_id = $2 AND folder = $3 AND body_state > 0 AND id > $4 ORDER BY id LIMIT $5`, s.org(), s.mbx(), folder, after, limit)
 		if err != nil {
@@ -720,7 +721,7 @@ func (c *Client) replaceRawCASShared(ctx context.Context, folder string, uid int
 }
 
 func (s *Store) messagesAfterShared(ctx context.Context, after int64, limit int) (out []Ref, err error) {
-	err = s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+	err = s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		rows, err := tx.Query(ctx, `SELECT m.folder, m.id FROM kypost_mail.messages AS m
  WHERE m.org_id = $1 AND m.mailbox_id = $2 AND m.body_state > 0 AND m.id > $3
    AND (EXISTS (SELECT 1 FROM kypost_mail.receipts AS r WHERE r.org_id = $1 AND r.mailbox_id = $2 AND r.message_id = m.id)
@@ -746,7 +747,7 @@ func (s *Store) messagesAfterShared(ctx context.Context, after int64, limit int)
 // trigger-kept counters on its parent row.
 func ReadUsageShared(ctx context.Context, org, mailbox string) (u Usage, err error) {
 	s := &Store{shared: new(mailboxScope(org, mailbox))}
-	err = s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+	err = s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		u, err = s.usageShared(ctx, tx)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrPreparation

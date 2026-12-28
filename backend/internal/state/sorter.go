@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 )
 
 // MaxSorterCorrectionsPerLabel bounds the sorter's training data per label; the
@@ -61,7 +63,7 @@ func (s *Store) SorterPredictions(messageIDs []string) (map[string]string, error
 	}
 	var id, label string
 	if s.shared != nil {
-		err := s.stx(context.Background(), true, false, func(ctx context.Context, tx pgx.Tx) error {
+		err := s.readOne(context.Background(), func(ctx context.Context, tx dbbackend.Reader) error {
 			rows, err := tx.Query(ctx, sharedPredictions, s.org(), s.sid(), messageIDs)
 			if err != nil {
 				return err

@@ -166,7 +166,7 @@ func UnfinishedOutboxShared(ctx context.Context, now time.Time, after MailboxRef
 // lossRowShared is lossRow on the shared layout.
 func (s *Store) lossRowShared(ctx context.Context, id int64) (lossRow, error) {
 	var r lossRow
-	err := s.readShared(ctx, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		return tx.QueryRow(ctx, `SELECT object, size, sha256, missing_since, missing_tries, extract(epoch FROM statement_timestamp())::bigint
  FROM kypost_mail.bodies WHERE org_id = $1 AND mailbox_id = $2 AND message_id = $3`, s.org(), s.mbx(), id).Scan(&r.body.object, &r.body.size, &r.body.sum, &r.since, &r.tries, &r.now)
 	})
@@ -174,7 +174,7 @@ func (s *Store) lossRowShared(ctx context.Context, id int64) (lossRow, error) {
 }
 
 func (s *Store) olderBodiesShared(ctx context.Context, id int64, n int) (out []storedBody, err error) {
-	err = s.readShared(ctx, func(ctx context.Context, tx pgx.Tx) error {
+	err = s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		rows, err := tx.Query(ctx, `SELECT message_id, object, size, sha256 FROM kypost_mail.bodies
  WHERE org_id = $1 AND mailbox_id = $2 AND message_id < $3 AND missing_tries = 0 ORDER BY message_id DESC LIMIT $4`, s.org(), s.mbx(), id, n)
 		if err != nil {
@@ -207,7 +207,7 @@ func (s *Store) countLossShared(ctx context.Context, id int64, r lossRow, tries 
 }
 
 func (s *Store) missingBodiesShared(ctx context.Context) (out []missingBody, err error) {
-	err = s.readShared(ctx, func(ctx context.Context, tx pgx.Tx) error {
+	err = s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		rows, err := tx.Query(ctx, `SELECT message_id, object, size, sha256, missing_tries FROM kypost_mail.bodies
  WHERE org_id = $1 AND mailbox_id = $2 AND missing_tries > 0 ORDER BY message_id`, s.org(), s.mbx())
 		if err != nil {

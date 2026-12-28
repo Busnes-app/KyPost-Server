@@ -5,12 +5,14 @@ import (
 	"errors"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 )
 
 // The shared_v2 side of stored_copies.go.
 
 func (s *Store) storedCopiesAfterShared(ctx context.Context, after int64, limit int) (out []StoredCopy, err error) {
-	err = s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+	err = s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		out = nil
 		rows, err := tx.Query(ctx, `SELECT m.folder, m.id, COALESCE((SELECT c.folder FROM kypost_mail.changes AS c
    WHERE c.org_id = $1 AND c.mailbox_id = $2 AND c.message_id = m.id ORDER BY c.revision LIMIT 1), ''),
@@ -36,7 +38,7 @@ func (s *Store) storedCopiesAfterShared(ctx context.Context, after int64, limit 
 }
 
 func (s *Store) copyGrantedShared(ctx context.Context, id int64) (granted bool, err error) {
-	err = s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+	err = s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		return tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM kypost_mail.shared_reads WHERE org_id = $1 AND mailbox_id = $2 AND message_id = $3)`, s.org(), s.mbx(), id).Scan(&granted)
 	})
 	return granted, err

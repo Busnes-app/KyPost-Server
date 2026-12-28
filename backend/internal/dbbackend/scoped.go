@@ -353,20 +353,7 @@ const BootstrapBegin = "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY"
 // ROLLBACK, so resolving costs no round trip of its own. Until a resolver
 // matches, RLS admits no tenant row. The connection is fully reset on release.
 func BootstrapConn(ctx context.Context, fn func(context.Context, *pgx.Conn) error) error {
-	sel := current()
-	if sel.err != nil {
-		return sel.err
-	}
-	if sel.tenant == "" {
-		return errors.New("dbbackend: bootstrap transactions need PostgreSQL")
-	}
-	mu.Lock()
-	pool, err := sharedLocked(sel.tenant)
-	mu.Unlock()
-	if err != nil {
-		return err
-	}
-	return pgdialect.WithCleanReadOnlyPGX(ctx, pool, func(ctx context.Context, c *pgx.Conn) (bool, error) {
+	return onSharedPool(ctx, "bootstrap transactions", func(ctx context.Context, c *pgx.Conn, _ string) (bool, error) {
 		return false, fn(ctx, c)
 	})
 }

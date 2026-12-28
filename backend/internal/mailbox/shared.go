@@ -224,6 +224,11 @@ func (s *Store) tx(ctx context.Context, readOnly, lock bool, fn func(context.Con
 	return dbbackend.ScopedTx(ctx, *s.shared, dbbackend.TxOptions{ReadOnly: readOnly, Lock: lock}, fn)
 }
 
+// readOne runs fn, which makes one query, in a read-only scoped transaction (dbbackend.ScopedRead).
+func (s *Store) readOne(ctx context.Context, fn func(context.Context, dbbackend.Reader) error) error {
+	return dbbackend.ScopedRead(ctx, *s.shared, fn)
+}
+
 // txSettled is tx for a write under the mailbox lock which the caller would repeat if its commit
 // were taken for failed (pgdialect.Settled).
 func (s *Store) txSettled(ctx context.Context, fn func(context.Context, pgx.Tx) error) error {
@@ -401,7 +406,7 @@ func (s *Store) appendSharedTx(ctx context.Context, a appendShared) (int64, erro
 }
 
 // usageShared reads the trigger-kept counters on the parent row.
-func (s *Store) usageShared(ctx context.Context, tx pgx.Tx) (Usage, error) {
+func (s *Store) usageShared(ctx context.Context, tx dbbackend.Reader) (Usage, error) {
 	var used Usage
 	err := tx.QueryRow(ctx, `SELECT records, payload_bytes FROM kypost_mail.mailboxes WHERE org_id = $1 AND mailbox_id = $2`,
 		s.org(), s.mbx()).Scan(&used.Records, &used.Bytes)
@@ -631,7 +636,7 @@ func (s *Store) rawShared(ctx context.Context, folder string, id, limit int64) (
 // bodyRowShared is rawShared's row read: where the body is, not its bytes.
 func (s *Store) bodyRowShared(ctx context.Context, folder string, id, limit int64) (storedBody, error) {
 	var b storedBody
-	err := s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		var size int64
 		var err error
 		b, size, err = scanBody(tx.QueryRow(ctx, `SELECT m.id, m.copy_id, m.size_bytes,
@@ -657,7 +662,7 @@ func (s *Store) bodyRowShared(ctx context.Context, folder string, id, limit int6
 // it for OpenPGP mail in a body search (spec §3.1 #5).
 func (s *Store) rawManyShared(ctx context.Context, folder string, ids []int64, limit int64) (map[int64]bodyResult, error) {
 	var bodies []storedBody
-	err := s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		rows, err := tx.Query(ctx, sharedBodySelect+`
  WHERE m.org_id = $1 AND m.mailbox_id = $2 AND m.folder = $3 AND m.id = ANY ($4) AND m.body_state > 0
    AND m.size_bytes <= CASE WHEN m.copy_id = '' THEN $5::bigint ELSE $6::bigint END`,
@@ -688,7 +693,7 @@ func (s *Store) readShared(ctx context.Context, fn func(context.Context, pgx.Tx)
 
 func (s *Store) hasReceiptShared(ctx context.Context, gateway, delivery string) (bool, error) {
 	var ok bool
-	err := s.readShared(ctx, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		return tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM kypost_mail.receipts
  WHERE org_id = $1 AND mailbox_id = $2 AND gateway = $3 AND delivery = $4)`, s.org(), s.mbx(), gateway, delivery).Scan(&ok)
 	})
@@ -697,7 +702,7 @@ func (s *Store) hasReceiptShared(ctx context.Context, gateway, delivery string) 
 
 func (s *Store) envelopeShared(ctx context.Context, id int64) (string, error) {
 	var envelope string
-	err := s.readShared(ctx, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		return tx.QueryRow(ctx, `SELECT envelope FROM kypost_mail.receipts WHERE org_id = $1 AND mailbox_id = $2 AND message_id = $3 LIMIT 1`,
 			s.org(), s.mbx(), id).Scan(&envelope)
 	})
@@ -725,7 +730,7 @@ func scanShared(row pgx.Row) (Message, error) {
 // §3.1 #3).
 func (s *Store) listShared(ctx context.Context, query string, args ...any) ([]Message, error) {
 	out := []Message{}
-	err := s.readShared(ctx, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		rows, err := tx.Query(ctx, query, append([]any{s.org(), s.mbx()}, args...)...)
 		if err != nil {
 			return err
@@ -1025,7 +1030,7 @@ func (s *Store) dropBodyShared(ctx context.Context, tx pgx.Tx, id int64) error {
 
 func (s *Store) foldersShared(ctx context.Context) ([]string, error) {
 	out := []string{}
-	err := s.readShared(ctx, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		rows, err := tx.Query(ctx, `SELECT name FROM kypost_mail.folders WHERE org_id = $1 AND mailbox_id = $2 ORDER BY name`, s.org(), s.mbx())
 		if err != nil {
 			return err
@@ -1211,7 +1216,7 @@ func (s *Store) renameFolderShared(ctx context.Context, folder, target string) e
 // message carries was added to it by the same write.
 func (s *Store) labelsShared(ctx context.Context) ([]string, error) {
 	var out []string
-	err := s.readShared(ctx, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		rows, err := tx.Query(ctx, `SELECT name::text FROM kypost_mail.labels WHERE org_id = $1 AND mailbox_id = $2 ORDER BY name LIMIT 1001`,
 			s.org(), s.mbx())
 		if err != nil {
@@ -1236,7 +1241,7 @@ func (s *Store) ensureLabelTxShared(ctx context.Context, label string) error {
 // bodySizesShared is bodySizes on the shared layout.
 func (s *Store) bodySizesShared(ctx context.Context, folder string, ids []int64) (map[int64]int64, error) {
 	sizes := make(map[int64]int64, len(ids))
-	err := s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		rows, err := tx.Query(ctx, `SELECT id, size_bytes FROM kypost_mail.messages
  WHERE org_id = $1 AND mailbox_id = $2 AND folder = $3 AND id = ANY ($4) AND body_state > 0`, s.org(), s.mbx(), folder, ids)
 		if err != nil {

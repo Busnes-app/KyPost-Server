@@ -121,7 +121,7 @@ func TestServedSharedLayoutRunsACell(t *testing.T) {
 	t.Setenv("KY_CELLS", "test-1")
 	e := sharedv2test.Setup(t)
 	e.Serve(t)
-	members := runSharedCell(t, e)
+	members := runSharedCell(t, e, nil)
 	if !t.Failed() {
 		fenceSharedCell(t, e, members)
 	}
@@ -129,7 +129,9 @@ func TestServedSharedLayoutRunsACell(t *testing.T) {
 
 const sharedStaffOrg = "00000000-0000-4000-8000-000000000001"
 
-func runSharedCell(t *testing.T, e *sharedv2test.Env) (members []users.User) {
+// runSharedCell sets a cell up and runs all of it; with instead, it hands the prepared cell
+// over and starts nothing.
+func runSharedCell(t *testing.T, e *sharedv2test.Env, instead func(d runDeps, deliver func(u users.User, subject string), members []users.User)) (members []users.User) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	cfgDir, stateDir, secretDir := os.Getenv("CONFIG_DIR"), os.Getenv("STATE_DIR"), os.Getenv("SECRET_DIR")
@@ -260,6 +262,10 @@ func runSharedCell(t *testing.T, e *sharedv2test.Env) (members []users.User) {
 	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
 	defer slog.SetDefault(previous)
 	d := runDeps{nativeMail: true, aiSortingOffCause: config.AIOffSetting, cfg: cfg, configDir: cfgDir, stateDir: stateDir, logger: logger, store: st, users: accounts, health: health.NewService(), tenancy: td, staffOrg: sharedStaffOrg, cells: []string{"test-1"}}
+	if instead != nil {
+		instead(d, deliver, members)
+		return members
+	}
 	var running sync.WaitGroup
 	var backups sync.WaitGroup
 	running.Go(func() {

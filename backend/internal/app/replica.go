@@ -103,13 +103,16 @@ func assertVolumeFree(configDir, stateDir string, targets map[string]tenancy.Tar
 	return tenancy.AssertVolumeFree(targets)
 }
 
+// electionRetry is how long a process that lost an election waits for the next; tests shorten it.
+var electionRetry = 5 * time.Second
+
 // electionOptions are the role elections' timings: on PostgreSQL a new owner waits longer
 // than the lock's probe bound before its first job; a flock cannot be lost.
 func electionOptions() worker.Options {
 	if dbbackend.Postgres() {
-		return worker.Options{Retry: 5 * time.Second, Grace: state.ProbeBound() + time.Second}
+		return worker.Options{Retry: electionRetry, Grace: state.ProbeBound() + time.Second}
 	}
-	return worker.Options{Retry: 5 * time.Second}
+	return worker.Options{Retry: electionRetry}
 }
 
 // elect runs work as role's owner for as long as this process holds the role, on its own
