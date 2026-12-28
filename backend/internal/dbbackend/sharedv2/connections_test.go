@@ -231,6 +231,14 @@ func TestServingRefusesWidenedRoles(t *testing.T) {
 		{`ALTER TABLE kypost_receipt.receipt_verify_keys OWNER TO ` + super + `; ALTER ROLE ` + between + ` LOGIN`,
 			`ALTER ROLE ` + between + ` NOLOGIN; ALTER SCHEMA kypost_receipt OWNER TO ` + super,
 			"not from provisioning: elsewhere: table kypost_receipt.receipt_verify_keys is granted to kypost_system"},
+		// Nor may something be left that could run as that owner, or as the reader: wherever it is, whoever may call it.
+		{`CREATE FUNCTION kypost_receipt.planted() RETURNS void LANGUAGE sql SECURITY DEFINER AS 'SELECT'; REVOKE ALL ON FUNCTION kypost_receipt.planted() FROM PUBLIC;
+			ALTER FUNCTION kypost_receipt.planted() OWNER TO ` + between, `DROP FUNCTION kypost_receipt.planted()`,
+			"not from provisioning: elsewhere: schema kypost_receipt is granted to kypost_system"},
+		{`CREATE FUNCTION public.planted() RETURNS void LANGUAGE sql AS 'SELECT'; ALTER FUNCTION public.planted() OWNER TO ` + between, `DROP FUNCTION public.planted()`,
+			"not from provisioning: elsewhere: table kypost_receipt.receipt_verify_keys is granted to kypost_system"},
+		{`CREATE TYPE public.planted AS ENUM (); ALTER TYPE public.planted OWNER TO ` + between, `DROP TYPE public.planted`,
+			"not from provisioning: elsewhere: table kypost_receipt.receipt_verify_keys is granted to kypost_system"},
 		{`ALTER TABLE kypost_receipt.receipt_verify_keys OWNER TO kypost_system`, `ALTER TABLE kypost_receipt.receipt_verify_keys OWNER TO ` + super + `; GRANT SELECT ON kypost_receipt.receipt_verify_keys TO kypost_system`,
 			"not from provisioning: elsewhere: table kypost_receipt.receipt_verify_keys belongs to kypost_system"},
 		{`GRANT SELECT ON pg_catalog.pg_authid TO kypost`, `REVOKE SELECT ON pg_catalog.pg_authid FROM kypost`,

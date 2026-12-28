@@ -38,8 +38,11 @@ ALTER TABLE kypost_catalog.releases ADD COLUMN IF NOT EXISTS rights TEXT[];
 -- kypost_receipt is not provisioning's either, but the stores verify receipts with its public
 -- keys: kypost_system may use that schema and read receipt_verify_keys, and nothing more. An
 -- owner could add a policy to the table, which would run with the reader's rights. So this
--- holds only while no row security is on, and schema and table belong to a superuser or to a
--- role that nobody can sign in as or switch to.
+-- holds only while no row security is on, schema and table belong to a superuser or to a
+-- role that nobody can sign in as or switch to and that has no session left, and nobody but a
+-- superuser and provisioning's own roles owns anything in the database except schemas and
+-- tables: a function (or a type, cast or trigger, which need one) made while the owner could
+-- still sign in could run as the owner, or as whoever reads the table.
 -- Memberships are dbbackend.CheckRoleRights'. It is kept here, not in the servers, so that
 -- one of the release before compares what this provisioning wrote in the same words. The
 -- weekly partitions come and go (07_sysfn.sql #11): they count only once somebody else owns
@@ -121,7 +124,12 @@ AS $fn$
                 FROM receipt AS t, aclexplode(t.acl) AS x WHERE t.classid = d.classid AND t.objid = d.objid AND x.grantee = d.refobjid)
                 AND (d.classid, d.objid) IN (SELECT classid, objid FROM receipt)
                 AND NOT EXISTS (SELECT 1 FROM receipt AS t JOIN pg_roles AS r ON r.oid = t.owner WHERE NOT r.rolsuper
-                    AND (r.rolcanlogin OR EXISTS (SELECT 1 FROM pg_auth_members AS m WHERE m.roleid = r.oid))))
+                    AND (r.rolcanlogin OR EXISTS (SELECT 1 FROM pg_auth_members AS m WHERE m.roleid = r.oid)
+                        OR EXISTS (SELECT 1 FROM pg_stat_activity AS s WHERE s.usesysid = r.oid)))
+                AND NOT EXISTS (SELECT 1 FROM pg_shdepend AS p JOIN pg_roles AS r ON r.oid = p.refobjid
+                    WHERE p.refclassid = 'pg_authid'::regclass AND p.dbid = (SELECT oid FROM db) AND p.deptype = 'o'
+                        AND p.classid NOT IN ('pg_class'::regclass, 'pg_namespace'::regclass)
+                        AND NOT r.rolsuper AND r.rolname NOT IN ('kypost_owner', 'kypost_sysfn')))
     UNION ALL SELECT 'policy ' || p.polname || ' on ' || r.what || CASE WHEN p.polpermissive THEN '' ELSE ', restrictive' END
         || ', for ' || p.polcmd::text || ' to ' || (SELECT string_agg(CASE m WHEN 0 THEN 'PUBLIC' ELSE pg_get_userbyid(m) END, ', ' ORDER BY m) FROM unnest(p.polroles) AS m)
         || ': ' || md5(concat_ws(' check ', pg_get_expr(p.polqual, p.polrelid), pg_get_expr(p.polwithcheck, p.polrelid)))

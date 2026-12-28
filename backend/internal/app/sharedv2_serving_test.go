@@ -754,7 +754,17 @@ func TestHostedReceiptKeysOnTheSharedLayout(t *testing.T) {
 	if err := start(); !errors.Is(err, dbbackend.ErrRoleRights) {
 		t.Fatal("started although the owner of the receipt tables can sign in:", err)
 	}
-	exec(`ALTER ROLE ` + owner + ` NOLOGIN PASSWORD NULL; GRANT USAGE ON SCHEMA kypost_receipt TO ` + signer + `;
+	open, err := pgx.Connect(t.Context(), e.RoleURL(owner))
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec(`ALTER ROLE ` + owner + ` NOLOGIN PASSWORD NULL`)
+	if err := start(); !errors.Is(err, dbbackend.ErrRoleRights) {
+		t.Fatal("started although the owner of the receipt tables is still signed in:", err)
+	}
+	exec(`SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE usename = '` + owner + `'`)
+	_ = open.Close(context.Background())
+	exec(`GRANT USAGE ON SCHEMA kypost_receipt TO ` + signer + `;
 		GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA kypost_receipt TO ` + signer)
 	if err := start(); err != nil {
 		t.Fatal(err)

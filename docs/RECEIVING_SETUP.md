@@ -846,6 +846,7 @@ signer its rights:
 ```sql
 REVOKE CREATE ON DATABASE <database> FROM kypost_receipt_owner;
 ALTER ROLE kypost_receipt_owner NOLOGIN PASSWORD NULL;
+SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'kypost_receipt_owner';
 GRANT USAGE ON SCHEMA kypost_receipt TO kypost_receipt_signer;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA kypost_receipt TO kypost_receipt_signer;
 ```
@@ -853,7 +854,9 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA kypost_receipt TO k
 `rotate`, `revoke` and the receiving containers use the signer's URL. A server refuses to start on that
 layout while any role has a right on the database besides `CONNECT`, one of KyPost's roles has a right on
 the receipt tables besides that read right, `receipt_verify_keys` has row security, or the owner of the
-schema or of that table can sign in or has members (a superuser may own them).
+schema or of that table can sign in, is still signed in or has members (a superuser may own them). It also
+refuses while anybody but a superuser and KyPost's own roles owns something other than schemas and tables in
+the database, such as a function or a type.
 
 The API checks the login and grants at startup. On the older layout, connect directly as `kypost_app`. For an existing preview installation of receipt signing, stop the old receiving processes and there repeat `init --confirm kypost_app` with the updated image before starting receiving again. This adds the seed-destruction marker and preserves existing keys.
 
