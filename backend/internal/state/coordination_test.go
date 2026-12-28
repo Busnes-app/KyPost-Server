@@ -316,8 +316,7 @@ func TestLockReleasedDuringAPingIsFreeAtOnce(t *testing.T) {
 	ctx := context.Background()
 	thawed := make(chan struct{})
 	won, err := a.WithLock(ctx, "backup-run", func(owned context.Context) error {
-		relay.Freeze()
-		time.Sleep(20 * lockProbeInterval) // a ping is on its way and stays unanswered
+		<-relay.Freeze() // a ping is on its way and stays unanswered
 		go func() {
 			defer close(thawed)
 			<-owned.Done()
@@ -346,14 +345,13 @@ func TestReleaseWaitsAtMostOnePing(t *testing.T) {
 	if _, err := New(dir); err != nil {
 		t.Fatal(err)
 	}
-	for _, giveUp := range []bool{false, true} {
+	for name, giveUp := range map[string]bool{"role:hangs": false, "role:given-up": true} {
 		a, relay := relayedStore(t, dir)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		var ended time.Time
-		won, err := a.WithLock(ctx, "role:hangs", func(owned context.Context) error {
-			relay.Freeze()
-			time.Sleep(20 * lockProbeInterval)
+		won, err := a.WithLock(ctx, name, func(owned context.Context) error {
+			<-relay.Freeze()
 			if giveUp {
 				cancel()
 				<-owned.Done()
