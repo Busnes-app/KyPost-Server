@@ -36,7 +36,10 @@ ALTER TABLE kypost_catalog.releases ADD COLUMN IF NOT EXISTS rights TEXT[];
 -- an extension made them. The views of information_schema have no row in pg_init_privs: those
 -- PostgreSQL made (below 16384) are left out. Provisioning refuses what lies elsewhere.
 -- kypost_receipt is not provisioning's either, but the stores verify receipts with its public
--- keys: kypost_system may use that schema and read receipt_verify_keys, and nothing more.
+-- keys: kypost_system may use that schema and read receipt_verify_keys, and nothing more. An
+-- owner could add a policy to the table, which would run with the reader's rights. So this
+-- holds only while no row security is on, and schema and table belong to a superuser or to a
+-- role that nobody can sign in as or switch to.
 -- Memberships are dbbackend.CheckRoleRights'. It is kept here, not in the servers, so that
 -- one of the release before compares what this provisioning wrote in the same words. The
 -- weekly partitions come and go (07_sysfn.sql #11): they count only once somebody else owns
@@ -62,9 +65,9 @@ AS $fn$
     ), db AS (
         SELECT oid, datdba, COALESCE(datacl, acldefault('d', datdba)) AS acl FROM pg_database WHERE datname = current_database()
     ), receipt AS (
-        SELECT 'pg_namespace'::regclass::oid AS classid, n.oid AS objid, n.nspacl AS acl FROM pg_namespace AS n WHERE n.nspname = 'kypost_receipt'
-        UNION ALL SELECT 'pg_class'::regclass, c.oid, c.relacl FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace
-            WHERE n.nspname = 'kypost_receipt' AND c.relname = 'receipt_verify_keys' AND c.relkind = 'r'
+        SELECT 'pg_namespace'::regclass::oid AS classid, n.oid AS objid, n.nspacl AS acl, n.nspowner AS owner FROM pg_namespace AS n WHERE n.nspname = 'kypost_receipt'
+        UNION ALL SELECT 'pg_class'::regclass, c.oid, c.relacl, c.relowner FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'kypost_receipt' AND c.relname = 'receipt_verify_keys' AND c.relkind = 'r' AND NOT c.relrowsecurity
     ), outside AS (
         SELECT 'pg_class'::regclass AS classid, c.oid AS objid, 0 AS sub, c.relacl AS acl FROM pg_class AS c
             WHERE c.oid NOT IN (SELECT oid FROM rels) AND NOT (c.relnamespace = 'information_schema'::regnamespace AND c.oid < 16384)
@@ -99,7 +102,8 @@ AS $fn$
     UNION ALL SELECT 'the database belongs to ' || pg_get_userbyid(datdba) FROM db
     UNION ALL SELECT 'elsewhere: ' || COALESCE(pg_describe_object(o.classid, o.objid, o.sub), 'something dropped just now') || ' gives PUBLIC ' || x.privilege_type
         FROM outside AS o, aclexplode(o.acl) AS x
-        WHERE x.grantee = 0 AND NOT (o.classid = 'pg_namespace'::regclass AND x.privilege_type = 'USAGE')
+        WHERE x.grantee = 0 AND NOT (o.classid = 'pg_namespace'::regclass AND x.privilege_type = 'USAGE'
+                AND o.objid NOT IN (SELECT objid FROM receipt WHERE classid = 'pg_namespace'::regclass))
             AND NOT EXISTS (SELECT 1 FROM pg_init_privs AS i, aclexplode(i.initprivs) AS y
                 WHERE i.classoid = o.classid AND i.objoid = o.objid AND i.objsubid = o.sub AND y.grantee = 0 AND y.privilege_type = x.privilege_type)
     UNION ALL SELECT 'elsewhere: ' || COALESCE(pg_describe_object(d.classid, d.objid, d.objsubid), 'something dropped just now')
@@ -115,7 +119,9 @@ AS $fn$
             AND NOT (d.deptype = 'a' AND d.objsubid = 0 AND pg_get_userbyid(d.refobjid) = 'kypost_system' AND 'read' = ALL (
                 SELECT CASE WHEN x.privilege_type IN ('USAGE', 'SELECT') AND NOT x.is_grantable THEN 'read' ELSE 'more' END
                 FROM receipt AS t, aclexplode(t.acl) AS x WHERE t.classid = d.classid AND t.objid = d.objid AND x.grantee = d.refobjid)
-                AND (d.classid, d.objid) IN (SELECT classid, objid FROM receipt))
+                AND (d.classid, d.objid) IN (SELECT classid, objid FROM receipt)
+                AND NOT EXISTS (SELECT 1 FROM receipt AS t JOIN pg_roles AS r ON r.oid = t.owner WHERE NOT r.rolsuper
+                    AND (r.rolcanlogin OR EXISTS (SELECT 1 FROM pg_auth_members AS m WHERE m.roleid = r.oid))))
     UNION ALL SELECT 'policy ' || p.polname || ' on ' || r.what || CASE WHEN p.polpermissive THEN '' ELSE ', restrictive' END
         || ', for ' || p.polcmd::text || ' to ' || (SELECT string_agg(CASE m WHEN 0 THEN 'PUBLIC' ELSE pg_get_userbyid(m) END, ', ' ORDER BY m) FROM unnest(p.polroles) AS m)
         || ': ' || md5(concat_ws(' check ', pg_get_expr(p.polqual, p.polrelid), pg_get_expr(p.polwithcheck, p.polrelid)))
