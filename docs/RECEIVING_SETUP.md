@@ -858,6 +858,13 @@ It waits for verifications that are under way and takes effect at commit; no rec
 
    It returns the number of keys it revoked, at most 1,000. **Repeat it until it returns 0.** The first call already ends the other server's signing.
    If it runs into the time limit, the other server may be holding a lock. End its sessions and try again; `client_addr` in `pg_stat_activity` tells the two servers apart.
+
+   Behind a connection pooler such as PgBouncer every session has the pooler's address, so you can't tell them apart there. Shut the other server down now, then end all sessions of the signer role and try again. The trusted server connects again by itself and keeps its key:
+
+   ```sql
+   SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'kypost_receipt_signer';
+   ```
+
    Once it returned 0, nothing the other server signs verifies.
 3. Shut the other server down.
 4. It knew the passwords of the signer role and of the application role. Change both, and end its open sessions. Then repeat the set-up, which allows registering again, and restart the remaining servers with the new passwords. Replace its other credentials too, such as its enrolled keys.
