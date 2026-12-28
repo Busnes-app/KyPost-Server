@@ -72,6 +72,9 @@ type DirectoryUser struct {
 	Meta struct {
 		Version string `json:"version"`
 	} `json:"meta"`
+	// Erased is set by the caller, never by an event: the organisation is deleted, or the
+	// person's erasure is recorded, so of this only the revision fence is stored.
+	Erased bool `json:"-"`
 }
 
 func directoryIdentifier(s string) bool {
@@ -229,7 +232,11 @@ func (s *LifecycleStore) ApplyDirectoryUserHeld(ctx context.Context, issuer stri
 	if err != nil {
 		return "", err
 	}
-	return s.applyDirectoryHeld(ctx, issuer, ev, resource.ID, revision, digest, *resource.Active, &resource, func() (bool, error) {
+	stored := &resource
+	if resource.Erased {
+		stored = nil
+	}
+	return s.applyDirectoryHeld(ctx, issuer, ev, resource.ID, revision, digest, *resource.Active, stored, func() (bool, error) {
 		return apply(ctx)
 	})
 }
@@ -520,7 +527,11 @@ func (s *LifecycleStore) ApplyDirectoryErasureHeld(
 			return "", err
 		}
 	}
-	status, err := s.applyDirectoryHeld(ctx, issuer, removal, resource.ID, revision, digest, *resource.Active, &resource, func() (bool, error) {
+	stored := &resource
+	if resource.Erased { // it is recorded now, so the entry keeps only the revision fence
+		stored = nil
+	}
+	status, err := s.applyDirectoryHeld(ctx, issuer, removal, resource.ID, revision, digest, *resource.Active, stored, func() (bool, error) {
 		return apply(ctx)
 	})
 	if errors.Is(err, ErrDirectoryConflict) {

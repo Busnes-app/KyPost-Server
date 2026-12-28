@@ -257,7 +257,10 @@ func (s *Server) purge(ctx context.Context, scope tenancy.PurgeScope) error {
 	})
 }
 
-var errPurgeGrew = errors.New("purge snapshot grew; repeat member steps")
+var (
+	errPurgeGrew     = errors.New("purge snapshot grew; repeat member steps")
+	errPurgeUnsigned = errors.New("there is an account or a mailbox that the signed erasure order does not name")
+)
 
 func (s *Server) purgePass(ctx context.Context, scope tenancy.PurgeScope) error {
 	snap, err := tenancy.PurgeMembers(ctx, s.tenancy, scope)
@@ -311,7 +314,15 @@ func (s *Server) purgePass(ctx context.Context, scope tenancy.PurgeScope) error 
 		if err != nil {
 			return err
 		}
-		if !snapshotContains(snap, fresh) {
+		shared, err := dbbackend.ServesShared(ctx)
+		if err != nil {
+			return err
+		}
+		if shared {
+			if snap, err = s.purgeLatePeople(ctx, scope, snap, fresh); err != nil {
+				return err
+			}
+		} else if !snapshotContains(snap, fresh) {
 			if err := tenancy.ExtendPurge(ctx, s.tenancy, scope, fresh); err != nil {
 				return err
 			}
@@ -368,6 +379,31 @@ func (s *Server) purgePass(ctx context.Context, scope tenancy.PurgeScope) error 
 		return err
 	}
 	return tenancy.FinishPurge(ctx, s.tenancy, scope, doneAt, storageErasureDueAt)
+}
+
+// purgeLatePeople finishes what came after the order was signed, on the shared_v2 layout. The
+// signed entries are fixed, so nothing is added to them. A directory event may still name
+// somebody of the organisation for the first time: it binds them to it for good
+// (subject_orgs) and stores their directory entry, but makes no account and no mailbox. An
+// event of an earlier version may also have stored the entry of somebody whom the order names
+// again, after the daemon's pass. So everybody's entry is scrubbed here, and all count in the
+// final check. An account or a mailbox that the order doesn't name is an error: nobody may
+// erase it without an order.
+func (s *Server) purgeLatePeople(ctx context.Context, scope tenancy.PurgeScope, snap, fresh tenancy.PurgeSnapshot) (tenancy.PurgeSnapshot, error) {
+	signed := snap
+	signed.Subjects = fresh.Subjects
+	if !snapshotContains(signed, fresh) || scope.Subject != "" && !snapshotContains(snap, fresh) {
+		return snap, errPurgeUnsigned
+	}
+	for _, subject := range fresh.Subjects {
+		if !slices.Contains(snap.Subjects, subject) {
+			snap.Subjects = append(snap.Subjects, subject)
+		}
+	}
+	if err := s.ssoLifecycle.PurgeLatePeople(ctx, purgeOwners(snap.Subjects, false)); err != nil && !errors.Is(err, sso.ErrNoNativeLedger) {
+		return snap, err
+	}
+	return snap, nil
 }
 
 // recordPurgedDevices stores why for every phone of id whose row is still there, before any
@@ -967,6 +1003,7 @@ func (s *Server) eraseMember(w http.ResponseWriter, r *http.Request, issuer stri
 
 		var beginFailed bool
 		scope := tenancy.PurgeScope{Org: org, Subject: u.ID}
+		u.Erased = org != s.staffOrg // beginPurgeHeld records nothing for the staff org
 		status, err := s.ssoLifecycle.ApplyDirectoryErasureHeld(fctx, issuer, event, u, digest,
 			func(ctx context.Context) error {
 				if eraseBeforePurgeHook != nil {
