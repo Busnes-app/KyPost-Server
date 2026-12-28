@@ -764,7 +764,7 @@ Native receiving removes inbound `X-KyPost-Receipt` headers and their folded lin
 
 Single-container receiving keeps its seed in `STATE_DIR/receiving/receipt-signer/local.key` (directory mode `0700`, file mode `0600`). Local verification uses the public key derived from the current seed, with a window of 30 days past to 5 minutes future. Keep the seed to maintain verification across restarts. To invalidate that key, stop the processes that sign or verify receipts, remove `local.key`, then restart. The next stamp creates a new seed, and old receipts cease to verify.
 
-Hosted receiving uses the `0700` `kypost_receipt_signer` volume, mounted at `/kypost/receipt-signer` by the two unprivileged receiving containers. The API, scanners and MX hosts have no mount or signer credential. Keep the hosted signer volume outside application backup collection to preserve retirement of deleted private material.
+Hosted receiving servers each make their own signing key when they start. The private half stays in the memory of that process: it's on no disk, in no backup and not in the database, which holds the public halves. Only the receiving containers have the signer credential; the API, scanners and MX hosts don't.
 
 For the hosted Compose profile, configure `KY_CELLS` with the receiving cell's region. Set `KYPOST_DATABASE_URL` to the ordinary application role and `KYPOST_RECEIPT_SIGNER_DATABASE_URL` to the signer role in the protected Compose environment. Start the database with `docker compose up -d --wait postgres` using the hosted Compose file chain. The following SQL assumes the Compose database name `kypost`. Run it as the PostgreSQL administrator and set both passwords with `psql`'s `\password` command.
 
@@ -776,20 +776,20 @@ GRANT CONNECT, CREATE ON DATABASE kypost TO kypost_app, kypost_receipt_signer;
 
 On an existing cell, transfer ownership of the application catalog and stores to the ordinary role before changing its credentials. Leave the database administrator and the receipt schema with their separate roles.
 
-Initialize the protected schema and publish the first key from a one-shot receiving container.
+Create the protected schema from a one-shot receiving container.
 
 ```sh
 docker compose run --rm --no-deps --entrypoint /usr/local/bin/kypost-server receiving-a \
   receiving receipt-keys init --confirm kypost_app
-docker compose run --rm --no-deps --entrypoint /usr/local/bin/kypost-server receiving-a \
-  receiving receipt-keys rotate --confirm
 ```
 
-The API checks the login and grants at startup. Connect directly as `kypost_app`. For an existing preview installation of receipt signing, stop the old receiving processes and repeat `init --confirm kypost_app` with the updated image before starting receiving again. This adds the seed-destruction marker and preserves existing keys.
+The API checks the login and grants at startup. Connect directly as `kypost_app`. A receiving server uses at most 2 connections of the signer role.
 
-Receiving requires an active key whose seed matches the database's public key. To rotate later, run the same `rotate --confirm` command. The receiving processes acknowledge the target at most every 10 seconds during normal operation. An offline instance's lease expires after 45 seconds. Once all live instances acknowledge, maintenance commits the former key's verification cutoff and retains the public key for verification for 30 days and 5 minutes from that transition. It then deletes the former seed, syncs the directory and records destruction in PostgreSQL. If a maintenance tick logs `receipt signer seed destruction pending`, check the signer volume and database. Later ticks retry the cleanup automatically.
+A preview installation that still shares one key between its receiving servers changes over like this: stop both receiving servers, repeat `init --confirm kypost_app` with the new image, start them, and remove the volume `kypost_receipt_signer`. `init` keeps the existing public keys, so older receipts still verify.
 
-To invalidate a key, run `receiving receipt-keys revoke --confirm <kid>` from the same receiving container. Revocation waits for existing verification transactions and takes effect at commit. Revoking the current signing key suspends new receipt signing until an operator activates another key. Repeat an interrupted rotation to resume a published candidate.
+A receiving server renews its lease on its key every 10 seconds and with every delivery. A lease ends after 45 seconds without that, for example after the server was stopped. Another receiving server then ends the key: receipts dated up to that moment still verify for 30 days, and the public key is deleted after 30 days and 5 minutes. A server that was only paused makes a new key and carries on. To change a server's key, restart it.
+
+To invalidate a key, run `receiving receipt-keys revoke --confirm <kid>` from a receiving container. A server logs the ID of its key as `receipt signing key activated`. Revocation waits for existing verification transactions and takes effect at commit; every receipt signed with that key then stops verifying. A running server whose key is revoked makes a new one at once, so revoking doesn't stop it. If you no longer trust a server, stop it first and change the password of the signer role, then revoke its keys.
 
 ### Hosted per-cell feedback
 

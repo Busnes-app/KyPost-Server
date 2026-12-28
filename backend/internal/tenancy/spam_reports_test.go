@@ -44,13 +44,10 @@ func TestSpamReportHostedAuthority(t *testing.T) {
 		_, err = accounts.Exec("INSERT INTO accounts(id,username,record) VALUES(?,?,?)", id, id, []byte("{}"))
 		check(err)
 	}
-	dir := filepath.Join(root, "signer")
-	check(os.Mkdir(dir, 0700))
-	signer, err := receipt.OpenSigner(raw, dir)
+	signer, err := receipt.OpenSigner(raw)
 	check(err)
 	defer signer.Close()
 	check(signer.Install(ctx, "postgres"))
-	check(signer.Rotate(ctx))
 	p := receipt.Payload{Binding: receipt.Binding{Cell: "a", OwnerID: "owner", MailboxID: "shared", CopyID: "copy"}, Sender: "news@example.org", Recipient: "shared@example.org", Generation: 1, Digest: sha256.Sum256([]byte("a")), Length: 1, DeliveryID: strings.Repeat("1", 48), SourceCell: "a"}
 	h, err := signer.Stamp(ctx, []receipt.Payload{p})
 	check(err)
@@ -147,12 +144,14 @@ func TestSpamReportHostedAuthority(t *testing.T) {
 	// report must still dispatch exactly once with the original alias.
 	prior := r
 	check(SetMailboxMembers(ctx, db, "shared", []string{"actor"}))
-	check(signer.Rotate(ctx))
+	other, err := receipt.OpenSigner(raw) // another receiving server, with its own key
+	check(err)
+	defer other.Close()
 	remote := p
 	remote.SourceCell = "b"
 	remote.DeliveryID = strings.Repeat("2", 48)
 	remote.CopyID = "other"
-	wire, err := signer.Stamp(ctx, []receipt.Payload{remote})
+	wire, err := other.Stamp(ctx, []receipt.Payload{remote})
 	check(err)
 	remote, err = receipt.Inspect(wire[0])
 	check(err)

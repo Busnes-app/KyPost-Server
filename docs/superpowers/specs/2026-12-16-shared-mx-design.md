@@ -1115,16 +1115,15 @@ So the cell needs a reviewed transition, designed in the ky-kubernetes PR:
 - who owns the receipt schema once signing starts, and how `receipt-keys init` gets the
   privileges it needs without widening the API's read-only grant;
 - how existing verification keys are preserved;
-- where the signer seed lives when the two receiving pods run on different nodes. The hosted
-  Compose profile shares one host volume (RS:608). A cell needs either a shared volume, or both receiving pods on one node, or per-pod seeds.
-  Per-pod seeds need more signer design, because the signer selects a single active signing
-  target (`backend/internal/receipt/keys.go:293-301`). Per-pod seeds may only be chosen with
-  that design and its own qualification. Each choice is
-  checked against the rotation lease (RS:631).
+- no storage for signing keys: since 28 Dec 2026 each receiving server makes its own key and keeps it in
+  memory only (`docs/superpowers/specs/2026-12-10-spam-reporting-design.md`), so a cell needs no
+  shared volume and the two pods may run on any two nodes. `receipt-keys init` isn't run in a cell:
+  the signer role needs SELECT, INSERT, UPDATE and DELETE on `receipt_verify_keys` and
+  `receipt_signers`, and no ownership.
 
-Acceptance covers first initialization, a rotation, a receiving pod replaced on another node,
-and a receipt from before the transition that still verifies. This transition is a prerequisite
-for the receiving tier in any cell, shared MX or not.
+Acceptance covers first initialization, a restart with a new key, a receiving pod replaced on
+another node, and a receipt from before the restart that still verifies. This transition is a
+prerequisite for the receiving tier in any cell, shared MX or not.
 
 **Production cell.** heuc1 runs UAT under `uat-1`. The owner plans to wipe it and name the live
 cell `eu-central-1` (code `a`). Steps 6–10 rehearse on heuc1 with staging domains. Step 11 redoes
@@ -1215,7 +1214,7 @@ firewall admits 9100 from that address only.
 | Proxy session events and collector | KyPost (step 3) | PR | A scripted run of admits, refusals and releases gives the expected counters; no address, domain or IP appears in the output |
 | Direct-port drop | ky-cells (step 4) | PR | In `qualify` and `open`, direct connections to 2525/2526 are dropped on both families; a mutation without `ct original proto-dst 25` fails |
 | Port-scoped link and relay mutations | ky-cells `tests/mutate.sh` | PR | MX link admits only TCP 2600 to gateway nodes; unscoped MX link refused; `smtp` never open by default; relay without `IPAddressDeny` fails |
-| Receiving tier with signer | ky-kubernetes render checks | PR | Signer role, volume and pool rendered; DB sizing counts them |
+| Receiving tier with signer | ky-kubernetes render checks | PR | Signer role and pool rendered; DB sizing counts them |
 | Existing routing tests | KyPost `TestCrossCell*`, `TestRelayCodeTable*` | PR | Unchanged MH10 routing |
 | Relay proof | ky-kubernetes #121 (step 4a), CI | PR | Passed twice on Major on 17 Dec with the ClusterIP + ready endpoints filter (CI job pending on #121); the pod-range filter and pod range plus ClusterIP fail it |
 | Endpoint refresher | ky-cells (C5) | PR | The unit's list follows EndpointSlice changes without a relay restart; a new pod is refused until listed; a removed endpoint is dropped at once; lost sync past the bound empties the list |
