@@ -213,8 +213,7 @@ RUN mkdir -p /kypost/config /kypost/private /kypost/logs /kypost/state \
 	# root-in-container after a restart. The runtime user only needs read+execute
 	# on /opt. entrypoint.sh already chowns the four data volumes correctly at
 	# runtime; this line was the stale sibling.
-	&& chown -R kypost:kypost /kypost \
-	&& install -d -m 0700 -o kypost -g kypost /kypost/receipt-signer
+	&& chown -R kypost:kypost /kypost
 
 VOLUME ["/kypost/config", "/kypost/private", "/kypost/logs", "/kypost/state"]
 EXPOSE 5866

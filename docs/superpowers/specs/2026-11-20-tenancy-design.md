@@ -237,7 +237,7 @@ R's `imap-import.key`, and the hosted receiving tier's `receiving-tls.key` (mult
 `processor/native_sender.go:211-218`, `config/config.go:778`, `cfreceiving/state.go:22`,
 `backup/bulk.go:40-41`). Per-org keys are not proposed. Every key already seals per-user records,
 and a per-org key would protect nothing from the operator, who holds all of them (Residual risks).
-The `receipt-signer` volume contains platform signing seeds and is mounted only by hosted receiving. Single-container installs keep their own `local.key` under the private receiving directory.
+Hosted receiving keeps its signing keys in memory only. Single-container installs keep their own `local.key` under the private receiving directory.
 
 New in multi mode: a **tombstone key** for K10's address hashes, `address-tombstone.key`. It is
 created exclusively, like R's keys, and backed up, because a restore needs it (M open question 4).

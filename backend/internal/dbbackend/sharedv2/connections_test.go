@@ -235,6 +235,20 @@ func TestServingRefusesWidenedRoles(t *testing.T) {
 		{`CREATE FUNCTION kypost_receipt.planted() RETURNS void LANGUAGE sql SECURITY DEFINER AS 'SELECT'; REVOKE ALL ON FUNCTION kypost_receipt.planted() FROM PUBLIC;
 			ALTER FUNCTION kypost_receipt.planted() OWNER TO ` + between, `DROP FUNCTION kypost_receipt.planted()`,
 			"not from provisioning: elsewhere: schema kypost_receipt is granted to kypost_system"},
+		// The set-up's own functions are allowed by schema, name, arguments and owner, all four.
+		{`ALTER SCHEMA kypost_receipt OWNER TO ` + between + `; CREATE FUNCTION kypost_receipt.register_key(integer) RETURNS void LANGUAGE sql AS 'SELECT';
+			ALTER FUNCTION kypost_receipt.register_key(integer) OWNER TO ` + between,
+			`DROP FUNCTION kypost_receipt.register_key(integer); ALTER SCHEMA kypost_receipt OWNER TO ` + super,
+			"not from provisioning: elsewhere: schema kypost_receipt is granted to kypost_system"},
+		{`ALTER SCHEMA kypost_receipt OWNER TO ` + between + `; CREATE SCHEMA kt_receipt_like AUTHORIZATION ` + between + `;
+			CREATE FUNCTION kt_receipt_like.register_key(text, bytea) RETURNS void LANGUAGE sql AS 'SELECT';
+			ALTER FUNCTION kt_receipt_like.register_key(text, bytea) OWNER TO ` + between,
+			`DROP SCHEMA kt_receipt_like CASCADE; ALTER SCHEMA kypost_receipt OWNER TO ` + super,
+			"not from provisioning: elsewhere: schema kypost_receipt is granted to kypost_system"},
+		{`ALTER SCHEMA kypost_receipt OWNER TO ` + between + `; CREATE ROLE ` + between + `_other; CREATE FUNCTION kypost_receipt.register_key(text, bytea) RETURNS void LANGUAGE sql AS 'SELECT';
+			ALTER FUNCTION kypost_receipt.register_key(text, bytea) OWNER TO ` + between + `_other`,
+			`DROP FUNCTION kypost_receipt.register_key(text, bytea); DROP ROLE ` + between + `_other; ALTER SCHEMA kypost_receipt OWNER TO ` + super,
+			"not from provisioning: elsewhere: schema kypost_receipt is granted to kypost_system"},
 		{`CREATE FUNCTION public.planted() RETURNS void LANGUAGE sql AS 'SELECT'; ALTER FUNCTION public.planted() OWNER TO ` + between, `DROP FUNCTION public.planted()`,
 			"not from provisioning: elsewhere: table kypost_receipt.receipt_verify_keys is granted to kypost_system"},
 		{`CREATE TYPE public.planted AS ENUM (); ALTER TYPE public.planted OWNER TO ` + between, `DROP TYPE public.planted`,

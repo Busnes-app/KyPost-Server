@@ -42,7 +42,9 @@ ALTER TABLE kypost_catalog.releases ADD COLUMN IF NOT EXISTS rights TEXT[];
 -- role that nobody can sign in as or switch to and that has no session left, and nobody but a
 -- superuser and provisioning's own roles owns anything in the database except schemas and
 -- tables: a function (or a type, cast or trigger, which need one) made while the owner could
--- still sign in could run as the owner, or as whoever reads the table.
+-- still sign in could run as the owner, or as whoever reads the table. The functions that
+-- receipt/schema.sql makes are the exception, each by its schema, name and arguments: that
+-- set-up is a superuser's, its owner role never signs in, and it writes their bodies anew.
 -- Memberships are dbbackend.CheckRoleRights'. It is kept here, not in the servers, so that
 -- one of the release before compares what this provisioning wrote in the same words. The
 -- weekly partitions come and go (07_sysfn.sql #11): they count only once somebody else owns
@@ -129,6 +131,11 @@ AS $fn$
                 AND NOT EXISTS (SELECT 1 FROM pg_shdepend AS p JOIN pg_roles AS r ON r.oid = p.refobjid
                     WHERE p.refclassid = 'pg_authid'::regclass AND p.dbid = (SELECT oid FROM db) AND p.deptype = 'o'
                         AND p.classid NOT IN ('pg_class'::regclass, 'pg_namespace'::regclass)
+                        AND NOT (p.classid = 'pg_proc'::regclass AND EXISTS (SELECT 1 FROM pg_proc AS f JOIN pg_namespace AS n ON n.oid = f.pronamespace
+                            WHERE f.oid = p.objid AND n.nspname = 'kypost_receipt' AND f.proowner = n.nspowner
+                                AND f.proname || '(' || oidvectortypes(f.proargtypes) || ')' IN ('lock_keys(boolean)', 'key_lock_id(text)',
+                                    'maintain_keys()', 'register_key(text, bytea)', 'lease_key(text, bytea, boolean)', 'revoke_key(text)',
+                                    'contain_signers(text, timestamp with time zone)')))
                         AND NOT r.rolsuper AND r.rolname NOT IN ('kypost_owner', 'kypost_sysfn')))
     UNION ALL SELECT 'policy ' || p.polname || ' on ' || r.what || CASE WHEN p.polpermissive THEN '' ELSE ', restrictive' END
         || ', for ' || p.polcmd::text || ' to ' || (SELECT string_agg(CASE m WHEN 0 THEN 'PUBLIC' ELSE pg_get_userbyid(m) END, ', ' ORDER BY m) FROM unnest(p.polroles) AS m)

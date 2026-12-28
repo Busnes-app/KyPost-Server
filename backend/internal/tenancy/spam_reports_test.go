@@ -2,10 +2,12 @@ package tenancy
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -44,13 +46,28 @@ func TestSpamReportHostedAuthority(t *testing.T) {
 		_, err = accounts.Exec("INSERT INTO accounts(id,username,record) VALUES(?,?,?)", id, id, []byte("{}"))
 		check(err)
 	}
-	dir := filepath.Join(root, "signer")
-	check(os.Mkdir(dir, 0700))
-	signer, err := receipt.OpenSigner(raw, dir)
+	var api string
+	check(db.QueryRow("SELECT current_user").Scan(&api))
+	random := make([]byte, 6)
+	_, err = rand.Read(random)
+	check(err)
+	signerURL, err := url.Parse(raw)
+	check(err)
+	signerURL.User = url.UserPassword(fmt.Sprintf("test_report_signer_%x", random), "receipt-fixture")
+	role := signerURL.User.Username()
+	_, err = db.Exec("CREATE ROLE " + role + " LOGIN PASSWORD 'receipt-fixture'")
+	check(err)
+	defer func() {
+		_, err := db.Exec("DROP OWNED BY " + role + "; DROP ROLE " + role)
+		check(err)
+	}()
+	setup, err := receipt.SetupSQL(api, role)
+	check(err)
+	_, err = db.Exec(setup)
+	check(err)
+	signer, err := receipt.OpenSigner(signerURL.String())
 	check(err)
 	defer signer.Close()
-	check(signer.Install(ctx, "postgres"))
-	check(signer.Rotate(ctx))
 	p := receipt.Payload{Binding: receipt.Binding{Cell: "a", OwnerID: "owner", MailboxID: "shared", CopyID: "copy"}, Sender: "news@example.org", Recipient: "shared@example.org", Generation: 1, Digest: sha256.Sum256([]byte("a")), Length: 1, DeliveryID: strings.Repeat("1", 48), SourceCell: "a"}
 	h, err := signer.Stamp(ctx, []receipt.Payload{p})
 	check(err)
@@ -147,12 +164,14 @@ func TestSpamReportHostedAuthority(t *testing.T) {
 	// report must still dispatch exactly once with the original alias.
 	prior := r
 	check(SetMailboxMembers(ctx, db, "shared", []string{"actor"}))
-	check(signer.Rotate(ctx))
+	other, err := receipt.OpenSigner(signerURL.String()) // another receiving server, with its own key
+	check(err)
+	defer other.Close()
 	remote := p
 	remote.SourceCell = "b"
 	remote.DeliveryID = strings.Repeat("2", 48)
 	remote.CopyID = "other"
-	wire, err := signer.Stamp(ctx, []receipt.Payload{remote})
+	wire, err := other.Stamp(ctx, []receipt.Payload{remote})
 	check(err)
 	remote, err = receipt.Inspect(wire[0])
 	check(err)
@@ -190,7 +209,8 @@ func TestSpamReportHostedAuthority(t *testing.T) {
 		t.Fatal("duplicate complaint", attempts)
 	}
 	r = prior
-	check(signer.Revoke(ctx, p.KeyID))
+	_, err = db.Exec("SELECT kypost_receipt.revoke_key($1)", p.KeyID)
+	check(err)
 	r.Actor = "owner"
 	run(state.SubmitReport, receipt.ErrInvalid)
 	run(state.CancelReport, nil)
