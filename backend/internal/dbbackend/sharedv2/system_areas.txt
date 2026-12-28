@@ -180,6 +180,7 @@ kypost_volumes.documents SELECT, INSERT, UPDATE, DELETE
 	vol.Document.ObserveModified
 	vol.Document.RemoveIfUnchanged
 	vol.Document.TableRevision
+	vol.ReadPlatformSet
 	vol.Table.List
 	vol.Table.Read
 	vol.Table.Remove
