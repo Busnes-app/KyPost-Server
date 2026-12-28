@@ -97,7 +97,7 @@ func TestOrganisationsTakeTurnsOnOneConnection(t *testing.T) {
 			return read(ctx, s, `SELECT set_config('kypost.org_id', 'orgB', false)`, nil)
 		},
 		"a setting made by a function": func(s dbbackend.Scope) error {
-			return read(ctx, s, `SELECT public.leaves_a_setting()`, nil)
+			return read(ctx, s, `SELECT $$--$$, public.leaves_a_setting()`, nil)
 		},
 		"a cancelled request": func(s dbbackend.Scope) error {
 			ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)

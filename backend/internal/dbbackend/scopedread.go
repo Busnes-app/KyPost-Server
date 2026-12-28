@@ -22,9 +22,8 @@ var ErrOneQuery = errors.New("dbbackend: a scoped read runs one query")
 
 // ScopedRead is a read-only ScopedTx whose fn runs exactly one query. BEGIN, the capability,
 // the query and COMMIT go out in one round trip, so nothing fn does runs under the capability.
-// fn may read rows before COMMIT has answered; a COMMIT that fails is ScopedRead's error. The
-// connection goes back without a session reset when the query is a plain read that calls only
-// known functions (pgdialect.CleanRead) and its transaction committed; otherwise it is fully reset.
+// fn may read rows before COMMIT has answered; a COMMIT that fails is ScopedRead's error. The full
+// session reset goes out behind COMMIT; the release sends its own when any of it failed.
 func ScopedRead(ctx context.Context, s Scope, fn func(context.Context, Reader) error) error {
 	if err := s.check(); err != nil {
 		return err
@@ -52,20 +51,20 @@ type scopedReader struct {
 	key   ScopeKey
 	scope Scope
 	res   pgx.BatchResults // nil until the query
-	clean bool
+	clean bool             // the reset went out with the query
 }
 
 func (r *scopedReader) send(ctx context.Context, query string, args []any) error {
 	if r.res != nil {
 		return ErrOneQuery
 	}
-	r.clean = pgdialect.CleanRead(query)
 	bind, values := bindSQL(r.key, r.scope) // signed only now, with a connection in hand
 	var b pgx.Batch
 	b.Queue(BootstrapBegin)
 	b.Queue(bind, values...)
 	b.Queue(query, args...)
 	b.Queue("COMMIT")
+	r.clean = pgdialect.QueueReset(&b, r.c)
 	r.res = r.c.SendBatch(ctx, &b)
 	for range 2 {
 		if _, err := r.res.Exec(); err != nil {

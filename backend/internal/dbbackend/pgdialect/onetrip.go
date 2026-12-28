@@ -13,13 +13,13 @@ import (
 )
 
 // scopeOneSQL scopes one pipeline to a store: statements sent up to one Sync are one implicit
-// transaction, and these settings end with it, so the connection goes back to the pool as it
-// came. scopeOneCheckSQL is scope()'s check for it; nothing the statement answers is handed out
-// before it has passed.
+// transaction, and these settings end with it. lightResetSQL goes last, so the connection goes back
+// to the pool as it came whatever the statement called. scopeOneCheckSQL is scope()'s check for
+// it; nothing the statement answers is handed out before it has passed.
 const (
-	scopeOneSQL      = `SELECT set_config('search_path', $1, true), set_config('transaction_read_only', $2, true)`
-	scopeOnePathSQL  = `SELECT set_config('search_path', $1, true)`
-	scopeOneCheckSQL = `SELECT current_setting('search_path'), COALESCE(current_schema(), ''), current_setting('transaction_read_only'), current_setting('default_transaction_read_only')`
+	scopeOneSQL      = `SELECT pg_catalog.set_config('search_path', $1, true), pg_catalog.set_config('transaction_read_only', $2, true)`
+	scopeOnePathSQL  = `SELECT pg_catalog.set_config('search_path', $1, true)`
+	scopeOneCheckSQL = `SELECT pg_catalog.current_setting('search_path'), COALESCE(pg_catalog.current_schema(), ''), pg_catalog.current_setting('transaction_read_only'), pg_catalog.current_setting('default_transaction_read_only')`
 )
 
 // maxOneTrip keeps the statements a connection may send in one trip well below pgx's own cache
@@ -92,6 +92,7 @@ func (c *conn) oneTrip(ctx context.Context, query string, args []driver.NamedVal
 		values[i] = a.Value
 	}
 	b.Queue(query, values...)
+	b.Queue(lightResetSQL)
 	r := pc.SendBatch(ctx, &b)
 	var path2, schema, ro, defaultRO string
 	_, err := r.Exec()

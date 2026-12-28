@@ -108,7 +108,7 @@ const unscopeSQL = `SELECT set_config('search_path', '""', false)`
 // lightResetSQL resets only the two settings scope() sets on a clean standalone
 // read-only borrow that never executed a transaction, write, advisory lock,
 // set_config, cursor, temp table, or error. Any doubt falls back to resetSQL.
-const lightResetSQL = `SELECT set_config('search_path', '""', false), set_config('default_transaction_read_only', 'off', false)`
+const lightResetSQL = `SELECT pg_catalog.set_config('search_path', '""', false), pg_catalog.set_config('default_transaction_read_only', 'off', false)`
 
 // connState tracks per-connection release-reset mode and distinct store schemas
 // touched by a pooled *pgx.Conn so AfterRelease can retire connections before
@@ -122,6 +122,7 @@ type connState struct {
 	mu         sync.Mutex
 	schemas    map[string]struct{}
 	oneTrip    map[string]struct{} // reads this connection holds prepared (onetrip.go)
+	reset      []string            // the full reset, one statement each (QueueReset)
 }
 
 func (s *connState) noteSchema(schema string) {
@@ -313,6 +314,7 @@ func NewPool(rawURL string, opts PoolOptions) (*pgxpool.Pool, error) {
 			}
 			st.limited = true
 		}
+		st.reset, _ = Split(fullReset + st.limits)
 		connStates.Store(c, st)
 		return nil
 	}
@@ -439,10 +441,23 @@ func txSlotsFor(pool *pgxpool.Pool) *Slots {
 	return s.(*Slots)
 }
 
+// QueueReset adds the full reset a release sends to the end of b, for a borrow that wants no round
+// trip of its own for it. It reports false when c is no connection of a pool here.
+func QueueReset(b *pgx.Batch, c *pgx.Conn) bool {
+	v, ok := connStates.Load(c)
+	if !ok {
+		return false
+	}
+	for _, q := range v.(*connState).reset {
+		b.Queue(q)
+	}
+	return true
+}
+
 // WithCleanReadOnlyPGX borrows one raw *pgx.Conn from pool under its txSlots
 // budget for a caller that runs a self-contained READ ONLY transaction using
 // only transaction-local settings/locks (SET LOCAL, pg_advisory_xact_lock*) and
-// ends it. When fn returns (clean=true, err=nil), AfterRelease sends no reset;
+// ends it, or whose batch ended in QueueReset. When fn returns (clean=true, err=nil), AfterRelease sends no reset;
 // any error or clean=false falls back to full resetSQL.
 func WithCleanReadOnlyPGX(ctx context.Context, pool *pgxpool.Pool, fn func(context.Context, *pgx.Conn) (clean bool, err error)) error {
 	wait, cancel := context.WithTimeout(ctx, PoolWait)
@@ -873,7 +888,7 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 func (c *conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	query = Translate(query)
 	atomic, _ := ctx.Value(atomicWriteKey{}).(bool)
-	single := !atomic && (c.inner == nil || c.unscoped) && !c.dirty && !c.inTx && IsRead(query) && CleanRead(query)
+	single := !atomic && (c.inner == nil || c.unscoped) && !c.dirty && !c.inTx && IsRead(query) && isCleanReadQuery(query)
 	if single {
 		if err := c.take(ctx, false, true); err != nil {
 			return nil, err
@@ -946,69 +961,6 @@ func (r *cleanReadRows) Close() error {
 		r.c.dirty = true
 	}
 	return err
-}
-
-// quietCalls are the functions, and the words that may stand before a parenthesis, in a read after
-// which a connection goes back to the pool without any reset. A function belongs here only when it
-// leaves nothing behind on the session: no setting, lock, temporary object, listener or sequence.
-var quietCalls = map[string]bool{
-	"select": true, "from": true, "where": true, "on": true, "and": true, "or": true, "not": true, "in": true, "any": true, "exists": true,
-	"case": true, "when": true, "then": true, "else": true, "as": true, "union": true, "all": true, "distinct": true, "by": true,
-	"cast": true, "coalesce": true, "nullif": true, "greatest": true, "least": true, "count": true, "sum": true, "min": true, "max": true,
-	"length": true, "octet_length": true, "lower": true, "upper": true, "left": true, "substr": true, "replace": true, "split_part": true,
-	"string_to_array": true, "convert_from": true, "md5": true, "floor": true, "extract": true, "now": true, "clock_timestamp": true,
-	"statement_timestamp": true, "jsonb_array_elements_text": true, "current_schema": true, "current_setting": true, "current_database": true,
-	"to_regclass": true, "pg_postmaster_start_time": true, "generate_series": true, "repeat": true, "varchar": true, "char": true,
-}
-
-// CleanRead reports whether q is one plain SELECT that leaves the session as it is: it calls
-// nothing outside quietCalls. A read that calls anything else is fully or lightly reset as ever.
-func CleanRead(q string) bool {
-	if !isCleanReadQuery(q) || strings.Contains(q, `\'`) {
-		return false
-	}
-	name := "" // the last word, while only spaces and comments follow it
-	for i := 0; i < len(q); i++ {
-		switch c := q[i]; {
-		case c == ' ' || c == '\t' || c == '\r' || c == '\n':
-		case strings.HasPrefix(q[i:], "--"):
-			for i < len(q) && q[i] != '\n' {
-				i++
-			}
-		case strings.HasPrefix(q[i:], "/*"):
-			j := strings.Index(q[i+2:], "*/")
-			if j < 0 {
-				return false
-			}
-			i += j + 3
-		case c == '\'':
-			for i++; i < len(q) && q[i] != c; i++ {
-			}
-			name = ""
-		case c == '"': // a quoted name is no quietCall, whatever it says
-			for i++; i < len(q) && q[i] != c; i++ {
-			}
-			name = `"`
-		case c == '(':
-			if name != "" && !quietCalls[strings.ToLower(name)] {
-				return false
-			}
-			name = ""
-		case isWordByte(c) || c == '.' || c >= 0x80:
-			from := i
-			for i+1 < len(q) && (isWordByte(q[i+1]) || q[i+1] == '.' || q[i+1] >= 0x80) {
-				i++
-			}
-			if from > 0 && name != "" && (c == '.' || strings.HasSuffix(name, ".")) {
-				name += q[from : i+1] // schema . function
-			} else {
-				name = q[from : i+1]
-			}
-		default:
-			name = ""
-		}
-	}
-	return true
 }
 
 // isCleanReadQuery reports whether q is a single SELECT statement that cannot mutate

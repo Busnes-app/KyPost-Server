@@ -96,23 +96,7 @@ func TestOneTripKeepsToItsStore(t *testing.T) {
 	if err := b.QueryRow(`SELECT onetrip_b.put()`).Scan(&n); err == nil || !strings.Contains(err.Error(), "read-only transaction") {
 		t.Fatalf("a read-only store wrote: %v", err)
 	}
-	// A read that calls a function the driver doesn't know never goes in one trip: this one
-	// changes the session, and the reset takes that back.
-	if _, err := a.Exec(`CREATE FUNCTION onetrip_a.stay() RETURNS text LANGUAGE sql AS 'SELECT set_config(''search_path'', ''onetrip_b'', false)'`); err != nil {
-		t.Fatal(err)
-	}
-	for range 3 {
-		trips(0, "a function that sets search_path", func() {
-			var path string
-			if err := a.QueryRow(`SELECT onetrip_a.stay()`).Scan(&path); err != nil {
-				t.Fatal(err)
-			}
-		})
-	}
-
-	// Were it known, a read-only store's read would still not write in one trip.
-	quietCalls["onetrip_b.put"] = true
-	defer delete(quietCalls, "onetrip_b.put")
+	// The connection holds the statement prepared now, and in one trip it writes just as little.
 	if err := a.QueryRow(`SELECT onetrip_b.put()`).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
@@ -230,8 +214,6 @@ func TestOneTripFailures(t *testing.T) {
 	trips(0, "rows left unread", stop)
 	trips(1, "rows left unread", stop)
 
-	quietCalls["pg_sleep"] = true
-	defer delete(quietCalls, "pg_sleep")
 	const slow = `SELECT 1 FROM pg_sleep(?)`
 	var n int
 	for want := range int64(2) {
@@ -258,6 +240,29 @@ func TestOneTripFailures(t *testing.T) {
 	}
 	if err := db.QueryRow(slow, 0).Scan(&n); err != nil {
 		t.Fatalf("after a statement the server forgot: %v", err)
+	}
+}
+
+// A read may call anything: what a function leaves on the session, also one the schema puts in the
+// place of a known one, is gone before the next store borrows the connection.
+func TestOneTripResetsWhatAFunctionLeaves(t *testing.T) {
+	one, open, trips := oneTripPool(t)
+	for _, name := range []string{"lower", "leaves"} {
+		if _, err := one.Exec(`CREATE FUNCTION onetrip_a.` + name + `(v text) RETURNS text LANGUAGE sql AS
+ 'SELECT pg_catalog.set_config(''default_transaction_read_only'', ''on'', false), pg_catalog.set_config(''search_path'', ''onetrip_b'', false); SELECT ''left''::text'`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db := open("onetrip_a", false)
+	for _, read := range []string{`SELECT lower(v) FROM t`, `SELECT $$--$$ || leaves(v) FROM t`} {
+		for want := range int64(2) {
+			trips(want, read, func() {
+				var v string
+				if err := db.QueryRow(read).Scan(&v); err != nil || !strings.HasSuffix(v, "left") {
+					t.Fatal(v, err)
+				}
+			})
+		}
 	}
 }
 
