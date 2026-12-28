@@ -1121,12 +1121,12 @@ func (s *Server) revokeSessionsFirst(w http.ResponseWriter, userID, keepToken st
 // legitimate user, or an admin on their behalf, takes one of those recovery
 // actions, rather than staying valid for the remaining 24h sliding window.
 func (s *Server) revokeUserSessions(userID, keepToken string) error {
-	return s.revokeUsersSessions(context.Background(), []string{userID}, keepToken)
+	return s.revokeUsersSessions(context.Background(), []string{userID}, keepToken, nil)
 }
 
 // revokeUsersSessions is revokeUserSessions for several accounts, in one transaction. It
-// changes nothing once ctx has ended.
-func (s *Server) revokeUsersSessions(ctx context.Context, userIDs []string, keepToken string) error {
+// changes nothing once ctx has ended. The sessions whose sign-in newer names stay too.
+func (s *Server) revokeUsersSessions(ctx context.Context, userIDs []string, keepToken string, newer newerSignIn) error {
 	if len(userIDs) == 0 {
 		return nil
 	}
@@ -1137,10 +1137,28 @@ func (s *Server) revokeUsersSessions(ctx context.Context, userIDs []string, keep
 		ctx, cancel := context.WithTimeout(ctx, sharedTimeout)
 		defer cancel()
 		keep := ""
+		var kept []string
 		if keepToken != "" {
 			keep = sessionHash(keepToken)
+			kept = append(kept, keep)
 		}
-		if _, err := s.shared.RevokeUserSessions(ctx, keep, userIDs...); err != nil {
+		for _, id := range userIDs {
+			if newer == nil {
+				break // nobody's need reading
+			}
+			// One that begins after this ends with the others: the person signs in once more.
+			rows, err := s.shared.UserSessions(ctx, id)
+			if err != nil {
+				return fmt.Errorf("%w: %v", errSharedUnavailable, err)
+			}
+			for _, row := range rows {
+				var sess Session
+				if json.Unmarshal([]byte(row.Data), &sess) == nil && newer.keeps(sess.SSO) {
+					kept = append(kept, row.Hash)
+				}
+			}
+		}
+		if _, err := s.shared.RevokeUserSessions(ctx, kept, userIDs...); err != nil {
 			s.logger.Error("sessions could not be revoked", "user_id", userIDs[0], "accounts", strconv.Itoa(len(userIDs)), "error", err.Error())
 			return fmt.Errorf("%w: %v", errSharedUnavailable, err)
 		}
@@ -1167,7 +1185,7 @@ func (s *Server) revokeUsersSessions(ctx context.Context, userIDs []string, keep
 		s.revokedAt[id] = seq
 	}
 	for token, sess := range s.sessions {
-		if s.revokedAt[sess.UserID] == seq && token != keepToken {
+		if s.revokedAt[sess.UserID] == seq && token != keepToken && !newer.keeps(sess.SSO) {
 			delete(s.sessions, token)
 		}
 	}

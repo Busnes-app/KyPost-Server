@@ -110,11 +110,15 @@ func (s *Store) DeleteSession(ctx context.Context, tokenHash string) error {
 }
 
 // RevokeUserSessions stamps the users with the next value of the global revocation sequence and
-// deletes every session of theirs but keepHash, in one transaction, and returns the stamp.
+// deletes every session of theirs but those in keep, in one transaction, and returns the stamp.
 // A sign-in reads RevocationSeq before checking the credential; a user stamped past it was
 // revoked since.
-func (s *Store) RevokeUserSessions(ctx context.Context, keepHash string, userIDs ...string) (uint64, error) {
+func (s *Store) RevokeUserSessions(ctx context.Context, keep []string, userIDs ...string) (uint64, error) {
 	ids, err := json.Marshal(userIDs)
+	if err != nil {
+		return 0, err
+	}
+	kept, err := json.Marshal(append([]string{}, keep...)) // never null
 	if err != nil {
 		return 0, err
 	}
@@ -135,7 +139,7 @@ func (s *Store) RevokeUserSessions(ctx context.Context, keepHash string, userIDs
 ON CONFLICT (user_id) DO UPDATE SET gen = excluded.gen`, int64(seq), string(ids)); err != nil {
 		return 0, err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id IN (SELECT value FROM `+eachID()+`) AND token_hash <> ?`, string(ids), keepHash); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id IN (SELECT value FROM `+eachID()+`) AND token_hash NOT IN (SELECT value FROM `+eachID()+`)`, string(ids), string(kept)); err != nil {
 		return 0, err
 	}
 	return seq, tx.Commit()

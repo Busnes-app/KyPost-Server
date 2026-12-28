@@ -64,13 +64,13 @@ func TestDisablingRestartsTheRecordOfAnEndedPhone(t *testing.T) {
 func TestDisablingNeedsTheRecordsOfEndedPhones(t *testing.T) {
 	srv, _, db := nativeMultiSSOServer(t)
 	u := provisionMember(t, srv, db, "alice", orgA)
-	if err := srv.revokeUserDevices(t.Context(), u.ID, accessEnded); err != nil {
+	if err := srv.revokeUserDevices(t.Context(), u.ID, accessEnded, nil); err != nil {
 		t.Fatal(err)
 	}
 	store := srv.globalStore
 	srv.globalStore = nil
 	defer func() { srv.globalStore = store }()
-	if err := srv.revokeUserDevices(t.Context(), u.ID, accessEnded); err == nil {
+	if err := srv.revokeUserDevices(t.Context(), u.ID, accessEnded, nil); err == nil {
 		t.Fatal("reported as done")
 	}
 }

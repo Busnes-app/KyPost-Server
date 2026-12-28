@@ -1232,7 +1232,7 @@ func (s *Server) revokeNativeRecoveryCredentials(ctx context.Context, all []user
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	errs := []error{s.revokeSharedCredentials(ctx, ids, "")}
+	errs := []error{s.revokeSharedCredentials(ctx, ids, "", nil)}
 	step()
 	for _, u := range all {
 		// A restore is not the person's doing: whoever keeps their access, or is only paused,
@@ -1251,7 +1251,7 @@ func (s *Server) revokeNativeRecoveryCredentials(ctx context.Context, all []user
 		}
 		if (u.NativeMailboxIssuer != "" || u.NativeMailboxSource != "") && s.ssoLifecycle.ValidateNativeUserOwnership(s.stateDir, u) != nil {
 			errs = append(errs, sso.ErrNativeRecovery)
-		} else if err := s.revokeUserCredentialsHeld(ctx, u, "", true, why, true, nil, nil); err != nil {
+		} else if err := s.revokeUserCredentialsHeld(ctx, u, "", true, why, nil, true, nil, nil); err != nil {
 			errs = append(errs, err)
 		}
 		step()
@@ -1260,13 +1260,13 @@ func (s *Server) revokeNativeRecoveryCredentials(ctx context.Context, all []user
 }
 
 // revokeSharedCredentials ends what one store keeps for every account: the sessions, except
-// keepSessionToken, and the AI agent tokens. Without a global store no agent token can be used
+// keepSessionToken and those newer names, and the AI agent tokens. Without a global store no agent token can be used
 // either: withMCPAuth refuses every one then.
-func (s *Server) revokeSharedCredentials(ctx context.Context, userIDs []string, keepSessionToken string) error {
+func (s *Server) revokeSharedCredentials(ctx context.Context, userIDs []string, keepSessionToken string, newer newerSignIn) error {
 	if len(userIDs) == 0 {
 		return nil
 	}
-	err := s.revokeUsersSessions(ctx, userIDs, keepSessionToken)
+	err := s.revokeUsersSessions(ctx, userIDs, keepSessionToken, newer)
 	if s.globalStore == nil {
 		return err
 	}
@@ -1282,7 +1282,7 @@ func (s *Server) revokeUserCredentials(u users.User, keepSessionToken string, pr
 }
 
 func (s *Server) revokeUserCredentialsContext(ctx context.Context, u users.User, keepSessionToken string, preserveSSOLink bool) error {
-	return s.revokeUserCredentialsHeld(ctx, u, keepSessionToken, preserveSSOLink, endingOf(u), false, nil, nil)
+	return s.revokeUserCredentialsHeld(ctx, u, keepSessionToken, preserveSSOLink, endingOf(u), nil, false, nil, nil)
 }
 
 // endingOf takes the account as the caller just wrote it: inactive after a deactivation, and
@@ -1310,14 +1310,22 @@ const (
 	accessReturning
 )
 
+// newerSignIn names the KyIdentity sign-ins that a revocation leaves alone, because they were
+// made after what it is about. nil names none.
+type newerSignIn func(sso.SessionIdentity) bool
+
+func (n newerSignIn) keeps(id sso.SessionIdentity) bool { return n != nil && n(id) }
+
 // revokeUserCredentialsHeld is revokeUserCredentialsContext with two steps run
 // under the same pairing locks: guard, before anything is revoked (false
 // revokes nothing), and after, once everything was revoked without error. An
 // activation uses them so that its check, clean-up and write are one step.
+// newer leaves the sessions, devices and push subscriptions of those sign-ins; everything else
+// ends whenever it was made, since an older sign-in may have made it.
 // recovery is the clean-up after a restore: revokeSharedCredentials was called for u already,
 // and no write is begun once ctx has ended. Everybody else's revocation, once begun, is
 // carried through whatever becomes of ctx.
-func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, keepSessionToken string, preserveSSOLink bool, why deviceEnding, recovery bool, guard func() (bool, error), after func() error) error {
+func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, keepSessionToken string, preserveSSOLink bool, why deviceEnding, newer newerSignIn, recovery bool, guard func() (bool, error), after func() error) error {
 	deadline, bounded := vol.LockDeadline(ctx)
 	if bounded {
 		if err := ctx.Err(); err != nil {
@@ -1377,10 +1385,10 @@ func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, ke
 	writes := context.Background()
 	if recovery {
 		writes = ctx
-	} else if err := s.revokeSharedCredentials(writes, []string{u.ID}, keepSessionToken); err != nil {
+	} else if err := s.revokeSharedCredentials(writes, []string{u.ID}, keepSessionToken, newer); err != nil {
 		errs = append(errs, err)
 	}
-	if err := s.revokeUserDevices(writes, u.ID, why); err != nil {
+	if err := s.revokeUserDevices(writes, u.ID, why, newer); err != nil {
 		errs = append(errs, err)
 	}
 	if err := writes.Err(); err != nil {
@@ -1435,8 +1443,9 @@ func (s *Server) revokeUserCredentialsHeld(ctx context.Context, u users.User, ke
 // succeeds.
 //
 // why comes from the caller, not from the account as it is now: an activation clears old
-// devices while the account is still inactive. No write is begun once ctx has ended.
-func (s *Server) revokeUserDevices(ctx context.Context, userID string, why deviceEnding) error {
+// devices while the account is still inactive. No write is begun once ctx has ended. What belongs
+// to a sign-in newer names stays.
+func (s *Server) revokeUserDevices(ctx context.Context, userID string, why deviceEnding, newer newerSignIn) error {
 	var earlier error
 	if why == accessEnded {
 		earlier = s.restartEndedNativeDevices(ctx, userID)
@@ -1449,7 +1458,9 @@ func (s *Server) revokeUserDevices(ctx context.Context, userID string, why devic
 		// the ID or is among the devices below.
 		tokenErr := s.revokePairingTokens(store, userID)
 		// A failure here is reported, but the devices are ended first.
-		pushErr := store.EndNotificationSubscriptions(func(state.NotificationSubscription) bool { return ctx.Err() == nil })
+		pushErr := store.EndNotificationSubscriptions(func(sub state.NotificationSubscription) bool {
+			return ctx.Err() == nil && !newer.keeps(subscriptionSSOIdentity(sub))
+		})
 		if pushErr != nil {
 			pushErr = fmt.Errorf("remove browser push subscriptions: %w", pushErr)
 		}
@@ -1462,6 +1473,9 @@ func (s *Server) revokeUserDevices(ctx context.Context, userID string, why devic
 		// then gets a plain 401, on which no app erases.
 		var named, plain []state.NativeDevice
 		for _, dev := range devices {
+			if newer.keeps(deviceSSOIdentity(dev)) {
+				continue
+			}
 			if dev.UserID == "" {
 				dev.UserID = userID
 			}
