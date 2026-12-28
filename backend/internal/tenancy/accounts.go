@@ -87,3 +87,36 @@ func BindUserAccount(ctx context.Context, db *sql.DB, stateDir, userID, org, sta
 	}
 	return tx.Commit()
 }
+
+// UnboundAccount is an account without a user_orgs row, and the organisation its subject is
+// bound to.
+type UnboundAccount struct{ User, Org string }
+
+// UnboundAccounts lists the accounts under issuer whose subject has an organisation and that
+// have no user_orgs row themselves, for BindUserAccount. Those it would refuse for good,
+// because the organisation is deleted or the erasure is recorded, are left out.
+func UnboundAccounts(ctx context.Context, db *sql.DB, stateDir, issuer string) ([]UnboundAccount, error) {
+	schema, _, err := dbbackend.SchemaName(filepath.Join(stateDir, volumes.File))
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, `SELECT a.id, s.org_id FROM "`+schema+`".accounts a
+ JOIN subject_orgs s ON s.issuer = a.issuer AND s.subject = a.subject
+ WHERE a.issuer = ? AND NOT EXISTS (SELECT 1 FROM user_orgs u WHERE u.user_id = a.id)
+ AND NOT EXISTS (SELECT 1 FROM orgs o WHERE o.id = s.org_id AND o.status = 'deleted')
+ AND NOT EXISTS (SELECT 1 FROM org_purges p WHERE p.org_id = s.org_id AND p.subject IN ('', a.subject))
+ ORDER BY a.id`, issuer)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []UnboundAccount
+	for rows.Next() {
+		var a UnboundAccount
+		if err := rows.Scan(&a.User, &a.Org); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}

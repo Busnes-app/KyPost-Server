@@ -1,0 +1,6 @@
+Fixed
+
+- **An account always gets its organization's row.** When setting up a mailbox was cut short right before the last record, the account counted as finished, but its mailbox wasn't served until the person's next directory event or sign-in. The provisioning worker now writes the missing record within a minute, also for accounts from before this version. A record that is already there is never changed.
+- **An organization's erasure ends when a directory event arrives late (pre-release, shared-table layout).** If KyIdentity first named somebody of the organization after the erasure order was signed, the erasure could never finish. It now removes what the event brought and ends, also where it was already stuck. The signed list stays fixed: an account or a mailbox that it doesn't name still stops the erasure.
+- **After an erasure is recorded, a late directory event stores no name or address.** Only the person's ID and the event's revision are kept, on every layout, so that the account can't come back.
+- **Update the database first on the shared-table layout (pre-release).** The layout's release is 18: run `kypost-server shared-v2 provision --later-release <database>` before you start this version on a database that was provisioned earlier.

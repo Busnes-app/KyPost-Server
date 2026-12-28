@@ -176,14 +176,8 @@ func (s *LifecycleStore) PurgeNative(ctx context.Context, owners []PurgeOwner, l
 				return err
 			}
 		}
-		for _, o := range owners {
-			for _, q := range []string{"UPDATE accounts SET desired_active = 0 WHERE issuer = ? AND subject = ?",
-				"UPDATE directory SET resource = NULL, active = 0 WHERE issuer = ? AND subject = ?",
-				"DELETE FROM directory_primary_emails WHERE issuer = ? AND subject = ?"} {
-				if err := exec(q, o.Issuer, o.Subject); err != nil {
-					return err
-				}
-			}
+		if err := t.scrubPeople(owners); err != nil {
+			return err
 		}
 		for _, name := range purgeTriggers {
 			q := triggerDDL(name)
@@ -199,6 +193,27 @@ func (s *LifecycleStore) PurgeNative(ctx context.Context, owners []PurgeOwner, l
 		}
 		return t.bumpChange()
 	})
+}
+
+// scrubPeople keeps of the owners' directory entries only the revision fence.
+func (t *sqliteTx) scrubPeople(owners []PurgeOwner) error {
+	for _, o := range owners {
+		for _, q := range []string{"UPDATE accounts SET desired_active = 0 WHERE issuer = ? AND subject = ?",
+			"UPDATE directory SET resource = NULL, active = 0 WHERE issuer = ? AND subject = ?",
+			"DELETE FROM directory_primary_emails WHERE issuer = ? AND subject = ?"} {
+			if _, err := t.c.ExecContext(t.ctx, q, o.Issuer, o.Subject); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// PurgeLatePeople scrubs people whom a directory event named for the first time after their
+// organisation's erasure was signed. They have neither an account nor a mailbox, so no
+// ledger row is deleted that the signed order would have to name.
+func (s *LifecycleStore) PurgeLatePeople(ctx context.Context, owners []PurgeOwner) error {
+	return s.v3(ctx, true, func(t *sqliteTx) error { return t.scrubPeople(owners) })
 }
 
 // bumpChange makes the Cloudflare routing table republish.

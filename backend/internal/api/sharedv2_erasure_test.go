@@ -441,3 +441,100 @@ func TestSharedOrgErasure(t *testing.T) {
 		t.Error("the last state is not recorded")
 	}
 }
+
+// TestSharedOrgErasureWithLatePeople: a directory event may name somebody of the organization
+// for the first time after its erasure was signed. The erasure ends all the same, the signed
+// entries stay as they are, and nothing about the person is kept but the revision fence.
+func TestSharedOrgErasureWithLatePeople(t *testing.T) {
+	const orgC = "1a2b3c4d-0000-4000-8000-00000000000c"
+	for _, c := range []struct{ name, org string }{{"with members", orgA}, {"empty", orgC}} {
+		t.Run(c.name, func(t *testing.T) {
+			x := newSharedErasure(t)
+			ctx := t.Context()
+			x.srv.objects, _ = objecttest.NewFake(t, true, "testcell")
+			x.srv.cells = []string{"testcell"}
+			issuer := x.a.SSOIssuer
+			revision := 1
+			event := func(kind, sub string, active bool) {
+				t.Helper()
+				revision++
+				w := postDirectory(t, x.srv, testSyncKey, kind, fmt.Sprint("ev-", sub, "-", revision), revision, orgUser(sub, c.org, active))
+				if w.Code != http.StatusOK || strings.Contains(w.Body.String(), "pending") {
+					t.Fatal(kind, sub, w.Code, w.Body)
+				}
+			}
+			// scrubbed: the person is bound and has a revision, and nothing else is known.
+			scrubbed := func(sub string) {
+				t.Helper()
+				d, known, err := x.srv.ssoLifecycle.Directory(issuer, sub)
+				check(x.orgFixture, err)
+				if !known || d.Resource != nil || d.Active || d.Revision == 0 || subjectOrgRow(t, x.srv, x.db, sub) != c.org {
+					t.Errorf("%s: known %v, %+v, org %q", sub, known, d, subjectOrgRow(t, x.srv, x.db, sub))
+				}
+				if n := x.e.Int(t, `SELECT (SELECT count(*) FROM kypost_native_authority.directory_primary_emails WHERE subject = $1) + (SELECT count(*) FROM kypost_native_authority.accounts WHERE subject = $1) + (SELECT count(*) FROM kypost_volumes.accounts WHERE subject = $1)`, sub); n != 0 {
+					t.Errorf("%s: %d rows are left", sub, n)
+				}
+			}
+			entries := func() int64 {
+				return x.e.Int(t, `SELECT count(*) FROM kypost_tenancy.org_purge_members WHERE org_id = $1`, c.org)
+			}
+			state := func() (state string, done bool) {
+				check(x.orgFixture, x.db.QueryRow(`SELECT state, done_at IS NOT NULL FROM org_purges WHERE org_id = ? AND subject = ''`, c.org).Scan(&state, &done))
+				return state, done
+			}
+			others := x.rows(orgB)
+			setOrg(t, x.db, c.org, "deleted", false, `{}`)
+			check(x.orgFixture, x.erase(ctx))
+			if s, done := state(); s != tenancy.RowsRemoved || done {
+				t.Fatalf("after the daemon's pass: %s, done %v", s, done)
+			}
+			signed := entries()
+
+			event("user.updated", "late", true)
+			event("user.deleted", "late-gone", false)
+			scrubbed("late")
+			// As an event was stored before: with everything that it says.
+			event("user.updated", "stored", true)
+			_, err := x.e.Super.Exec(ctx, `UPDATE kypost_native_authority.directory SET resource = (SELECT resource FROM kypost_native_authority.directory WHERE subject = $1) WHERE subject = 'stored'`, x.b.SSOSub)
+			check(x.orgFixture, err)
+			_, err = x.e.Super.Exec(ctx, `INSERT INTO kypost_native_authority.directory_primary_emails (fold, issuer, subject) VALUES ('stored@signin.test', $1, 'stored')`, issuer)
+			check(x.orgFixture, err)
+
+			// Nobody may erase an account without an order that names it.
+			check(x.orgFixture, tenancy.BindUser(ctx, x.db, "unsigned", c.org))
+			if err := x.srv.runPurges(ctx, time.Now()); !errors.Is(err, errPurgeUnsigned) {
+				t.Fatalf("with an account that the order doesn't name: %v", err)
+			}
+			if _, done := state(); done || userOrgRow(t, x.db, "unsigned") != c.org {
+				t.Fatal("the erasure went on with an account that the order doesn't name")
+			}
+			_, err = x.e.Super.Exec(ctx, `DELETE FROM kypost_tenancy.user_orgs WHERE user_id = 'unsigned'`)
+			check(x.orgFixture, err)
+
+			check(x.orgFixture, x.srv.runPurges(ctx, time.Now()))
+			if _, done := state(); !done {
+				t.Fatal("the erasure doesn't end")
+			}
+			for _, sub := range []string{"late", "late-gone", "stored"} {
+				scrubbed(sub)
+			}
+			// The same after the end.
+			event("user.updated", "after", true)
+			event("user.updated", "late", true)
+			scrubbed("after")
+			scrubbed("late")
+			check(x.orgFixture, x.srv.runPurges(ctx, time.Now()))
+			x.daemon.Objects = x.srv.objects
+			check(x.orgFixture, x.daemon.pass(ctx, time.Now().Add(2*settleTime)))
+			if s, _ := state(); s != tenancy.ObjectsDeleted {
+				t.Errorf("the daemon stopped at %s", s)
+			}
+			if n := entries(); n != signed {
+				t.Errorf("%d signed entries became %d", signed, n)
+			}
+			if x.rows(orgB) != others {
+				t.Error("another org's rows changed")
+			}
+		})
+	}
+}
