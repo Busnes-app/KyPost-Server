@@ -1763,7 +1763,8 @@ held during that wait and the probe skips its tick; the waiting holder writes no
 nested wait runs one second past `lock_timeout`, so PostgreSQL ends it with `55P03` and the
 session survives as `ErrFenceWait`. Every unlock (a nested release, or the cleanup of a set
 acquired part way) runs within `lockProbeTimeout`, so a stalled connection cannot hold the
-session mutex, and with it the probe, indefinitely. An unlock that fails leaves its fence held
+session mutex, and with it the probe, indefinitely. The outermost release waits for a ping in
+flight, at most `lockProbeTimeout`, and does not cancel it. An unlock that fails leaves its fence held
 by the session, so it ends ownership at once (`ErrOwnershipLost`); the outermost release then
 discards the session.
 

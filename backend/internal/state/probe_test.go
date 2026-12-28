@@ -122,6 +122,31 @@ func TestProbeWaitsForItsPingBeforeRelease(t *testing.T) {
 	}
 }
 
+// A tick may be due when the owner has quit already: the release waits for the ping in flight,
+// not for a new one after it.
+func TestProbeStartsNoPingAfterItsOwnerQuit(t *testing.T) {
+	shortProbe(t, time.Minute)
+	lockProbeInterval = time.Millisecond
+	conn, gc := gatedLockConn(t)
+	for range 30 { // each round had an even chance to ping again
+		owned, cancel := context.WithCancelCause(context.Background())
+		returned := make(chan struct{})
+		go func() {
+			defer close(returned)
+			probe(owned, conn, cancel, nil, time.Minute, 0, time.Now())
+		}()
+		<-gc.entered
+		cancel(nil)
+		time.Sleep(5 * lockProbeInterval)
+		gc.gate <- struct{}{}
+		select {
+		case <-returned:
+		case <-gc.entered:
+			t.Fatal("the probe pinged again after its owner had quit")
+		}
+	}
+}
+
 // An answer proves the lock at the time of its ping, not at its own: after one that came late
 // the next ping has only the rest of the bound, or a role would end after its next owner's
 // grace.

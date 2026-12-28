@@ -300,6 +300,78 @@ func TestReleasedLockIsFreeAtOnce(t *testing.T) {
 	}
 }
 
+// The same when work ends while a probe's ping is in flight: the release lets it be answered.
+// A ping cancelled with the work closed the connection before the unlock, and the next taker was
+// refused until PostgreSQL had reaped the session (#949).
+func TestLockReleasedDuringAPingIsFreeAtOnce(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	shortProbe(t, 10*time.Second)
+	dir := t.TempDir()
+	b, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	a, relay := relayedStore(t, dir)
+	ctx := context.Background()
+	thawed := make(chan struct{})
+	won, err := a.WithLock(ctx, "backup-run", func(owned context.Context) error {
+		relay.Freeze()
+		time.Sleep(20 * lockProbeInterval) // a ping is on its way and stays unanswered
+		go func() {
+			defer close(thawed)
+			<-owned.Done()
+			time.Sleep(200 * time.Millisecond)
+			relay.Thaw()
+		}()
+		return nil
+	})
+	if !won || err != nil {
+		t.Fatalf("WithLock: won=%v err=%v", won, err)
+	}
+	won, err = b.WithLock(ctx, "backup-run", func(context.Context) error { return nil })
+	<-thawed
+	if !won || err != nil {
+		t.Fatalf("the next taker right after the release: won=%v err=%v", won, err)
+	}
+}
+
+// A ping that is never answered holds a release, or a caller that gave up, for no longer than
+// its own timeout.
+func TestReleaseWaitsAtMostOnePing(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	const timeout = 1500 * time.Millisecond
+	shortProbe(t, timeout)
+	dir := t.TempDir()
+	if _, err := New(dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, giveUp := range []bool{false, true} {
+		a, relay := relayedStore(t, dir)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var ended time.Time
+		won, err := a.WithLock(ctx, "role:hangs", func(owned context.Context) error {
+			relay.Freeze()
+			time.Sleep(20 * lockProbeInterval)
+			if giveUp {
+				cancel()
+				<-owned.Done()
+			}
+			ended = time.Now()
+			return nil
+		})
+		took := time.Since(ended)
+		relay.Thaw()
+		if !won || err != nil {
+			t.Fatalf("caller gave up %v: won=%v err=%v", giveUp, won, err)
+		}
+		if took > timeout+timeout/2 {
+			t.Fatalf("caller gave up %v: the release took %v, want at most one ping of %v", giveUp, took, timeout)
+		}
+	}
+}
+
 func TestInstancesAreLiveWhileRegistered(t *testing.T) {
 	dbbackend.RequirePostgres(t)
 	a, b := twoReplicas(t)
