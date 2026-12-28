@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { AuthContext, type AuthState } from "../../auth";
-import { readDomainAddresses } from "../../api/nativeMail";
+import { domainChange, readDomainAddresses } from "../../api/nativeMail";
 import { MailPanel } from "../../pages/settings/MailPanel";
 import { OwnDomainAddresses } from "./OwnDomainAddresses";
 
@@ -28,6 +28,7 @@ async function open(auth = holder) {
 }
 
 beforeEach(() => {
+  domainChange.unsettled = false; // as after a reload
   listed = () => json(list);
   changed = () => json({ ...info, address: "sales@acme.test", mailbox: "bob-id" });
   fetchMock.mockImplementation(async (url, init) => {
@@ -107,6 +108,12 @@ it("asks for the password where the session has one, and forgets it", async () =
   await screen.findByText(/is released/);
   expect(writes()[0]?.[1]?.body).toMatch(/^\{"authSecret":"[^"]{20,}"\}$/);
   expect(field().value).toBe("");
+
+  fireEvent.change(field(), { target: { value: "account-secret" } });
+  confirmMock.mockReturnValueOnce(false);
+  fireEvent.click(button("Release info@acme.example"));
+  expect(field().value).toBe("");
+  expect(writes()).toHaveLength(1);
 });
 
 it("keeps the buttons away when a change may have happened, and says why one was refused", async () => {
@@ -128,6 +135,24 @@ it("keeps the buttons away when a change may have happened, and says why one was
   expect(screen.queryByRole("button")).toBeNull();
   cleanup();
 
+  // Leaving the tab and coming back is not a reload.
+  const read = lists().length;
+  render(<AuthContext.Provider value={holder}><OwnDomainAddresses /></AuthContext.Provider>);
+  await screen.findByText("Reload this page before you make changes.");
+  expect(lists()).toHaveLength(read);
+  cleanup();
+
+  for (const status of [408, 500, 502, 503, 504]) {
+    domainChange.unsettled = false;
+    await open();
+    changed = () => new Response("no answer", { status });
+    fireEvent.click(button("Release info@acme.example"));
+    await screen.findByText("Reload this page before you make changes.");
+    expect(screen.queryByRole("button")).toBeNull();
+    cleanup();
+  }
+
+  domainChange.unsettled = false;
   await open();
   changed = () => json({ ...info, mailbox: "alice-id", state: "active" }); // released, says the page; not so, says the answer
   fireEvent.click(button("Release info@acme.example"));
@@ -135,6 +160,7 @@ it("keeps the buttons away when a change may have happened, and says why one was
   expect(screen.queryByRole("button")).toBeNull();
   cleanup();
 
+  domainChange.unsettled = false;
   await open();
   changed = () => json({ ...old, state: "active", generation: 3 }); // alice's still, where bob was asked for
   fireEvent.change(screen.getByLabelText("Mailbox for old@acme.example"), { target: { value: "bob-id" } });
@@ -142,12 +168,65 @@ it("keeps the buttons away when a change may have happened, and says why one was
   expect((await screen.findByRole("alert")).textContent).toContain("does not match");
   cleanup();
 
+  for (const answer of [{ ...info, state: "reserved", mailbox: "bob-id" }, { ...info, state: "reserved", kind: "primary" }]) {
+    domainChange.unsettled = false;
+    await open();
+    changed = () => json(answer);
+    fireEvent.click(button("Release info@acme.example"));
+    expect((await screen.findByRole("alert")).textContent).toContain("does not match");
+    cleanup();
+  }
+  domainChange.unsettled = false;
+  await open();
+  changed = () => json(old); // used again, says the page; still released, says the answer
+  fireEvent.click(button("Use old@acme.example again"));
+  expect((await screen.findByRole("alert")).textContent).toContain("does not match");
+  cleanup();
+
+  domainChange.unsettled = false;
   await open();
   changed = () => json({ ...info, state: "reserved" });
   listed = () => new Response("down", { status: 503 });
   fireEvent.click(button("Release info@acme.example"));
   expect((await screen.findByRole("alert")).textContent).toContain("Saved. Reload");
   expect(screen.queryByRole("button")).toBeNull();
+});
+
+it("keeps a page that was left while a change was under way locked, until its result is known", async () => {
+  await open();
+  let settle = (_: Response) => {};
+  const usual = fetchMock.getMockImplementation()!;
+  fetchMock.mockImplementation((url, init) => init?.method === "DELETE" ? new Promise<Response>((resolve) => { settle = resolve; }) : usual(url, init));
+  fireEvent.click(button("Release info@acme.example"));
+  await waitFor(() => expect(writes()).toHaveLength(1));
+  cleanup();
+  const reopen = () => render(<AuthContext.Provider value={holder}><OwnDomainAddresses /></AuthContext.Provider>);
+  reopen();
+  await screen.findByText("Reload this page before you make changes.");
+  cleanup();
+  settle(json({ ...info, state: "reserved" }));
+  await waitFor(() => expect(domainChange.unsettled).toBe(false));
+  await open();
+});
+
+it("keeps the list after a refusal when it can't be read again, unless that is refused", async () => {
+  await open();
+  changed = () => { listed = () => new Response("down", { status: 503 }); return new Response("this address is not available", { status: 409 }); };
+  fireEvent.click(button("Release info@acme.example"));
+  await screen.findByRole("alert");
+  await waitFor(() => expect(button("Release info@acme.example").disabled).toBe(false));
+  changed = () => { listed = () => json({ error: "account_holder_only" }, 403); return json({ error: "account_holder_only" }, 403); };
+  fireEvent.click(button("Release info@acme.example"));
+  await waitFor(() => expect(screen.queryByRole("button")).toBeNull());
+  expect(screen.getByRole("alert").textContent).toContain("Only your organisation's account holder");
+});
+
+it("shows hidden characters of a mailbox name in the confirmation", async () => {
+  listed = () => json({ ...list, mailboxes: [{ ...list.mailboxes[0], name: "ali\u202Ece\n" }] });
+  await open();
+  confirmMock.mockReturnValueOnce(false);
+  fireEvent.click(button("Release info@acme.example"));
+  expect(confirmMock.mock.lastCall?.[0]).toContain("the mailbox of ali[U+202E]ce[U+000A] (alice@mail.example).");
 });
 
 it("explains an organisation without a domain, and a holder who is no longer one", async () => {

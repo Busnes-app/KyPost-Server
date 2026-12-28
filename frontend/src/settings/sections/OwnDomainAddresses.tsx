@@ -2,19 +2,23 @@ import { useEffect, useRef, useState } from "react";
 import { useAuth } from "../../auth";
 import { ACCOUNT_NAME, APP_NAME } from "../../brand";
 import { deleteJSON, getJSON, HttpError, postJSON, toErrorMessage } from "../../api/client";
-import { readDomainAddresses, readMailAddressChange, type DomainAddresses, type DomainMailbox, type MailAddress } from "../../api/nativeMail";
+import { domainChange, readDomainAddresses, readMailAddressChange, type DomainAddresses, type DomainMailbox, type MailAddress } from "../../api/nativeMail";
 import { confirmedAccount } from "../../api/stepup";
+import { visible } from "../../lib/visibleText";
 
 type Change = { action: "add" | "release" | "reassign"; address: string; mailbox: string };
 
 const PATH = "/api/domain-addresses";
 
-const label = (m: DomainMailbox) => m.name && m.address ? `${m.name} (${m.address})` : m.name || m.address || m.mailbox;
+const label = (m: DomainMailbox) => visible(m.name && m.address ? `${m.name} (${m.address})` : m.name || m.address || m.mailbox);
 
 const failure = (e: unknown, fallback: string) =>
   e instanceof HttpError && (e.body as { error?: unknown } | null)?.error === "account_holder_only"
     ? "Only your organisation's account holder can manage these addresses."
     : toErrorMessage(e, fallback);
+
+// Only a 4xx says that nothing was changed: a gateway's 5xx or timeout can hide a change that was made.
+const refused = (e: unknown) => e instanceof HttpError && e.status >= 400 && e.status < 500 && e.status !== 408;
 
 /** The account holder's page for the addresses on the organisation's own mail domains (hosted only). */
 export function OwnDomainAddresses() {
@@ -38,37 +42,42 @@ export function OwnDomainAddresses() {
   }
   useEffect(() => {
     live.current = true;
+    if (domainChange.unsettled) {
+      setError("The result of an earlier change is not known.");
+      return () => { live.current = false; };
+    }
     refresh().catch((e: unknown) => { if (live.current) setError(failure(e, "Could not read your organisation's addresses.")); });
     return () => { live.current = false; };
   }, []);
 
   async function act(change: Change, question: string, done: string) {
-    if (!page || inFlight.current || !window.confirm(question)) return;
+    if (!page || inFlight.current) return;
+    const accountPassword = password;
+    setPassword(""); // a cancelled confirmation forgets it too
+    if (!window.confirm(question)) return;
     inFlight.current = true;
     setBusy(true); setError(""); setNotice(""); setWarning("");
-    const accountPassword = password;
-    setPassword("");
     const one = `${PATH}/${encodeURIComponent(change.address)}`;
     let committed = false;
-    let uncertain = false; // sent, and not refused: it may have been carried out
     try {
       const answer = await confirmedAccount<unknown>({ ssoSession, accountPassword },
         change.action === "add" ? { mailbox: change.mailbox, address: change.address } : change.action === "reassign" ? { mailbox: change.mailbox } : {},
         (body, headers) => {
           if (!live.current) throw new Error("This page was closed; open it again to continue.");
-          uncertain = true;
+          domainChange.unsettled = true;
           return (change.action === "add" ? postJSON<unknown>(PATH, body, headers)
             : change.action === "reassign" ? postJSON<unknown>(`${one}/reassign`, body, headers)
             : deleteJSON<unknown>(one, body, headers)).catch((e: unknown) => {
-            if (e instanceof HttpError) uncertain = false;
+            if (refused(e)) domainChange.unsettled = false;
             throw e;
           });
         }, question);
       const { record, warning: pending } = readMailAddressChange(answer, change.address);
-      if (change.action === "release" ? record.state !== "reserved" : record.mailbox !== change.mailbox) {
+      if (record.kind !== "alias" || record.mailbox !== change.mailbox || (record.state === "reserved") !== (change.action === "release")) {
         throw new Error("The answer does not match the request; reload before trying again.");
       }
       committed = true;
+      domainChange.unsettled = false;
       if (!live.current) return;
       setWarning(pending);
       if (change.action === "add") setName("");
@@ -80,8 +89,9 @@ export function OwnDomainAddresses() {
       if (!live.current) return;
       const message = failure(e, "Could not change that address.");
       setError(committed ? `Saved. Reload to see the addresses. ${message}` : message);
-      if (uncertain) setPage(null);
-      else await refresh().catch(() => { if (live.current) setPage(null); });
+      if (committed || domainChange.unsettled) setPage(null);
+      // Nothing was changed: the list still holds if it can't be read again, unless that is refused.
+      else await refresh().catch((again: unknown) => { if (live.current && refused(again)) setPage(null); });
     } finally {
       inFlight.current = false;
       if (live.current) setBusy(false);

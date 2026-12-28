@@ -273,6 +273,9 @@ export function readMailAddresses(value: unknown): NativeMailbox[] {
 // The account holder's view: the organisation's own mail domains, its mailboxes and their addresses there.
 export type DomainMailbox = { mailbox: string; name: string; address: string; addresses: MailAddress[] };
 export type DomainAddresses = { domains: string[]; mailboxes: DomainMailbox[] };
+// Whether a change was sent whose result is not known. Kept until the page is reloaded, so that leaving
+// the tab and coming back does not offer another change on a list that may be out of date.
+export const domainChange = { unsettled: false };
 export function readDomainAddresses(value: unknown): DomainAddresses {
   const data = object(value), domains = texts(data.domains);
   if (!Array.isArray(data.mailboxes) || data.mailboxes.length > 10000) throw new Error("Invalid mailbox list.");
