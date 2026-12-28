@@ -144,7 +144,8 @@ Native outbound scanning trusts an operator-controlled private Rspamd with plain
    seconds before the oldest of these does, the longest a handover takes. A message already being
    handed over is not called back. The database's clock decides on the first week, on PostgreSQL the
    same one for all replicas. While it and a replica's own differ by more than 5 minutes, that
-   replica sends nothing for these domains, and a day's count is dropped only when both say it is over. No review comes first: in its first 7 days a domain reaches at most
+   replica sends nothing for these domains, and its `/readyz` and log say so; destroying a key and
+   taking its record out of DNS still work. A day's count is dropped only when both say it is over. No review comes first: in its first 7 days a domain reaches at most
    200 outside recipients a day, all its members together (`state.NewDomainRecipientsPerDay`). That
    count shares the transaction of the member's own limits and is kept under the registrable name
    alone, so another member, organization, binding or subdomain doesn't bring a new one. A retry
@@ -158,12 +159,21 @@ Native outbound scanning trusts an operator-controlled private Rspamd with plain
    KyPost refuses to start otherwise. The ledger key of the From address carries the domain's scope,
    so a later holder never sends from the first one's address. Mail between accounts stays encrypted
    or unsent, these addresses included; a domain not confirmed since a restore counts as "can't
-   tell", never as outside. `TestSendGrant`, `TestNewDomainFirstWeek`,
-   `TestStaffHoldSurvivesNewBinding`, `TestNewDomainCap*`, `TestNewDomainRefusedRetryRenewsNothing`,
-   `TestAdmitFromNewDomain`, `TestDomainKeeperDMARC`, `TestTakenOverLabelWaitsForStaff`,
-   `TestCustomDomain*` in `backend/internal/sso`, `TestDomainSendingAnswers`,
-   `TestSendFromOwnDomain`, `TestScheduledMailWaitsForOwnDomain`, `TestMailToOwnDomainIsEncrypted`
-   and `TestCustomerDomainSendingRoutes` test this.
+   tell", never as outside. Too many bounces or complaints about one domain's mail stop that domain
+   until platform staff lift the pause (`backend/internal/state/domain_breaker.go`); the
+   count and the pause go by the domain's name, so a new binding, another organization or the
+   deletion of the first one ends neither. A direct delivery that can't be counted
+   isn't made; relayed mail, which gets its ID only once it has left, is recorded and counted in one
+   transaction. A lift ends the count of what has left, not of a direct delivery that is still being
+   tried (`TestLiftKeepsAttemptsUnderWay`). An earlier release, which knows no such breaker, ignores the setting's name
+   and sends nothing from these domains. A breaker that can't be read refuses the message. `TestDomainBreaker*`,
+   `TestDomainMessages`, `TestDomainMessageIsRecordedWhole`, `TestDomainBreakerOutlivesOrganisation`, `TestCustomerDomainPauseRoutes`, `TestCustomDomainFeedback`,
+   `TestSendGrant`, `TestNewDomainFirstWeek`, `TestStaffHoldSurvivesNewBinding`,
+   `TestNewDomainCap*`, `TestNewDomainRefusedRetryRenewsNothing`, `TestAdmitFromNewDomain`,
+   `TestDomainKeeperDMARC`, `TestTakenOverLabelWaitsForStaff`, `TestCustomDomain*` in
+   `backend/internal/sso`, `TestDomainSendingAnswers`, `TestSendFromOwnDomain`,
+   `TestScheduledMailWaitsForOwnDomain`, `TestMailToOwnDomainIsEncrypted` and
+   `TestCustomerDomainSendingRoutes` test this.
 4. **KyPost → its volumes.** Secrets are encrypted with AES-256-GCM under master keys that live
    in `/kypost/private`, separate from the data they protect.
 4a. **Hosted KyPost → object storage.** `backend/internal/vol/object.go` validates cell and

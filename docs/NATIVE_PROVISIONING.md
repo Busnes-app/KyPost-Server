@@ -487,7 +487,7 @@ recorded as `address_conflict`.
 
 ## Addresses on customers' own domains
 
-Hosted only, and off unless `KYPOST_CUSTOM_DOMAINS=true`. KyIdentity proves which organization a
+Hosted only, and off unless `KYPOST_CUSTOMER_DOMAINS=true`. KyIdentity proves which organization a
 domain belongs to; the platform's own domain set above never holds one.
 
 - **Who gives them out.** Only the organization's account holder, as KyIdentity names them, through
@@ -506,9 +506,10 @@ domain belongs to; the platform's own domain set above never holds one.
   domain no longer belongs to the organization, it goes back at once. A scheduled message waits a
   while too, then returns to Drafts. A suspended or unpaid organization comes first: its mail waits
   like any other. Calendar invitations go from the platform's address only. While
-  `KYPOST_CUSTOM_DOMAINS` is off, or the server can't tell whether the domain may send, queued mail
+  `KYPOST_CUSTOMER_DOMAINS` is off, or the server can't tell whether the domain may send, queued mail
   from these addresses waits the same 5 days. Keep the clocks of the servers and the database in
-  step: more than 5 minutes apart, these domains send nothing.
+  step: more than 5 minutes apart, these domains send nothing, and `/readyz` and the log say so
+  ([RUNNING.md](RUNNING.md#drain-and-readiness)).
 - **The first week.** In the 7 days after a domain could first send, it reaches at most 200 outside
   recipients a day, all its members together, beside each member's own limits. Mail over that waits
   like mail over any other limit. The count belongs to the registered domain: a subdomain, removing
@@ -516,6 +517,14 @@ domain belongs to; the platform's own domain set above never holds one.
   binding made anew has its own first week. A hold by staff doesn't make the week longer. It isn't
   ended by removing and adding the domain or by moving it to another organization either: staff
   release it. It is forgotten only when the organization that had the domain is deleted.
+- **Bounces and complaints** are counted for each domain too, with the limits of an organization:
+  more than 2% hard bounces, or 0.1% complaints from at least two people, over at least 50
+  recipients in 30 days. Above them the domain stops sending, like a hold by staff, until platform
+  staff lift the pause with [`/api/admin/send-pauses/lift`](API.md). The count then starts again with
+  what leaves after the lift, queued mail included. Receiving goes on. The same
+  mail also counts for the account and the organization, which have their own pauses. The
+  count and an open pause belong to the domain's name: they stay when the domain is added again,
+  moves to another organization, or its organization is deleted.
 - **Mail to them** from accounts on the same server is encrypted or not sent, like all mail between
   members.
 - **The ledger's key.** A domain can pass to another organization and a ledger address never can.

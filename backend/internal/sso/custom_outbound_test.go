@@ -531,3 +531,101 @@ func TestNativeKeyAddressCustom(t *testing.T) {
 		t.Errorf("unreadable domains: %v", err)
 	}
 }
+
+// What bounces or draws complaints counts for the domain it was sent from, on both ways out;
+// mail from the platform's own addresses counts for no customer's domain.
+func TestCustomDomainFeedback(t *testing.T) {
+	saved := sesRecordRetries
+	sesRecordRetries = []time.Duration{0, time.Millisecond, time.Millisecond}
+	t.Cleanup(func() { sesRecordRetries = saved })
+	for _, mode := range []string{"relay", "direct"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			f := customOutboundFixture(t)
+			feedback := &unboundOnce{Store: f.SendLedger}
+			f.Feedback = feedback
+			relay := mailmsg.DomainRelay{Domains: []string{"example.test"}, Issuer: nativeIssuer, Host: "127.0.0.1", Port: 1, Username: "operator", Password: "test-only"}
+			if mode == "direct" {
+				relay = mailmsg.DomainRelay{Mode: "direct", Domains: []string{"example.test"}, Issuer: nativeIssuer, Host: "mail.example.test", SourceIP: "8.8.4.4", FeedbackDomain: "feedback.example.test"}
+			}
+			if _, err := mailmsg.SaveDomainRelay(ctx, filepath.Join(f.ConfigDir, "native-relay.json"), f.keyPath(), relay); err != nil {
+				t.Fatal(err)
+			}
+			sends := 0
+			mailmsg.SetRelayTransportForTest(func(string, []string, []byte) (string, error) {
+				sends++
+				return "ses-" + strings.Repeat("0", sends), nil
+			})
+			mailmsg.SetDirectTransportForTest(func(string, []string, []byte) error { sends++; return nil })
+			t.Cleanup(func() { mailmsg.SetRelayTransportForTest(nil); mailmsg.SetDirectTransportForTest(nil) })
+			paused := func() bool {
+				t.Helper()
+				// 50 recipients, 2 of them bounced: only what is bound to the domain is over 2 %.
+				err := f.SendLedger.DomainRefusal(ctx, "acme.example", time.Now())
+				if err != nil && !errors.Is(err, state.ErrSendPaused) {
+					t.Fatal(err)
+				}
+				return err != nil
+			}
+			now := time.Now().Unix()
+			if err := f.SendLedger.RecordSESMessage(ctx, "earlier", f.u.ID, heldOrg, 49, now); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.SendLedger.BindDomainMessage(ctx, "earlier", "acme.example"); err != nil {
+				t.Fatal(err)
+			}
+			for _, a := range []string{"x@example.org", "y@example.org"} {
+				if _, err := f.SendLedger.RecordSESEvent(ctx, "e:"+a, f.u.ID, "earlier", state.SESHard, a, now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := f.Send(ctx, f.u.ID, "00000003-0000-4000-8000-000000000000", f.job("two@example.test")); err != nil || sends != 1 {
+				t.Fatal(sends, err)
+			}
+			if paused() || feedback.calls != 0 {
+				t.Fatalf("the platform's mail counts for the domain (%d bound)", feedback.calls)
+			}
+			// Not bound at the first try: a direct send doesn't leave, a relayed one is bound again.
+			feedback.fails = 1
+			_, err := f.Send(ctx, f.u.ID, customID, f.job("info@acme.example"))
+			if mode == "direct" {
+				if err == nil || sends != 1 || paused() {
+					t.Fatalf("sent although it could not be bound: %d %v", sends, err)
+				}
+				_, err = f.Send(ctx, f.u.ID, "00000004-0000-4000-8000-000000000000", f.job("info@acme.example"))
+			}
+			if err != nil || sends != 2 {
+				t.Fatal(sends, err)
+			}
+			if !paused() {
+				t.Error("the domain's message doesn't count for it")
+			}
+		})
+	}
+}
+
+// unboundOnce fails the first fails attempts to count a message for its domain.
+type unboundOnce struct {
+	*state.Store
+	fails, calls int
+}
+
+func (f *unboundOnce) BindDomainMessage(ctx context.Context, messageID, domain string) error {
+	f.calls++
+	if f.fails > 0 {
+		f.fails--
+		return errors.New("transient")
+	}
+	return f.Store.BindDomainMessage(ctx, messageID, domain)
+}
+
+func (f *unboundOnce) RecordDomainMessage(ctx context.Context, messageID, userID, orgID, domain string, recipients int, now int64) error {
+	if domain != "" {
+		f.calls++
+		if f.fails > 0 {
+			f.fails--
+			return errors.New("transient")
+		}
+	}
+	return f.Store.RecordDomainMessage(ctx, messageID, userID, orgID, domain, recipients, now)
+}

@@ -10,6 +10,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
 
@@ -17,7 +18,12 @@ import (
 // never given up, nor sent, because something could not be read.
 func TestDomainSendingAnswers(t *testing.T) {
 	db, settings := multiGate(t), sso.NewStore(t.TempDir())
-	if DomainSending(db, settings, nil) != nil {
+	breakers, err := state.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = breakers.Close() })
+	if DomainSending(db, settings, breakers, nil) != nil {
 		t.Fatal("on without the setting")
 	}
 	secrets := t.TempDir()
@@ -29,10 +35,10 @@ func TestDomainSendingAnswers(t *testing.T) {
 	t.Setenv(config.InternalEncryptionEnv, config.EncryptionEnforce)
 	t.Setenv(config.DKIMSuffixEnv, "dkim.mail.example")
 	t.Setenv(config.DomainResolverEnv, "127.0.0.1:1")
-	if DomainSending(nil, settings, nil) != nil {
+	if DomainSending(nil, settings, breakers, nil) != nil || DomainSending(db, settings, nil, nil) != nil {
 		t.Fatal("on without a store")
 	}
-	d := DomainSending(db, settings, []string{"cell-a"})
+	d := DomainSending(db, settings, breakers, []string{"cell-a"})
 	fault := func(what string) {
 		t.Helper()
 		if _, err := d.SendGrant(t.Context(), "acme.example", orgA); err == nil || errors.Is(err, sso.ErrCustomerDomainWaits) || errors.Is(err, sso.ErrCustomerDomainGone) {

@@ -547,6 +547,11 @@ On a hosted server the 200 also carries `"tenancy_sync":"failing"` when no serve
 with KyIdentity for 5 minutes, or ever. Mail still works then, so keep routing to it, but raise
 an alert: after 24 hours without a sync everybody is refused. The server log has an error line for each failed try.
 
+With `KYPOST_CUSTOMER_DOMAINS` on, it carries `"customer_domains":"clocks_differ"` when this server's clock and the
+database's are more than 5 minutes apart. Customers' own domains then send nothing from this
+server, and other mail is not affected: keep routing to it, raise an alert and correct the clocks.
+The log says the same at most once a minute, with the difference in seconds.
+
 **Connection budget.** Each KyPost process (the api, the daemon, and the receiving
 processes when enabled) holds up to `KYPOST_DATABASE_POOL_SIZE` server connections
 (default 16, from 4 to 1000; native-mail server/daemon startup requires at least 6). At start

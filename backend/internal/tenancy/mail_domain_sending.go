@@ -218,17 +218,14 @@ func (k DomainKeeper) checkDMARC(ctx context.Context, l domainLabel) error {
 // It counts for every later binding of the domain, whichever organisation has it. Receiving,
 // stored mail and the first week stay as they are.
 func (k DomainKeeper) HoldSending(ctx context.Context, id string, hold bool) error {
-	rows, err := k.labels(ctx, `WHERE d.id = ? AND d.state <> 'removed'`, id)
+	domain, err := k.Name(ctx, id)
 	if err != nil {
 		return err
-	}
-	if len(rows) != 1 {
-		return ErrDomainBinding
 	}
 	q := `DELETE FROM mail_domain_holds WHERE domain = ?`
 	if hold {
 		q = `INSERT INTO mail_domain_holds(domain) VALUES(?) ON CONFLICT(domain) DO NOTHING`
 	}
-	_, err = k.DB.ExecContext(ctx, q, rows[0].Domain)
+	_, err = k.DB.ExecContext(ctx, q, domain)
 	return err
 }

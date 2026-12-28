@@ -89,12 +89,13 @@ type Suppression struct {
 	At      int64  `json:"at"`
 }
 
-// SendPause is one paused account, org or cell. Scope is "account" (UserID
-// set), "org" (OrgID set) or "cell".
+// SendPause is one paused account, org, customer domain or cell. Scope is "account"
+// (UserID set), "org" (OrgID set), "domain" (Domain set) or "cell".
 type SendPause struct {
 	Scope  string `json:"scope"`
 	UserID string `json:"userId,omitempty"`
 	OrgID  string `json:"orgId,omitempty"`
+	Domain string `json:"domain,omitempty"`
 	At     int64  `json:"pausedAt"`
 	Reason string `json:"reason"`
 }
@@ -103,6 +104,13 @@ type SendPause struct {
 // single-tenant mode) that sent it, then applies any feedback for that ID that
 // arrived first (HoldSESEvent).
 func (s *Store) RecordSESMessage(ctx context.Context, messageID, userID, orgID string, recipients int, now int64) error {
+	return s.RecordDomainMessage(ctx, messageID, userID, orgID, "", recipients, now)
+}
+
+// RecordDomainMessage is RecordSESMessage for a message from the customer domain named ("" for
+// none). It counts for that domain's breaker from the same transaction on, so no crash leaves a
+// message that counts for the account alone, and a lift comes before both or after both.
+func (s *Store) RecordDomainMessage(ctx context.Context, messageID, userID, orgID, domain string, recipients int, now int64) error {
 	if err := s.SweepSES(ctx, now); err != nil {
 		return err
 	}
@@ -127,6 +135,11 @@ func (s *Store) RecordSESMessage(ctx context.Context, messageID, userID, orgID s
 		canonicalID = messageID
 	} else {
 		userID = existingUser
+	}
+	if domain != "" {
+		if err := bindDomain(ctx, tx, canonicalID, domain); err != nil {
+			return err
+		}
 	}
 	if err := drainSESPending(ctx, tx, messageID, canonicalID, userID, now); err != nil {
 		return err
@@ -329,14 +342,18 @@ func recordPrincipalEvent(ctx context.Context, tx *sql.Tx, id, userID, messageID
 }
 
 // EvaluateSESPause applies the account, org (orgID "" has none) and cell
-// breakers over the last 30 days. It reports the first scope this call
-// paused ("" for none) and why.
+// breakers, and those of the customer domains the account wrote from, over the
+// last 30 days. It reports the first scope this call paused ("" for none) and why.
 func (s *Store) EvaluateSESPause(ctx context.Context, userID, orgID string, now int64) (string, string, error) {
-	return s.evaluateSES(ctx, userID, orgID, true, now)
+	domains, err := s.domainScopes(ctx, userID, now)
+	if err != nil {
+		return "", "", err
+	}
+	return s.evaluateSES(ctx, userID, orgID, true, now, domains...)
 }
 
-func (s *Store) evaluateSES(ctx context.Context, userID, orgID string, cell bool, now int64) (string, string, error) {
-	scopes := []sesScope{accountScope(userID)}
+func (s *Store) evaluateSES(ctx context.Context, userID, orgID string, cell bool, now int64, domains ...sesScope) (string, string, error) {
+	scopes := append(domains, accountScope(userID))
 	if orgID != "" {
 		scopes = append(scopes, orgScope(orgID))
 	}
@@ -488,7 +505,7 @@ func (s *Store) RemoveSuppression(ctx context.Context, userID, address string, s
 	return ErrSuppressionNotFound
 }
 
-// SendPauses lists the paused accounts, orgs and cell, oldest pause first.
+// SendPauses lists the paused accounts, orgs, customer domains and cell, oldest pause first.
 func (s *Store) SendPauses(ctx context.Context) ([]SendPause, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT user_id, at, reason FROM ses_pauses WHERE paused=1 ORDER BY at, user_id`)
 	if err != nil {
@@ -501,7 +518,10 @@ func (s *Store) SendPauses(ctx context.Context) ([]SendPause, error) {
 		if err := rows.Scan(&p.UserID, &p.At, &p.Reason); err != nil {
 			return nil, err
 		}
+		domain, isDomain := PausedDomain(p.UserID)
 		switch org, isOrg := strings.CutPrefix(p.UserID, sesOrgKey); {
+		case isDomain:
+			p.Scope, p.UserID, p.Domain = "domain", "", domain
 		case p.UserID == sesCellKey:
 			p.Scope, p.UserID = "cell", ""
 		case isOrg:
@@ -514,18 +534,23 @@ func (s *Store) SendPauses(ctx context.Context) ([]SendPause, error) {
 	return out, rows.Err()
 }
 
-// LiftSendPause unpauses key: an account ID, OrgPauseKey(org) or CellPauseKey.
+// LiftSendPause unpauses key: an account ID, OrgPauseKey(org), DomainPauseKey or CellPauseKey.
 // In the same transaction every message sent so far stops counting for that
 // breaker only, so its rates restart with what follows, ordered by the
-// database rather than by second-precision times.
+// database rather than by second-precision times. A direct attempt that nobody has
+// accepted yet has not been sent: it keeps counting, as it may leave after the lift.
 func (s *Store) LiftSendPause(ctx context.Context, key, by string, now int64) error {
-	reset := `UPDATE ses_messages SET counted=0 WHERE user_id=?`
+	reset := `UPDATE ses_messages SET counted=0 WHERE recipients>0 AND user_id=?`
 	args := []any{key}
+	domain, isDomain := PausedDomain(key)
 	switch {
+	case isDomain:
+		reset, args = `UPDATE domain_messages SET counted=0 WHERE domain=?
+			AND EXISTS(SELECT 1 FROM ses_messages m WHERE m.message_id=domain_messages.message_id AND m.recipients>0)`, []any{domain}
 	case key == sesCellKey:
-		reset, args = `UPDATE ses_messages SET cell_counted=0`, nil
+		reset, args = `UPDATE ses_messages SET cell_counted=0 WHERE recipients>0`, nil
 	case strings.HasPrefix(key, sesOrgKey):
-		reset, args = `UPDATE ses_messages SET org_counted=0 WHERE org_id=?`, []any{strings.TrimPrefix(key, sesOrgKey)}
+		reset, args = `UPDATE ses_messages SET org_counted=0 WHERE recipients>0 AND org_id=?`, []any{strings.TrimPrefix(key, sesOrgKey)}
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

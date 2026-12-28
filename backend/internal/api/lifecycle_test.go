@@ -123,7 +123,36 @@ func TestReadyzNamesAFailingOrgSync(t *testing.T) {
 	srv.ready.checked, srv.ready.synced = time.Time{}, srv.ready.synced.Add(-orgSyncLate)
 	says("not readable for 5 minutes", failing)
 
-	srv.tenancy = nil
+	if _, err := srv.tenancy.Exec(`ALTER TABLE org_poll_away RENAME TO org_poll`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Customers' own domains can't send while the clocks differ; mail elsewhere can.
+	const differ = `{"customer_domains":"clocks_differ","status":"ready"}`
+	for _, c := range []struct {
+		off  time.Duration
+		want string
+	}{{4 * time.Minute, ready}, {6 * time.Minute, differ}, {-6 * time.Minute, differ}, {0, ready}} {
+		synced(now().Add(c.off))
+		srv.ready.clock = func(ctx context.Context) (int64, error) {
+			ms, err := srv.globalStore.NowMillis(ctx)
+			return ms + c.off.Milliseconds(), err
+		}
+		srv.domainKey = nil
+		says("customers' domains off", ready)
+		srv.domainKey = make([]byte, 32)
+		says("clocks "+c.off.String()+" apart", c.want)
+	}
+	srv.ready.checked, srv.ready.syncRead, srv.ready.clocksApart = time.Time{}, time.Time{}, true
+	says("in step again", ready)
+	if _, err := srv.tenancy.Exec(`DROP TABLE org_poll`); err != nil {
+		t.Fatal(err)
+	}
+	srv.ready.checked, srv.ready.syncRead = time.Time{}, time.Time{}
+	srv.ready.clock = func(context.Context) (int64, error) { return now().Add(time.Hour).UnixMilli(), nil }
+	says("clocks an hour apart, the sync not readable", differ)
+
+	srv.tenancy, srv.domainKey = nil, nil // a self-hosted server never has that key
 	says("self-hosted", ready)
 }
 

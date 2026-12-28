@@ -48,7 +48,7 @@ func (s *Store) RecordDirectAttempt(ctx context.Context, d DirectDelivery, now i
 	if err := s.SweepSES(ctx, now); err != nil {
 		return err
 	}
-	id := "direct:" + d.ID
+	id := DirectMessageID(d.ID)
 	tx, err := s.db.BeginTx(pgdialect.ScopedWrite(ctx, pgdialect.SESMessage.Key(id)), nil)
 	if err != nil {
 		return err
@@ -70,6 +70,9 @@ func (s *Store) RecordDirectAttempt(ctx context.Context, d DirectDelivery, now i
 	}
 	return tx.Commit()
 }
+
+// DirectMessageID is the message ID that a direct delivery's feedback is recorded under.
+func DirectMessageID(id string) string { return "direct:" + id }
 
 type directReader interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row

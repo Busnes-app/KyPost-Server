@@ -11,7 +11,8 @@ Native `/api/mail/send` and `/api/mail/send-pgp` safety refusals (spam, files to
   /api/admin/customer-domains/{id}/reset-keys` with `{"reason": "compromised"|"lost"|"restored"}`
   destroys every private key of that domain, removes their DNS records and lets the server make a
   new key; the domain sends nothing until that key is ready, up to about a day and in rare cases a
-  week. Step-up confirmed and audited with the binding ID and the reason. 400 for another reason,
+  week. The keys and records also go while the server's and the database's clocks differ; the new
+  key then waits until they agree. Step-up confirmed and audited with the binding ID and the reason. 400 for another reason,
   404 for an unknown or removed domain, 409 while the server is held after a restore or when
   KyIdentity holds another label (`conflict`), 503 without the audit log.
   `POST …/{id}/hold-sending` stops a domain's sending, with the reason `abuse`, `new_domain`,
@@ -104,8 +105,8 @@ User management (admin only). Every non-GET route needs a step-up bound to the e
 - `PUT /api/users/{id}/send-quota` (body `{"sendQuota":{"messagesPerHour","recipientsPerDay"}}` overrides the account's sending quota; `{"sendQuota":null}` returns it to the install-wide one; in multi-tenant mode an override can only lower the hosted 20 messages an hour and 100 recipients a day)
 - `POST /api/users/{id}/send-pause/lift` (lifts an automatic sending pause after review; rates restart from the lift; audited; 404 when the account is not paused)
 - `POST /api/users/{id}/suppressions/remove` (body `{"address"}` removes one suppression entry, a complaint included; audited)
-- `GET /api/admin/send-pauses` (platform admin: `{"pauses":[{scope,userId,orgId,pausedAt,reason}]}`; `scope` is `account`, `org` or `cell`)
-- `POST /api/admin/send-pauses/lift` (platform admin, step-up: body `{"scope":"org","orgId"}` or `{"scope":"cell"}` lifts an org or the cell breaker; that breaker's rates restart from the lift; audited; 404 when not paused)
+- `GET /api/admin/send-pauses` (platform admin: `{"pauses":[{scope,userId,orgId,domain,pausedAt,reason}]}`; `scope` is `account`, `org`, `domain` or `cell`; `domain` is a customer domain's name, and its pause holds whichever organization has the domain)
+- `POST /api/admin/send-pauses/lift` (platform admin, step-up: body `{"scope":"org","orgId"}`, `{"scope":"domain","domainId"}` or `{"scope":"cell"}` lifts the breaker of an org, of a customer domain or of the cell; `domainId` is the domain's current ID in `GET /api/admin/customer-domains`; that breaker's rates restart from the lift; audited; 404 when not paused or the domain is unknown)
 
 Outbound feedback policy is always enabled with the shared ledger, independent of SES. Historical records and the existing staff authorization/step-up rules are retained. Intake transports are optional:
 

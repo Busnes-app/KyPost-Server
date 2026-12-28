@@ -635,7 +635,7 @@ and SQLite alike, so no stored source lasts 30 days (`TestHostedBindProbeRowsExp
 
 ### Customers' own domains
 
-Off unless the replicas set `KYPOST_CUSTOM_DOMAINS=true` ([configuration](CONFIGURATION.md)). The
+Off unless the replicas set `KYPOST_CUSTOMER_DOMAINS=true` ([configuration](CONFIGURATION.md)). The
 replicas then answer for every domain that is not the platform's, from their copy of KyIdentity's
 list:
 

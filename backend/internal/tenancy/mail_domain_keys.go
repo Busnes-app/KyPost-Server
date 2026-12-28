@@ -8,6 +8,7 @@ import (
 	"encoding/base32"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"path/filepath"
 	"regexp"
@@ -210,18 +211,19 @@ type DomainKeeper struct {
 	Publisher DKIMPublisher // nil: keys are made and nothing is published
 	Settings  error         // why Suffix and DNS cannot be used, nil when both are set
 
-	step time.Duration    // domainStepTime, shorter in tests
-	now  func() time.Time // the store's clock (onStoreClock); tests set their own
-	skew time.Duration    // how far that is ahead of this process's clock
+	step time.Duration                                                // domainStepTime, shorter in tests
+	now  func() time.Time                                             // the store's clock (onStoreClock); tests set their own
+	ask  func(context.Context, *sql.DB, time.Time) (time.Time, error) // storeNow; another in tests
+	skew time.Duration                                                // how far that is ahead of this process's clock
 }
 
 // clockSlack is how long a look at the store's clock may take, and so how far in the future a
 // time in the store can be without being wrong.
 const clockSlack = 5 * time.Second
 
-// clocksApart is how far the store's clock and this process's may differ. More means that one of
+// ClocksApart is how far the store's clock and this process's may differ. More means that one of
 // them jumped, and nobody can tell which: a day that never passed would end a new domain's count.
-const clocksApart = 5 * time.Minute
+const ClocksApart = 5 * time.Minute
 
 var (
 	errSlowClock   = errors.New("the store's clock took too long to read")
@@ -236,7 +238,11 @@ func (k DomainKeeper) onStoreClock(ctx context.Context) (DomainKeeper, error) {
 		return k, nil
 	}
 	began := time.Now()
-	at, err := storeNow(ctx, k.DB, began)
+	ask := k.ask
+	if ask == nil {
+		ask = storeNow
+	}
+	at, err := ask(ctx, k.DB, began)
 	if err != nil {
 		return k, err
 	}
@@ -249,11 +255,29 @@ func (k DomainKeeper) onStoreClock(ctx context.Context) (DomainKeeper, error) {
 // follow is k with a clock that said at when this process's said began.
 func (k DomainKeeper) follow(began, at time.Time) (DomainKeeper, error) {
 	skew := at.Sub(began)
-	if skew.Abs() > clocksApart {
+	if skew.Abs() > ClocksApart {
+		tellClocksApart(skew)
 		return k, errClocksApart
 	}
 	k.skew, k.now = skew, func() time.Time { return began.Add(skew + time.Since(began)) }
 	return k, nil
+}
+
+var clocksTold struct {
+	sync.Mutex
+	at time.Time
+}
+
+// tellClocksApart logs, once a minute, why this process sends nothing for any customer domain:
+// callers wait and try again, and the outbox's own line gives no cause.
+func tellClocksApart(skew time.Duration) {
+	clocksTold.Lock()
+	defer clocksTold.Unlock()
+	if !clocksTold.at.IsZero() && time.Since(clocksTold.at) < time.Minute {
+		return
+	}
+	clocksTold.at = time.Now()
+	slog.Error("customers' domains send nothing here: the database's clock and this server's differ too much", "actor", "customer-domains", "database_ahead_seconds", int64(skew/time.Second))
 }
 
 type domainLabel struct {
@@ -283,6 +307,10 @@ const (
 // the records of ended keys and of removed domains. Its errors name bindings, never a domain.
 func (k DomainKeeper) Run(ctx context.Context) error {
 	k, err := k.onStoreClock(ctx)
+	if errors.Is(err, errClocksApart) {
+		// A destroyed key may be known to others, so its record goes all the same.
+		return errors.Join(err, k.withdrawEnded(ctx))
+	}
 	if err != nil {
 		return err
 	}
@@ -302,19 +330,7 @@ func (k DomainKeeper) Run(ctx context.Context) error {
 		return errors.Join(append(errs, err)...)
 	}
 	errs = append(errs, k.within(ctx, domainCheckers, due, k.check))
-	// An ended key's record goes whatever became of the domain or its organisation. In no fixed
-	// order, so those that fail or fill the time each pass don't keep the others waiting.
-	ended, err := k.labels(ctx, `WHERE d.state <> 'removed' AND l.held = '' AND EXISTS(SELECT 1 FROM mail_domain_keys e WHERE e.binding_id = l.binding_id AND e.state = 'removable' AND e.published_at > 0)
- ORDER BY random() LIMIT ?`, domainCheckBatch)
-	if err != nil {
-		return errors.Join(append(errs, err)...)
-	}
-	errs = append(errs, k.within(ctx, 1, ended, func(ctx context.Context, l domainLabel) error {
-		if err := k.withdraw(ctx, l); err != nil && !errors.Is(err, errStillPublishing) && !errors.Is(err, errBindingMoved) {
-			return bindingError(l.ID, "removal of an ended key's DNS record", err)
-		}
-		return nil
-	}))
+	errs = append(errs, k.withdrawEnded(ctx))
 	removed, err := k.labels(ctx, `WHERE d.state = 'removed' AND l.cleared_at = 0 ORDER BY random() LIMIT ?`, domainCheckBatch)
 	if err != nil {
 		return errors.Join(append(errs, err)...)
@@ -328,6 +344,23 @@ func (k DomainKeeper) Run(ctx context.Context) error {
 		}
 		return k.forget(ctx, l)
 	}))...)
+}
+
+// withdrawEnded deletes the records of ended keys, whatever became of the domain or its
+// organisation. In no fixed order, so those that fail or fill the time each pass don't keep the
+// others waiting.
+func (k DomainKeeper) withdrawEnded(ctx context.Context) error {
+	ended, err := k.labels(ctx, `WHERE d.state <> 'removed' AND l.held = '' AND EXISTS(SELECT 1 FROM mail_domain_keys e WHERE e.binding_id = l.binding_id AND e.state = 'removable' AND e.published_at > 0)
+ ORDER BY random() LIMIT ?`, domainCheckBatch)
+	if err != nil {
+		return err
+	}
+	return k.within(ctx, 1, ended, func(ctx context.Context, l domainLabel) error {
+		if err := k.withdraw(ctx, l); err != nil && !errors.Is(err, errStillPublishing) && !errors.Is(err, errBindingMoved) {
+			return bindingError(l.ID, "removal of an ended key's DNS record", err)
+		}
+		return nil
+	})
 }
 
 func bindingError(id, what string, err error) error {
@@ -846,7 +879,7 @@ func (k DomainKeeper) clear(ctx context.Context, l domainLabel) error {
 
 // settled is true once no write begun earlier can still arrive.
 func (k DomainKeeper) settled(l domainLabel) bool {
-	return k.now().Unix() >= l.putAt+int64(publishSettled/time.Second)
+	return k.now != nil && k.now().Unix() >= l.putAt+int64(publishSettled/time.Second)
 }
 
 // remove deletes the record at target, a name of a random label that only this deployment

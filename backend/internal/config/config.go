@@ -227,8 +227,10 @@ func EnvBool(key string) (bool, error) {
 }
 
 // CustomDomainsEnv turns customers' own mail domains on, in multi mode only. Off, nothing
-// reads KyIdentity's domain feed.
-const CustomDomainsEnv = "KYPOST_CUSTOM_DOMAINS"
+// reads KyIdentity's domain feed. Releases without the domains' own breaker
+// (state/domain_breaker.go) know the setting by an earlier name: one still running beside this
+// release, or rolled back to, has them off and so sends nothing past an open pause.
+const CustomDomainsEnv = "KYPOST_CUSTOMER_DOMAINS"
 
 // CustomDomainsEnabled reads CustomDomainsEnv.
 func CustomDomainsEnabled() (bool, error) {

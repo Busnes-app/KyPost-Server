@@ -67,11 +67,12 @@ type NativeOutbound struct {
 	// Feedback is the shared policy ledger, independent of the transport.
 	// It records accepted relay IDs and rechecks pauses and suppressions on retry.
 	Feedback interface {
-		RecordSESMessage(ctx context.Context, messageID, userID, orgID string, recipients int, now int64) error
+		RecordDomainMessage(ctx context.Context, messageID, userID, orgID, domain string, recipients int, now int64) error
 		RecordRelayDirectMessage(ctx context.Context, messageID, directID string, now int64) error
 		SendRefusal(ctx context.Context, userID, orgID string, recipients []string, now int64) error
 		RecordDirectAttempt(ctx context.Context, delivery state.DirectDelivery, now int64) error
 		AcceptDirectDelivery(ctx context.Context, id string) error
+		BindDomainMessage(ctx context.Context, messageID, domain string) error
 	}
 	// SESConfigSet, with Feedback, is the cell's SES configuration set, which
 	// the relay path stamps on every message (mailmsg.StampSESConfigSet).
@@ -964,7 +965,11 @@ func (s NativeOutbound) recordDirectAttempt(ctx context.Context, c nativeOutboun
 	id := mailmsg.DirectDeliveryID(key, c.source, c.id, c.sequence)
 	registration, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	return id, s.Feedback.RecordDirectAttempt(registration, state.DirectDelivery{ID: id, UserID: c.userID, OrgID: c.orgID, Mailbox: c.owner.Mailbox, Job: c.id, Sequence: c.sequence, Recipient: c.delivery.Recipients[0]}, time.Now().Unix())
+	err = s.Feedback.RecordDirectAttempt(registration, state.DirectDelivery{ID: id, UserID: c.userID, OrgID: c.orgID, Mailbox: c.owner.Mailbox, Job: c.id, Sequence: c.sequence, Recipient: c.delivery.Recipients[0]}, time.Now().Unix())
+	if err == nil && c.relay.Binding != "" {
+		err = s.Feedback.BindDomainMessage(registration, state.DirectMessageID(id), AddressDomain(c.from))
+	}
+	return id, err
 }
 
 func (s NativeOutbound) reconcileOutboundFeedback(ctx context.Context, box *mailbox.Store, key []byte, id string) error {
@@ -1013,10 +1018,15 @@ func (s NativeOutbound) recordRelayDirectMessage(ctx context.Context, c nativeOu
 // the send stands either way, and that message's feedback is then unmapped.
 func (s NativeOutbound) recordSESMessage(ctx context.Context, c nativeOutboundClaim, messageID string) {
 	ctx = context.WithoutCancel(ctx)
+	domain := "" // only a customer's own counts
+	if c.relay.Binding != "" {
+		domain = AddressDomain(c.from)
+	}
 	var err error
 	for _, wait := range sesRecordRetries {
 		time.Sleep(wait)
-		if err = s.Feedback.RecordSESMessage(ctx, messageID, c.userID, c.orgID, len(c.delivery.Recipients), time.Now().Unix()); err == nil {
+		err = s.Feedback.RecordDomainMessage(ctx, messageID, c.userID, c.orgID, domain, len(c.delivery.Recipients), time.Now().Unix())
+		if err == nil {
 			return
 		}
 	}
