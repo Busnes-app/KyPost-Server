@@ -269,21 +269,25 @@ jobs:
           test -s "$RUNNER_TEMP/mine"
           go test "${race_args[@]}" -count=1 -timeout=20m -run "^($(paste -sd'|' "$RUNNER_TEMP/mine"))\$" ./internal/api/
 
-  # Every other package: split into two -race package groups for default, and a
-  # single non-race leg for strong-key (GODEBUG=fips140=on). The heavy group is
-  # listed by name; anything new lands in the other group.
+  # Every other package: split into two -race package groups (`listed` and `rest`)
+  # plus 3 -race test-name shards for `internal/app` (sorted, round-robin, verified
+  # exact-once as in `backend-api-test`), and a single non-race leg for strong-key
+  # (GODEBUG=fips140=on). Anything new lands in `rest` (and `all`).
   backend-other-test:
     name: ci-backend-other (${{ matrix.profile }}, ${{ matrix.group }})
     if: github.event.pull_request.draft != true
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { profile: default, group: listed, race: "-race" }
-          - { profile: default, group: rest, race: "-race" }
-          - { profile: strong-key, group: all, race: "" }
+          - { profile: default, group: listed, race: "-race", shard: 0, shards: 0 }
+          - { profile: default, group: rest, race: "-race", shard: 0, shards: 0 }
+          - { profile: default, group: app-1/3, race: "-race", shard: 1, shards: 3 }
+          - { profile: default, group: app-2/3, race: "-race", shard: 2, shards: 3 }
+          - { profile: default, group: app-3/3, race: "-race", shard: 3, shards: 3 }
+          - { profile: strong-key, group: all, race: "", shard: 0, shards: 0 }
     env:
       GODEBUG: ${{ matrix.profile == 'strong-key' && 'fips140=on' || '' }}
       LISTED: '/internal/(sso|ingress|contacts|processor)$'
@@ -341,18 +345,18 @@ jobs:
           fi
           echo "EMBED_MODEL_DIR=$dir" >> "$GITHUB_ENV"
 
-      # Mail bulk backup tests (internal/backup, outside listed) run the real
+      # Mail bulk backup tests (internal/backup, in rest and all) run the real
       # restic CLI and fail without it in CI. Built through the Go module proxy
       # (checksum-verified) and cached across runs.
       - name: cache restic
-        if: matrix.group != 'listed'
+        if: matrix.group == 'rest' || matrix.group == 'all'
         id: restic-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/kypost-restic-v0.18.1
           key: ${{ runner.os }}-restic-v0.18.1
       - name: install restic
-        if: matrix.group != 'listed'
+        if: matrix.group == 'rest' || matrix.group == 'all'
         run: |
           set -euo pipefail
           bin_dir="$HOME/.cache/kypost-restic-v0.18.1"
@@ -369,6 +373,8 @@ jobs:
         env:
           GROUP: ${{ matrix.group }}
           RACE: ${{ matrix.race }}
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ matrix.shards }}
         run: |
           set -euo pipefail
           if [ "$(df -Pm /dev/shm | awk 'NR==2 {print $4}')" -ge 2048 ]; then
@@ -377,16 +383,41 @@ jobs:
             export TMPDIR=/tmp/k
           fi
           mkdir -p "$TMPDIR"
-          go list ./... | grep -v '/internal/api$' > "$RUNNER_TEMP/all"
-          test "$(grep -cE "$LISTED" "$RUNNER_TEMP/all")" = 4
-          case "$GROUP" in
-            listed) grep -E "$LISTED" "$RUNNER_TEMP/all" > "$RUNNER_TEMP/mine" ;;
-            rest)   grep -vE "$LISTED" "$RUNNER_TEMP/all" > "$RUNNER_TEMP/mine" ;;
-            all)    cp "$RUNNER_TEMP/all" "$RUNNER_TEMP/mine" ;;
-          esac
           race_args=()
           if [ -n "$RACE" ]; then race_args=("$RACE"); fi
-          xargs go test "${race_args[@]}" -count=1 -timeout=20m < "$RUNNER_TEMP/mine"
+          if [ "$SHARDS" -gt 0 ]; then
+            # Verify ci.yml declares every shard 1..SHARDS for internal/app with matching indices.
+            for i in $(seq 1 "$SHARDS"); do
+              grep -qE "group:[[:space:]]*app-${i}/${SHARDS},.*shard:[[:space:]]*${i},[[:space:]]*shards:[[:space:]]*${SHARDS}\b" ../.github/workflows/ci.yml
+            done
+            go test "${race_args[@]}" -list . ./internal/app/ > "$RUNNER_TEMP/raw"
+            unexpected=$(grep -vE '^(Test|Example|Fuzz|ok[[:space:]])' "$RUNNER_TEMP/raw" || true)
+            if [ -n "$unexpected" ]; then
+              echo "::error::unexpected go test -list output in ./internal/app/: $unexpected" >&2
+              exit 1
+            fi
+            grep -E '^(Test|Example|Fuzz)' "$RUNNER_TEMP/raw" | LC_ALL=C sort > "$RUNNER_TEMP/all"
+            # Verify 1..SHARDS round-robin covers every top-level test in ./internal/app/ exactly once.
+            for i in $(seq 1 "$SHARDS"); do
+              awk -v s="$i" -v n="$SHARDS" 'NR % n == s % n' "$RUNNER_TEMP/all"
+            done | LC_ALL=C sort > "$RUNNER_TEMP/covered"
+            diff -u "$RUNNER_TEMP/all" "$RUNNER_TEMP/covered"
+            awk -v s="$SHARD" -v n="$SHARDS" 'NR % n == s % n' "$RUNNER_TEMP/all" > "$RUNNER_TEMP/mine"
+            echo "$(wc -l < "$RUNNER_TEMP/mine") of $(wc -l < "$RUNNER_TEMP/all") top-level tests"
+            test -s "$RUNNER_TEMP/mine"
+            go test "${race_args[@]}" -count=1 -timeout=30m -run "^($(paste -sd'|' "$RUNNER_TEMP/mine"))\$" ./internal/app/
+            exit 0
+          fi
+          go list ./... | grep -v '/internal/api$' > "$RUNNER_TEMP/all"
+          test "$(grep -cE "$LISTED" "$RUNNER_TEMP/all")" = 4
+          test "$(grep -cE '/internal/app$' "$RUNNER_TEMP/all")" = 1
+          case "$GROUP" in
+            listed) grep -E "$LISTED" "$RUNNER_TEMP/all" > "$RUNNER_TEMP/mine" ;;
+            rest)   grep -vE "$LISTED" "$RUNNER_TEMP/all" | grep -v '/internal/app$' > "$RUNNER_TEMP/mine" ;;
+            all)    cp "$RUNNER_TEMP/all" "$RUNNER_TEMP/mine" ;;
+            *)      echo "::error::unknown group $GROUP" >&2; exit 1 ;;
+          esac
+          xargs go test "${race_args[@]}" -count=1 -timeout=30m < "$RUNNER_TEMP/mine"
 
   # The PostgreSQL matrix aggregate, also checked directly by the release workflows.
   backend-postgres:
