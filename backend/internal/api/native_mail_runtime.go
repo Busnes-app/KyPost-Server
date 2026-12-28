@@ -6,8 +6,10 @@ import (
 	"net/http"
 	"path/filepath"
 	"sync"
+	"time"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
@@ -19,24 +21,48 @@ type requestAdmissionKey struct{}
 type admittedEntry struct {
 	assignment sso.NativeAssignment
 	native     bool
+	at         time.Time // before the admission's first read
 }
 
 // requestAdmissionCache deduplicates sso.AdmitUserMailbox calls for the same
 // (userID, mailboxID) within a single HTTP request. It lives only on r.Context()
-// and is never shared across requests; OpenClient's held-storage admission
-// callback always runs sso.AdmitUserMailbox live.
+// and is never shared across requests, so a sign-out, a disabled account or a
+// changed role counts from the next request on.
 type requestAdmissionCache struct {
-	mu      sync.Mutex
-	entries map[[2]string]admittedEntry
+	mu       sync.Mutex
+	entries  map[[2]string]admittedEntry
+	readOnly bool // the request is a GET or HEAD
 }
 
-func withRequestAdmissionCache(ctx context.Context) context.Context {
+// admissionReuse is how long recentAdmission trusts an admission: a request
+// that outlives it (an export, a stream) is admitted again.
+const admissionReuse = 5 * time.Second
+
+func withRequestAdmissionCache(ctx context.Context, method string) context.Context {
 	if ctx.Value(requestAdmissionKey{}) != nil {
 		return ctx
 	}
 	return context.WithValue(ctx, requestAdmissionKey{}, &requestAdmissionCache{
-		entries: map[[2]string]admittedEntry{},
+		entries:  map[[2]string]admittedEntry{},
+		readOnly: method == http.MethodGet || method == http.MethodHead,
 	})
+}
+
+// recentAdmission is this request's own admission of the mailbox, if it has a
+// native one younger than admissionReuse. Only shared_v2's admission checks the
+// stored mailbox and state scope as well, so today's layout never has one.
+func recentAdmission(ctx context.Context, userID, mailboxID string) (sso.NativeAssignment, bool) {
+	cache := requestAdmissionCacheFrom(ctx)
+	if cache == nil {
+		return sso.NativeAssignment{}, false
+	}
+	if shared, err := dbbackend.ServesShared(ctx); err != nil || !shared {
+		return sso.NativeAssignment{}, false
+	}
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	e, ok := cache.entries[[2]string{userID, mailboxID}]
+	return e.assignment, ok && e.native && time.Since(e.at) < admissionReuse
 }
 
 func requestAdmissionCacheFrom(ctx context.Context) *requestAdmissionCache {
@@ -51,9 +77,9 @@ func (c *requestAdmissionCache) get(userID, mailboxID string) (sso.NativeAssignm
 	return e.assignment, e.native, ok
 }
 
-func (c *requestAdmissionCache) put(userID, mailboxID string, a sso.NativeAssignment, native bool) {
+func (c *requestAdmissionCache) put(userID, mailboxID string, a sso.NativeAssignment, native bool, at time.Time) {
 	c.mu.Lock()
-	c.entries[[2]string{userID, mailboxID}] = admittedEntry{assignment: a, native: native}
+	c.entries[[2]string{userID, mailboxID}] = admittedEntry{assignment: a, native: native, at: at}
 	c.mu.Unlock()
 }
 
@@ -128,10 +154,11 @@ func (s *Server) nativeMailboxAssignment(ctx context.Context, userID, mailboxID 
 			return a, native, nil
 		}
 	}
+	at := time.Now()
 	a, native, err := sso.AdmitUserMailbox(ctx, s.nativeMail, s.ssoStore, s.ssoLifecycle, s.users, s.stateDir, userID, mailboxID, nil)
 	if err == nil {
 		if cache := requestAdmissionCacheFrom(ctx); cache != nil {
-			cache.put(userID, mailboxID, a, native)
+			cache.put(userID, mailboxID, a, native, at)
 		}
 	}
 	return a, native, err
@@ -150,6 +177,13 @@ func (s *Server) nativeMailboxClientContext(ctx context.Context, userID, mailbox
 		return entry.client, true, nil
 	}
 	client, err := mailbox.OpenClient(filepath.Join(a.Dir(s.stateDir), "mailbox"), a.Owner, a.Limits, a.Address, a.Source, func(ctx context.Context, held *mailbox.Prepared) error {
+		// A request that only reads keeps its own admission; one that changes
+		// something is admitted again right before each step.
+		if c := requestAdmissionCacheFrom(ctx); c != nil && c.readOnly {
+			if current, ok := recentAdmission(ctx, userID, mailboxID); ok && current.Source == a.Source {
+				return nil
+			}
+		}
 		current, _, err := sso.AdmitUserMailbox(ctx, s.nativeMail, s.ssoStore, s.ssoLifecycle, s.users, s.stateDir, userID, mailboxID, held)
 		if err != nil {
 			return err

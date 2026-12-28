@@ -332,9 +332,20 @@ func (s *Server) validateUserStorage(userID string) (string, error) {
 }
 
 func (s *Server) userStore(userID string) (*state.Store, error) {
-	source, err := s.validateUserStorage(userID)
-	if err != nil {
-		return nil, err
+	return s.userStoreFor(context.Background(), userID)
+}
+
+// userStoreFor is userStore within a request: its own recent admission has
+// already checked the storage.
+func (s *Server) userStoreFor(ctx context.Context, userID string) (*state.Store, error) {
+	source := ""
+	if a, ok := recentAdmission(ctx, userID, ""); ok {
+		source = a.Source
+	} else {
+		var err error
+		if source, err = s.validateUserStorage(userID); err != nil {
+			return nil, err
+		}
 	}
 	return getOrCreateUserStore(&s.userMu, s.userStores, s.userLastSeen, &s.userStoreFlight, "state", userID, func() (*state.Store, error) {
 		if source != "" {
@@ -578,7 +589,7 @@ func (s *Server) mailboxStateDir(userID, mailboxID string) string {
 // validates storage.
 func (s *Server) mailboxStore(ctx context.Context, userID, mailboxID string) (*state.Store, error) {
 	if mailboxID == "" {
-		return s.userStore(userID)
+		return s.userStoreFor(ctx, userID)
 	}
 	a, _, err := s.nativeMailboxAssignment(ctx, userID, mailboxID)
 	if err != nil {

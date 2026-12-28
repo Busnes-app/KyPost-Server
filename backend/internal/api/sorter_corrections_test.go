@@ -67,11 +67,11 @@ func TestLabelForKeyword(t *testing.T) {
 // sorter filed; a keyword that is not an account label teaches nothing.
 func TestLearnFromLabelAction(t *testing.T) {
 	srv, u, store, _ := sorterFixture(t)
-	srv.learnFromLabelAction(u.ID, "Flagged", []string{"7"})
+	srv.learnFromLabelAction(t.Context(), u.ID, "Flagged", []string{"7"})
 	if n := len(corrections(t, store)); n != 0 {
 		t.Fatalf("non-label keyword recorded %d corrections", n)
 	}
-	srv.learnFromLabelAction(u.ID, "promotions", []string{"7", "999"})
+	srv.learnFromLabelAction(t.Context(), u.ID, "promotions", []string{"7", "999"})
 	if ex := corrections(t, store); len(ex) != 1 || ex[0].Label != "Promotions" {
 		t.Fatalf("corrections = %+v, want one Promotions", ex)
 	}
@@ -86,18 +86,18 @@ func TestLearnFromSyncedKeywords(t *testing.T) {
 
 	ambiguous := e
 	ambiguous.Keywords = []string{"Updates", "Primary", "Promotions"}
-	srv.learnFromSyncedKeywords(u.ID, inbox, []mailcache.Entry{ambiguous})
+	srv.learnFromSyncedKeywords(t.Context(), u.ID, inbox, []mailcache.Entry{ambiguous})
 	if n := len(corrections(t, store)); n != 0 {
 		t.Fatalf("ambiguous relabel recorded %d corrections", n)
 	}
 
 	moved := e
 	moved.Keywords = []string{"$Notice", "Primary"} // old label still present via its mapped keyword
-	srv.learnFromSyncedKeywords(u.ID, "Archive", []mailcache.Entry{moved})
+	srv.learnFromSyncedKeywords(t.Context(), u.ID, "Archive", []mailcache.Entry{moved})
 	if n := len(corrections(t, store)); n != 0 {
 		t.Fatal("only the INBOX window is the one the sorter labels")
 	}
-	srv.learnFromSyncedKeywords(u.ID, inbox, []mailcache.Entry{moved})
+	srv.learnFromSyncedKeywords(t.Context(), u.ID, inbox, []mailcache.Entry{moved})
 	if ex := corrections(t, store); len(ex) != 1 || ex[0].Label != "Primary" {
 		t.Fatalf("corrections = %+v, want one Primary", ex)
 	}
@@ -105,13 +105,13 @@ func TestLearnFromSyncedKeywords(t *testing.T) {
 	reused := moved
 	reused.Subject = "a different message that got UID 7"
 	reused.Keywords = []string{"Promotions"}
-	srv.learnFromSyncedKeywords(u.ID, inbox, []mailcache.Entry{reused})
+	srv.learnFromSyncedKeywords(t.Context(), u.ID, inbox, []mailcache.Entry{reused})
 	if ex := corrections(t, store); len(ex) != 1 || ex[0].Label != "Primary" {
 		t.Fatalf("a reused UID changed the corrections: %+v", ex)
 	}
 
 	back := e // only Updates again
-	srv.learnFromSyncedKeywords(u.ID, inbox, []mailcache.Entry{back})
+	srv.learnFromSyncedKeywords(t.Context(), u.ID, inbox, []mailcache.Entry{back})
 	if n := len(corrections(t, store)); n != 0 {
 		t.Fatalf("returning to the sorter's label left %d corrections", n)
 	}

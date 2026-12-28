@@ -22,7 +22,7 @@ import (
 // orgAccessors is each base accessor and the index of its ID argument.
 var orgAccessors = map[string]int{
 	"users.Get": 0, "users.GetBySSOSubIssuer": 1, "users.GetBySSOSub": 0, "users.GetByUsername": 0,
-	"userStore": 0, "userStoreForMaintenance": 0, "withUserStoreForRevocation": 0,
+	"userStore": 0, "userStoreFor": 1, "userStoreForMaintenance": 0, "withUserStoreForRevocation": 0,
 	"userContactsStore": 0, "userSendAsStore": 0, "userGroupsStore": 0, "userRulesStore": 0,
 	"userMailCacheStore": 0, "userMailClient": 0, "mailboxMailClient": 0,
 	"nativeMailAssignment": 1, "nativeMailboxAssignment": 1,

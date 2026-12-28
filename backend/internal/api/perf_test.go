@@ -3,7 +3,9 @@ package api
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 )
@@ -45,15 +47,15 @@ func TestNativeMailClientRetentionSeparateFromIMAP(t *testing.T) {
 }
 
 func TestRequestAdmissionCacheScopedToRequest(t *testing.T) {
-	ctx1 := withRequestAdmissionCache(context.Background())
-	ctx2 := withRequestAdmissionCache(context.Background())
+	ctx1 := withRequestAdmissionCache(context.Background(), http.MethodGet)
+	ctx2 := withRequestAdmissionCache(context.Background(), http.MethodGet)
 
 	c1 := requestAdmissionCacheFrom(ctx1)
 	if c1 == nil {
 		t.Fatal("missing request admission cache on ctx1")
 	}
 	want := sso.NativeAssignment{Address: "alice@example.test", Source: "native:src"}
-	c1.put("u1", "", want, true)
+	c1.put("u1", "", want, true, time.Now())
 
 	got, native, ok := requestAdmissionCacheFrom(ctx1).get("u1", "")
 	if !ok || !native || got.Address != want.Address || got.Source != want.Source {
