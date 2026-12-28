@@ -132,6 +132,9 @@ func Run(args []string) (err error) {
 		if len(args) > 1 && args[1] == "config" {
 			return runReceivingConfig(args[2:], os.Stdout)
 		}
+		if len(args) == 2 && args[1] == sendingDomainsCommand {
+			return runSendingDomains(os.Stdout)
+		}
 		if len(args) > 1 && args[1] == "dnsbl-sweep" && len(args) == 2 {
 			return runReceivingDNSBLSweep()
 		}

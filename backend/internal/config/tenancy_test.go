@@ -221,3 +221,42 @@ func TestCustomDomainDNS(t *testing.T) {
 		}
 	}
 }
+
+func TestSendingGatewayPins(t *testing.T) {
+	a, b := strings.Repeat("a", 64), strings.Repeat("0b", 32)
+	for _, c := range []struct {
+		value, mode string
+		n           int
+		ok          bool
+	}{
+		{"", "", 0, true},
+		{" ", "", 0, true},
+		{a, "multi", 1, true},
+		{a + ", " + b, "multi", 2, true},
+		{strings.Join([]string{a, a, a, b}, ","), "multi", 4, true},
+		{strings.Join([]string{a, a, a, b, b}, ","), "multi", 0, false},
+		{a, "", 0, false}, // a self-hosted install has no such gateway
+		{strings.ToUpper(a), "multi", 0, false},
+		{a[1:], "multi", 0, false},
+		{a + "a", "multi", 0, false},
+		{a + ",x", "multi", 0, false},
+		{a + "\n", "multi", 0, false},
+	} {
+		t.Setenv("KYPOST_TENANCY", c.mode)
+		t.Setenv("KYPOST_STAFF_ORG_ID", "")
+		t.Setenv("KY_CELLS", "")
+		if c.mode == TenancyMulti {
+			t.Setenv("KYPOST_STAFF_ORG_ID", "6f1c2b9e-3d4a-4f5b-8c7d-0e1f2a3b4c5d")
+			t.Setenv("KY_CELLS", "test-1")
+		}
+		t.Setenv(SendingGatewayPinsEnv, c.value)
+		if pins, err := SendingGatewayPins(); len(pins) != c.n || (err == nil) != c.ok {
+			t.Errorf("%q in mode %q: %v %v", c.value, c.mode, pins, err)
+		}
+		// Startup says so too, without the value.
+		err := CheckEnv()
+		if (err != nil && strings.Contains(err.Error(), SendingGatewayPinsEnv)) == c.ok || err != nil && strings.Contains(err.Error(), a[1:]) {
+			t.Errorf("startup with %q in mode %q: %v", c.value, c.mode, err)
+		}
+	}
+}

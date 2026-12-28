@@ -257,6 +257,9 @@ const (
 	DomainResolverEnv = "KYPOST_DOMAIN_RESOLVER"
 	// DKIMZoneEnv is the ID of the Amazon Route 53 hosted zone at the DKIM suffix.
 	DKIMZoneEnv = "KYPOST_DKIM_ROUTE53_ZONE"
+	// SendingGatewayPinsEnv names the keys that may read the list of customers' domains, and do
+	// nothing else (receiving sending-domains).
+	SendingGatewayPinsEnv = "KYPOST_SENDING_GATEWAY_PINS"
 )
 
 var dkimSuffix = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -274,6 +277,23 @@ func CustomDomainDNS() (suffix, resolver string, err error) {
 	return suffix, resolver, nil
 }
 
+var keyPin = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// SendingGatewayPins reads SendingGatewayPinsEnv: none, or up to four SHA-256 pins of keys.
+func SendingGatewayPins() ([]string, error) {
+	pins := strings.FieldsFunc(os.Getenv(SendingGatewayPinsEnv), func(r rune) bool { return r == ',' || r == ' ' })
+	if len(pins) == 0 {
+		return nil, nil
+	}
+	if mode, _, err := Tenancy(); err != nil || mode != TenancyMulti {
+		return nil, errors.New(SendingGatewayPinsEnv + " requires KYPOST_TENANCY=multi")
+	}
+	if len(pins) > 4 || slices.ContainsFunc(pins, func(p string) bool { return !keyPin.MatchString(p) }) {
+		return nil, errors.New(SendingGatewayPinsEnv + " must be 1 to 4 comma-separated SHA-256 key pins of 64 lowercase hex digits")
+	}
+	return pins, nil
+}
+
 // CheckEnv parses every typed environment variable, so the api and daemon
 // processes refuse the same bad value at startup instead of defaulting.
 func CheckEnv() error {
@@ -289,6 +309,9 @@ func CheckEnv() error {
 		}
 	}
 	if _, err := CustomDomainsEnabled(); err != nil {
+		bad = append(bad, err.Error())
+	}
+	if _, err := SendingGatewayPins(); err != nil {
 		bad = append(bad, err.Error())
 	}
 	if _, err := SESVerifier(); err != nil {

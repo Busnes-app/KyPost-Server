@@ -670,6 +670,45 @@ To turn it off, unset the variable, restart the replicas and generate the profil
 own cell answers for all customer domains, so with several cells its list covers only its own
 organizations. Launch uses one cell.
 
+### The sending gateway's list
+
+An outbound mail gateway that passes on mail from known domains only can read the customers'
+domains from the replicas instead of keeping them by hand. It uses the same port and transport as
+an MX host, with a key that can do nothing else:
+
+1. On the gateway: `KYPOST_TENANCY=multi kypost-server receiving gateway keygen /abs/path/gateway.key`
+   writes an owner-only key and prints its pin.
+2. Set `KYPOST_SENDING_GATEWAY_PINS` to that pin on every replica, those with `receiving serve
+   --tls` included, and restart them. Do not enrol the key with `receiving gateway add`.
+3. On the gateway, write a remote file as for an MX host ([configuration](CONFIGURATION.md)) and run:
+
+   ```sh
+   KYPOST_TENANCY=multi KYPOST_RECEIVING_REMOTE=/abs/path/remote.json kypost-server receiving sending-domains
+   ```
+
+It prints one line, for example `{"generation":1798434406,"domains":["acme.example"]}`: the domains
+whose ownership is proven now, in lowercase ASCII (`xn--` for others), sorted, and the time in Unix
+seconds of the replicas' copy of KyIdentity's list. A domain on the list may still not be allowed to
+send; KyPost decides that for every message. On any error it prints nothing on standard output and
+exits with an error. That is the case when customers' domains are off, the copy was never read or
+carries a time more than 5 seconds ahead, or the list is over 1 MiB.
+
+What the gateway must do with it:
+- **An error changes nothing.** Keep the last good list.
+- **Refuse an older generation.** The same generation can come with other domains, for example after
+  an organization was deleted. Take an empty list only with a higher generation than the last.
+- **Keep the platform's own domains apart.** The list must neither add nor remove them or their
+  subdomains. Check each new domain's DKIM records in public DNS yourself, so that a broken-into
+  replica cannot open the gateway for any domain it likes.
+- **Answer `450 4.7.1` with the word `KY-DOMAIN-NOT-LISTED`** at `MAIL FROM` or `RCPT TO` for a
+  sender's domain it does not hold. KyPost then keeps the message queued, tries again about every 30
+  seconds without using up an attempt, and returns it to its sender after 5 days. KyPost looks for
+  this answer only from its relay and only for mail from a customer's domain. Any other `4xx` is an
+  ordinary failed attempt, any `5xx` ends the delivery.
+
+A key does not expire. To replace one, add the new pin, restart the replicas, switch the gateway's
+remote file, then take the old pin out and restart them again.
+
 ### Compose profile
 
 Two files, both checked by `scripts/check-replicas-compose.py`. Use a qualified

@@ -368,6 +368,9 @@ func runReceivingServeTLS(address string, guard *restoreGuard) error {
 	if err != nil {
 		return err
 	}
+	if _, err := config.SendingGatewayPins(); err != nil {
+		return err
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	// Before anything that may wait, such as a restore: alive, but not ready.
@@ -436,6 +439,7 @@ func runReceivingServeTLS(address string, guard *restoreGuard) error {
 // frame is read.
 func (r *receivingRuntime) serveTLS(raw net.Conn, db *sql.DB, cert tls.Certificate) {
 	var gateway string
+	var sending bool
 	conn := tls.Server(raw, pqtls.HybridOnly(&tls.Config{
 		Certificates: []tls.Certificate{cert},
 		ClientAuth:   tls.RequireAnyClientCert,
@@ -445,10 +449,20 @@ func (r *receivingRuntime) serveTLS(raw net.Conn, db *sql.DB, cert tls.Certifica
 			if len(cs.PeerCertificates) == 0 {
 				return tenancy.ErrGatewayUnpinned
 			}
+			pin := spkiPin(cs.PeerCertificates[0].RawSubjectPublicKeyInfo)
+			// Before the MX hosts' pins: a key named here never gets more than the list.
+			pins, err := config.SendingGatewayPins()
+			if err != nil {
+				return err
+			}
+			if slices.Contains(pins, pin) {
+				sending = true
+				return nil
+			}
 			// Re-read for every connection, so a revocation applies to the next command.
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			id, expires, err := tenancy.GatewayFor(ctx, db, spkiPin(cs.PeerCertificates[0].RawSubjectPublicKeyInfo), time.Now())
+			id, expires, err := tenancy.GatewayFor(ctx, db, pin, time.Now())
 			if err != nil {
 				return err
 			}
@@ -467,7 +481,7 @@ func (r *receivingRuntime) serveTLS(raw net.Conn, db *sql.DB, cert tls.Certifica
 		return
 	}
 	session := *r
-	session.gateway = gateway
+	session.gateway, session.sendingGateway = gateway, sending
 	session.answer(conn, receivingRemoteProtocol)
 }
 
@@ -697,11 +711,12 @@ func (e receivingEndpoint) call(ctx context.Context, args []string, body []byte)
 		if _, err := io.ReadFull(conn, code[:]); err != nil {
 			return 1, nil, lost
 		}
-		if args[0] != "config" || code[0] != 0 {
+		limit := map[string]int64{"config": receivingConfigBytes, sendingDomainsCommand: sendingDomainsBytes}[args[0]]
+		if limit == 0 || code[0] != 0 {
 			return code[0], nil, nil
 		}
-		reply, err := io.ReadAll(io.LimitReader(conn, receivingConfigBytes+1))
-		if err != nil || len(reply) > receivingConfigBytes {
+		reply, err := io.ReadAll(io.LimitReader(conn, limit+1))
+		if err != nil || int64(len(reply)) > limit {
 			return 1, nil, lost
 		}
 		return 0, reply, nil

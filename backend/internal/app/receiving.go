@@ -239,6 +239,8 @@ type receivingRuntime struct {
 	// customDomains is set where customers' own mail domains are on (receiving_custom_domains.go);
 	// connections share it.
 	customDomains *customDomains
+	// sendingGateway is set on a connection whose key may only read the list of sending domains.
+	sendingGateway bool
 }
 
 // placeBodies puts the multi runtime's large message bodies in object storage (MH11).

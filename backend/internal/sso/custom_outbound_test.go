@@ -5,6 +5,8 @@ package sso
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/textproto"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -628,4 +630,81 @@ func (f *unboundOnce) RecordDomainMessage(ctx context.Context, messageID, userID
 		}
 	}
 	return f.Store.RecordDomainMessage(ctx, messageID, userID, orgID, domain, recipients, now)
+}
+
+// Our own gateway does not hold the domain yet: the message waits without using up an attempt, and
+// goes back after the usual five days. Every other temporary refusal is an ordinary retry.
+func TestCustomDomainNotListedAtTheGateway(t *testing.T) {
+	const own, platform = "info@acme.example", "two@example.test"
+	unlisted := &textproto.Error{Code: 450, Msg: "4.7.1 <info@acme.example>: Sender address rejected: KY-DOMAIN-NOT-LISTED"}
+	for name, tc := range map[string]struct {
+		from, mode string
+		answer     *textproto.Error
+		waits      bool
+	}{
+		"not listed":          {own, "", unlisted, true},
+		"another 450":         {own, "", &textproto.Error{Code: 450, Msg: "4.7.1 try again later"}, false},
+		"another code":        {own, "", &textproto.Error{Code: 451, Msg: unlisted.Msg}, false},
+		"the platform's mail": {platform, "", unlisted, false},
+		"a recipient's MX":    {own, "direct", unlisted, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			f := customOutboundFixture(t)
+			if tc.mode == "direct" {
+				f.Feedback = f.SendLedger
+				if _, err := mailmsg.SaveDomainRelay(ctx, filepath.Join(f.ConfigDir, "native-relay.json"), f.keyPath(), mailmsg.DomainRelay{Mode: "direct", Domains: []string{"example.test"}, Issuer: nativeIssuer, Host: "mail.example.test", SourceIP: "8.8.4.4", FeedbackDomain: "feedback.example.test"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tries := 0
+			mailmsg.SetRelayTransportForTest(func(string, []string, []byte) (string, error) {
+				tries++
+				return "", fmt.Errorf("relay: %w", tc.answer)
+			})
+			mailmsg.SetDirectTransportForTest(func(string, []string, []byte) error { tries++; return fmt.Errorf("mx: %w", tc.answer) })
+			t.Cleanup(func() { mailmsg.SetRelayTransportForTest(nil); mailmsg.SetDirectTransportForTest(nil) })
+			result, err := f.Send(ctx, f.u.ID, customID, f.job(tc.from))
+			want, attempts := "retryable", 1
+			if tc.waits {
+				want, attempts = "queued", 0
+			}
+			if errors.Is(err, ErrCustomerDomainWaits) != tc.waits || result.Accepted || result.NotStored || tries != 1 {
+				t.Errorf("%+v, %v after %d tries", result, err, tries)
+			}
+			if statuses, _, err := f.Status(ctx, f.u.ID, customID); err != nil || len(statuses) != 1 || statuses[0].State != want || statuses[0].Attempts != attempts {
+				t.Errorf("%+v, %v, want %s with %d attempts", statuses, err, want, attempts)
+			}
+			if !tc.waits {
+				return
+			}
+			// Other messages, since the next attempt of one has to wait for real.
+			const early, late = "00000002-0000-4000-8000-000000000000", "00000003-0000-4000-8000-000000000000"
+			for _, id := range []string{early, late} {
+				if err := f.Queue(ctx, f.u.ID, id, f.job(own)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, step := range []struct {
+				id, state string
+				after     time.Duration
+				drafts    int
+			}{{early, "queued", customerDomainWait - time.Minute, 0}, {late, "failed", customerDomainWait + time.Minute, 1}} {
+				f.clock = time.Now().Add(step.after)
+				if err := f.Recover(ctx, f.u.ID, step.id); err != nil {
+					t.Fatal(err)
+				}
+				statuses, _, err := f.Status(ctx, f.u.ID, step.id)
+				if err != nil || len(statuses) != 1 || statuses[0].State != step.state {
+					t.Errorf("after %v: %+v, %v, want %s", step.after, statuses, err, step.state)
+				}
+				if got := folderTexts(t, f.NativeOutbound, f.u.ID, "Drafts"); len(got) != step.drafts {
+					t.Errorf("after %v: %d drafts, want %d", step.after, len(got), step.drafts)
+				}
+			}
+			if tries != 3 {
+				t.Errorf("%d tries, want 3", tries)
+			}
+		})
+	}
 }

@@ -843,6 +843,17 @@ func (s NativeOutbound) checkCustomer(ctx context.Context, c nativeOutboundClaim
 	return nil
 }
 
+// gatewayDomainMarker is in the outbound gateway's 450 answer for a customer's domain that its own
+// list does not name yet, or no longer (docs/RECEIVING_SETUP.md, "The sending gateway's list").
+const gatewayDomainMarker = "KY-DOMAIN-NOT-LISTED"
+
+// unlisted reports that answer. Only our own gateway's counts, never a recipient's server.
+func (c nativeOutboundClaim) unlisted(submission error) bool {
+	var reply *textproto.Error
+	return c.relay.Binding != "" && c.relay.Mode != "direct" && !c.delivery.Local && errors.As(submission, &reply) &&
+		reply.Code == 450 && strings.Contains(reply.Msg, gatewayDomainMarker)
+}
+
 func (s NativeOutbound) deliver(ctx context.Context, c nativeOutboundClaim) (NativeOutboundResult, error) {
 	if err := s.checkCustomer(ctx, c); err != nil {
 		s.giveBack(c)
@@ -852,6 +863,15 @@ func (s NativeOutbound) deliver(ctx context.Context, c nativeOutboundClaim) (Nat
 	// real outcome even if the HTTP caller disconnected after the durable claim.
 	messageID, directID, submission := s.submitDelivery(ctx, c)
 	result := NativeOutboundResult{Accepted: submission == nil || errors.Is(submission, mailmsg.ErrSMTPAcceptedThenFailed), Independent: c.independent, Deliveries: c.deliveries}
+	if !result.Accepted && c.unlisted(submission) {
+		// Refused before the message was handed over. It waits like any other message from a domain
+		// that can't send now: six attempts would be used up within minutes.
+		if s.Logger != nil {
+			s.Logger.Warn("the outbound gateway does not list the sender's domain; the message waits", "correlation_id", c.id, "slot", strconv.Itoa(c.sequence))
+		}
+		s.giveBack(c)
+		return result, ErrCustomerDomainWaits
+	}
 	if result.Accepted && messageID != "" && s.Feedback != nil {
 		if directID != "" {
 			if s.recordRelayDirectMessage(ctx, c, messageID, directID) {
