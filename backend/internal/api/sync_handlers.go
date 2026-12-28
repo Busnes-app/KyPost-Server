@@ -473,7 +473,7 @@ func resetTime(body []byte) (int64, bool) {
 		At int64 `json:"ky_event_at"`
 	}
 	err := json.Unmarshal(body, &event)
-	return event.At, err == nil && event.At > 0 && event.At <= time.Now().Unix()+resetClockSkew
+	return event.At, err == nil && event.At > 0 && event.At <= time.Now().Unix()
 }
 
 // verifySyncEvent checks the syncauth signature against the pairing secret and

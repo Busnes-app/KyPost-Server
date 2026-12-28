@@ -31,6 +31,7 @@ func TestLateTwoStepResetKeepsNewerSignIns(t *testing.T) {
 		"zero":             {"user.mfa_reset", 0, false},
 		"negative":         {"user.mfa_reset", -1, false},
 		"in the future":    {"user.mfa_reset", now + 3600, false},
+		"a little ahead":   {"user.mfa_reset", nil, false}, // set below
 		"disabled":         {"user.updated", now - 3600, false},
 		"reset, disabled":  {"user.mfa_reset", now - 3600, false},
 		"reset, app off":   {"user.mfa_reset", now - 3600, false},
@@ -104,6 +105,10 @@ func TestLateTwoStepResetKeepsNewerSignIns(t *testing.T) {
 				if c.at != nil {
 					event["ky_event_at"] = c.at
 				}
+				sent := time.Now().Unix()
+				if name == "a little ahead" {
+					event["ky_event_at"] = sent + 8
+				}
 				for _, want := range []string{sso.DirectoryApplied, sso.DirectoryAlreadyApplied} {
 					if got := directoryStatus(t, postDirectory(t, srv, testSyncKey, c.event, "late", 2, event)); got != want {
 						t.Fatalf("%s, want %s", got, want)
@@ -145,8 +150,8 @@ func TestLateTwoStepResetKeepsNewerSignIns(t *testing.T) {
 					// Signing in again needn't wait for the 31 seconds, only for proofFence's margin.
 					time.Sleep(fenceMargin)
 					hostedBrowser(t, srv, idp, "alice", "sid-next", orgA)
-				} else if fence.RevokedBefore < now || fence.RevokedBefore > time.Now().Unix()+31 {
-					t.Errorf("ID tokens refused before %d, want now + 31 at most", fence.RevokedBefore)
+				} else if from := map[bool]int64{true: sent + 31, false: sent}[c.event == "user.mfa_reset"]; fence.RevokedBefore < from || fence.RevokedBefore > time.Now().Unix()+31 {
+					t.Errorf("ID tokens refused before %d, want at least %d", fence.RevokedBefore, from)
 				}
 			})
 		}
