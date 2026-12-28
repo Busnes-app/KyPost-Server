@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -786,6 +787,124 @@ func TestPushAuthPostgresRechecksOlderSweep(t *testing.T) {
 	sweepUntilRecorded(t, root)
 	if node() != after {
 		t.Fatal("an open sweep rewrote a finished store again")
+	}
+}
+
+// Another replica in the middle of its rewrite holds a table exclusively for longer than
+// the lock timeout. Opening the store and sweeping leave the work for later, whether the
+// lock is met reading the rows or sealing them.
+func TestPushAuthPostgresHeldByAnotherReplica(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	t.Setenv("SECRET_DIR", t.TempDir())
+	t.Setenv("TOTP_SECRET_KEY_FILE", "")
+	rootDir := t.TempDir()
+	userDir := filepath.Join(rootDir, "users", "pg-held")
+	user, err := New(userDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer user.Close()
+	root, err := New(rootDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	const secret = "pg-held-plaintext"
+	if _, err := sealPushAuth("scope", "notifications", "id", "x"); err != nil { // creates the key, as the other replica's sweep did
+		t.Fatal(err)
+	}
+	if _, err := user.db.Exec(`INSERT INTO notifications(endpoint, auth, p256dh, seq) VALUES('https://push/pg-held', ?, 'pk', 0)`, secret); err != nil {
+		t.Fatal(err)
+	}
+	var table string
+	if err := user.db.QueryRow(`SELECT quote_ident(current_schema()) || '.notifications'`).Scan(&table); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	other, err := pgx.Connect(ctx, os.Getenv("KYPOST_TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close(ctx)
+	for _, mode := range []string{"ACCESS EXCLUSIVE", "SHARE"} { // SHARE lets the rows be read, not written
+		if _, err := other.Exec(ctx, `BEGIN; LOCK TABLE `+table+` IN `+mode+` MODE`); err != nil {
+			t.Fatal(err)
+		}
+		var openErr, sweepErr error
+		var both sync.WaitGroup
+		both.Go(func() {
+			s, err := New(userDir)
+			if openErr = err; err == nil {
+				_ = s.Close()
+			}
+		})
+		both.Go(func() { sweepErr = root.SealAllPushAuth(ctx) })
+		both.Wait()
+		if _, err := other.Exec(ctx, `ROLLBACK`); err != nil {
+			t.Fatal(err)
+		}
+		if openErr != nil || sweepErr != nil {
+			t.Fatalf("%s: New = %v, SealAllPushAuth = %v, want the work left open", mode, openErr, sweepErr)
+		}
+		if raw := rawAuth(t, user, "notifications", "endpoint", "https://push/pg-held"); raw != secret {
+			t.Fatalf("%s: the row was sealed: the case proves nothing", mode)
+		}
+		if subs, err := user.ListNotificationSubscriptionsStrict(); err != nil || len(subs) != 1 || subs[0].Auth != secret {
+			t.Fatalf("%s: subs = %+v, %v", mode, subs, err)
+		}
+		if checked, err := metaString(root.db, metaPushAuthCheckedAt); err != nil || checked != "" {
+			t.Fatalf("%s: push_auth_checked_at = %q (err=%v), want empty", mode, checked, err)
+		}
+	}
+	sweepUntilRecorded(t, root)
+	if raw := rawAuth(t, user, "notifications", "endpoint", "https://push/pg-held"); !strings.HasPrefix(raw, pushAuthPrefix) {
+		t.Fatal("the row was not sealed once the lock was gone")
+	}
+}
+
+// Past its time budget the sweep still seals every row and leaves the rewrites.
+func TestPushAuthPostgresSweepBudget(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	t.Setenv("SECRET_DIR", t.TempDir())
+	t.Setenv("TOTP_SECRET_KEY_FILE", "")
+	rootDir := t.TempDir()
+	user, err := New(filepath.Join(rootDir, "users", "pg-budget"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer user.Close()
+	root, err := New(rootDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	sweepUntilRecorded(t, root) // the root store's own rewrite is done and holds nothing up below
+	if _, err := user.db.Exec(`INSERT INTO notifications(endpoint, auth, p256dh, seq) VALUES('https://push/pg-budget', 'pg-budget-plaintext', 'pk', 0)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := root.db.Exec(`DELETE FROM meta WHERE key = ?`, metaPushAuthCheckedAt); err != nil {
+		t.Fatal(err)
+	}
+	budget := pushAuthRewriteBudget
+	t.Cleanup(func() { pushAuthRewriteBudget = budget })
+	t.Cleanup(func() { afterPushAuthRewrite = func(string) {} })
+	rewrites := 0
+	afterPushAuthRewrite = func(string) { rewrites++ }
+	pushAuthRewriteBudget = -1
+	if err := root.SealAllPushAuth(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	checked, err := metaString(root.db, metaPushAuthCheckedAt)
+	if err != nil || checked != "" || rewrites != 0 {
+		t.Fatalf("push_auth_checked_at = %q (err=%v) after %d rewrites, want none and the sweep open", checked, err, rewrites)
+	}
+	if raw := rawAuth(t, user, "notifications", "endpoint", "https://push/pg-budget"); !strings.HasPrefix(raw, pushAuthPrefix) {
+		t.Fatal("the row was not sealed")
+	}
+	pushAuthRewriteBudget = budget
+	sweepUntilRecorded(t, root)
+	if rewrites == 0 {
+		t.Fatal("the next sweep rewrote nothing")
 	}
 }
 

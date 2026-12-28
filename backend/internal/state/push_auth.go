@@ -47,6 +47,10 @@ const (
 // leaves them to a later start: enough for a short transaction to end.
 const pushAuthRewriteTries = 3
 
+// pushAuthRewriteBudget is how long one start rewrites stores before it leaves the rest
+// for the next one. A variable for tests.
+var pushAuthRewriteBudget = 20 * time.Second
+
 var pushAuthFileSpecs = []struct{ field, table, idField string }{
 	{"notifications", "notifications", "endpoint"},
 	{"nativeDevices", "native_devices", "deviceId"},
@@ -354,7 +358,9 @@ func sealStoredPushAuth(db *sql.DB) error {
 // sealStoredPushAuthDB reports whether the store is clean: every row sealed and no
 // rewrite outstanding. recheck rewrites a PostgreSQL store's tables once even when
 // nothing is known to be outstanding; tries bounds the rewrites, 0 leaves them for later.
-func sealStoredPushAuthDB(ctx context.Context, db *sql.DB, pg, recheck bool, tries int) (bool, error) {
+// A table somebody holds past the session's lock timeout, such as another replica's
+// rewrite, is left for later too: a row not sealed yet stays readable.
+func sealStoredPushAuthDB(ctx context.Context, db *sql.DB, pg, recheck bool, tries int) (clean bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -368,6 +374,11 @@ func sealStoredPushAuthDB(ctx context.Context, db *sql.DB, pg, recheck bool, tri
 			return false, fmt.Errorf("sealed webpush auth exists in state store: %w", keyErr)
 		}
 	}
+	defer func() { // after the key check, which must not be passed over
+		if dbbackend.IsLockWait(err) {
+			clean, err = false, nil
+		}
+	}()
 	scrubPending, err := metaString(db, metaPushAuthScrubPending)
 	if err != nil {
 		return false, err
@@ -470,8 +481,8 @@ func scrubSQLitePushAuthDB(ctx context.Context, db *sql.DB) error {
 }
 
 // scrubPostgresPushAuthTables rewrites both tables and reports whether no older row
-// version was kept. A table another session holds is left for later: it neither fails
-// the caller nor is it tried again here.
+// version was kept. A table another session holds is skipped, but SKIP_LOCKED still waits
+// for its indexes and TOAST table: that can end in the session's lock timeout.
 //
 // This covers the tables' own files. It does not reach the write-ahead log, replicas'
 // copies of it or backups made earlier; those end with their own retention.
@@ -492,9 +503,6 @@ func scrubPostgresPushAuthTables(ctx context.Context, db *sql.DB, tries int) (bo
 		var kept []string
 		for _, table := range todo {
 			clean, err := rewritePushAuthTable(ctx, db, table, next)
-			if dbbackend.IsLockWait(err) {
-				return false, nil // SKIP_LOCKED still waits for the table's indexes and TOAST table
-			}
 			if err != nil {
 				return false, fmt.Errorf("rewrite %s after push auth seal: %w", table, err)
 			}
@@ -606,8 +614,8 @@ func sweepLocalPushAuthFiles(ctx context.Context, baseDir string) error {
 // honouring the shared database completion marker, and completion is recorded
 // in the root state store only after every store and file succeeds so startup
 // surfaces failures before reporting readiness and retries on the next boot. On
-// PostgreSQL an older transaction can hold a rewrite up; that neither fails nor
-// delays the start: the sweep stays open and goes on at the next one.
+// PostgreSQL an older transaction can hold a rewrite up, and many stores take time;
+// neither fails the start: the sweep stays open and goes on at the next one.
 func (s *Store) SealAllPushAuth(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -638,6 +646,7 @@ func (s *Store) SealAllPushAuth(ctx context.Context) error {
 		return nil
 	}
 
+	began := time.Now()
 	clean, err := sealStoredPushAuthDB(ctx, s.db, pg, true, pushAuthRewriteTries)
 	if err != nil {
 		return err
@@ -657,9 +666,10 @@ func (s *Store) SealAllPushAuth(ctx context.Context) error {
 				return err
 			}
 			// What held one store's rewrite up most likely holds up the others':
-			// seal their rows and leave the rewrites, so the start stays quick.
+			// seal their rows and leave the rewrites, so the start stays quick. The same
+			// once many stores have used the time up; finished ones are not repeated.
 			tries := pushAuthRewriteTries
-			if !clean {
+			if !clean || time.Since(began) > pushAuthRewriteBudget {
 				tries = 0
 			}
 			ok, err := sealExistingStateDB(ctx, dbPath, true, true, tries)
@@ -692,7 +702,7 @@ func (s *Store) SealAllPushAuth(ctx context.Context) error {
 		}
 	}
 	if !clean {
-		slog.Warn("push key clean-up waits for older database transactions; it goes on at the next start")
+		slog.Warn("push key clean-up is not finished; it goes on at the next start")
 		return nil
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
