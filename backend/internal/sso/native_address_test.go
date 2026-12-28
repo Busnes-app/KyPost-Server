@@ -488,4 +488,20 @@ func TestNativeDirectoryEventWithPendingRouteIsRetried(t *testing.T) {
 	if status, err := f.life.ApplyDirectoryUser(nativeIssuer, ev, u, EventDigest(ev.Type, []byte(raw)), func() (bool, error) { return true, nil }); err != nil || status != DirectoryAlreadyApplied {
 		t.Fatal("retried event", status, err)
 	}
+	// So does every later ledger commit, whatever it is about.
+	if err := f.life.update(func(w authorityWriter) error {
+		if err := w.SetInitialized(); err != nil {
+			return err
+		}
+		ledger, _, err := w.Snapshot()
+		if err != nil {
+			return err
+		}
+		if err := w.PutMailbox(f.ids["one"], ledger.stored.Mailboxes[f.ids["one"]]); err != nil {
+			return err
+		}
+		return w.MarkRoutesPending(nil)
+	}); !errors.Is(err, ErrNativeRoutesPending) {
+		t.Fatal("another commit forgot the pending route", err)
+	}
 }

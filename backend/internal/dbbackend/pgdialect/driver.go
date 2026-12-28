@@ -830,7 +830,9 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 		return nil, err
 	}
 	run := func() (driver.Result, error) { return c.inner.ExecContext(ctx, Translate(query), args) }
-	if stmts, params := Split(query); len(args) > 0 && len(stmts) > 1 {
+	if stmts, params := Split(query); len(args) > 0 && len(stmts) > 1 && c.inTx && dataOnly(stmts) {
+		run = func() (driver.Result, error) { return c.execBatch(ctx, stmts, params, args) }
+	} else if len(args) > 0 && len(stmts) > 1 {
 		run = func() (driver.Result, error) {
 			var res driver.Result
 			for i, q := range stmts {
@@ -863,6 +865,11 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 }
 
 func (c *conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	if c.inTx && len(args) == 0 && strings.Contains(query, ";") {
+		if stmts, _ := Split(query); len(stmts) > 1 {
+			return c.queryBatch(ctx, stmts)
+		}
+	}
 	query = Translate(query)
 	atomic, _ := ctx.Value(atomicWriteKey{}).(bool)
 	single := !atomic && (c.inner == nil || c.unscoped) && !c.dirty && !c.inTx && IsRead(query) && isCleanReadQuery(query)

@@ -174,6 +174,36 @@ func (a storeAuthority) View(ctx context.Context, fn func(authorityReader) error
 	return b.View(ctx, fn)
 }
 
+// viewOne is View for reads of one subject's directory entry and account alone, and of
+// meta: on Postgres that is one statement, so its own snapshot, and one round trip. fn may
+// read nothing else.
+func (a storeAuthority) viewOne(ctx context.Context, issuer, subject string, fn func(authorityReader) error) error {
+	b, err := a.backend(ctx, false)
+	if err != nil {
+		return err
+	}
+	db, ok := b.(sqliteAuthority)
+	if !ok {
+		return b.View(ctx, fn)
+	}
+	pg, err := onPostgres(db.path)
+	if err != nil {
+		return authorityErr(err)
+	} else if !pg {
+		return b.View(ctx, fn)
+	}
+	pool, err := pgAuthorityPool(ctx, db.path)
+	if err != nil {
+		return err
+	}
+	t := &sqliteTx{ctx: ctx, c: pool, pre: &subjectRows{issuer: issuer, subject: subject}, postgres: true}
+	if err := t.readMeta(); err != nil {
+		return err
+	}
+	t.c = nil // no later statement would share the snapshot
+	return fn(t)
+}
+
 // viewSubject is View for one admission: on the database, its meta,
 // directory and account reads are one statement.
 func (a storeAuthority) viewSubject(ctx context.Context, issuer, subject string, fn func(authorityReader) error) error {
@@ -656,7 +686,8 @@ type sqliteTx struct {
 
 	life   *lifecycleFile
 	ledger *nativeLedger
-	loaded bool // ledger read (nil when uninitialized)
+	loaded bool            // ledger read (nil when uninitialized)
+	owed   map[string]bool // addresses in routes_pending, once the ledger is read
 
 	// Update puts, written by flush as one diff against the stored rows.
 	init      bool
@@ -665,6 +696,8 @@ type sqliteTx struct {
 	mailboxes map[string]nativeLedgerMailbox
 	addresses map[string]nativeLedgerAddress
 	routes    bool
+	queue     []string // Postgres: statements exec holds back until send
+	queueArgs []any
 }
 
 // authorityConn is the connection (SQLite) or transaction (Postgres) a sqliteTx runs on.
@@ -918,12 +951,41 @@ var (
 // read decodes meta plus tables as authorityRows.decode does.
 func (t *sqliteTx) read(tables []string) (lifecycleFile, *nativeLedger, error) {
 	r := authorityRows{"meta": t.meta["meta"]}
-	for _, table := range tables {
-		if err := readTable(t.ctx, t.c, table, r); err != nil {
+	if t.postgres {
+		if err := readTables(t.ctx, t.c, tables, r); err != nil {
 			return lifecycleFile{}, nil, authorityErr(err)
+		}
+	} else {
+		for _, table := range tables {
+			if err := readTable(t.ctx, t.c, table, r); err != nil {
+				return lifecycleFile{}, nil, authorityErr(err)
+			}
+		}
+	}
+	if slices.Contains(tables, "routes_pending") {
+		t.owed = map[string]bool{}
+		for _, row := range r["routes_pending"] {
+			address, _ := row[0].(string)
+			t.owed[address] = true
 		}
 	}
 	return r.decode()
+}
+
+// readBoth reads the whole lifecycle and ledger together, where both are needed.
+func (t *sqliteTx) readBoth() error {
+	if t.life != nil || t.loaded {
+		return nil // storedLifecycle and storedLedger read what is missing
+	}
+	if lifecycleReadHook != nil {
+		lifecycleReadHook()
+	}
+	life, l, err := t.read(slices.Concat(lifecycleTablesV3, ledgerTablesV3))
+	if err != nil {
+		return err
+	}
+	t.life, t.ledger, t.loaded = &life, l, true
+	return nil
 }
 
 // lifecycleReadHook is a test seam: called before every read of the whole lifecycle.
@@ -960,6 +1022,11 @@ func (t *sqliteTx) Lifecycle() (lifecycleFile, error) {
 	if t.lifePut != nil {
 		return t.lifePut.clone(), nil
 	}
+	if t.init { // a ledger write follows, and flush compares it with the stored ledger
+		if err := t.readBoth(); err != nil {
+			return lifecycleFile{}, err
+		}
+	}
 	life, err := t.storedLifecycle()
 	if err != nil {
 		return lifecycleFile{}, err
@@ -985,6 +1052,11 @@ func cloneLedger(l nativeLedger) nativeLedger {
 // Snapshot reads every row and validates the whole ledger, as the JSON
 // backend's loadNative did; the maps are the caller's.
 func (t *sqliteTx) Snapshot() (nativeAssignments, map[string]DirectoryState, error) {
+	if t.lifePut == nil {
+		if err := t.readBoth(); err != nil {
+			return nativeAssignments{}, nil, err
+		}
+	}
 	life, err := t.Lifecycle()
 	if err != nil {
 		return nativeAssignments{}, nil, err
@@ -1270,7 +1342,7 @@ func (t *sqliteTx) writeDiff(old, new authorityRows, tables []string) (map[strin
 		}
 		where := strings.Join(columns[:keys], " = ? AND ") + " = ?"
 		for _, row := range deleted {
-			if _, err := t.c.ExecContext(t.ctx, "DELETE FROM "+table+" WHERE "+where, pgRow(t.postgres, table, row)[:keys]...); err != nil {
+			if err := t.exec("DELETE FROM "+table+" WHERE "+where, pgRow(t.postgres, table, row)[:keys]...); err != nil {
 				return nil, err
 			}
 			changed[table] = append(changed[table], nil)
@@ -1287,12 +1359,22 @@ func (t *sqliteTx) writeDiff(old, new authorityRows, tables []string) (map[strin
 		if len(upserts) == 0 {
 			continue
 		}
-		insert, err := t.c.PrepareContext(t.ctx, "INSERT INTO "+table+"("+strings.Join(columns, ", ")+") VALUES("+strings.TrimSuffix(strings.Repeat("?, ", len(columns)), ", ")+")"+conflict)
+		query := "INSERT INTO " + table + "(" + strings.Join(columns, ", ") + ") VALUES(" + strings.TrimSuffix(strings.Repeat("?, ", len(columns)), ", ") + ")" + conflict
+		if t.postgres {
+			for _, row := range upserts {
+				if err := t.exec(query, pgRow(true, table, row)...); err != nil {
+					return nil, err
+				}
+				changed[table] = append(changed[table], row)
+			}
+			continue
+		}
+		insert, err := t.c.PrepareContext(t.ctx, query)
 		if err != nil {
 			return nil, err
 		}
 		for _, row := range upserts {
-			if _, err := insert.ExecContext(t.ctx, pgRow(t.postgres, table, row)...); err != nil {
+			if _, err := insert.ExecContext(t.ctx, row...); err != nil {
 				_ = insert.Close()
 				return nil, fmt.Errorf("%s: %w", table, err)
 			}
@@ -1305,13 +1387,32 @@ func (t *sqliteTx) writeDiff(old, new authorityRows, tables []string) (map[strin
 	return changed, nil
 }
 
+// exec runs one write; on Postgres it waits for send, so that all of them take one round trip.
+func (t *sqliteTx) exec(query string, args ...any) error {
+	if t.postgres {
+		t.queue, t.queueArgs = append(t.queue, query), append(t.queueArgs, args...)
+		return nil
+	}
+	_, err := t.c.ExecContext(t.ctx, query, args...)
+	return err
+}
+
+func (t *sqliteTx) send() error {
+	if len(t.queue) == 0 {
+		return nil
+	}
+	_, err := t.c.ExecContext(t.ctx, strings.Join(t.queue, ";\n"), t.queueArgs...)
+	t.queue, t.queueArgs = nil, nil
+	return err
+}
+
 // flush writes the Update's puts: the initialization flag, then the ledger
 // rows that differ from the stored ones (validated as a whole ledger first),
 // then the lifecycle rows that differ. A mailbox, owner or address change bumps
 // meta.change, and every changed address's routes_pending row follows it.
 func (t *sqliteTx) flush() error {
 	if initialized, _ := t.Initialized(); initialized && t.metaValue("initialized") != "1" {
-		if _, err := t.c.ExecContext(t.ctx, "UPDATE meta SET value = '1' WHERE key = 'initialized'"); err != nil {
+		if err := t.exec("UPDATE meta SET value = '1' WHERE key = 'initialized'"); err != nil {
 			return err
 		}
 	}
@@ -1344,20 +1445,24 @@ func (t *sqliteTx) flush() error {
 			if err != nil {
 				return err
 			}
-			if _, err := t.c.ExecContext(t.ctx, "UPDATE meta SET value = ? WHERE key = 'change'", strconv.FormatInt(n+1, 10)); err != nil {
+			if err := t.exec("UPDATE meta SET value = ? WHERE key = 'change'", strconv.FormatInt(n+1, 10)); err != nil {
 				return err
 			}
 		}
 		for _, row := range changed["addresses"] {
 			query := "INSERT INTO routes_pending(address, generation) VALUES(?, ?) ON CONFLICT(address) DO UPDATE SET generation = excluded.generation"
 			args := []any{row[0], row[4]}
+			address, _ := row[0].(string)
+			t.owed[address] = row[3] != "active"
 			if row[3] == "active" {
 				query, args = "DELETE FROM routes_pending WHERE address = ?", args[:1]
 			}
-			if _, err := t.c.ExecContext(t.ctx, query, args...); err != nil {
+			if err := t.exec(query, args...); err != nil {
 				return err
 			}
 		}
+		// Nothing owed after this commit: no route to write inactive.
+		t.routes = t.routes && slices.Contains(slices.Collect(maps.Values(t.owed)), true)
 	}
 	if t.lifePut != nil {
 		stored, err := t.storedLifecycle()
@@ -1372,5 +1477,5 @@ func (t *sqliteTx) flush() error {
 			return err
 		}
 	}
-	return nil
+	return t.send()
 }

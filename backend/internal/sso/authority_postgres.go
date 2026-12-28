@@ -134,8 +134,22 @@ func authorityExists(path string) (bool, error) {
 		if err != nil {
 			return false, err
 		}
+		pgAuthorityPools.Lock()
+		held := pgAuthorityPools.m[path]
+		pgAuthorityPools.Unlock()
+		if held.DB == db && held.founded {
+			return true, nil
+		}
 		var exists bool
 		err = db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM meta)`).Scan(&exists)
+		if exists && err == nil {
+			pgAuthorityPools.Lock()
+			if held := pgAuthorityPools.m[path]; held.DB == db {
+				held.founded = true
+				pgAuthorityPools.m[path] = held
+			}
+			pgAuthorityPools.Unlock()
+		}
 		return exists, err
 	}
 	_, err := os.Lstat(path)
@@ -156,10 +170,11 @@ var pgAuthorityPools = struct {
 	m map[string]pgAuthorityHandle
 }{m: map[string]pgAuthorityHandle{}}
 
-// pgAuthorityHandle is a held pool, and whether it was opened to look only.
+// pgAuthorityHandle is a held pool, whether it was opened to look only, and whether its meta
+// had rows: a serving process never takes them away, and every read checks them itself.
 type pgAuthorityHandle struct {
 	*sql.DB
-	looks bool
+	looks, founded bool
 }
 
 // pgAuthorityPool is the held, verified pool on the schema for path.
@@ -196,7 +211,7 @@ func pgAuthorityPool(ctx context.Context, path string) (*sql.DB, error) {
 		_ = db.Close()
 		return nil, authorityErr(err)
 	}
-	pgAuthorityPools.m[path] = pgAuthorityHandle{db, looks}
+	pgAuthorityPools.m[path] = pgAuthorityHandle{DB: db, looks: looks}
 	return db, nil
 }
 

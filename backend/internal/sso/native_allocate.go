@@ -117,11 +117,11 @@ func (s *LifecycleStore) AllocateNativeAccount(ctx context.Context, stateRoot, i
 	if !found || !d.Active || d.Resource == nil || d.Resource.Active == nil || !*d.Resource.Active || d.Resource.ID != subject {
 		return users.User{}, ErrNativeProvisioning
 	}
-	f, err := s.loadNative()
+	reserved, _, err := s.NativeAssignment(issuer, subject)
 	if err != nil {
 		return users.User{}, err
 	}
-	id := f.Accounts[directoryKey(issuer, subject)].Owner.Mailbox
+	id := reserved.Owner.Mailbox
 	if id == "" {
 		id, err = fsutil.NewUUIDv4()
 		if err != nil {

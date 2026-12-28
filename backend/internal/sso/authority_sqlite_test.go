@@ -780,10 +780,21 @@ func TestAuthoritySubjectView(t *testing.T) {
 			}
 		}
 	}
+	for range 2 { // on Postgres the second read of a connection takes one round trip
+		for _, subject := range []string{"one", "absent"} {
+			want := read(plain, subject)
+			if got := read(func(fn func(authorityReader) error) error { return a.viewOne(ctx, nativeIssuer, subject, fn) }, subject); !reflect.DeepEqual(got, want) {
+				t.Errorf("one-subject view of %q:\n got %+v\nwant %+v", subject, got, want)
+			}
+		}
+	}
 	if err := ssotest.DamageAuthority(f.config, "UPDATE meta SET value = '2' WHERE key = 'format'"); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.viewSubject(ctx, nativeIssuer, "one", func(authorityReader) error { return nil }); !errors.Is(err, ErrNativeMigration) {
+		t.Fatal("damaged format read", err)
+	}
+	if err := a.viewOne(ctx, nativeIssuer, "one", func(authorityReader) error { return nil }); !errors.Is(err, ErrNativeMigration) {
 		t.Fatal("damaged format read", err)
 	}
 }

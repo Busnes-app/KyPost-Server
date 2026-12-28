@@ -604,7 +604,7 @@ func (s *LifecycleStore) NativeChange() (n int64, err error) {
 // NativeAssignment reads persisted status only. Consumers must recheck the live
 // directory fence: this snapshot may precede a newer deactivation.
 func (s *LifecycleStore) NativeAssignment(issuer, subject string) (a NativeAssignment, ok bool, err error) {
-	err = s.authority().View(context.Background(), func(r authorityReader) error {
+	err = storeAuthority{s}.viewOne(context.Background(), issuer, subject, func(r authorityReader) error {
 		a, ok, err = r.Account(issuer, subject)
 		return err
 	})
@@ -845,13 +845,18 @@ func (s *LifecycleStore) reconcileNativeMailboxLocked(ctx context.Context, root,
 		a.Address = address
 		a.Status = "pending"
 		a.Failure = ""
+		stored := f.Accounts[key]
 		f.Accounts[key] = a
 		if e = ctx.Err(); e != nil {
 			return e
 		}
-		// Reserve durably BEFORE touching account files; a killed writer is repairable.
-		if e = s.commitNative(f, nil); e != nil {
-			return e
+		// Reserve durably BEFORE touching account files; a killed writer is repairable. The
+		// reservation an earlier step or attempt committed needs no second write: the last
+		// commit below applies the desired-state rule either way.
+		if a != stored {
+			if e = s.commitNative(f, nil); e != nil {
+				return e
+			}
 		}
 		if a.Source != "" {
 			result.Source, e = mailbox.ValidatePreparedAccount(root, owner, address, limits)
