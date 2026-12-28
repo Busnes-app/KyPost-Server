@@ -1130,8 +1130,11 @@ schema, owned by a separate `NOLOGIN` role, and no signer (ky-kubernetes `docs/H
 - **Revoking against a taken-over server.** Revoking alone stops nothing, because the server registers a new
   key. `contain_signers`, for the administrator only, blocks registering and revokes all keys but the
   trusted server's, which goes on signing. Changing the passwords and repeating the set-up follow later.
-- **Limits.** At most 64 keys that never signed and 50,000 in all. The oldest go first, so a crash loop
-  neither fills the table nor keeps another server out.
+- **Limits.** At most 64 keys that never signed and 50,000 in all. Of the first the
+  oldest go; of all, revoked keys and then those that signed for the shortest time. So neither a crash loop nor
+  a taken-over server fills the table, keeps another server out or pushes out its long-used keys. A key in
+  its first minutes can still go while the table is full; its server then registers again.
+  Cleaning up and containing handle at most 1,000 keys a call, so a flood blocks neither.
 - **Restore.** A server whose key is missing in the restored copy registers again by itself.
 
 Acceptance covers first initialization, a restart with a new key, a receiving pod replaced on

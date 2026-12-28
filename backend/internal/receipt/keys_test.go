@@ -1060,19 +1060,22 @@ func TestPostgresReceiptContainment(t *testing.T) {
 	checkReceipt(t, api, fromBad, false)
 }
 
+// fillKeys adds n active keys with leases, as if one server had registered them.
+func fillKeys(t *testing.T, root *sql.DB, n int, published, signed string) {
+	t.Helper()
+	mustExec(t, root, `WITH k AS (INSERT INTO kypost_receipt.receipt_verify_keys (kid,public_key,state,published_at,activated_at,last_signed_t)
+	    SELECT md5($1 || n), decode(repeat('ab',32),'hex'), 'active', `+published+`, `+published+`, `+signed+`
+	    FROM generate_series(1,$2::integer) n RETURNING kid)
+	    INSERT INTO kypost_receipt.receipt_signers SELECT kid, kid, clock_timestamp()+interval '10 minutes' FROM k`, randomID(), n)
+}
+
 // A server that starts again and again neither fills the table nor keeps another server out.
 func TestPostgresReceiptCrashLoop(t *testing.T) {
 	s, api, root := pgSigner(t)
 	ctx := t.Context()
 	used, header := stampOne(t, s)
-	fill := func(n int, signed string) {
-		t.Helper()
-		mustExec(t, root, `WITH k AS (INSERT INTO kypost_receipt.receipt_verify_keys (kid,public_key,state,published_at,activated_at,last_signed_t)
-		    SELECT md5($1 || n), decode(repeat('ab',32),'hex'), 'active', clock_timestamp(), clock_timestamp(), `+signed+`
-		    FROM generate_series(1,$2::integer) n RETURNING kid)
-		    INSERT INTO kypost_receipt.receipt_signers SELECT kid, kid, clock_timestamp()+interval '10 minutes' FROM k`, randomID(), n)
-	}
-	fill(100, "NULL")
+
+	fillKeys(t, root, 100, "clock_timestamp()", "NULL")
 	loop := cellSigner(t, s, root)
 	for range 3 {
 		if err := loop.renew(ctx); err != nil {
@@ -1113,7 +1116,8 @@ func TestPostgresReceiptCrashLoop(t *testing.T) {
 	_, fresh := stampOne(t, idle)
 	checkReceipt(t, api, fresh, true)
 
-	fill(50_000, "clock_timestamp()-interval '1 day'")
+	yesterday := "now()-interval '1 day'"
+	fillKeys(t, root, 50_000, yesterday, yesterday)
 	if err := loop.renew(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -1122,6 +1126,74 @@ func TestPostgresReceiptCrashLoop(t *testing.T) {
 	}
 	checkReceipt(t, api, header, true)
 	checkReceipt(t, api, fresh, true)
+}
+
+// A server that was taken over registers and uses as many keys as it can.
+func TestPostgresReceiptFlood(t *testing.T) {
+	s, api, root := pgSigner(t)
+	ctx := t.Context()
+	used, header := stampOne(t, s)
+	loop := cellSigner(t, s, root)
+	// A server that was taken over fills the table with live keys that have just signed. Receipts of another
+	// server's earlier key still verify; a revoked key goes first, however long it was in use.
+	mustExec(t, root, `DELETE FROM kypost_receipt.receipt_signers WHERE signer_id=$1`, used.KeyID)
+	mustExec(t, root, `UPDATE kypost_receipt.receipt_verify_keys SET state='verify_only', published_at=published_at-interval '1 hour' WHERE kid=$1`, used.KeyID)
+	mustExec(t, root, `INSERT INTO kypost_receipt.receipt_verify_keys (kid,public_key,state,published_at,activated_at,last_signed_t)
+	    VALUES ('revoked',decode(repeat('ab',32),'hex'),'revoked',now()-interval '9 days',now()-interval '9 days',now())`)
+	fillKeys(t, root, 50_000, "now()-interval '1 minute'", "now()")
+	if err := loop.renew(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(t, api, "true"); n != 50_000 {
+		t.Fatalf("%d keys", n)
+	}
+	checkReceipt(t, api, header, true)
+	if state, _ := keyState(t, api, "revoked"); state != "" {
+		t.Fatalf("the revoked key is %q", state)
+	}
+
+	// Cleaning up after it goes in steps, and registering goes on in between.
+	mustExec(t, root, `UPDATE kypost_receipt.receipt_signers SET lease_until=clock_timestamp()-interval '1 hour'`)
+	if err := s.Maintain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(t, api, "state='verify_only'"); n != 1001 { // and used.KeyID
+		t.Fatalf("one run ended %d keys", n)
+	}
+	mustExec(t, root, `UPDATE kypost_receipt.receipt_verify_keys SET last_signed_t=last_signed_t-interval '31 days', published_at=published_at-interval '31 days' WHERE state='verify_only' AND kid<>$1;`, used.KeyID)
+	mustExec(t, root, `UPDATE kypost_receipt.receipt_signers SET lease_until=clock_timestamp()+interval '1 hour'`)
+	mustExec(t, root, `UPDATE kypost_receipt.receipt_verify_keys SET state='verify_only', last_signed_t=last_signed_t-interval '31 days', published_at=published_at-interval '31 days'
+	    WHERE kid IN (SELECT kid FROM kypost_receipt.receipt_verify_keys WHERE state='active' LIMIT 500)`)
+	if err := s.Maintain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(t, api, "true"); n != 49_000 {
+		t.Fatalf("%d keys are left after one run", n)
+	}
+
+	// Containing it stops every other signer at once and revokes in steps.
+	good, _ := stampOne(t, s)
+	contain := func(want int) {
+		t.Helper()
+		var revoked, leases int
+		if err := root.QueryRow(`SELECT kypost_receipt.contain_signers($1, clock_timestamp()-interval '1 hour')`, good.KeyID).Scan(&revoked); err != nil {
+			t.Fatal(err)
+		}
+		if err := root.QueryRow(`SELECT count(*) FROM kypost_receipt.receipt_signers`).Scan(&leases); err != nil {
+			t.Fatal(err)
+		}
+		if revoked != want || leases != 1 {
+			t.Fatalf("revoked %d keys, want %d; %d leases", revoked, want, leases)
+		}
+	}
+	contain(1000)
+	mustExec(t, root, `DELETE FROM kypost_receipt.receipt_verify_keys WHERE state<>'revoked' AND kid<>$1
+	    AND kid NOT IN (SELECT kid FROM kypost_receipt.receipt_verify_keys WHERE state='active' AND kid<>$1 LIMIT 300)`, good.KeyID)
+	contain(300)
+	contain(0)
+	if after, _ := stampOne(t, s); after.KeyID != good.KeyID {
+		t.Fatal("the trusted server lost its key")
+	}
 }
 
 // A database that was restored to an earlier moment, and a clock that was set back.

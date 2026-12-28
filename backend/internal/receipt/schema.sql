@@ -76,6 +76,8 @@ CREATE TABLE IF NOT EXISTS kypost_receipt.receipt_signers (
     active_kid text NOT NULL REFERENCES kypost_receipt.receipt_verify_keys(kid),
     lease_until timestamptz NOT NULL
 );
+-- Without it, deleting many keys reads all leases once for each.
+CREATE INDEX IF NOT EXISTS receipt_signers_active_kid ON kypost_receipt.receipt_signers (active_kid);
 
 -- From tables that moved aside, only the public keys come along, so that older receipts still verify. Their signers
 -- are gone: a key that was active ends now. The lock keeps the old owner from changing the table after the check.
@@ -135,7 +137,8 @@ LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$
 $$;
 
 -- maintain_keys ends the keys of servers that are gone, and deletes a key once no receipt it signed can count.
--- It touches no key with a live lease. One that never signed is deleted at once.
+-- It touches no key with a live lease. One that never signed is deleted at once. At most 1,000 keys a run: each takes
+-- a lock from the table that all sessions share, and everyone who signs or registers waits for the end of the run.
 CREATE OR REPLACE FUNCTION kypost_receipt.maintain_keys(OUT ended bigint, OUT deleted bigint)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
@@ -147,6 +150,7 @@ BEGIN
     FOR old IN SELECT k.kid FROM kypost_receipt.receipt_verify_keys k WHERE k.state = 'active' AND NOT EXISTS (
         SELECT FROM kypost_receipt.receipt_signers s WHERE s.active_kid = k.kid AND s.lease_until > clock_timestamp()) ORDER BY k.kid
     LOOP
+        EXIT WHEN ended + deleted >= 1000;
         -- One that a verifier is using waits for a later run, so that nothing it accepted is recorded after the key
         -- ended. Not for longer than 10 minutes: holding the lock must not keep a key alive. It signs no more either way.
         CONTINUE WHEN NOT pg_try_advisory_xact_lock(kypost_receipt.key_lock_id(old)) AND EXISTS (
@@ -164,6 +168,7 @@ BEGIN
     FOR old IN SELECT kid FROM kypost_receipt.receipt_verify_keys WHERE state IN ('verify_only', 'revoked')
         AND coalesce(last_signed_t, published_at) + interval '2592300 seconds' <= clock_timestamp() ORDER BY kid
     LOOP
+        EXIT WHEN ended + deleted >= 1000;
         -- One that a verifier is using waits for the next run; never hold up signing for it.
         IF pg_try_advisory_xact_lock(kypost_receipt.key_lock_id(old)) THEN
             DELETE FROM kypost_receipt.receipt_signers WHERE active_kid = old; -- only the first version left any
@@ -191,15 +196,17 @@ BEGIN
                      AND r.rolname = session_user AND a.privilege_type = 'EXECUTE') THEN
         RAISE EXCEPTION 'registering receipt keys is blocked' USING ERRCODE = 'insufficient_privilege';
     END IF;
-    -- A server that starts again and again must not fill the table, and must not keep the others out either: the
-    -- oldest keys go, never the new one. At most 64 have never signed; losing such a key costs its server only a
-    -- new registration. At most 50,000 in all, more than a month of restarts once a minute.
+    -- A server that starts again and again must not fill the table, and must not keep the others out either: so
+    -- others go, never the new one. At most 64 have never signed: the oldest go, which costs their servers only a
+    -- new registration. At most 50,000 in all, more than a month of restarts once a minute: revoked keys go first,
+    -- then those that signed for the shortest time. A server that was taken over can make many keys quickly, but it
+    -- can't make them look long in use, so the keys of the other servers and their receipts stay.
     SELECT array_agg(kid) INTO surplus FROM (
         (SELECT kid FROM kypost_receipt.receipt_verify_keys WHERE state = 'active' AND last_signed_t IS NULL
          ORDER BY published_at DESC, kid OFFSET 63)
         UNION
         (SELECT kid FROM kypost_receipt.receipt_verify_keys
-         ORDER BY state = 'active' DESC, coalesce(last_signed_t, published_at) DESC, kid OFFSET 49999)
+         ORDER BY state = 'revoked', coalesce(last_signed_t, published_at) - published_at DESC, kid OFFSET 49999)
     ) x;
     DELETE FROM kypost_receipt.receipt_signers WHERE active_kid = ANY (surplus);
     DELETE FROM kypost_receipt.receipt_verify_keys WHERE kid = ANY (surplus);
@@ -252,7 +259,9 @@ END $$;
 
 -- For the operator only, against a receiving server that was taken over. Revoking its key alone stops nothing: it
 -- would register another. This blocks registering for every signer, and revokes every active key but p_trusted and
--- every other key that signed since p_since. The trusted server goes on with the key it has.
+-- every other key that signed since p_since. The trusted server goes on with the key it has. All other leases end
+-- with the first call, so nobody else signs. It revokes at most 1,000 keys and returns how many (see maintain_keys):
+-- repeat it until it returns 0.
 CREATE OR REPLACE FUNCTION kypost_receipt.contain_signers(p_trusted text, p_since timestamptz) RETURNS bigint
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
@@ -270,8 +279,9 @@ BEGIN
     LOOP
         EXECUTE format('REVOKE ALL ON FUNCTION kypost_receipt.register_key(text, bytea) FROM %I', name);
     END LOOP;
+    DELETE FROM kypost_receipt.receipt_signers WHERE active_kid <> p_trusted;
     FOR name IN SELECT kid FROM kypost_receipt.receipt_verify_keys WHERE kid <> p_trusted
-        AND (state = 'active' OR state = 'verify_only' AND last_signed_t >= p_since) ORDER BY kid
+        AND (state = 'active' OR state = 'verify_only' AND last_signed_t >= p_since) ORDER BY kid LIMIT 1000
     LOOP
         PERFORM kypost_receipt.revoke_key(name);
         revoked := revoked + 1;
