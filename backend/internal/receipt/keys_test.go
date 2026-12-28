@@ -701,7 +701,7 @@ func TestPostgresReceiptSetupOverForeignSchema(t *testing.T) {
 		"more tables":     `CREATE TABLE kypost_receipt.more (id integer)`,
 	} {
 		foreignReceiptTables(t, root, apiRole)
-		mustExec(t, root, `INSERT INTO `+table+` VALUES ('k','\x00','active',now(),now(),now())`)
+		mustExec(t, root, `INSERT INTO `+table+` VALUES ('k',sha256('k'),'active',now(),now(),now())`)
 		mustExec(t, root, `SET ROLE `+apiRole+`; `+change+`; RESET ROLE; ALTER SEQUENCE receipt_foreign.ran RESTART`)
 		if _, err := root.Exec(text); err == nil {
 			t.Errorf("%s: the set-up took it over", name)
