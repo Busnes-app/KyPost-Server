@@ -44,7 +44,7 @@ func OpenShared(ctx context.Context, org, scopeID string) (*Store, error) {
 	}
 	scope := dbbackend.Scope{Kind: dbbackend.ScopeState, OrgID: org, EntityID: scopeID}
 	s := &Store{db: dbbackend.FailingDB(errSharedPending), shared: &scope}
-	err := s.stx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		var status string
 		err := tx.QueryRow(ctx, `SELECT status FROM kypost_user_state.scopes WHERE org_id = $1 AND scope_id = $2`,
 			org, scopeID).Scan(&status)
@@ -64,7 +64,7 @@ func OpenShared(ctx context.Context, org, scopeID string) (*Store, error) {
 // Without its row there is nothing of it: every other row of a scope refers to it.
 func SharedScopeExists(ctx context.Context, org, scopeID string) (exists bool, err error) {
 	scope := dbbackend.Scope{Kind: dbbackend.ScopeState, OrgID: org, EntityID: scopeID}
-	err = dbbackend.ScopedTx(ctx, scope, dbbackend.TxOptions{ReadOnly: true}, func(ctx context.Context, tx pgx.Tx) error {
+	err = dbbackend.ScopedRead(ctx, scope, func(ctx context.Context, tx dbbackend.Reader) error {
 		return tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM kypost_user_state.scopes WHERE org_id = $1 AND scope_id = $2)`,
 			org, scopeID).Scan(&exists)
 	})
@@ -104,6 +104,11 @@ func (s *Store) stx(ctx context.Context, readOnly, lock bool, fn func(context.Co
 	return dbbackend.ScopedTx(ctx, *s.shared, dbbackend.TxOptions{ReadOnly: readOnly, Lock: lock}, fn)
 }
 
+// readOne runs fn, which makes one query, in a read-only scoped transaction (dbbackend.ScopedRead).
+func (s *Store) readOne(ctx context.Context, fn func(context.Context, dbbackend.Reader) error) error {
+	return dbbackend.ScopedRead(ctx, *s.shared, fn)
+}
+
 func (s *Store) org() string { return s.shared.OrgID }
 func (s *Store) sid() string { return s.shared.EntityID }
 
@@ -120,7 +125,7 @@ func (s *Store) exec(q string, args ...any) (int64, error) {
 
 // row reads one row of a statement whose $1 and $2 are this scope's org and ID.
 func (s *Store) row(q string, args []any, dest ...any) error {
-	return s.stx(context.Background(), true, false, func(ctx context.Context, tx pgx.Tx) error {
+	return s.readOne(context.Background(), func(ctx context.Context, tx dbbackend.Reader) error {
 		return tx.QueryRow(ctx, q, append([]any{s.org(), s.sid()}, args...)...).Scan(dest...)
 	})
 }
@@ -407,7 +412,7 @@ func (s *Store) decisionsShared(limit int) ([]Decision, error) {
 		limit = -1
 	}
 	var out []Decision
-	err := s.stx(context.Background(), true, false, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.readOne(context.Background(), func(ctx context.Context, tx dbbackend.Reader) error {
 		rows, err := tx.Query(ctx, `SELECT message_id, sender, sent_to, subject, label, status, detail, at_utc
  FROM kypost_user_state.decisions WHERE org_id = $1 AND scope_id = $2 ORDER BY id DESC LIMIT NULLIF($3, -1)`, s.org(), s.sid(), limit)
 		if err != nil {
@@ -711,7 +716,7 @@ func (s *Store) recordSorterCorrectionShared(messageID, check, label string) (ch
 }
 
 func (s *Store) sorterCorrectionsShared(model string) (out []SorterExample, err error) {
-	err = s.stx(context.Background(), true, false, func(ctx context.Context, tx pgx.Tx) error {
+	err = s.readOne(context.Background(), func(ctx context.Context, tx dbbackend.Reader) error {
 		rows, err := tx.Query(ctx, `SELECT label, vec FROM kypost_user_state.sorter_corrections WHERE org_id = $1 AND scope_id = $2 AND model = $3
  ORDER BY at_unix, rowid`, s.org(), s.sid(), model)
 		if err != nil {
@@ -752,7 +757,7 @@ func (s *Store) snoozeShared(messageID string, wakeAt int64) error {
 }
 
 func (s *Store) snoozesShared(where string, args ...any) (out []Snooze, err error) {
-	err = s.stx(context.Background(), true, false, func(ctx context.Context, tx pgx.Tx) error {
+	err = s.readOne(context.Background(), func(ctx context.Context, tx dbbackend.Reader) error {
 		rows, err := tx.Query(ctx, `SELECT message_id, wake_at, inbox_id, woken_at FROM kypost_user_state.snoozes
  WHERE org_id = $1 AND scope_id = $2 AND `+where, append([]any{s.org(), s.sid()}, args...)...)
 		if err != nil {

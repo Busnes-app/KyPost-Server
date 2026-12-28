@@ -110,7 +110,7 @@ var (
 // activeThreadVersion is the mailbox's active token version.
 func (s *Store) activeThreadVersion(ctx context.Context) (int, error) {
 	var ver int
-	err := s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		return tx.QueryRow(ctx, `SELECT active_thread_key_ver FROM kypost_mail.mailboxes WHERE org_id = $1 AND mailbox_id = $2`,
 			s.org(), s.mbx()).Scan(&ver)
 	})
@@ -214,7 +214,7 @@ func (c *Client) ThreadIDs(ctx context.Context, ver int, folder string, uids []i
 		parents [][]byte
 	}
 	var rows []row
-	err = s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+	err = s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		q, err := tx.Query(ctx, `SELECT id, thread_key_ver, thread_own, thread_refs FROM kypost_mail.messages
  WHERE org_id = $1 AND mailbox_id = $2 AND folder = $3 AND id = ANY ($4) AND body_state > 0 ORDER BY id DESC`,
 			s.org(), s.mbx(), folder, ids)
@@ -321,7 +321,7 @@ func (s *Store) BackfillThreadsShared(ctx context.Context) (ThreadBackfill, erro
 			folder string
 		}
 		var batch []due
-		if err := s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+		if err := s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 			q, err := tx.Query(ctx, `SELECT id, folder FROM kypost_mail.messages
  WHERE org_id = $1 AND mailbox_id = $2 AND id > $3 AND body_state > 0 AND thread_key_ver < $4 ORDER BY id LIMIT $5`,
 				s.org(), s.mbx(), after, ver, threadBackfillBatch)

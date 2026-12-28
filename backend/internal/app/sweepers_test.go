@@ -139,9 +139,10 @@ func TestRunSweepersWaitsForCancelBeforeDrain(t *testing.T) {
 // The elected api-sweepers owner stays elected past 2*sweeperDrain while owned is live,
 // never logs a shutdown drain timeout while running, and releases the role cleanly on cancel.
 func TestStartBackgroundSweepersHoldsRolePastDrain(t *testing.T) {
-	oldDrain := sweeperDrain
+	oldDrain, oldRetry := sweeperDrain, electionRetry
 	sweeperDrain = 50 * time.Millisecond
-	t.Cleanup(func() { sweeperDrain = oldDrain })
+	electionRetry = 20 * time.Millisecond // roleHeld below can hold the lock at the moment of an election
+	t.Cleanup(func() { sweeperDrain, electionRetry = oldDrain, oldRetry })
 
 	d := newGracefulShutdownTestDeps(t)
 	var logs syncBuffer

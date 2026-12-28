@@ -278,6 +278,12 @@ func ServerPoolAgesForTest(t testing.TB) {
 	t.Cleanup(func() { maxConnIdleForTest.Store(0); maxConnLifetimeForTest.Store(0) })
 }
 
+// OneConnectionForTest gives pools opened from now on a single connection.
+func OneConnectionForTest(t testing.TB) {
+	poolSizeForTest.Store(1)
+	t.Cleanup(func() { poolSizeForTest.Store(0) })
+}
+
 // SetURLsForTest is SetURLForTest with the shared_v2 layout's two roles: the stores' handles
 // as system and scoped transactions as tenant.
 func SetURLsForTest(t testing.TB, system, tenant string) {

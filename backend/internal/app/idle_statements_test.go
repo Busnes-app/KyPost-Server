@@ -35,11 +35,24 @@ import (
 // 1,460, mostly startup and one photo-directory read per member. The budget sits between.
 const idleBudget = 2500
 
-// countTransactions puts a relay before the database at rawURL, for the rest of the test, and counts
-// the transactions that end at KyPost's request: the server then reports itself ready and idle.
-// Its own statistics count more: while tables change in any database of the server, it makes idle
+// countTransactions counts the transactions that end at KyPost's request, for the rest of the test,
+// at the database at rawURL: the server then reports itself ready and idle. Its own statistics count more: while tables change in any database of the server, it makes idle
 // connections catch up again and again, each time in a transaction.
 func countTransactions(t *testing.T, rawURL string) *atomic.Int64 {
+	t.Helper()
+	n := new(atomic.Int64)
+	dbbackend.SetURLForTest(t, relayDatabase(t, rawURL, func(status byte) {
+		if status == 'I' {
+			n.Add(1)
+		}
+	}))
+	return n
+}
+
+// relayDatabase puts a relay before the database at rawURL, for the rest of the test, and returns
+// its URL. ready runs whenever the server has answered all it was sent and waits, so once per
+// round trip, with the state of the transaction: I (none), T (open) or E (failed).
+func relayDatabase(t *testing.T, rawURL string, ready func(status byte)) string {
 	t.Helper()
 	u, err := url.Parse(rawURL)
 	if err != nil {
@@ -50,7 +63,7 @@ func countTransactions(t *testing.T, rawURL string) *atomic.Int64 {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = l.Close() })
-	server, n := u.Host, new(atomic.Int64)
+	server := u.Host
 	relay := func(client net.Conn) {
 		defer client.Close()
 		db, err := net.Dial("tcp", server)
@@ -68,8 +81,8 @@ func countTransactions(t *testing.T, rawURL string) *atomic.Int64 {
 			if _, err := io.ReadFull(in, body); err != nil {
 				return
 			}
-			if head[0] == 'Z' && string(body) == "I" {
-				n.Add(1)
+			if head[0] == 'Z' && len(body) == 1 {
+				ready(body[0])
 			}
 			if _, err := client.Write(append(head[:5:5], body...)); err != nil {
 				return
@@ -88,8 +101,7 @@ func countTransactions(t *testing.T, rawURL string) *atomic.Int64 {
 	q := u.Query()
 	q.Set("sslmode", "disable")
 	u.Host, u.RawQuery = l.Addr().String(), q.Encode()
-	dbbackend.SetURLForTest(t, u.String())
-	return n
+	return u.String()
 }
 
 // An idle multi-tenant cell must not spend database work per member: one storage report

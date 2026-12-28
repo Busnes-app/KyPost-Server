@@ -7,6 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/directfeedback"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 )
@@ -117,7 +118,7 @@ func (s *Store) queueOutboundShared(ctx context.Context, master []byte, id strin
 }
 
 func (s *Store) outboundProgressShared(ctx context.Context, id string) (progress string, open bool, err error) {
-	err = s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+	err = s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		return tx.QueryRow(ctx, outboundProgress(sharedNow)+"kypost_mail.outbox_deliveries WHERE org_id = $1 AND mailbox_id = $2 AND job = $3", s.org(), s.mbx(), id).Scan(&progress, &open)
 	})
 	return progress, open, err
@@ -349,7 +350,7 @@ func (s *Store) endOwnCopyShared(ctx context.Context, master []byte, id string, 
 
 func (s *Store) queuedOutboundShared(ctx context.Context) ([]string, error) {
 	ids := []string{}
-	err := s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		rows, err := tx.Query(ctx, `SELECT DISTINCT job FROM kypost_mail.outbox_deliveries
  WHERE org_id = $1 AND mailbox_id = $2 AND state IN ('queued', 'retryable') ORDER BY job`, s.org(), s.mbx())
 		if err != nil {
@@ -374,7 +375,7 @@ func (s *Store) quarantineOutboundShared(ctx context.Context, id string, sequenc
 }
 
 func (s *Store) hasOutboundShared(ctx context.Context, id string) (exists bool, err error) {
-	err = s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+	err = s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		return tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM kypost_mail.outbox WHERE org_id = $1 AND mailbox_id = $2 AND id = $3)`,
 			s.org(), s.mbx(), id).Scan(&exists)
 	})
@@ -469,7 +470,7 @@ const sharedPendingOutbound = `SELECT DISTINCT o.id, o.created_at FROM kypost_ma
 
 func (s *Store) pendingOutboundShared(ctx context.Context, limit int) ([]string, error) {
 	result := []string{}
-	err := s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		rows, err := tx.Query(ctx, sharedPendingOutbound, s.org(), s.mbx(), limit)
 		if err != nil {
 			return err
@@ -493,7 +494,7 @@ func (s *Store) pendingOutboundShared(ctx context.Context, limit int) ([]string,
 
 func (s *Store) pendingOutboundFeedbackShared(ctx context.Context, id string) ([]OutboundFeedback, error) {
 	var result []OutboundFeedback
-	err := s.tx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		rows, err := tx.Query(ctx, `SELECT f.sequence, f.id, d.state FROM kypost_mail.outbox_feedback AS f
  LEFT JOIN kypost_mail.outbox_deliveries AS d ON d.org_id = f.org_id AND d.mailbox_id = f.mailbox_id AND d.job = f.job AND d.sequence = f.sequence
  WHERE f.org_id = $1 AND f.mailbox_id = $2 AND f.job = $3 ORDER BY f.sequence LIMIT 101`, s.org(), s.mbx(), id)
