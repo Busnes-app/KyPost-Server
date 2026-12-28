@@ -249,7 +249,12 @@ func TestPlatformSetMatchesItsDocuments(t *testing.T) {
 			}
 		}
 	}
-	t.Run("files", func(t *testing.T) { check(t, t.TempDir()) })
+	t.Run("files", func(t *testing.T) {
+		check(t, t.TempDir())
+		if _, err := vol.ReadPlatformSet(t.Context(), t.TempDir(), "bad\\name.json"); !errors.Is(err, vol.ErrPath) {
+			t.Error("a name that is no path:", err)
+		}
+	})
 	t.Run("table", func(t *testing.T) {
 		a, _, _ := twoTables(t, "config")
 		root := filepath.Join(t.TempDir(), "config")

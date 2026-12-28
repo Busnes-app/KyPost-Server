@@ -1038,15 +1038,15 @@ func (s *Server) routesMail(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/import/imap", s.withMailAuth(withActionDigest(s.handleIMAPImportStart)))
 	mux.HandleFunc("POST /api/import/imap/{token}/folders", s.withMailAuth(s.handleIMAPImportFolders))
 	mux.HandleFunc("POST /api/import/imap/{token}/start", s.withMailAuth(s.handleIMAPImportRun))
-	mux.HandleFunc("GET /api/inbox", s.withMailAuth(s.withMailboxRead(s.handleInbox)))
-	mux.HandleFunc("GET /api/inbox/conversations", s.withMailAuth(s.withMailbox(s.handleInboxConversations)))
-	mux.HandleFunc("GET /api/inbox/folders", s.withMailAuth(s.withMailboxRead(s.handleInboxFolders)))
+	mux.HandleFunc("GET /api/inbox", s.withMailAuth(admittedOnce(s.withMailboxRead(s.handleInbox))))
+	mux.HandleFunc("GET /api/inbox/conversations", s.withMailAuth(admittedOnce(s.withMailbox(s.handleInboxConversations))))
+	mux.HandleFunc("GET /api/inbox/folders", s.withMailAuth(admittedOnce(s.withMailboxRead(s.handleInboxFolders))))
 	mux.HandleFunc("POST /api/inbox/folders", s.withMailAuth(s.withMailbox(s.handleInboxFolders)))
 	mux.HandleFunc("PUT /api/inbox/folders", s.withMailAuth(s.withMailbox(s.handleInboxFolders)))
 	mux.HandleFunc("DELETE /api/inbox/folders", s.withMailAuth(s.withMailbox(s.handleInboxFolders)))
 	mux.HandleFunc("POST /api/inbox/actions", s.withMailAuth(s.withSharedJunk(s.withMailbox(s.handleInboxActions))))
 	mux.HandleFunc("GET /api/snoozes", s.withMailAuth(s.withMailbox(s.handleSnoozes)))
-	mux.HandleFunc("GET /api/mail/search", s.withMailAuth(s.withMailbox(s.handleMailSearch)))
+	mux.HandleFunc("GET /api/mail/search", s.withMailAuth(admittedOnce(s.withMailbox(s.handleMailSearch))))
 	mux.HandleFunc("GET /api/imap/config", s.withAuth(s.offInMulti(s.handleIMAPConfig)))
 	mux.HandleFunc("POST /api/imap/config", s.withAuth(s.offInMulti(s.handleIMAPConfig)))
 	mux.HandleFunc("DELETE /api/imap/config", s.withAuth(s.offInMulti(s.handleIMAPConfig)))
@@ -1061,8 +1061,8 @@ func (s *Server) routesMail(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/mail/send-pgp", withUploadDeadline(s.withMailAuth(s.withMailbox(s.handleMailSendPGP))))
 	// Read path for end-to-end keys: lazy per-message ciphertext fetch, since
 	// the inbox DTO cannot carry it. See pgp_client_read.go.
-	mux.HandleFunc("GET /api/mail/body", s.withMailAuth(s.withMailboxRead(s.handleMailBody)))
-	mux.HandleFunc("GET /api/mail/pgp-payload", s.withMailAuth(s.withMailboxRead(s.handlePGPPayload)))
+	mux.HandleFunc("GET /api/mail/body", s.withMailAuth(admittedOnce(s.withMailboxRead(s.handleMailBody))))
+	mux.HandleFunc("GET /api/mail/pgp-payload", s.withMailAuth(admittedOnce(s.withMailboxRead(s.handlePGPPayload))))
 	// Archive re-encryption (Spec A P6): client-driven v4 -> v6 ciphertext replacement.
 	mux.HandleFunc("GET /api/mail/pgp-reencrypt/candidates", s.withMailAuth(s.withMailbox(s.handlePGPReencryptCandidates)))
 	mux.HandleFunc("GET /api/mail/pgp-reencrypt/raw", s.withMailAuth(s.withMailbox(s.handlePGPReencryptRaw)))
@@ -1095,8 +1095,8 @@ func (s *Server) routesMail(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/mail/send-delay", s.withAuth(s.handleSendDelay))
 	mux.HandleFunc("GET /api/mail/out-of-office", s.withMailAuth(s.handleOutOfOffice))
 	mux.HandleFunc("PUT /api/mail/out-of-office", s.withAuth(withActionDigest(s.withSettingStepUp(true, s.handleOutOfOffice))))
-	mux.HandleFunc("GET /api/mail/attachments", s.withMailAuth(s.withMailbox(s.handleMailAttachmentList)))
-	mux.HandleFunc("GET /api/mail/attachment", s.withMailAuth(s.withMailbox(s.handleMailAttachmentDownload)))
+	mux.HandleFunc("GET /api/mail/attachments", s.withMailAuth(admittedOnce(s.withMailbox(s.handleMailAttachmentList))))
+	mux.HandleFunc("GET /api/mail/attachment", s.withMailAuth(admittedOnce(s.withMailbox(s.handleMailAttachmentDownload))))
 }
 
 // routesAgents registers AI agent access: token management for the signed-in

@@ -19,29 +19,35 @@ import (
 func sorterFixture(t *testing.T) (*Server, users.User, *state.Store, mailcache.Entry) {
 	t.Helper()
 	srv, u := newTestServerWithUser(t)
+	store, e := sorterMessage(t, srv, u.ID)
+	return srv, u, store, e
+}
+
+func sorterMessage(t *testing.T, srv *Server, userID string) (*state.Store, mailcache.Entry) {
+	t.Helper()
 	settings := config.DefaultUserSettings()
 	settings.Labels.Seeded = true
 	settings.Labels.Allowlist = []string{"Primary", "Promotions", "Updates"}
 	settings.Labels.KeywordMappings = map[string][]string{"Updates": {"$Notice"}}
-	if err := config.SaveUserSettings(srv.userSettingsPath(u.ID), settings); err != nil {
+	if err := config.SaveUserSettings(srv.userSettingsPath(userID), settings); err != nil {
 		t.Fatal(err)
 	}
 	e := mailcache.Entry{UID: 7, MessageID: "7", Sender: "Shop <news@shop.example>", Subject: "Spring sale", Keywords: []string{"Updates"}}
-	cache, err := srv.userMailCacheStore(u.ID)
+	cache, err := srv.userMailCacheStore(userID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := cache.Upsert(inboxCacheMailboxKey(""), []mailcache.Entry{e}); err != nil {
 		t.Fatal(err)
 	}
-	store, err := srv.userStore(u.ID)
+	store, err := srv.userStore(userID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := store.RecordSorterPrediction("7", state.SorterCheck(e.Sender, e.Subject), "m", []float32{1, 0}, "Updates"); err != nil {
 		t.Fatal(err)
 	}
-	return srv, u, store, e
+	return store, e
 }
 
 func corrections(t *testing.T, store *state.Store) []state.SorterExample {

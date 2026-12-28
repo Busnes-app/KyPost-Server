@@ -1559,7 +1559,7 @@ func csrfCheckOK(r *http.Request, ac AuthContext) bool {
 // and other web-UI-only writes intentionally stay on withAuth only.
 func (s *Server) withMailAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		r = r.WithContext(withRequestAdmissionCache(r.Context(), r.Method))
+		r = r.WithContext(withRequestAdmissionCache(r.Context()))
 		ac, err := s.resolveMailAuthContext(r)
 		if err != nil {
 			if errors.Is(err, errSharedUnavailable) {

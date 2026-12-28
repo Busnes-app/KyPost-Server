@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"testing"
 	"time"
 
@@ -47,8 +46,8 @@ func TestNativeMailClientRetentionSeparateFromIMAP(t *testing.T) {
 }
 
 func TestRequestAdmissionCacheScopedToRequest(t *testing.T) {
-	ctx1 := withRequestAdmissionCache(context.Background(), http.MethodGet)
-	ctx2 := withRequestAdmissionCache(context.Background(), http.MethodGet)
+	ctx1 := withRequestAdmissionCache(context.Background())
+	ctx2 := withRequestAdmissionCache(context.Background())
 
 	c1 := requestAdmissionCacheFrom(ctx1)
 	if c1 == nil {

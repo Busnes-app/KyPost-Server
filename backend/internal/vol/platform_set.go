@@ -25,17 +25,14 @@ func ReadPlatformSet(ctx context.Context, dir string, names ...string) (*Platfor
 	args := make([]any, 1, len(names)+1)
 	for _, name := range names {
 		d := OpenDocument(filepath.Join(dir, name))
-		t, ok := d.volume.(*Table)
-		if !ok {
-			return set, nil
-		}
 		if err := CheckPath(d.path); err != nil {
 			return nil, err
 		}
 		if own, err := owner(d.path); err != nil || own != "" {
 			return nil, errOwner
 		}
-		table, byPath[d.path] = t, name
+		table, _ = d.volume.(*Table) // one mount serves the whole directory
+		byPath[d.path] = name
 		args = append(args, d.path)
 	}
 	if table == nil {

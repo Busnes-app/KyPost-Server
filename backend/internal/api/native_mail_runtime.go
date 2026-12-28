@@ -29,31 +29,41 @@ type admittedEntry struct {
 // and is never shared across requests, so a sign-out, a disabled account or a
 // changed role counts from the next request on.
 type requestAdmissionCache struct {
-	mu       sync.Mutex
-	entries  map[[2]string]admittedEntry
-	readOnly bool // the request is a GET or HEAD
+	mu      sync.Mutex
+	entries map[[2]string]admittedEntry
+	once    bool // set by admittedOnce, before the handler starts
 }
 
 // admissionReuse is how long recentAdmission trusts an admission: a request
-// that outlives it (an export, a stream) is admitted again.
+// that outlives it is admitted again.
 const admissionReuse = 5 * time.Second
 
-func withRequestAdmissionCache(ctx context.Context, method string) context.Context {
+func withRequestAdmissionCache(ctx context.Context) context.Context {
 	if ctx.Value(requestAdmissionKey{}) != nil {
 		return ctx
 	}
-	return context.WithValue(ctx, requestAdmissionKey{}, &requestAdmissionCache{
-		entries:  map[[2]string]admittedEntry{},
-		readOnly: method == http.MethodGet || method == http.MethodHead,
-	})
+	return context.WithValue(ctx, requestAdmissionKey{}, &requestAdmissionCache{entries: map[[2]string]admittedEntry{}})
 }
 
-// recentAdmission is this request's own admission of the mailbox, if it has a
-// native one younger than admissionReuse. Only shared_v2's admission checks the
-// stored mailbox and state scope as well, so today's layout never has one.
+// admittedOnce marks a route, inside withMailAuth, that only answers from the mailbox: its
+// state store and its mailbox client keep the request's own admission instead of asking again.
+// Never for a route that changes mail or hands it out in parts, as an export does.
+func admittedOnce(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if c := requestAdmissionCacheFrom(r.Context()); c != nil {
+			c.once = true
+		}
+		next(w, r)
+	}
+}
+
+// recentAdmission is this request's own admission of the mailbox, if its route
+// is marked admittedOnce and it has a native one younger than admissionReuse.
+// Only shared_v2's admission checks the stored mailbox and state scope as well,
+// so today's layout never has one.
 func recentAdmission(ctx context.Context, userID, mailboxID string) (sso.NativeAssignment, bool) {
 	cache := requestAdmissionCacheFrom(ctx)
-	if cache == nil {
+	if cache == nil || !cache.once {
 		return sso.NativeAssignment{}, false
 	}
 	if shared, err := dbbackend.ServesShared(ctx); err != nil || !shared {
@@ -177,12 +187,10 @@ func (s *Server) nativeMailboxClientContext(ctx context.Context, userID, mailbox
 		return entry.client, true, nil
 	}
 	client, err := mailbox.OpenClient(filepath.Join(a.Dir(s.stateDir), "mailbox"), a.Owner, a.Limits, a.Address, a.Source, func(ctx context.Context, held *mailbox.Prepared) error {
-		// A request that only reads keeps its own admission; one that changes
-		// something is admitted again right before each step.
-		if c := requestAdmissionCacheFrom(ctx); c != nil && c.readOnly {
-			if current, ok := recentAdmission(ctx, userID, mailboxID); ok && current.Source == a.Source {
-				return nil
-			}
+		// A route marked admittedOnce keeps the request's own admission; every
+		// other one is admitted again right before each step.
+		if current, ok := recentAdmission(ctx, userID, mailboxID); ok && current.Source == a.Source {
+			return nil
 		}
 		current, _, err := sso.AdmitUserMailbox(ctx, s.nativeMail, s.ssoStore, s.ssoLifecycle, s.users, s.stateDir, userID, mailboxID, held)
 		if err != nil {

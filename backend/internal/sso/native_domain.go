@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
+	"io"
 	"maps"
 	"net"
 	"os"
@@ -295,7 +296,7 @@ func (s *NativeDomainStore) ReadSet() (NativeDomainSet, error) {
 	case err != nil:
 		return NativeDomainSet{}, err
 	case len(raw) == 0:
-		return NativeDomainSet{}, ErrNativeDomain
+		return NativeDomainSet{}, io.ErrUnexpectedEOF // there, but unreadable
 	}
 	return decodeNativeDomainSetBytes(raw)
 }

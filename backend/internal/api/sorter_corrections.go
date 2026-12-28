@@ -92,6 +92,7 @@ func (s *Server) learnFromSyncedKeywords(ctx context.Context, userID, cacheKey s
 		s.logger.Error("sorter: cannot read predictions", "user_id", userID, "error", err.Error())
 		return
 	}
+	checked := false
 	for i, e := range updated {
 		id := ids[i]
 		predicted, found := predictions[id]
@@ -105,14 +106,26 @@ func (s *Server) learnFromSyncedKeywords(ctx context.Context, userID, cacheKey s
 			}
 		}
 		others := slices.DeleteFunc(slices.Clone(present), func(l string) bool { return l == predicted })
+		label := ""
 		switch {
 		case len(others) == 1:
-			s.recordSorterCorrection(userID, store, id, e, others[0])
+			label = others[0]
 		case len(others) == 0 && slices.Contains(present, predicted):
 			// Back under the sorter's own label: withdraws an earlier correction.
-			s.recordSorterCorrection(userID, store, id, e, predicted)
+			label = predicted
+		default:
+			continue // several other labels at once is ambiguous: teach nothing
 		}
-		// Several other labels at once is ambiguous: teach nothing.
+		// Reading may lean on the request's own admission; a lesson is a change, so
+		// the storage is checked again right before the first.
+		if !checked {
+			if store, err = s.userStore(userID); err != nil {
+				s.logger.Error("sorter: cannot open user state", "user_id", userID, "error", err.Error())
+				return
+			}
+			checked = true
+		}
+		s.recordSorterCorrection(userID, store, id, e, label)
 	}
 }
 
