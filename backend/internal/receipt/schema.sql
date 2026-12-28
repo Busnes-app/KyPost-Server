@@ -140,13 +140,24 @@ DECLARE
     old text;
 BEGIN
     PERFORM kypost_receipt.lock_keys(true);
-    DELETE FROM kypost_receipt.receipt_signers WHERE lease_until <= clock_timestamp();
-    DELETE FROM kypost_receipt.receipt_verify_keys k WHERE k.state = 'active' AND k.last_signed_t IS NULL
-        AND NOT EXISTS (SELECT FROM kypost_receipt.receipt_signers s WHERE s.active_kid = k.kid);
-    GET DIAGNOSTICS deleted = ROW_COUNT;
-    UPDATE kypost_receipt.receipt_verify_keys k SET state = 'verify_only' WHERE k.state = 'active'
-        AND NOT EXISTS (SELECT FROM kypost_receipt.receipt_signers s WHERE s.active_kid = k.kid);
-    GET DIAGNOSTICS ended = ROW_COUNT;
+    deleted := 0;
+    ended := 0;
+    FOR old IN SELECT k.kid FROM kypost_receipt.receipt_verify_keys k WHERE k.state = 'active' AND NOT EXISTS (
+        SELECT FROM kypost_receipt.receipt_signers s WHERE s.active_kid = k.kid AND s.lease_until > clock_timestamp()) ORDER BY k.kid
+    LOOP
+        -- One that a verifier is using waits for a later run, so that nothing it accepted is recorded after the key
+        -- ended. Not for longer than 10 minutes: holding the lock must not keep a key alive. It signs no more either way.
+        CONTINUE WHEN NOT pg_try_advisory_xact_lock(kypost_receipt.key_lock_id(old)) AND EXISTS (
+            SELECT FROM kypost_receipt.receipt_signers WHERE active_kid = old AND lease_until > clock_timestamp() - interval '10 minutes');
+        DELETE FROM kypost_receipt.receipt_signers WHERE active_kid = old;
+        DELETE FROM kypost_receipt.receipt_verify_keys WHERE kid = old AND last_signed_t IS NULL;
+        IF FOUND THEN
+            deleted := deleted + 1;
+        ELSE
+            UPDATE kypost_receipt.receipt_verify_keys SET state = 'verify_only' WHERE kid = old;
+            ended := ended + 1;
+        END IF;
+    END LOOP;
     -- 30 days, and 5 minutes of clock difference.
     FOR old IN SELECT kid FROM kypost_receipt.receipt_verify_keys WHERE state IN ('verify_only', 'revoked')
         AND coalesce(last_signed_t, published_at) + interval '2592300 seconds' <= clock_timestamp() ORDER BY kid

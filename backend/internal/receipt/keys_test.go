@@ -386,6 +386,56 @@ func TestPostgresReceiptKeyNeedsItsLease(t *testing.T) {
 	checkReceipt(t, api, header, true)
 }
 
+// A key doesn't end while a verifier uses it, but nobody can keep it alive that way, and it signs no more meanwhile.
+func TestPostgresReceiptKeyEndsAfterItsVerifiers(t *testing.T) {
+	server, api, root := pgSigner(t)
+	ctx := t.Context()
+	other := cellSigner(t, server, root)
+	expire := func(kid, ago string) {
+		t.Helper()
+		mustExec(t, root, `UPDATE kypost_receipt.receipt_signers SET lease_until=clock_timestamp()-$2::interval WHERE signer_id=$1`, kid, ago)
+	}
+	verifying := func(p Payload, header string) *sql.Tx {
+		t.Helper()
+		tx, err := api.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = tx.Rollback() })
+		if _, err := Verify(ctx, tx, header, p.Binding); err != nil {
+			t.Fatal(err)
+		}
+		return tx
+	}
+	maintain := func(kid, want string) {
+		t.Helper()
+		if err := other.Maintain(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if state, _ := keyState(t, api, kid); state != want {
+			t.Fatalf("key is %s, want %s", state, want)
+		}
+	}
+
+	p, header := stampOne(t, server)
+	tx := verifying(p, header)
+	expire(p.KeyID, "9 minutes")
+	maintain(p.KeyID, "active")
+	if next, _ := stampOne(t, server); next.KeyID == p.KeyID {
+		t.Fatal("a key without a lease signed")
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	maintain(p.KeyID, "verify_only")
+	checkReceipt(t, api, header, true)
+
+	p, header = stampOne(t, server)
+	verifying(p, header)
+	expire(p.KeyID, "11 minutes")
+	maintain(p.KeyID, "verify_only")
+}
+
 func TestPostgresReceiptConcurrentStamps(t *testing.T) {
 	s, api, _ := pgSigner(t)
 	if n := s.db.Stats().MaxOpenConnections; n != 2 {
