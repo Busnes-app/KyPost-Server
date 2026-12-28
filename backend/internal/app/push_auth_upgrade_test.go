@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
@@ -108,6 +109,26 @@ func readMetaFromStateDB(t *testing.T, dir, key string) string {
 	return v
 }
 
+// startUntilSwept opens the stores as a start does, until completion of the sweep is recorded.
+// On PostgreSQL other packages' tests share the database, and a transaction of theirs may
+// rightly leave a sweep open for the next start. With SQLite one start has to do.
+func startUntilSwept(t *testing.T, logger *logging.Logger, configDir, stateDir string) *state.Store {
+	t.Helper()
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(100 * time.Millisecond) {
+		_, rootStore, err := openStores(logger, configDir, stateDir, config.UserNotificationSettings{}, false)
+		if err != nil {
+			t.Fatalf("openStores: %v", err)
+		}
+		if readMetaFromStateDB(t, stateDir, "push_auth_swept_at") != "" {
+			return rootStore
+		}
+		_ = rootStore.Close()
+		if !dbbackend.Postgres() || time.Now().After(deadline) {
+			t.Fatal("push_auth_swept_at was never recorded")
+		}
+	}
+}
+
 func TestAppUpgradeSealsDormantAccountPushAuth(t *testing.T) {
 	configDir := t.TempDir()
 	stateDir := t.TempDir()
@@ -166,16 +187,8 @@ func TestAppUpgradeSealsDormantAccountPushAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, rootStore, err := openStores(logger, configDir, stateDir, config.UserNotificationSettings{}, false)
-	if err != nil {
-		t.Fatalf("openStores: %v", err)
-	}
+	rootStore := startUntilSwept(t, logger, configDir, stateDir)
 	defer rootStore.Close()
-
-	// Completion must be recorded in the root state store.
-	if swept := readMetaFromStateDB(t, stateDir, "push_auth_swept_at"); swept == "" {
-		t.Fatal("root state store did not record push_auth_swept_at completion")
-	}
 
 	// Dormant user's DB rows must be sealed (no plaintext markers).
 	if raw := readRawAuthFromStateDB(t, dormantDir, "notifications", "endpoint", "https://push.example/dormant"); strings.Contains(raw, dbNotifMarker) || !strings.HasPrefix(raw, "kpps1:") {
@@ -295,14 +308,8 @@ func TestAppUpgradePushAuthSweepSurfacesFailureAndRetries(t *testing.T) {
 	// Restore valid key config; next start must retry, seal the dormant store,
 	// and record completion.
 	t.Setenv("TOTP_SECRET_KEY_FILE", "")
-	_, rootStore, err := openStores(logger, configDir, stateDir, config.UserNotificationSettings{}, false)
-	if err != nil {
-		t.Fatalf("retry openStores: %v", err)
-	}
+	rootStore := startUntilSwept(t, logger, configDir, stateDir)
 	defer rootStore.Close()
-	if swept := readMetaFromStateDB(t, stateDir, "push_auth_swept_at"); swept == "" {
-		t.Fatal("push_auth_swept_at not recorded after successful retry")
-	}
 	if raw := readRawAuthFromStateDB(t, dormantDir, "notifications", "endpoint", "https://push.example/dormant"); strings.Contains(raw, marker) || !strings.HasPrefix(raw, "kpps1:") {
 		t.Fatalf("dormant notifications.auth not sealed after retry: %q", raw)
 	}
@@ -338,11 +345,7 @@ func TestAppStartupRefusesEmptySecretDirWhenSealedPushAuthExists(t *testing.T) {
 		t.Fatal(err)
 	}
 	// First boot seals u1 under secretDir and records push_auth_swept_at.
-	_, st1, err := openStores(logger, configDir, stateDir, config.UserNotificationSettings{}, false)
-	if err != nil {
-		t.Fatalf("initial openStores: %v", err)
-	}
-	_ = st1.Close()
+	_ = startUntilSwept(t, logger, configDir, stateDir).Close()
 
 	// Case A: Restart with empty SECRET_DIR even though push_auth_swept_at is already set.
 	emptySecrets := t.TempDir()
@@ -475,14 +478,8 @@ func TestAppUpgradePushAuthSweepRejectsMalformedMigrationFileAndRetriesAfterRepa
 		t.Fatal(err)
 	}
 
-	_, rootStore, err := openStores(logger, configDir, stateDir, config.UserNotificationSettings{}, false)
-	if err != nil {
-		t.Fatalf("openStores after repair: %v", err)
-	}
+	rootStore := startUntilSwept(t, logger, configDir, stateDir)
 	defer rootStore.Close()
-	if swept := readMetaFromStateDB(t, stateDir, "push_auth_swept_at"); swept == "" {
-		t.Fatal("push_auth_swept_at not recorded after repair")
-	}
 	raw, err := os.ReadFile(migratedPath)
 	if err != nil {
 		t.Fatal(err)
@@ -519,14 +516,7 @@ func TestAppUpgradePushAuthSweepsLocalLegacyFilesDespiteSharedMarker(t *testing.
 		t.Fatal(err)
 	}
 	// First host completes the sweep and writes the shared push_auth_swept_at marker.
-	_, st1, err := openStores(logger, configDir, stateDir, config.UserNotificationSettings{}, false)
-	if err != nil {
-		t.Fatalf("first host openStores: %v", err)
-	}
-	_ = st1.Close()
-	if swept := readMetaFromStateDB(t, stateDir, "push_auth_swept_at"); swept == "" {
-		t.Fatal("shared push_auth_swept_at not set after first boot")
-	}
+	_ = startUntilSwept(t, logger, configDir, stateDir).Close()
 
 	// Simulate a second host starting against the same shared DB marker while
 	// holding its own host-local legacy state.json.migrated files.
