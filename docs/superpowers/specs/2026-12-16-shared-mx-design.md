@@ -1031,7 +1031,7 @@ reject only when both lists agree.**
 |---|---|---|
 | `kypost_mx.smtp_public`, `cell/apps/close-mx-smtp.sh`, the `check-cell-apps` port-25 guard, the k3s smtp test | **Close unmerged** | They guard an in-cell port-25 Service this design never renders. |
 | HEUC1-BOOTSTRAP "MX node and receiving tier (planned, one window)" | **Void** | Replaced by this note's Migration. |
-| PgBouncer `kypost` pool 52 → 60 (and `check-cell-db-sizing.py`) | **Adapt, with a new number** | The in-cell receiving tier stays, but 60 predates the signer. API and daemon 48, two receiving pools 8 and two signer pools 8 make 64 at steady state. Rotation jobs and headroom come on top. The new render PR recomputes the pool and PostgreSQL budget from the signer's actual route. |
+| PgBouncer `kypost` pool 52 → 60 (and `check-cell-db-sizing.py`) | **Adapt, with a new number** | The in-cell receiving tier stays, but 60 predates the signer. Two web pods with 8 + 8, the daemon with 17 and two receiving pods with 4 + 4 + 2 (the signer) make 69 at steady state on shared tables, and 60 with a schema per organization. The cap is 72, so an old receiving pod must be gone before its successor starts. |
 | `--accept-job kypost` for the shared receiving flags (CN "Apply" step 5) | **Adapt** | Still needed to turn on `KYPOST_NATIVE_RECEIVING` / `KYPOST_RECEIVING_RSPAMD` with every replica stopped. |
 | Receiving-tier render tied to `kypost_mx` | **Adapt** | New `kypost_receiving` block, independent of `kypost_mx`: the receiving tier, the signer, the gateway node list and ingress policy for the gateway nodes. The relay itself is a ky-cells host unit. Keep `kypost_mx` for self-run cells or remove it. |
 | CN "Cell-exclusive addresses" (CN:181-186) | **Amend wording** | Still true for sending IPs, no longer for MX addresses. |
@@ -1070,7 +1070,7 @@ Today nothing receives hosted mail: heuc1 renders `kypost_mx: null` and no recei
 | 4 | ky-cells PRs: port-scoped links, a non-k3s `mx` host kind, the three-state `smtp` directive, `cells/heuc-email-<site>.inv`. The `gateway` host relay only after step 4a | ky-cells | `tests/run.sh`; `tests/mutate.sh` with new mutations: an unscoped MX link, 2600 from another peer, `smtp` open by default, a relay without `IPAddressDeny` |
 | 4a | **Relay proof** on a disposable k3s with the cell's CNI and policies: the systemd relay against receiving pods on the gateway node and on another node, endpoint replacement, both gateways, and a real pinned `bind`/`accept` from a stand-in MX. It also shows which destinations are excluded (Cell links) | ky-kubernetes + ky-cells | Permitted and excluded destinations both shown. **Result (#121):** shown only with the ClusterIP + ready-endpoints filter and an endpoint refresher ("Address filters"); the relay design is revised to that and re-reviewed before the C5 relay unit is built. Step 5 admits each gateway's flannel `.0/32` on 2600 |
 | 4b | Renewer (ky-cells, C2) merged and deployed on docker.urlxl.us with its challenge-zone token and GHCR push identity. No MX is involved yet: the MX keys, CSRs and pull timer come in step 6 | ky-cells, then Usagi | The renewer's tests refuse a CSR outside its allowlist; the MX side refuses a certificate for another key, wrong names, a bad chain or an older expiry (test) |
-| 5 | ky-kubernetes PR: the receiving tier without an in-cell MX, and ingress policy for the gateway nodes. The **receipt signer** goes from verification-only to signing (below). The DB budget is recomputed with the signer (at least 64 plus headroom). Close #101 | ky-kubernetes | `test-check-cell-apps.sh`; `check-cell-db-sizing.py` counting the signer; the relay's k3s integration proof (Cell links) |
+| 5 | ky-kubernetes PR: the receiving tier without an in-cell MX, and ingress policy for the gateway nodes. The **receipt signer** goes from verification-only to signing (below). The DB budget is recomputed with the signer (69 of 72 on shared tables). Close #101 | ky-kubernetes | `test-check-cell-apps.sh`; `check-cell-db-sizing.py` counting the signer; the relay's k3s integration proof (Cell links) |
 | 6 | Live, MX commissioning, on **each** MX host: `bootstrap.sh mx` and the other step 6 rows of "Host provisioning"; armed rollback, `mesh add` of the unlinked MX, drop `inet filter`, check, cancel, reboot check ("Firewall model"). Then **the gateway key**: pull the admitted KyPost image by digest and run `kypost-server receiving gateway keygen /kypost/mx/mx.key` in it with `KYPOST_MX_DIR` mounted (0600, uid 1000). It prints the key's pin; Usagi records the pin per host (pins are public; the key never leaves the host). Then **the SMTP certificate**: on each MX, generate the TLS key and CSR ("SMTP certificate" 1) and install the pull timer; Usagi copies both CSRs into the renewer's config, runs the renewer once for each host (`--now`), and starts each MX's pull unit once. Then, by timed trial, the links to two heuc1 gateway nodes per MX and their relay units | Usagi | `mesh status` OK; from the MX, every port on the gateway nodes but 2600 is refused; 25 closed from outside on IPv4 and IPv6; one recorded pin per MX host; each MX holds a valid certificate for exactly its names (needed by step 8); the step 6 checks in "Host provisioning" |
 | 7 | Live, cell: render the receiving tier and signer; `receiving init`; keys; `--accept-job kypost` with every replica stopped (CN "Apply" step 5); then on one replica `receiving gateway server-pin` (creates the replicas' TLS key on first run) and `receiving gateway add heuc-email-hel1-1 <mx1 pin>` and `receiving gateway add heuc-email-nbg1-1 <mx2 pin>` with step 6's pins; `receiving gateway list <id>` shows each. Commit the server pin into `mx/eu.remote.json` (`server_pins`) before step 8. Feedback enrolment and reporters (option A) | Usagi | **Both** receiving replicas start (a hosted build refuses without the signer: `receiving_receipts.go:108-135`); a local fixture delivery has a receipt that verifies |
 | 8 | Live, both MX hosts: deploy the pinned Compose project with port 25 closed (MX 1 with the feedback listener), `remote.json` generated from git with step 7's server pin, and `KYPOST_DNSBL_RESOLVER` set to the host Unbound's loopback address; the step 8 rows of "Host provisioning" | Usagi | MX logs show the profile fetched from the cell; generated profile matches the feedback option; relay positive checks (Cell links); the step 8 checks in "Host provisioning", including `receiving dnsbl-check` passing |
@@ -1107,24 +1107,39 @@ buffer. Once MTA-STS is in `enforce`, any MX change must first publish a policy 
 the old and new MX hosts, with a new `id`, and wait out the previous `max_age`.
 
 **Receipt signer transition (step 5).** heuc1's bootstrap creates a verification-only receipt
-schema, owned by a separate `NOLOGIN` role. It provisions no signer and treats signing state as
-a separate operation (ky-kubernetes `docs/HEUC1-BOOTSTRAP.md:89-139`,
-`cell/db-a/kypost-receipt-verify.sql:102-127`). KyPost's signer installation runs schema
-changes and grants under the signer credential (`backend/internal/receipt/keys.go:38-60,108-123`).
-So the cell needs a reviewed transition, designed in the ky-kubernetes PR:
-- who owns the receipt schema once signing starts, and how `receipt-keys init` gets the
-  privileges it needs without widening the API's read-only grant;
-- how existing verification keys are preserved;
-- where the signer seed lives when the two receiving pods run on different nodes. The hosted
-  Compose profile shares one host volume (RS:608). A cell needs either a shared volume, or both receiving pods on one node, or per-pod seeds.
-  Per-pod seeds need more signer design, because the signer selects a single active signing
-  target (`backend/internal/receipt/keys.go:293-301`). Per-pod seeds may only be chosen with
-  that design and its own qualification. Each choice is
-  checked against the rotation lease (RS:631).
+schema, owned by a separate `NOLOGIN` role, and no signer (ky-kubernetes `docs/HEUC1-BOOTSTRAP.md`,
+`cell/db-a/kypost-receipt-verify.sql`). Turning on signing is a separate operation. Settled on
+28 Dec 2026:
+- **Set-up.** The database administrator runs KyPost's `backend/internal/receipt/schema.sql`. The schema,
+  its tables and functions belong to the `NOLOGIN` role `kypost_receipt_owner`. No KyPost process has the
+  right to change them. It keeps existing verification keys.
+- **Rights.** The signer role has no right on any table. It may execute three `SECURITY DEFINER` functions:
+  `register_key`, `lease_key` and `maintain_keys`. The API keeps `SELECT` on `receipt_verify_keys` and
+  nothing else.
+- **One key per server.** Each receiving server makes its own key and keeps it in memory only
+  (`docs/superpowers/specs/2026-12-10-spam-reporting-design.md`), so a cell needs no shared volume and
+  the two pods may run on any two nodes. Several keys are active side by side; starting, ending or
+  revoking one doesn't touch another.
+- **End of a key.** Every signature records its time with the key in the same transaction. A key whose
+  10-minute lease ran out is ended with exactly that time as its cutoff, so nothing depends on a goodbye.
+  A key that a check is using ends up to 10 minutes later, but signs nothing in between.
+  A slow server keeps its key while it renews. Renewing and signing need a secret that only the key's own
+  process has: the key ID is a hash of it and the public key. So one server can't keep another's key alive,
+  even with the same database login. A server whose key has ended can't sign with it, and
+  answers `451` until it has registered a new one.
+- **Revoking against a taken-over server.** Revoking alone stops nothing, because the server registers a new
+  key. `contain_signers`, for the administrator only, blocks registering and revokes all keys but the
+  trusted server's, which goes on signing. Changing the passwords and repeating the set-up follow later.
+- **Limits.** At most 64 keys that never signed and 50,000 in all. Of the first the
+  oldest go; of all, revoked keys and then those that signed for the shortest time. So neither a crash loop nor
+  a taken-over server fills the table, keeps another server out or pushes out its long-used keys. A key in
+  its first minutes can still go while the table is full; its server then registers again.
+  Cleaning up and containing handle at most 1,000 keys a call, so a flood blocks neither.
+- **Restore.** A server whose key is missing in the restored copy registers again by itself.
 
-Acceptance covers first initialization, a rotation, a receiving pod replaced on another node,
-and a receipt from before the transition that still verifies. This transition is a prerequisite
-for the receiving tier in any cell, shared MX or not.
+Acceptance covers first initialization, a restart with a new key, a receiving pod replaced on
+another node, and a receipt from before the restart that still verifies. This transition is a
+prerequisite for the receiving tier in any cell, shared MX or not.
 
 **Production cell.** heuc1 runs UAT under `uat-1`. The owner plans to wipe it and name the live
 cell `eu-central-1` (code `a`). Steps 6–10 rehearse on heuc1 with staging domains. Step 11 redoes
@@ -1215,7 +1230,7 @@ firewall admits 9100 from that address only.
 | Proxy session events and collector | KyPost (step 3) | PR | A scripted run of admits, refusals and releases gives the expected counters; no address, domain or IP appears in the output |
 | Direct-port drop | ky-cells (step 4) | PR | In `qualify` and `open`, direct connections to 2525/2526 are dropped on both families; a mutation without `ct original proto-dst 25` fails |
 | Port-scoped link and relay mutations | ky-cells `tests/mutate.sh` | PR | MX link admits only TCP 2600 to gateway nodes; unscoped MX link refused; `smtp` never open by default; relay without `IPAddressDeny` fails |
-| Receiving tier with signer | ky-kubernetes render checks | PR | Signer role, volume and pool rendered; DB sizing counts them |
+| Receiving tier with signer | ky-kubernetes render checks | PR | Signer role and pool rendered; DB sizing counts them |
 | Existing routing tests | KyPost `TestCrossCell*`, `TestRelayCodeTable*` | PR | Unchanged MH10 routing |
 | Relay proof | ky-kubernetes #121 (step 4a), CI | PR | Passed twice on Major on 17 Dec with the ClusterIP + ready endpoints filter (CI job pending on #121); the pod-range filter and pod range plus ClusterIP fail it |
 | Endpoint refresher | ky-cells (C5) | PR | The unit's list follows EndpointSlice changes without a relay restart; a new pod is refused until listed; a removed endpoint is dropped at once; lost sync past the bound empties the list |

@@ -17,7 +17,6 @@ type Target string
 const (
 	TargetDatabase  Target = "database"  // a dbbackend store: PostgreSQL in table mode
 	TargetDocuments Target = "documents" // read and written through the config or state mount
-	TargetSigner    Target = "signer"    // a receive-only signing volume with a separate database role
 	TargetKey       Target = "key"       // a provisioned, read-only key in SECRET_DIR
 	TargetFence     Target = "fence"     // a lock replaced by a database fence
 	TargetAbsent    Target = "absent"    // never written in table mode
@@ -39,7 +38,7 @@ var Targets = map[string]Target{
 	"native-domains.json": TargetDocuments, "native-relay.json": TargetDocuments, "wkd-domains.json": TargetDocuments, "kycalendar-e2ee.json": TargetDocuments,
 	"receiving.conf": TargetAbsent, "quota-": TargetFence,
 	"sender-blocks.json": TargetAbsent, "sender-evidence.json": TargetAbsent, "sender-evidence.damaged.json": TargetAbsent,
-	"forwarding.json": TargetAbsent, "local.key": TargetAbsent, "receipt-signer": TargetSigner,
+	"forwarding.json": TargetAbsent, "local.key": TargetAbsent, "receipt-signer": TargetAbsent,
 	"imap-config.json": TargetDocuments, "tuning.md": TargetDocuments, "carddav-auth.json": TargetDocuments, "carddav-client.json": TargetDocuments,
 	"contacts.json": TargetDocuments, "groups.json": TargetDocuments, "rules.json": TargetDocuments, "send_as_aliases.json": TargetDocuments,
 	"pgp-discovery.json": TargetDocuments, "pgp-discovery-suppressions.json": TargetDocuments,
@@ -71,7 +70,7 @@ func AssertVolumeFree(targets map[string]Target) error {
 	var onDisk []string
 	for _, name := range slices.Sorted(maps.Keys(targets)) {
 		switch targets[name] {
-		case TargetDatabase, TargetDocuments, TargetKey, TargetSigner, TargetFence, TargetAbsent:
+		case TargetDatabase, TargetDocuments, TargetKey, TargetFence, TargetAbsent:
 		case TargetHost:
 			if !NamesHostFile(name) {
 				onDisk = append(onDisk, name+" (no per-host pattern)")

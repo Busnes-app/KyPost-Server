@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	_ "embed"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -17,54 +18,35 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
 )
 
 const (
-	SignerDatabaseEnv       = "KYPOST_RECEIPT_SIGNER_DATABASE_URL"
-	SignerDir               = "/kypost/receipt-signer"
-	rotationLock      int64 = 0x4b79526563656970
-	leaseSeconds            = 45
-	HeartbeatInterval       = 10 * time.Second
-	maxAge                  = 30 * 24 * time.Hour
-	clockSkew               = 5 * time.Minute
+	SignerDatabaseEnv = "KYPOST_RECEIPT_SIGNER_DATABASE_URL"
+	HeartbeatInterval = 10 * time.Second
+	maxAge            = 30 * 24 * time.Hour
+	clockSkew         = 5 * time.Minute
 )
 
 var errNoKey = errors.New("receiving receipt signer has no usable active key")
 
-// ErrSeedCleanupPending signals that retired signing material still needs confirmed destruction.
-var ErrSeedCleanupPending = errors.New("receipt signer seed destruction pending")
+//go:embed schema.sql
+var schema string
 
-const schema = `
-CREATE SCHEMA IF NOT EXISTS kypost_receipt;
-REVOKE ALL ON SCHEMA kypost_receipt FROM PUBLIC;
-CREATE TABLE IF NOT EXISTS kypost_receipt.receipt_verify_keys (
-    kid text PRIMARY KEY CHECK (length(kid) BETWEEN 1 AND 32),
-    public_key bytea NOT NULL CHECK (length(public_key) = 32),
-    state text NOT NULL CHECK (state IN ('published','active','verify_only','retired','revoked')),
-    published_at timestamptz NOT NULL,
-    activated_at timestamptz,
-    last_signed_t timestamptz
-);
-ALTER TABLE kypost_receipt.receipt_verify_keys ADD COLUMN IF NOT EXISTS seed_destroyed_at timestamptz;
-CREATE TABLE IF NOT EXISTS kypost_receipt.receipt_target (
-    id integer PRIMARY KEY CHECK (id = 1),
-    target_active_kid text NOT NULL REFERENCES kypost_receipt.receipt_verify_keys(kid)
-);
-CREATE TABLE IF NOT EXISTS kypost_receipt.receipt_signers (
-    signer_id text PRIMARY KEY,
-    active_kid text NOT NULL REFERENCES kypost_receipt.receipt_verify_keys(kid),
-    lease_until timestamptz NOT NULL
-);
-REVOKE ALL ON ALL TABLES IN SCHEMA kypost_receipt FROM PUBLIC;
-`
-
-// Signer is owned by one receiving process. It loads the active seed only
-// while holding the rotation fence and clears it before releasing that fence.
+// Signer is owned by one receiving process. A hosted one makes its own key and keeps the private half in
+// memory only: the database has the public half, and a new process, or one whose key ended, makes a new key.
 type Signer struct {
 	db  *sql.DB
-	dir string
-	id  string
+	dir string // Local only
+
+	// turn is held while kid and key are used. One signer's signatures wait for each other in the
+	// database anyway, on its lease row; here a waiting one also takes no connection.
+	turn chan struct{}
+	kid  string
+	key  ed25519.PrivateKey
+	// secret proves to lease_key that this process owns the key. The servers may share one database login.
+	secret [32]byte
 }
 
 func checkedDir(dir string) error {
@@ -80,51 +62,42 @@ func Local(dir string) *Signer { return &Signer{dir: dir} }
 
 // OpenSigner opens the dedicated PostgreSQL credential. The signer DB always
 // uses fully qualified names and never borrows an application DB connection.
-func OpenSigner(url, dir string) (*Signer, error) {
+func OpenSigner(url string) (*Signer, error) {
 	if url == "" {
 		return nil, errors.New("set " + SignerDatabaseEnv + " for hosted receiving")
-	}
-	if err := checkedDir(dir); err != nil {
-		return nil, err
 	}
 	cfg, err := pgdialect.Config(url)
 	if err != nil {
 		return nil, errors.New("invalid " + SignerDatabaseEnv)
 	}
+	if cfg.DefaultQueryExecMode == pgx.QueryExecModeSimpleProtocol {
+		// It writes the values into the statement, where every session of the same login can read them.
+		return nil, errors.New(SignerDatabaseEnv + " must not use the simple protocol")
+	}
 	db := stdlib.OpenDB(*cfg)
-	db.SetMaxOpenConns(4)
+	db.SetMaxOpenConns(2) // one signs, one maintains; docs/RECEIVING_SETUP.md counts them
 	db.SetMaxIdleConns(2)
-	return &Signer{db: db, dir: dir, id: randomID()}, nil
+	return &Signer{db: db, turn: make(chan struct{}, 1)}, nil
 }
 
 func (s *Signer) Close() error { return s.db.Close() }
 
-func randomID() string {
-	var nonce [16]byte
-	_, _ = rand.Read(nonce[:])
-	return hex.EncodeToString(nonce[:])
+// keyID binds a key's ID to its public half and its lease secret, so that lease_key in schema.sql can check both.
+func keyID(secret [32]byte, public ed25519.PublicKey) string {
+	h := sha256.Sum256(append(secret[:], public...))
+	return hex.EncodeToString(h[:16])
 }
 
-// Install creates the protected schema under the signer credential and grants
-// the API only schema usage and verification-key reads.
-func (s *Signer) Install(ctx context.Context, apiRole string) error {
-	if !token(apiRole, 1, 63) {
-		return errors.New("invalid receipt API role")
+// SetupSQL is what the database administrator runs, once per cell and again after an update that changes it.
+// No KyPost process has the rights for it. ky-kubernetes runs the same file for a cell.
+func SetupSQL(apiRole, signerRole string) (string, error) {
+	if !token(apiRole, 1, 63) || !token(signerRole, 1, 63) || apiRole == signerRole {
+		return "", errors.New("name the API's database role and the receipt signer's, which must differ")
 	}
-	return s.transaction(ctx, false, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, schema); err != nil {
-			return err
-		}
-		role := `"` + apiRole + `"`
-		_, err := tx.ExecContext(ctx, `GRANT USAGE ON SCHEMA kypost_receipt TO `+role+
-			`; GRANT SELECT ON kypost_receipt.receipt_verify_keys TO `+role)
-		return err
-	})
+	return "BEGIN;\nSET LOCAL receipt.api = '" + apiRole + "';\nSET LOCAL receipt.signer = '" + signerRole + "';\n" + schema + "COMMIT;\n", nil
 }
 
-const writable = `pg_catalog.has_table_privilege(%s,'kypost_receipt.receipt_verify_keys','INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER,REFERENCES')`
-
-// CheckAPI rejects roles with a path to change receipt keys. Hosted KyPost
+// CheckAPI rejects roles that can do more than read the public keys, directly or through a function. Hosted KyPost
 // calls it at startup using the same credential as its future intent writes.
 func CheckAPI(ctx context.Context, db *sql.DB) error {
 	var safe bool
@@ -136,9 +109,16 @@ func CheckAPI(ctx context.Context, db *sql.DB) error {
 	    AND NOT EXISTS (
 	        SELECT 1 FROM pg_catalog.pg_roles r
 	        WHERE pg_catalog.pg_has_role(current_user,r.oid,'SET')
-	          AND (r.rolsuper OR r.rolcreaterole OR `+fmt.Sprintf(writable, "r.oid")+`
-	            OR pg_catalog.has_any_column_privilege(r.oid,'kypost_receipt.receipt_verify_keys','INSERT,UPDATE,REFERENCES')
-	            OR pg_catalog.has_schema_privilege(r.oid,'kypost_receipt','CREATE'))
+	          AND (r.rolsuper OR r.rolcreaterole
+	            OR pg_catalog.has_schema_privilege(r.oid,'kypost_receipt','CREATE')
+	            OR EXISTS (SELECT 1 FROM pg_catalog.pg_class c
+	                WHERE c.relnamespace='kypost_receipt'::pg_catalog.regnamespace AND c.relkind='r'
+	                  AND (pg_catalog.has_table_privilege(r.oid,c.oid,'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER,REFERENCES')
+	                    OR c.relname<>'receipt_verify_keys' AND pg_catalog.has_any_column_privilege(r.oid,c.oid,'SELECT')
+	                    OR pg_catalog.has_any_column_privilege(r.oid,c.oid,'INSERT,UPDATE,REFERENCES')))
+	            OR EXISTS (SELECT 1 FROM pg_catalog.pg_proc f
+	                WHERE f.pronamespace='kypost_receipt'::pg_catalog.regnamespace
+	                  AND pg_catalog.has_function_privilege(r.oid,f.oid,'EXECUTE')))
 	    )`).Scan(&safe)
 	if err != nil || !safe {
 		return errors.New("hosted receipt verification requires a direct login as a SELECT-only key-table role and installed signer schema")
@@ -146,29 +126,46 @@ func CheckAPI(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
+// checkRole refuses a signer login that can do more than its three functions: a server that was taken over could
+// otherwise change the other servers' keys. This is also how a schema from before the functions is found.
+func (s *Signer) checkRole(ctx context.Context) error {
+	var safe bool
+	err := s.db.QueryRowContext(ctx, `SELECT session_user = current_user AND NOT EXISTS (
+	        SELECT 1 FROM pg_catalog.pg_roles r
+	        WHERE pg_catalog.pg_has_role(current_user,r.oid,'SET')
+	          AND (r.rolsuper OR r.rolcreaterole
+	            OR pg_catalog.has_schema_privilege(r.oid,'kypost_receipt','CREATE')
+	            OR EXISTS (SELECT 1 FROM pg_catalog.pg_class c
+	                WHERE c.relnamespace='kypost_receipt'::pg_catalog.regnamespace AND c.relkind='r'
+	                  AND (pg_catalog.has_table_privilege(r.oid,c.oid,'DELETE,TRUNCATE,TRIGGER')
+	                    OR pg_catalog.has_any_column_privilege(r.oid,c.oid,'SELECT,INSERT,UPDATE,REFERENCES')))
+	            OR EXISTS (SELECT 1 FROM pg_catalog.pg_proc f
+	                WHERE f.pronamespace='kypost_receipt'::pg_catalog.regnamespace
+	                  AND f.proname NOT IN ('register_key','lease_key','maintain_keys')
+	                  AND pg_catalog.has_function_privilege(r.oid,f.oid,'EXECUTE')))
+	    )`).Scan(&safe)
+	if err != nil {
+		return fmt.Errorf("receipt signer role: %w", err)
+	}
+	if !safe {
+		return errors.New("the receipt signer role must own nothing and only call its functions; run the receipt key setup")
+	}
+	return nil
+}
+
+// keyLockID is key_lock_id in schema.sql.
 func keyLockID(kid string) int64 {
 	h := sha256.Sum256([]byte("kypost-receipt-key\x00" + kid))
 	return int64(binary.BigEndian.Uint64(h[:8]))
 }
 
-func lock(ctx context.Context, tx *sql.Tx, id int64, shared bool) error {
-	stmt := `SELECT pg_catalog.pg_advisory_xact_lock($1)`
-	if shared {
-		stmt = `SELECT pg_catalog.pg_advisory_xact_lock_shared($1)`
-	}
-	_, err := tx.ExecContext(ctx, stmt, id)
-	return err
-}
-
-func (s *Signer) transaction(ctx context.Context, shared bool, f func(*sql.Tx) error) error {
+// transaction runs f and commits. The functions in schema.sql take the locks and make the commit durable.
+func (s *Signer) transaction(ctx context.Context, f func(*sql.Tx) error) error {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := lock(ctx, tx, rotationLock, shared); err != nil {
-		return err
-	}
 	if err := f(tx); err != nil {
 		return err
 	}
@@ -239,7 +236,7 @@ func (s *Signer) Stamp(ctx context.Context, payloads []Payload) ([]string, error
 		return nil
 	}
 	if s.db != nil {
-		err := s.withActive(ctx, stamp)
+		err := s.withActive(ctx, true, stamp)
 		return headers, err
 	}
 	key, err := s.localKey()
@@ -251,8 +248,8 @@ func (s *Signer) Stamp(ctx context.Context, payloads []Payload) ([]string, error
 	return headers, err
 }
 
-// Heartbeat acknowledges the target only after the local seed is usable.
-func (s *Signer) Heartbeat(ctx context.Context) error { return s.withActive(ctx, nil) }
+// Heartbeat renews the lease of this process's key, and replaces a key that has ended.
+func (s *Signer) Heartbeat(ctx context.Context) error { return s.withActive(ctx, false, nil) }
 
 // CheckAPIView confirms that the application credential sees this cell's
 // active verification key, without granting it access to signer metadata.
@@ -260,10 +257,13 @@ func (s *Signer) CheckAPIView(ctx context.Context, api *sql.DB) error {
 	if err := CheckAPI(ctx, api); err != nil {
 		return err
 	}
-	return s.withActive(ctx, func(kid string, key ed25519.PrivateKey, _ time.Time) error {
+	if err := s.checkRole(ctx); err != nil {
+		return err
+	}
+	return s.withActive(ctx, false, func(kid string, key ed25519.PrivateKey, _ time.Time) error {
 		var matching bool
 		err := api.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM kypost_receipt.receipt_verify_keys
-		    WHERE kid=$1 AND public_key=$2 AND state='active' AND seed_destroyed_at IS NULL)`, kid, key.Public().(ed25519.PublicKey)).Scan(&matching)
+		    WHERE kid=$1 AND public_key=$2 AND state='active')`, kid, key.Public().(ed25519.PublicKey)).Scan(&matching)
 		if err != nil || !matching {
 			return errors.New("receipt signer and API credentials must see the same cell key table")
 		}
@@ -271,265 +271,79 @@ func (s *Signer) CheckAPIView(ctx context.Context, api *sql.DB) error {
 	})
 }
 
-func (s *Signer) hostedKey(kid string, pub []byte) (ed25519.PrivateKey, error) {
-	if !token(kid, 1, 32) {
-		return nil, errNoKey
+// withActive runs f with this process's key while the key cannot change state. A process that has no
+// key yet, or whose key was revoked or ended with its lease, makes a new one first.
+func (s *Signer) withActive(ctx context.Context, signing bool, f func(string, ed25519.PrivateKey, time.Time) error) error {
+	select {
+	case s.turn <- struct{}{}:
+		defer func() { <-s.turn }()
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	key, err := readKey(filepath.Join(s.dir, kid+".key"))
+	if s.key != nil {
+		if err := s.use(ctx, signing, f); !errors.Is(err, errNoKey) {
+			return err
+		}
+	}
+	if err := s.renew(ctx); err != nil {
+		return err
+	}
+	return s.use(ctx, signing, f)
+}
+
+// renew publishes a new key together with the lease that keeps it active. Only a confirmed commit makes it
+// this process's key; without one, the key never signs and maintain_keys deletes it after the lease.
+func (s *Signer) renew(ctx context.Context) error {
+	clear(s.key)
+	s.kid, s.key = "", nil
+	public, key, err := ed25519.GenerateKey(nil)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if !ed25519.PublicKey(pub).Equal(key.Public()) {
+	_, _ = rand.Read(s.secret[:])
+	kid := keyID(s.secret, public)
+	err = s.transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `SELECT kypost_receipt.register_key($1,$2)`, kid, public)
+		return err
+	})
+	if err != nil {
 		clear(key)
-		return nil, errNoKey
+		return fmt.Errorf("receipt signing key: %w", err)
 	}
-	return key, nil
-}
-
-func (s *Signer) withActive(ctx context.Context, stamp func(string, ed25519.PrivateKey, time.Time) error) error {
-	return s.transaction(ctx, true, func(tx *sql.Tx) error {
-		var kid string
-		var pub []byte
-		err := tx.QueryRowContext(ctx, `SELECT k.kid,k.public_key
-		    FROM kypost_receipt.receipt_target t JOIN kypost_receipt.receipt_verify_keys k ON k.kid=t.target_active_kid
-		    WHERE t.id=1 AND k.state='active'`).Scan(&kid, &pub)
-		if err != nil {
-			return fmt.Errorf("receipt signing target: %w", err)
-		}
-		key, err := s.hostedKey(kid, pub)
-		if err != nil {
-			return err
-		}
-		defer clear(key)
-		var now time.Time
-		err = tx.QueryRowContext(ctx, `INSERT INTO kypost_receipt.receipt_signers VALUES ($1,$2,clock_timestamp()+$3*interval '1 second')
-		    ON CONFLICT (signer_id) DO UPDATE SET active_kid=excluded.active_kid,lease_until=excluded.lease_until
-		    RETURNING clock_timestamp()`, s.id, kid, leaseSeconds).Scan(&now)
-		if err != nil || stamp == nil {
-			return err
-		}
-		if err := stamp(kid, key, now); err != nil {
-			return err
-		}
-		var live bool
-		if err := tx.QueryRowContext(ctx, `SELECT lease_until > clock_timestamp() FROM kypost_receipt.receipt_signers WHERE signer_id=$1`, s.id).Scan(&live); err != nil {
-			return err
-		}
-		if !live {
-			return errNoKey
-		}
-		return nil
-	})
-}
-
-// Rotate publishes a new key and then activates it. A crash after publication
-// leaves a resumable candidate. It never starts another rotation while an
-// earlier active key is still draining.
-func (s *Signer) Rotate(ctx context.Context) error {
-	err := s.transaction(ctx, false, func(tx *sql.Tx) error {
-		var busy bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
-		    SELECT 1 FROM kypost_receipt.receipt_verify_keys k
-		    WHERE k.state='published' OR (k.state='active' AND NOT EXISTS (
-		        SELECT 1 FROM kypost_receipt.receipt_target t WHERE t.target_active_kid=k.kid)))`).Scan(&busy); err != nil || busy {
-			return err
-		}
-		kid := randomID()
-		path := filepath.Join(s.dir, kid+".key")
-		var seed [ed25519.SeedSize]byte
-		defer clear(seed[:])
-		_, _ = rand.Read(seed[:])
-		// Rename the only copy into place. A crash after a hard-link
-		// publication could leave an extra name for a published key.
-		if err := fsutil.AtomicWriteFile(path, seed[:], 0o600); err != nil {
-			return err
-		}
-		key, err := readKey(path)
-		if err != nil {
-			return err
-		}
-		defer clear(key)
-		_, err = tx.ExecContext(ctx, `INSERT INTO kypost_receipt.receipt_verify_keys (kid,public_key,state,published_at)
-		    VALUES ($1,$2,'published',clock_timestamp())`, kid, key.Public().(ed25519.PublicKey))
-		return err
-	})
-	if err != nil {
-		return err
-	}
-	var activated string
-	err = s.transaction(ctx, false, func(tx *sql.Tx) error {
-		var public []byte
-		err := tx.QueryRowContext(ctx, `SELECT kid,public_key FROM kypost_receipt.receipt_verify_keys WHERE state='published'`).Scan(&activated, &public)
-		if errors.Is(err, sql.ErrNoRows) {
-			return errors.New("receipt rotation is still draining the previous key")
-		}
-		if err != nil {
-			return err
-		}
-		key, err := s.hostedKey(activated, public)
-		if err != nil {
-			return err
-		}
-		clear(key)
-		if err := lock(ctx, tx, keyLockID(activated), false); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE kypost_receipt.receipt_verify_keys SET state='active',activated_at=clock_timestamp() WHERE kid=$1`, activated); err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO kypost_receipt.receipt_target VALUES (1,$1)
-		    ON CONFLICT (id) DO UPDATE SET target_active_kid=excluded.target_active_kid`, activated)
-		return err
-	})
-	if err == nil {
-		slog.Info("receipt signing key activated", "key_id", activated)
-	}
-	return err
-}
-
-// Maintain finalizes acknowledged rotations, retires expired verify-only
-// keys, and retries destruction of seeds that are past signing.
-func (s *Signer) Maintain(ctx context.Context) error {
-	var actions []struct{ kid, state string }
-	err := s.transaction(ctx, false, func(tx *sql.Tx) error {
-		// Never let this commit return before the cutoff reaches durable WAL,
-		// even when the signer role has a weaker session default.
-		if _, err := tx.ExecContext(ctx, `SET LOCAL synchronous_commit = on`); err != nil {
-			return err
-		}
-		_, err := tx.ExecContext(ctx, `DELETE FROM kypost_receipt.receipt_signers WHERE lease_until <= clock_timestamp()`)
-		if err != nil {
-			return err
-		}
-		rows, err := tx.QueryContext(ctx, `SELECT k.kid,
-		    CASE k.state WHEN 'active' THEN 'verify_only' WHEN 'verify_only' THEN 'retired' ELSE 'revoked' END
-		    FROM kypost_receipt.receipt_verify_keys k WHERE
-		    (k.state IN ('active','revoked') AND k.last_signed_t IS NULL AND NOT EXISTS
-		        (SELECT 1 FROM kypost_receipt.receipt_target t WHERE t.target_active_kid=k.kid)
-		        AND NOT EXISTS (SELECT 1 FROM kypost_receipt.receipt_signers s WHERE s.active_kid=k.kid))
-		    OR (k.state='verify_only' AND k.last_signed_t+interval '2592300 seconds' <= clock_timestamp())
-		    ORDER BY k.kid`)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var a struct{ kid, state string }
-			if err := rows.Scan(&a.kid, &a.state); err != nil {
-				return err
-			}
-			actions = append(actions, a)
-		}
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		for _, a := range actions {
-			if err := lock(ctx, tx, keyLockID(a.kid), false); err != nil {
-				return err
-			}
-			if a.state != "retired" {
-				if _, err := tx.ExecContext(ctx, `UPDATE kypost_receipt.receipt_verify_keys SET state=$2,last_signed_t=clock_timestamp() WHERE kid=$1`, a.kid, a.state); err != nil {
-					return err
-				}
-			} else if _, err := tx.ExecContext(ctx, `UPDATE kypost_receipt.receipt_verify_keys SET state='retired' WHERE kid=$1`, a.kid); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	for _, a := range actions {
-		slog.Info("receipt key transitioned", "key_id", a.kid, "result", a.state)
-	}
-	return s.destroySeeds(ctx)
-}
-
-func (s *Signer) destroySeeds(ctx context.Context) error {
-	var pending error
-	err := s.transaction(ctx, false, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT kid FROM kypost_receipt.receipt_verify_keys
-		    WHERE seed_destroyed_at IS NULL
-		        AND (state IN ('verify_only','retired') OR (state='revoked' AND last_signed_t IS NOT NULL))
-		    ORDER BY kid`)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		var kids []string
-		for rows.Next() {
-			var kid string
-			if err := rows.Scan(&kid); err != nil {
-				return err
-			}
-			kids = append(kids, kid)
-		}
-		if err := rows.Err(); err != nil || len(kids) == 0 {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `SET LOCAL synchronous_commit = on`); err != nil {
-			return err
-		}
-		for _, kid := range kids {
-			if err := s.destroySeed(kid); err != nil {
-				pending = errors.Join(pending, err)
-				continue
-			}
-			if _, err := tx.ExecContext(ctx, `UPDATE kypost_receipt.receipt_verify_keys
-			    SET seed_destroyed_at=clock_timestamp() WHERE kid=$1`, kid); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	if err != nil || pending != nil {
-		return errors.Join(ErrSeedCleanupPending, err, pending)
-	}
+	s.kid, s.key = kid, key
+	slog.Info("receipt signing key activated", "key_id", kid)
 	return nil
 }
 
-func (s *Signer) destroySeed(kid string) error {
-	if !token(kid, 1, 32) {
-		return errNoKey
-	}
-	// Opening the directory is mandatory for confirming destruction.
-	// fsutil.SyncDir tolerates open errors for ordinary writes.
-	dir, err := os.Open(s.dir)
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	if err := os.Remove(filepath.Join(s.dir, kid+".key")); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	// If an earlier attempt unlinked the file but failed to sync, retry the
-	// directory sync before marking the seed destroyed.
-	return fsutil.Sync(dir)
-}
-
-// Revoke waits for all verifiers of this key to finish and commits the
-// revocation before returning.
-func (s *Signer) Revoke(ctx context.Context, kid string) error {
-	if !token(kid, 1, 32) {
-		return ErrInvalid
-	}
-	err := s.transaction(ctx, false, func(tx *sql.Tx) error {
-		if err := lock(ctx, tx, keyLockID(kid), false); err != nil {
-			return err
-		}
-		result, err := tx.ExecContext(ctx, `UPDATE kypost_receipt.receipt_verify_keys SET state='revoked' WHERE kid=$1`, kid)
+// use renews the lease and runs f with the database's time. When signing, the same transaction records that time
+// as the key's last signature. Its shared lock keeps the key as it is until the commit, however long f takes, and
+// without that commit no signature leaves.
+func (s *Signer) use(ctx context.Context, signing bool, f func(string, ed25519.PrivateKey, time.Time) error) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		var now sql.NullTime
+		err := tx.QueryRowContext(ctx, `SELECT kypost_receipt.lease_key($1,$2,$3)`,
+			s.kid, s.secret[:], signing).Scan(&now)
 		if err != nil {
 			return err
 		}
-		if n, err := result.RowsAffected(); err != nil || n == 0 {
-			return ErrInvalid
+		if !now.Valid {
+			return errNoKey
 		}
-		_, err = tx.ExecContext(ctx, `DELETE FROM kypost_receipt.receipt_target WHERE target_active_kid=$1`, kid)
-		return err
+		if f == nil {
+			return nil
+		}
+		return f(s.kid, s.key, now.Time)
 	})
-	if err == nil {
-		slog.Info("receipt key revoked", "key_id", kid)
+}
+
+// Maintain ends the keys of processes that are gone and deletes a key once no receipt it signed can count.
+func (s *Signer) Maintain(ctx context.Context) error {
+	var ended, deleted int64
+	err := s.transaction(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT ended,deleted FROM kypost_receipt.maintain_keys()`).Scan(&ended, &deleted)
+	})
+	if err == nil && ended+deleted != 0 {
+		slog.Info("receipt keys cleaned up", "ended", ended, "removed", deleted)
 	}
 	return err
 }
@@ -565,7 +379,8 @@ func verify(ctx context.Context, tx *sql.Tx, header string, binding Binding, fre
 	}
 	if !active.Valid || state != "active" && state != "verify_only" ||
 		time.Unix(p.Time, 0).Before(active.Time.Add(-clockSkew)) ||
-		state == "verify_only" && (!last.Valid || time.Unix(p.Time, 0).After(last.Time.Add(clockSkew))) ||
+		// The cutoff is the time of the key's last signature, so it needs no allowance.
+		state == "verify_only" && (!last.Valid || time.Unix(p.Time, 0).After(last.Time)) ||
 		!verifySignature(p.Time, now, fresh, public, raw, sig) {
 		return Payload{}, ErrInvalid
 	}
@@ -614,7 +429,8 @@ func Inspect(header string) (Payload, error) {
 
 // LockKey serializes nonce users, including withdrawal after retirement, with revocation.
 func LockKey(ctx context.Context, tx *sql.Tx, kid string) error {
-	return lock(ctx, tx, keyLockID(kid), true)
+	_, err := tx.ExecContext(ctx, `SELECT pg_catalog.pg_advisory_xact_lock_shared($1)`, keyLockID(kid))
+	return err
 }
 
 // Authenticate checks the signature, binding and key interval. The caller must

@@ -218,14 +218,10 @@ result = compose(hosted_files, base_env | required | hosted)
 assert result.returncode == 0, result.stderr
 hosted_doc = json.loads(result.stdout)
 services = hosted_doc["services"]
-receipt_mount = ("kypost_receipt_signer", "/kypost/receipt-signer")
-assert receipt_mount[0] in hosted_doc["volumes"], "the hosted signer volume is absent"
 for name, svc in services.items():
     if name in ("receiving-a", "receiving-b"):
         continue
     assert "KYPOST_RECEIPT_SIGNER_DATABASE_URL" not in svc.get("environment", {}), f"{name} gets the signer credential"
-    assert all(v.get("source") != receipt_mount[0] and v["target"] != receipt_mount[1] for v in svc.get("volumes", [])), \
-        f"{name} mounts the signer volume"
 pin = re.search(r"^\s*image:\s*(rspamd/rspamd:\S+@sha256:[0-9a-f]{64})\s*$", (root / "docker-compose.rspamd.yml").read_text(), re.M).group(1)
 replica_env = services["kypost-server"]["environment"]
 assert replica_env["KYPOST_TENANCY"] == "multi" and replica_env["KYPOST_NATIVE_RECEIVING"] == "true", "replicas do not import in multi mode"
@@ -239,7 +235,7 @@ for name, ip, port in [("receiving-a", hosted["KYPOST_RECEIVING_A_IP"], "2601"),
     assert rx["read_only"] and rx["cap_drop"] == ["ALL"] and rx["user"] == "1000:1000", f"{name} is not read-only, capability-free and unprivileged"
     assert rx["environment"]["KYPOST_TENANCY"] == "multi" and rx["environment"]["KYPOST_RECEIVING_RSPAMD"] == "true"
     assert not any("postgres://" in a for a in rx["entrypoint"] + rx["command"]), f"{name} has the database URL in argv"
-    assert sorted((v["source"], v["target"]) for v in rx["volumes"]) == sorted([*shared, receipt_mount]), f"{name} lacks data or signer volumes"
+    assert sorted((v["source"], v["target"]) for v in rx["volumes"]) == sorted(shared), f"{name} does not mount exactly the data volumes"
     assert rx["environment"]["KYPOST_RECEIPT_SIGNER_DATABASE_URL"] == hosted["KYPOST_RECEIPT_SIGNER_DATABASE_URL"]
     assert rx["environment"]["KYPOST_DATABASE_URL"] != rx["environment"]["KYPOST_RECEIPT_SIGNER_DATABASE_URL"]
     assert spam["network_mode"] == "service:" + name and spam["image"] == pin, f"rspamd-{name[-1]} is not {name}'s own pinned scanner"

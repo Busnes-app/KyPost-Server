@@ -144,7 +144,7 @@ var fileClass = map[string]string{
 	"cloudflare-receiving.host.json": platform, "bulk-backup.key": platform, "bulk-backup.repo": platform,
 	"imap-import.key": platform, "receiving-tls.key": platform, "rls-scope.key": platform, TombstoneKeyFile: platform, FeedbackDKIMKeyFile: platform, DomainKeyFile: platform, DKIMCredentialsFile: platform,
 	"forwarding.json": absent, // operator-provisioned dedicated-install relay and keys
-	"local.key":       absent, "receipt-signer": platform,
+	"local.key":       absent, "receipt-signer": absent,
 	// The databases, classified table by table above.
 	"state.db": platform, "mailbox.db": derived, "ingress.db": platform, "cloudflare.db": platform,
 	"native-authority.db": platform, File: platform, volumes.File: platform,
@@ -156,7 +156,7 @@ var notStores = map[string]string{
 	"state.json": "legacy, migrated into state.db", "decisions.json": "legacy, migrated into state.db",
 	"native-domain.json": "legacy single-domain file, migrated into native-domains.json",
 	"tokenizer.json":     "the embedding model, read-only", "TUNING.md": "the bundled prompt, read-only",
-	".json": "a suffix", ".key": "the receipt signer uses one file per key ID", ".lock": "a suffix", "x.db": "a probe name", "<path>.lock": "a message",
+	".json": "a suffix", ".lock": "a suffix", "x.db": "a probe name", "<path>.lock": "a message",
 	"%s.%x.lock": "a lock name pattern", "snap-%d.db": "a snapshot scratch name",
 }
 
@@ -169,7 +169,7 @@ var notStoreNames = strings.Fields(`
  .native-prepare-* .listing .quota .well-known index.html installer-setup jwks.json memory.max model.safetensors
  mx-feedback-smtp.sock mx-smtp.sock receiver.sock outbox-idle.lock outbox-idle.tmp quota-* quota-*.lock slot-*
  b-* snap-*.db native-provisioning.json.v2-migrated sso-lifecycle.json.v2-migrated state.json.migrated
- pgpmail/pickup.go:*.json receipt/keys.go:*.key fsutil/lock.go:*.lock sso/ssotest/authority.go:*.lock sso/native_migrate.go:*.v1-migrated
+ pgpmail/pickup.go:*.json fsutil/lock.go:*.lock sso/ssotest/authority.go:*.lock sso/native_migrate.go:*.v1-migrated
 `)
 
 // builtNames are the names, or segments of one, that the sources join into a path or build
@@ -390,10 +390,14 @@ func TestEveryStoreIsClassified(t *testing.T) {
 		checkTables(t, k.Name, tables, classes)
 	}
 	// These dedicated SQL schemas are outside dbbackend's store catalog.
-	standalone := map[string]string{"catalog": "dbbackend/dbbackend.go", "receipt": "receipt/keys.go"}
+	standalone := map[string]string{"catalog": "dbbackend/dbbackend.go", "receipt": "receipt/schema.sql"}
 	for kind, file := range standalone {
+		ddl, err := os.ReadFile(filepath.Join("..", file))
+		if err != nil {
+			t.Fatal(err)
+		}
 		tables := map[string]bool{}
-		for _, m := range ddlTable.FindAllStringSubmatch(sources[filepath.Join("..", file)], -1) {
+		for _, m := range ddlTable.FindAllStringSubmatch(string(ddl), -1) {
 			tables[m[1]] = true
 		}
 		checkTables(t, kind, tables, tableClass[kind])

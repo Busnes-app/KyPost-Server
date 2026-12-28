@@ -106,7 +106,7 @@ func hostedReceiptCell() (string, error) {
 }
 
 func (r *receivingRuntime) startReceiptSigner(ctx context.Context) (func(), error) {
-	// Only real hosted builds require dedicated signing storage. The
+	// Only real hosted builds require a dedicated signing role. The
 	// end-to-end test build can use the single-install receipt signer.
 	url := os.Getenv(receipt.SignerDatabaseEnv)
 	if !config.HostedBuild && url == "" {
@@ -116,7 +116,7 @@ func (r *receivingRuntime) startReceiptSigner(ctx context.Context) (func(), erro
 	if err != nil {
 		return nil, err
 	}
-	s, err := receipt.OpenSigner(url, receipt.SignerDir)
+	s, err := receipt.OpenSigner(url)
 	if err != nil {
 		return nil, err
 	}
@@ -131,7 +131,7 @@ func (r *receivingRuntime) startReceiptSigner(ctx context.Context) (func(), erro
 	_ = api.Close()
 	if err != nil {
 		_ = s.Close()
-		return nil, errors.New("hosted receipt signer startup failed; check both database roles and the key volume")
+		return nil, errors.New("hosted receipt signer startup failed; check both database roles")
 	}
 	r.receiptSigner, r.receiptCell = s, cell
 	run, stop := context.WithCancel(ctx)
@@ -152,11 +152,7 @@ func (r *receivingRuntime) startReceiptSigner(ctx context.Context) (func(), erro
 				cancel()
 				maintain, cancel := context.WithTimeout(run, 5*time.Second)
 				if err := s.Maintain(maintain); err != nil && run.Err() == nil {
-					if errors.Is(err, receipt.ErrSeedCleanupPending) {
-						slog.Warn("receipt signer seed destruction pending; check the signer volume and database")
-					} else {
-						slog.Warn("receipt key maintenance deferred")
-					}
+					slog.Warn("receipt key maintenance deferred")
 				}
 				cancel()
 			}
@@ -181,31 +177,16 @@ func checkHostedReceiptAPI(ctx context.Context) error {
 	return receipt.CheckAPI(ctx, db)
 }
 
+// runReceiptKeys prints the set-up for the database administrator. It opens no database: a KyPost process never
+// has the rights to change this schema.
 func runReceiptKeys(args []string) error {
-	if len(args) != 2 && len(args) != 3 || len(args) == 2 && args[0] != "rotate" ||
-		len(args) == 3 && args[0] != "init" && args[0] != "revoke" || args[1] != "--confirm" {
-		return errors.New("usage: receiving receipt-keys init --confirm <api-db-role> | rotate --confirm | revoke --confirm <kid>")
+	if len(args) != 3 || args[0] != "setup" {
+		return errors.New("usage: receiving receipt-keys setup <api-db-role> <signer-db-role>")
 	}
-	if _, err := hostedReceiptCell(); err != nil {
-		return err
-	}
-	s, err := receipt.OpenSigner(os.Getenv(receipt.SignerDatabaseEnv), receipt.SignerDir)
+	setup, err := receipt.SetupSQL(args[1], args[2])
 	if err != nil {
 		return err
 	}
-	defer s.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	switch args[0] {
-	case "init":
-		err = s.Install(ctx, args[2])
-	case "rotate":
-		err = s.Rotate(ctx)
-	case "revoke":
-		err = s.Revoke(ctx, args[2])
-	}
-	if err != nil {
-		return errors.New("receipt key operation failed; check the dedicated role, key volume, and pending rotations")
-	}
-	return nil
+	_, err = os.Stdout.WriteString(setup)
+	return err
 }

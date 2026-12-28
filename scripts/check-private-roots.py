@@ -43,7 +43,7 @@ finally:
 
 def check(image):
     image_check = '''import os, pathlib, stat
-for name in ("config", "private", "state", "receipt-signer"):
+for name in ("config", "private", "state"):
     root = (pathlib.Path("/kypost") / name).stat()
     assert stat.S_IMODE(root.st_mode) == 0o700, "image root is not owner-only: " + name
     assert root.st_uid == os.getuid(), "image root has the wrong owner: " + name
