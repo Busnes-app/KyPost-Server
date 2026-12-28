@@ -89,6 +89,7 @@ it("releases an address, and uses a released one again for the chosen mailbox", 
   await screen.findByText("info@acme.example is released. Mail to it is refused.");
   expect(writes()[0]?.[0]).toBe("/api/domain-addresses/info%40acme.example");
   expect(writes()[0]?.[1]?.method).toBe("DELETE");
+  expect(writes()[0]?.[1]?.body).toBe(JSON.stringify({ generation: 1 }));
 
   changed = () => json({ ...old, mailbox: "bob-id", state: "active", generation: 3, warning: "routes pending" });
   fireEvent.change(screen.getByLabelText("Mailbox for old@acme.example"), { target: { value: "bob-id" } });
@@ -106,7 +107,7 @@ it("asks for the password where the session has one, and forgets it", async () =
   changed = () => json({ ...info, state: "reserved" });
   fireEvent.click(button("Release info@acme.example"));
   await screen.findByText(/is released/);
-  expect(writes()[0]?.[1]?.body).toMatch(/^\{"authSecret":"[^"]{20,}"\}$/);
+  expect(writes()[0]?.[1]?.body).toMatch(/^\{"generation":1,"authSecret":"[^"]{20,}"\}$/);
   expect(field().value).toBe("");
 
   fireEvent.change(field(), { target: { value: "account-secret" } });

@@ -241,9 +241,16 @@ func TestDomainAddressesLifecycle(t *testing.T) {
 	refused("the ledger's key", fx.holderCall(fx.a, "DELETE", "/api/domain-addresses/"+x.Key(), `{}`), http.StatusBadRequest)
 	refused("release", fx.holderCall(fx.a, "DELETE", info, `{}`), http.StatusOK)
 	refused("reassign", fx.holderCall(fx.a, "POST", info+"/reassign", `{"mailbox":"`+fx.other.extra+`"}`), http.StatusOK)
-	if x, err = fx.srv.ssoLifecycle.NativeAddress("info@acme.example"); err != nil || x.Mailbox != fx.other.extra || x.State != "active" || x.Generation <= 1 {
+	if x, err = fx.srv.ssoLifecycle.NativeAddress("info@acme.example"); err != nil || x.Mailbox != fx.other.extra || x.State != "active" || x.Generation != 3 {
 		t.Errorf("reassigned: %+v %v", x, err)
 	}
+	// A page that still shows the former mailbox releases nothing.
+	refused("release at an earlier generation", fx.holderCall(fx.a, "DELETE", info, `{"generation":1}`), http.StatusConflict)
+	if now, err := fx.srv.ssoLifecycle.NativeAddress("info@acme.example"); err != nil || now != x {
+		t.Errorf("after a refused release: %+v %v", now, err)
+	}
+	refused("release at the present generation", fx.holderCall(fx.a, "DELETE", info, `{"generation":3}`), http.StatusOK)
+	refused("reassign after it", fx.holderCall(fx.a, "POST", info+"/reassign", `{"mailbox":"`+fx.other.extra+`"}`), http.StatusOK)
 
 	// Staff neither see nor change these addresses; their own routes serve every other one.
 	const admin = "/api/admin/mail-addresses"

@@ -138,6 +138,15 @@ func TestNativeAliasLedgerOperations(t *testing.T) {
 	if err != nil || back.Generation != 5 || back.Mailbox != one {
 		t.Fatal("reassign back", back, err)
 	}
+	// A release meant for an earlier holder, or an earlier turn of the same one, changes nothing.
+	for _, seen := range []int64{1, 3, 4, 6, -1} {
+		if _, err := f.life.ReleaseNativeAliasAt(ctx, f.root, "sales@example.test", seen); !errors.Is(err, ErrNativeAddressConflict) {
+			t.Fatal("released at generation", seen, err)
+		}
+	}
+	if x, err := f.life.NativeAddress("sales@example.test"); err != nil || x != back {
+		t.Fatal("a refused release changed the address", x, err)
+	}
 	ledger, err := f.life.loadNative()
 	if err != nil {
 		t.Fatal(err)

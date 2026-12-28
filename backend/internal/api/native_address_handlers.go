@@ -83,7 +83,9 @@ func (s *Server) handleNativeMailAddressRelease(w http.ResponseWriter, r *http.R
 	if s.refuseMasked(w, r.PathValue("address")) {
 		return
 	}
-	var body struct{}
+	var body struct {
+		Generation int64 `json:"generation"` // the one the caller saw; absent or 0: any
+	}
 	if !s.nativeDomainGate(w, r, &body) {
 		return
 	}
@@ -92,7 +94,7 @@ func (s *Server) handleNativeMailAddressRelease(w http.ResponseWriter, r *http.R
 	if x, err := s.ssoLifecycle.NativeAddress(strings.ToLower(r.PathValue("address"))); err == nil {
 		held = x.Mailbox
 	}
-	x, err := s.ssoLifecycle.ReleaseNativeAlias(r.Context(), s.stateDir, r.PathValue("address"))
+	x, err := s.ssoLifecycle.ReleaseNativeAliasAt(r.Context(), s.stateDir, r.PathValue("address"), body.Generation)
 	s.answerNativeAddress(w, r, "release_alias", held, x, err)
 }
 

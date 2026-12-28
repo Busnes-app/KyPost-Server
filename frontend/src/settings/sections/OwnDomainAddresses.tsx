@@ -6,7 +6,7 @@ import { domainChange, readDomainAddresses, readMailAddressChange, type DomainAd
 import { confirmedAccount } from "../../api/stepup";
 import { visible } from "../../lib/visibleText";
 
-type Change = { action: "add" | "release" | "reassign"; address: string; mailbox: string };
+type Change = { action: "add" | "reassign"; address: string; mailbox: string } | { action: "release"; address: string; mailbox: string; generation: number };
 
 const PATH = "/api/domain-addresses";
 
@@ -61,7 +61,9 @@ export function OwnDomainAddresses() {
     let committed = false;
     try {
       const answer = await confirmedAccount<unknown>({ ssoSession, accountPassword },
-        change.action === "add" ? { mailbox: change.mailbox, address: change.address } : change.action === "reassign" ? { mailbox: change.mailbox } : {},
+        change.action === "add" ? { mailbox: change.mailbox, address: change.address }
+          // so a list that is out of date can't take the address from a new holder
+          : change.action === "release" ? { generation: change.generation } : { mailbox: change.mailbox },
         (body, headers) => {
           if (!live.current) throw new Error("This page was closed; open it again to continue.");
           domainChange.unsettled = true;
@@ -119,7 +121,7 @@ export function OwnDomainAddresses() {
           <button type="button" disabled={locked} aria-label={`Use ${a.address} again`} onClick={() => void act({ action: "reassign", address: a.address, mailbox: target },
             `Use ${a.address} again for ${nameOf(target)}? New mail to it arrives in that mailbox. Mail that arrived earlier stays where it is.`,
             `${a.address} belongs to ${nameOf(target)} now.`)}>Use again</button>
-        </> : <button type="button" disabled={locked} aria-label={`Release ${a.address}`} onClick={() => void act({ action: "release", address: a.address, mailbox: m.mailbox },
+        </> : <button type="button" disabled={locked} aria-label={`Release ${a.address}`} onClick={() => void act({ action: "release", address: a.address, mailbox: m.mailbox, generation: a.generation },
           `Release ${a.address}? Mail to it is refused and nothing can be sent from it until you use it again. Mail that has already arrived stays in the mailbox of ${label(m)}.`,
           `${a.address} is released. Mail to it is refused.`)}>Release</button>}
       </span>
