@@ -891,7 +891,7 @@ func (s *Server) routesAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/admin/mail-addresses/{address}/reassign", s.withOrgAdmin(withActionDigest(s.handleNativeMailAddressReassign)))
 	mux.HandleFunc("GET /api/domain-addresses", s.withAuth(s.withAccountHolder(s.handleDomainAddresses)))
 	mux.HandleFunc("POST /api/domain-addresses", s.withAuth(s.withAccountHolder(withActionDigest(s.handleNativeMailAddresses))))
-	mux.HandleFunc("DELETE /api/domain-addresses/{address}", s.withAuth(s.withAccountHolder(withActionDigest(s.handleNativeMailAddressRelease))))
+	mux.HandleFunc("POST /api/domain-addresses/{address}/release", s.withAuth(s.withAccountHolder(withActionDigest(s.handleNativeMailAddressRelease))))
 	mux.HandleFunc("POST /api/domain-addresses/{address}/reassign", s.withAuth(s.withAccountHolder(withActionDigest(s.handleNativeMailAddressReassign))))
 	mux.HandleFunc("GET /api/admin/mailboxes", s.withOrgAdmin(s.handleNativeMailboxes))
 	mux.HandleFunc("POST /api/admin/mailboxes", s.withOrgAdmin(withActionDigest(s.handleNativeMailboxes)))

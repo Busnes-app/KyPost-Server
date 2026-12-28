@@ -316,17 +316,22 @@ func (s *LifecycleStore) AddNativeAlias(ctx context.Context, stateRoot, mailboxI
 // ReleaseNativeAlias reserves an alias: generation+1 and its route inactive
 // in the same action. It stays reserved until deliberately reassigned.
 func (s *LifecycleStore) ReleaseNativeAlias(ctx context.Context, stateRoot, address string) (NativeAddress, error) {
-	return s.ReleaseNativeAliasAt(ctx, stateRoot, address, 0)
+	return s.releaseNativeAlias(ctx, stateRoot, address, func(nativeLedgerAddress) bool { return true })
 }
 
-// ReleaseNativeAliasAt releases only the generation the caller saw (0: any). It
-// rises with every release and reassignment, so it also names the holder.
-func (s *LifecycleStore) ReleaseNativeAliasAt(ctx context.Context, stateRoot, address string, generation int64) (NativeAddress, error) {
+// ReleaseNativeAliasFrom releases an alias only while mailbox holds it at
+// generation, as the caller saw it. Neither is enough alone: an erased member's
+// address starts again at generation 1, and a mailbox can get an address back.
+func (s *LifecycleStore) ReleaseNativeAliasFrom(ctx context.Context, stateRoot, address, mailbox string, generation int64) (NativeAddress, error) {
+	return s.releaseNativeAlias(ctx, stateRoot, address, func(x nativeLedgerAddress) bool { return x.Mailbox == mailbox && x.Generation == generation })
+}
+
+func (s *LifecycleStore) releaseNativeAlias(ctx context.Context, stateRoot, address string, wanted func(nativeLedgerAddress) bool) (NativeAddress, error) {
 	return s.changeNativeAddress(ctx, stateRoot, address, func(_ nativeAssignments, _ map[string]DirectoryState, x nativeLedgerAddress, exists bool) (nativeLedgerAddress, error) {
 		if !exists {
 			return x, ErrNativeAddressUnknown
 		}
-		if x.Kind != "alias" || x.State == "reserved" || generation != 0 && generation != x.Generation {
+		if x.Kind != "alias" || x.State == "reserved" || !wanted(x) {
 			return x, ErrNativeAddressConflict
 		}
 		x.State = "reserved"

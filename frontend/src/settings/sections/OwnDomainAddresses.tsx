@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useAuth } from "../../auth";
 import { ACCOUNT_NAME, APP_NAME } from "../../brand";
-import { deleteJSON, getJSON, HttpError, postJSON, toErrorMessage } from "../../api/client";
+import { getJSON, HttpError, postJSON, toErrorMessage } from "../../api/client";
 import { domainChange, readDomainAddresses, readMailAddressChange, type DomainAddresses, type DomainMailbox, type MailAddress } from "../../api/nativeMail";
 import { confirmedAccount } from "../../api/stepup";
 import { visible } from "../../lib/visibleText";
@@ -57,19 +57,16 @@ export function OwnDomainAddresses() {
     if (!window.confirm(question)) return;
     inFlight.current = true;
     setBusy(true); setError(""); setNotice(""); setWarning("");
-    const one = `${PATH}/${encodeURIComponent(change.address)}`;
     let committed = false;
     try {
       const answer = await confirmedAccount<unknown>({ ssoSession, accountPassword },
         change.action === "add" ? { mailbox: change.mailbox, address: change.address }
           // so a list that is out of date can't take the address from a new holder
-          : change.action === "release" ? { generation: change.generation } : { mailbox: change.mailbox },
+          : change.action === "release" ? { mailbox: change.mailbox, generation: change.generation } : { mailbox: change.mailbox },
         (body, headers) => {
           if (!live.current) throw new Error("This page was closed; open it again to continue.");
           domainChange.unsettled = true;
-          return (change.action === "add" ? postJSON<unknown>(PATH, body, headers)
-            : change.action === "reassign" ? postJSON<unknown>(`${one}/reassign`, body, headers)
-            : deleteJSON<unknown>(one, body, headers)).catch((e: unknown) => {
+          return postJSON<unknown>(change.action === "add" ? PATH : `${PATH}/${encodeURIComponent(change.address)}/${change.action}`, body, headers).catch((e: unknown) => {
             if (refused(e)) domainChange.unsettled = false;
             throw e;
           });

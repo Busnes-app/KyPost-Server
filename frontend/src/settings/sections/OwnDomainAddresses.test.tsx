@@ -87,9 +87,9 @@ it("releases an address, and uses a released one again for the chosen mailbox", 
   changed = () => json({ ...info, state: "reserved", generation: 2 });
   fireEvent.click(button("Release info@acme.example"));
   await screen.findByText("info@acme.example is released. Mail to it is refused.");
-  expect(writes()[0]?.[0]).toBe("/api/domain-addresses/info%40acme.example");
-  expect(writes()[0]?.[1]?.method).toBe("DELETE");
-  expect(writes()[0]?.[1]?.body).toBe(JSON.stringify({ generation: 1 }));
+  expect(writes()[0]?.[0]).toBe("/api/domain-addresses/info%40acme.example/release");
+  expect(writes()[0]?.[1]?.method).toBe("POST");
+  expect(writes()[0]?.[1]?.body).toBe(JSON.stringify({ mailbox: "alice-id", generation: 1 }));
 
   changed = () => json({ ...old, mailbox: "bob-id", state: "active", generation: 3, warning: "routes pending" });
   fireEvent.change(screen.getByLabelText("Mailbox for old@acme.example"), { target: { value: "bob-id" } });
@@ -107,7 +107,7 @@ it("asks for the password where the session has one, and forgets it", async () =
   changed = () => json({ ...info, state: "reserved" });
   fireEvent.click(button("Release info@acme.example"));
   await screen.findByText(/is released/);
-  expect(writes()[0]?.[1]?.body).toMatch(/^\{"generation":1,"authSecret":"[^"]{20,}"\}$/);
+  expect(writes()[0]?.[1]?.body).toMatch(/^\{"mailbox":"alice-id","generation":1,"authSecret":"[^"]{20,}"\}$/);
   expect(field().value).toBe("");
 
   fireEvent.change(field(), { target: { value: "account-secret" } });
@@ -197,7 +197,7 @@ it("keeps a page that was left while a change was under way locked, until its re
   await open();
   let settle = (_: Response) => {};
   const usual = fetchMock.getMockImplementation()!;
-  fetchMock.mockImplementation((url, init) => init?.method === "DELETE" ? new Promise<Response>((resolve) => { settle = resolve; }) : usual(url, init));
+  fetchMock.mockImplementation((url, init) => init?.method === "POST" ? new Promise<Response>((resolve) => { settle = resolve; }) : usual(url, init));
   fireEvent.click(button("Release info@acme.example"));
   await waitFor(() => expect(writes()).toHaveLength(1));
   cleanup();

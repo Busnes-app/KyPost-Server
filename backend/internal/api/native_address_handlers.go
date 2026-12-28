@@ -73,7 +73,8 @@ func (s *Server) handleNativeMailAddresses(w http.ResponseWriter, r *http.Reques
 	s.answerNativeAddress(w, r, "add_alias", body.Mailbox, x, err)
 }
 
-// handleNativeMailAddressRelease reserves an alias; the record is never deleted.
+// handleNativeMailAddressRelease reserves an alias; the record is never deleted. The
+// account holder's route (byHolder) must name the mailbox and generation its page showed.
 func (s *Server) handleNativeMailAddressRelease(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if ok, err := s.staffAddressAdmit(r, r.PathValue("address")); !ok {
@@ -84,7 +85,8 @@ func (s *Server) handleNativeMailAddressRelease(w http.ResponseWriter, r *http.R
 		return
 	}
 	var body struct {
-		Generation int64 `json:"generation"` // the one the caller saw; absent or 0: any
+		Mailbox    string `json:"mailbox"`
+		Generation int64  `json:"generation"`
 	}
 	if !s.nativeDomainGate(w, r, &body) {
 		return
@@ -94,7 +96,16 @@ func (s *Server) handleNativeMailAddressRelease(w http.ResponseWriter, r *http.R
 	if x, err := s.ssoLifecycle.NativeAddress(strings.ToLower(r.PathValue("address"))); err == nil {
 		held = x.Mailbox
 	}
-	x, err := s.ssoLifecycle.ReleaseNativeAliasAt(r.Context(), s.stateDir, r.PathValue("address"), body.Generation)
+	var x sso.NativeAddress
+	var err error
+	if !byHolder(r) {
+		x, err = s.ssoLifecycle.ReleaseNativeAlias(r.Context(), s.stateDir, r.PathValue("address"))
+	} else if body.Mailbox == "" || body.Generation < 1 {
+		http.Error(w, "name the mailbox and the generation of the address to release", http.StatusBadRequest)
+		return
+	} else {
+		x, err = s.ssoLifecycle.ReleaseNativeAliasFrom(r.Context(), s.stateDir, r.PathValue("address"), body.Mailbox, body.Generation)
+	}
 	s.answerNativeAddress(w, r, "release_alias", held, x, err)
 }
 
