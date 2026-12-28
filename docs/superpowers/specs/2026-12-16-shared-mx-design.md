@@ -1123,7 +1123,9 @@ schema, owned by a separate `NOLOGIN` role, and no signer (ky-kubernetes `docs/H
 - **End of a key.** Every signature records its time with the key in the same transaction. A key whose
   10-minute lease ran out is ended with exactly that time as its cutoff, so nothing depends on a goodbye.
   A key that a check is using ends up to 10 minutes later, but signs nothing in between.
-  A slow server keeps its key while it renews. A server whose key has ended can't sign with it, and
+  A slow server keeps its key while it renews. Renewing and signing need a secret that only the key's own
+  process has: the key ID is a hash of it and the public key. So one server can't keep another's key alive,
+  even with the same database login. A server whose key has ended can't sign with it, and
   answers `451` until it has registered a new one.
 - **Revoking against a taken-over server.** Revoking alone stops nothing, because the server registers a new
   key. `contain_signers`, for the administrator only, blocks registering and revokes all keys but the

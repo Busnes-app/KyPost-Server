@@ -167,8 +167,9 @@ X-KyPost-Receipt: v=1; p=<base64url(canonical_payload)>; s=<base64url(64-byte Ed
 - **One key per process, kept active by its lease:**
   - A process commits its public key (`state = 'active'`, `activated_at = DB now()`) together with its row in
     `receipt_signers(signer_id, active_kid, lease_until)`, durably, and uses the key only after that commit.
+    `kid` is a hash of a secret from the process's memory and the public key.
   - Signing takes the shared advisory lock `receipt_key_rotation`, renews the 10-minute lease only while it is
-    live and the key still `active`, and records `last_signed_t = DB now()`, all in one transaction that commits
+    live and the key still `active` and the caller shows the key's secret, and records `last_signed_t = DB now()`, all in one transaction that commits
     before the receipt leaves. Otherwise the process makes a new key. It also does so if the database clock is
     more than 5 minutes before `activated_at`.
   - Maintenance runs in every receiving process under the exclusive lock. An `active` key without a live

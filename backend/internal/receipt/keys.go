@@ -18,6 +18,7 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
 )
 
@@ -44,6 +45,8 @@ type Signer struct {
 	turn chan struct{}
 	kid  string
 	key  ed25519.PrivateKey
+	// secret proves to lease_key that this process owns the key. The servers may share one database login.
+	secret [32]byte
 }
 
 func checkedDir(dir string) error {
@@ -67,6 +70,10 @@ func OpenSigner(url string) (*Signer, error) {
 	if err != nil {
 		return nil, errors.New("invalid " + SignerDatabaseEnv)
 	}
+	if cfg.DefaultQueryExecMode == pgx.QueryExecModeSimpleProtocol {
+		// It writes the values into the statement, where every session of the same login can read them.
+		return nil, errors.New(SignerDatabaseEnv + " must not use the simple protocol")
+	}
 	db := stdlib.OpenDB(*cfg)
 	db.SetMaxOpenConns(2) // one signs, one maintains; docs/RECEIVING_SETUP.md counts them
 	db.SetMaxIdleConns(2)
@@ -75,10 +82,10 @@ func OpenSigner(url string) (*Signer, error) {
 
 func (s *Signer) Close() error { return s.db.Close() }
 
-func randomID() string {
-	var nonce [16]byte
-	_, _ = rand.Read(nonce[:])
-	return hex.EncodeToString(nonce[:])
+// keyID binds a key's ID to its public half and its lease secret, so that lease_key in schema.sql can check both.
+func keyID(secret [32]byte, public ed25519.PublicKey) string {
+	h := sha256.Sum256(append(secret[:], public...))
+	return hex.EncodeToString(h[:16])
 }
 
 // SetupSQL is what the database administrator runs, once per cell and again after an update that changes it.
@@ -90,7 +97,7 @@ func SetupSQL(apiRole, signerRole string) (string, error) {
 	return "BEGIN;\nSET LOCAL receipt.api = '" + apiRole + "';\nSET LOCAL receipt.signer = '" + signerRole + "';\n" + schema + "COMMIT;\n", nil
 }
 
-// CheckAPI rejects roles with a path to change receipt keys or leases, directly or through a function. Hosted KyPost
+// CheckAPI rejects roles that can do more than read the public keys, directly or through a function. Hosted KyPost
 // calls it at startup using the same credential as its future intent writes.
 func CheckAPI(ctx context.Context, db *sql.DB) error {
 	var safe bool
@@ -107,6 +114,7 @@ func CheckAPI(ctx context.Context, db *sql.DB) error {
 	            OR EXISTS (SELECT 1 FROM pg_catalog.pg_class c
 	                WHERE c.relnamespace='kypost_receipt'::pg_catalog.regnamespace AND c.relkind='r'
 	                  AND (pg_catalog.has_table_privilege(r.oid,c.oid,'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER,REFERENCES')
+	                    OR c.relname<>'receipt_verify_keys' AND pg_catalog.has_any_column_privilege(r.oid,c.oid,'SELECT')
 	                    OR pg_catalog.has_any_column_privilege(r.oid,c.oid,'INSERT,UPDATE,REFERENCES')))
 	            OR EXISTS (SELECT 1 FROM pg_catalog.pg_proc f
 	                WHERE f.pronamespace='kypost_receipt'::pg_catalog.regnamespace
@@ -292,7 +300,8 @@ func (s *Signer) renew(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	kid := randomID()
+	_, _ = rand.Read(s.secret[:])
+	kid := keyID(s.secret, public)
 	err = s.transaction(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `SELECT kypost_receipt.register_key($1,$2)`, kid, public)
 		return err
@@ -313,7 +322,7 @@ func (s *Signer) use(ctx context.Context, signing bool, f func(string, ed25519.P
 	return s.transaction(ctx, func(tx *sql.Tx) error {
 		var now sql.NullTime
 		err := tx.QueryRowContext(ctx, `SELECT kypost_receipt.lease_key($1,$2,$3)`,
-			s.kid, s.key.Public().(ed25519.PublicKey), signing).Scan(&now)
+			s.kid, s.secret[:], signing).Scan(&now)
 		if err != nil {
 			return err
 		}

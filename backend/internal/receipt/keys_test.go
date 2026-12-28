@@ -3,7 +3,9 @@ package receipt
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"net/url"
 	"os"
@@ -42,6 +44,12 @@ func currentUser(t *testing.T, db *sql.DB) (name string) {
 		t.Fatal(err)
 	}
 	return name
+}
+
+func randomID() string {
+	var nonce [16]byte
+	_, _ = rand.Read(nonce[:])
+	return hex.EncodeToString(nonce[:])
 }
 
 func pgSigner(t *testing.T) (*Signer, *sql.DB, *sql.DB) {
@@ -111,6 +119,7 @@ func TestPostgresReceiptCustodyAndVerification(t *testing.T) {
 	apiRole := currentUser(t, db)
 	for _, right := range []string{"INSERT ON kypost_receipt.receipt_signers", "DELETE ON kypost_receipt.receipt_target",
 		"UPDATE (lease_until) ON kypost_receipt.receipt_signers", "UPDATE (state) ON " + table,
+		"SELECT ON kypost_receipt.receipt_signers", "SELECT (target_active_kid) ON kypost_receipt.receipt_target",
 		"EXECUTE ON FUNCTION kypost_receipt.lease_key", "EXECUTE ON FUNCTION kypost_receipt.revoke_key"} {
 		mustExec(t, root, "GRANT "+right+" TO "+apiRole)
 		if err := CheckAPI(ctx, db); err == nil {
@@ -764,6 +773,19 @@ func TestPostgresReceiptSetupOverForeignSchema(t *testing.T) {
 	}
 }
 
+// The simple protocol would show the lease secret in pg_stat_activity.
+func TestSignerRefusesSimpleProtocol(t *testing.T) {
+	const url = "postgres://signer@127.0.0.1/db"
+	s, err := OpenSigner(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Close()
+	if _, err := OpenSigner(url + "?default_query_exec_mode=simple_protocol"); err == nil {
+		t.Error("accepted the simple protocol")
+	}
+}
+
 func TestSetupSQLNamesTwoRoles(t *testing.T) {
 	for _, names := range [][2]string{{"", "signer"}, {"api", ""}, {"same", "same"}, {"api'; DROP TABLE x; --", "signer"}, {"api", "sig ner"}} {
 		if text, err := SetupSQL(names[0], names[1]); err == nil || text != "" {
@@ -800,7 +822,7 @@ func TestPostgresReceiptSignerRights(t *testing.T) {
 	denied("SELECT kypost_receipt.lock_keys(true)")
 	denied("SET ROLE kypost_receipt_owner")
 
-	// The functions take the key of another server only together with its public key, and never replace it.
+	// The functions never replace the key of another server, and renew or use it only with its secret.
 	call := func(query string, args ...any) (at sql.NullTime) {
 		t.Helper()
 		if err := s.db.QueryRow(query, args...).Scan(&at); err != nil {
@@ -808,9 +830,30 @@ func TestPostgresReceiptSignerRights(t *testing.T) {
 		}
 		return at
 	}
-	if at := call(`SELECT kypost_receipt.lease_key($1,$2,true)`, theirs.KeyID, s.key.Public().(ed25519.PublicKey)); at.Valid {
-		t.Error("used another server's key ID with the wrong public key")
+	public := other.key.Public().(ed25519.PublicKey)
+	const row = `SELECT s.lease_until, k.last_signed_t FROM kypost_receipt.receipt_signers s
+	    JOIN kypost_receipt.receipt_verify_keys k ON k.kid=s.active_kid WHERE k.kid=$1`
+	var lease, signed, leaseAfter, signedAfter time.Time
+	if err := root.QueryRow(row, theirs.KeyID).Scan(&lease, &signed); err != nil {
+		t.Fatal(err)
 	}
+	for name, proof := range map[string]any{"its public key": []byte(public), "my secret": s.secret[:], "nothing": nil, "no bytes": []byte{},
+		"its secret and public key": append(other.secret[:], public...)} {
+		for _, signing := range []bool{true, false} {
+			if at := call(`SELECT kypost_receipt.lease_key($1,$2,$3)`, theirs.KeyID, proof, signing); at.Valid {
+				t.Errorf("used another server's key with %s", name)
+			}
+		}
+	}
+	if err := root.QueryRow(row, theirs.KeyID).Scan(&leaseAfter, &signedAfter); err != nil || !leaseAfter.Equal(lease) || !signedAfter.Equal(signed) {
+		t.Errorf("another server's lease or last signature changed: %v", err)
+	}
+	// Not even its own secret helps once the row holds somebody else's public key: the receipts would not verify.
+	mustExec(t, root, `UPDATE kypost_receipt.receipt_verify_keys SET public_key=$1 WHERE kid=$2`, []byte(s.key.Public().(ed25519.PublicKey)), theirs.KeyID)
+	if at := call(`SELECT kypost_receipt.lease_key($1,$2,true)`, theirs.KeyID, other.secret[:]); at.Valid {
+		t.Error("used a key whose public half was replaced")
+	}
+	mustExec(t, root, `UPDATE kypost_receipt.receipt_verify_keys SET public_key=$1 WHERE kid=$2`, []byte(public), theirs.KeyID)
 	for name, args := range map[string][]any{
 		"existing key": {theirs.KeyID, s.key.Public().(ed25519.PublicKey)}, "short key": {randomID(), []byte("short")},
 		"free text": {"not a key ID", s.key.Public().(ed25519.PublicKey)}, "no ID": {nil, s.key.Public().(ed25519.PublicKey)},

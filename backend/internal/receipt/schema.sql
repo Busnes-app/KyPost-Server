@@ -210,7 +210,9 @@ END $$;
 -- lease_key renews the lease of the caller's own live key and returns the time to sign with, or null when the key
 -- has ended: the caller then needs a new one. A lease that ran out is never revived. The key keeps the time of its
 -- last signature, so it can end at any later moment without losing a receipt or allowing one more.
-CREATE OR REPLACE FUNCTION kypost_receipt.lease_key(p_kid text, p_public_key bytea, p_sign boolean) RETURNS timestamptz
+-- All servers may share one login, and key IDs and public keys are no secrets. So the caller shows the secret that,
+-- hashed together with the public key, gives the key ID (keyID in keys.go). Only the key's own process knows it.
+CREATE OR REPLACE FUNCTION kypost_receipt.lease_key(p_kid text, p_secret bytea, p_sign boolean) RETURNS timestamptz
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     at timestamptz;
@@ -221,7 +223,7 @@ BEGIN
     UPDATE kypost_receipt.receipt_signers s SET lease_until = at + interval '10 minutes'
     FROM kypost_receipt.receipt_verify_keys k
     WHERE s.signer_id = p_kid AND s.active_kid = p_kid AND s.lease_until > at
-      AND k.kid = p_kid AND k.public_key = p_public_key AND k.state = 'active'
+      AND k.kid = p_kid AND k.kid = encode(substr(sha256(p_secret || k.public_key), 1, 16), 'hex') AND k.state = 'active'
       AND k.activated_at <= at + interval '5 minutes';
     IF NOT FOUND THEN
         RETURN NULL;
