@@ -164,7 +164,7 @@ func (s *Server) bindDirectoryOrg(ctx context.Context, issuer, eventID string, b
 	}
 	if gone {
 		inactive := false
-		u.Active = &inactive
+		u.Active, u.Erased = &inactive, true
 		s.logger.Info("directory event for a deleted org applied as inactive", "event_id", eventID)
 	}
 	switch admin := sso.HasAdminRole(u.Roles); {

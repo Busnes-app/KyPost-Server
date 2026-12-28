@@ -36,6 +36,57 @@ func TestMemberErasurePurgesOnlyThatMember(t *testing.T) {
 	checkMemberErasure(t, px, func(ctx context.Context) error { return px.srv.runPurges(ctx, time.Now()) })
 }
 
+// noProfile: the directory entry of sub is inactive and holds nothing but its revision.
+func (px *purgeFixture) noProfile(sub string) {
+	px.t.Helper()
+	issuer := px.srv.ssoStore.Load().IssuerURL
+	d, known, err := px.srv.ssoLifecycle.Directory(issuer, sub)
+	check(px.orgFixture, err)
+	if !known || d.Active || d.Resource != nil || d.Revision == 0 {
+		px.t.Errorf("%s: known %v, %+v", sub, known, d)
+	}
+}
+
+// TestDeletedOrgStoresNoProfile: an event for somebody of a deleted organisation leaves no
+// name or address, also before the organisation's erasure is recorded; the erasure still ends.
+func TestDeletedOrgStoresNoProfile(t *testing.T) {
+	px := newPurgeFixture(t)
+	setOrg(t, px.db, orgA, "deleted", false, `{}`)
+	for _, sub := range []string{px.a.SSOSub, "never-seen"} {
+		w := postDirectory(t, px.srv, testSyncKey, "user.updated", "ev-late-"+sub, 9, orgUser(sub, orgA, true))
+		if w.Code != http.StatusOK || strings.Contains(w.Body.String(), "pending") {
+			t.Fatal(sub, w.Code, w.Body)
+		}
+		px.noProfile(sub)
+	}
+	if done, err := tenancy.Purged(t.Context(), px.db, orgA, ""); err != nil || done {
+		t.Fatal("the erasure is recorded already", err)
+	}
+	check(px.orgFixture, px.srv.runPurges(t.Context(), time.Now()))
+	var left int
+	check(px.orgFixture, px.db.QueryRow(`SELECT count(*) FROM org_purges WHERE org_id = ? AND done_at IS NULL`, orgA).Scan(&left))
+	if _, err := px.srv.users.Get(px.a.ID); left != 0 || !errors.Is(err, users.ErrNotFound) {
+		t.Fatal("the erasure doesn't end", left, err)
+	}
+}
+
+// TestStaffErasureKeepsTheEntry: nobody of the staff organisation is purged, so a
+// user.erased for one of them ends their access and changes no more than a removal does.
+func TestStaffErasureKeepsTheEntry(t *testing.T) {
+	px := newPurgeFixture(t)
+	if w := postDirectory(t, px.srv, testSyncKey, "user.erased", "ev-staff-erased", 9, orgUser("staff-gone", staffOrg, false)); w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body)
+	}
+	d, known, err := px.srv.ssoLifecycle.Directory(px.srv.ssoStore.Load().IssuerURL, "staff-gone")
+	check(px.orgFixture, err)
+	if !known || d.Active || d.Resource == nil {
+		t.Errorf("known %v, %+v", known, d)
+	}
+	if done, err := tenancy.Purged(t.Context(), px.db, staffOrg, "staff-gone"); err != nil || done {
+		t.Error("a purge is recorded for the staff organisation", err)
+	}
+}
+
 func checkMemberErasure(t *testing.T, px *purgeFixture, purge func(context.Context) error) {
 	t.Helper()
 	ctx := context.Background()
@@ -109,6 +160,7 @@ func checkMemberErasure(t *testing.T, px *purgeFixture, purge func(context.Conte
 	if _, err := srv.users.Get(px.other.ID); err != nil {
 		t.Fatal("the erased member's account went before the purge ran", err)
 	}
+	px.noProfile(px.other.SSOSub) // at once, however long the purge waits
 	t.Setenv("KYPOST_S3_VERSION_DAYS", "32")
 	if err := purge(ctx); err != nil {
 		t.Fatal(err)

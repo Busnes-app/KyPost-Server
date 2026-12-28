@@ -357,7 +357,7 @@ func (s *Server) receiveDirectoryEvent(w http.ResponseWriter, r *http.Request, b
 	if s.beforeSyncProvisionInline != nil {
 		s.beforeSyncProvisionInline(event.ID)
 	}
-	if s.nativeMail {
+	if s.nativeMail && !u.Erased {
 		// Multi-tenant: a replay has nothing new to provision (the worker finishes any earlier
 		// unfinished work), and a burst is acknowledged at once, its provisioning left to the worker.
 		var err error

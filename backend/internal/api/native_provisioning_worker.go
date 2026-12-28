@@ -360,12 +360,46 @@ func (s *Server) recordRepairBackoff(issuer, subject string, ver sso.DirectoryVe
 	})
 }
 
+// repairBindings writes the user_orgs row (step 3) that an account lacks because its
+// provisioning ended right before it. The account counts as finished by then, so nothing else
+// comes back to it before its next directory event or sign-in, and until then its mailbox
+// isn't served. BindUserAccount decides: the organisation is the subject's, and a row that is
+// there stays as it is.
+func (s *Server) repairBindings(ctx context.Context, issuer string) {
+	if !s.multiTenant() || !users.TableMode(s.configDir) {
+		return
+	}
+	unbound, err := tenancy.UnboundAccounts(ctx, s.tenancy, s.stateDir, issuer)
+	if err != nil {
+		s.logger.Error("account binding repair unavailable", "error", logging.WithoutAddresses(err.Error()))
+		return
+	}
+	bound := 0
+	for _, a := range unbound {
+		err := s.withAccountOrgFence(ctx, a.Org, true, func(ctx context.Context) error {
+			return tenancy.BindUserAccount(ctx, s.tenancy, s.stateDir, a.User, a.Org, s.staffOrg)
+		})
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			s.logger.Error("account binding repair pending", "user_id", a.User, "error", logging.WithoutAddresses(err.Error()))
+			continue
+		}
+		bound++
+	}
+	if bound > 0 {
+		s.logger.Info("accounts bound to their organisation", "count", strconv.Itoa(bound))
+	}
+}
+
 // repairPass reconciles every subject with unfinished work, repairWorkers at a time, so a
 // burst of directory events is drained in one pass instead of one subject at a time.
 // Permanently refused subjects back off per (revision, digest, domainGen) so they do not
 // hammer the directory and domain fences every minute; a new directory revision/digest or
 // durable domain configuration/verification on any replica resets the backoff immediately.
 func (s *Server) repairPass(ctx context.Context, issuer string) {
+	s.repairBindings(ctx, issuer)
 	subjects, err := s.ssoLifecycle.NativeDirectoryRepairSubjects(ctx, issuer, s.users)
 	if err != nil {
 		s.logger.Error("native directory repair unavailable", "error", err.Error())

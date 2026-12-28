@@ -52,12 +52,12 @@ kypost_volumes.accounts SELECT, INSERT, UPDATE, DELETE
 	vol.Table.write
 kypost_native_authority.accounts SELECT, INSERT, UPDATE, DELETE
 	sso.LifecycleStore.NativePurgeLeft
-	sso.LifecycleStore.PurgeNative
 	sso.accountQuery
 	sso.authorityTablesV3
 	sso.keyAccountQuery
 	sso.ledgerTablesV3
 	sso.sqliteTx.Mailboxes
+	sso.sqliteTx.scrubPeople
 	sso.subjectQuery
 	sso.subjectQueryPG
 kypost_native_authority.address_history SELECT, INSERT, UPDATE, DELETE
@@ -79,10 +79,10 @@ kypost_native_authority.addresses SELECT, INSERT, UPDATE, DELETE
 	sso.sqliteTx.OwnerMailboxes
 kypost_native_authority.directory SELECT, INSERT, UPDATE, DELETE
 	sso.LifecycleStore.NativePurgeLeft
-	sso.LifecycleStore.PurgeNative
 	sso.authorityTablesV3
 	sso.lifecycleTablesV3
 	sso.sqliteTx.Directory
+	sso.sqliteTx.scrubPeople
 	sso.subjectQuery
 	sso.subjectQueryPG
 kypost_native_authority.directory_events SELECT, INSERT, UPDATE, DELETE
@@ -90,9 +90,9 @@ kypost_native_authority.directory_events SELECT, INSERT, UPDATE, DELETE
 	sso.lifecycleTablesV3
 kypost_native_authority.directory_primary_emails SELECT, INSERT, UPDATE, DELETE
 	sso.LifecycleStore.NativePurgeLeft
-	sso.LifecycleStore.PurgeNative
 	sso.authorityTablesV3
 	sso.lifecycleTablesV3
+	sso.sqliteTx.scrubPeople
 kypost_native_authority.lifecycle_records SELECT, INSERT, UPDATE, DELETE
 	sso.authorityTablesV3
 	sso.lifecycleTablesV3
@@ -522,6 +522,7 @@ kypost_tenancy.user_orgs SELECT, INSERT, DELETE
 	tenancy.RemoveUserOrgs
 	tenancy.ReportActorOrg
 	tenancy.StorageReportOrgs
+	tenancy.UnboundAccounts
 	tenancy.UserOrgRows
 kypost_tenancy.key_lookups SELECT, INSERT, UPDATE, DELETE
 	tenancy.ChargeKeyLookups
@@ -537,6 +538,7 @@ kypost_tenancy.subject_orgs SELECT, INSERT
 	tenancy.BindUserAccount
 	tenancy.OrgSubjects
 	tenancy.SubjectOrg
+	tenancy.UnboundAccounts
 kypost_tenancy.retired_bindings SELECT, INSERT, UPDATE, DELETE
 	tenancy.RecordRetired
 	tenancy.Retired
@@ -564,6 +566,7 @@ kypost_tenancy.org_purges SELECT, INSERT (org_id, subject, step, started_at), UP
 	tenancy.ReadPurgeStatus
 	tenancy.ReadSharedPurge
 	tenancy.StartPurge
+	tenancy.UnboundAccounts
 	tenancy.UnerasedPurges
 	tenancy.UnexpiredPurges
 	tenancy.forgetRestored
@@ -602,6 +605,7 @@ kypost_tenancy.orgs SELECT, INSERT, UPDATE, DELETE
 	tenancy.SetHolder
 	tenancy.StartPurge
 	tenancy.StorageReportOrgs
+	tenancy.UnboundAccounts
 	tenancy.bindingAt
 	tenancy.forgetRestored
 	tenancy.lookupOrg
