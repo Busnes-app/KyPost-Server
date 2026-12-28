@@ -304,3 +304,71 @@ func TestOneTripThenTheSameSession(t *testing.T) {
 		}
 	})
 }
+
+// The check stops the read, not only its answer: a function that writes elsewhere does not run for
+// a store whose schema is gone.
+func TestOneTripRunsNothingWithoutItsScope(t *testing.T) {
+	one, open, trips := oneTripPool(t)
+	if _, err := one.Exec(`CREATE FUNCTION onetrip_a.put() RETURNS bigint LANGUAGE sql AS 'INSERT INTO onetrip_a.t VALUES(''put''); SELECT 1::bigint'`); err != nil {
+		t.Fatal(err)
+	}
+	b := open("onetrip_b", false)
+	const read = `SELECT onetrip_a.put()`
+	var n int
+	for want := range int64(2) {
+		trips(want, "with its schema", func() {
+			if err := b.QueryRow(read).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	if _, err := one.Exec(`DROP SCHEMA onetrip_b CASCADE`); err != nil {
+		t.Fatal(err)
+	}
+	trips(0, "without its schema", func() {
+		if err := b.QueryRow(read).Scan(&n); !errors.Is(err, ErrSchemaGone) {
+			t.Fatalf("read %d from a schema that is gone: %v", n, err)
+		}
+	})
+	if err := one.QueryRow(`SELECT count(*) FROM onetrip_a.t WHERE v='put'`).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("the function ran %d times, want 2: %v", n, err)
+	}
+}
+
+// A session lock and a time limit a function leaves are gone too, both ways, also when the read
+// fails after them.
+func TestOneTripLeavesNoLockOrTimeLimit(t *testing.T) {
+	one, open, trips := oneTripPool(t)
+	if _, err := one.Exec(`CREATE FUNCTION onetrip_a.keeps(v text) RETURNS text LANGUAGE sql AS
+ 'SELECT pg_catalog.pg_advisory_lock(99912346); SELECT pg_catalog.set_config(''statement_timeout'', ''777ms'', false); SELECT v'`); err != nil {
+		t.Fatal(err)
+	}
+	db := open("onetrip_a", false)
+	left := func(what string) { // inside trips, whose own borrow resets the connection
+		t.Helper()
+		var locks int
+		var limit string
+		if err := one.QueryRow(`SELECT (SELECT count(*) FROM pg_catalog.pg_locks WHERE locktype='advisory' AND objid=99912346), pg_catalog.current_setting('statement_timeout')`).Scan(&locks, &limit); err != nil || locks != 0 || limit == "777ms" {
+			t.Fatalf("%s left %d locks and a limit of %s: %v", what, locks, limit, err)
+		}
+	}
+	const read = `SELECT 10/length(keeps(v)) FROM t WHERE v<>?`
+	var n int
+	for want := range int64(2) {
+		trips(want, "a read", func() {
+			if err := db.QueryRow(read, "x").Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			left("a read")
+		})
+	}
+	if _, err := one.Exec(`TRUNCATE onetrip_a.t; INSERT INTO onetrip_a.t VALUES('')`); err != nil {
+		t.Fatal(err)
+	}
+	trips(0, "a read that fails", func() {
+		if err := db.QueryRow(read, "x").Scan(&n); err == nil || !strings.Contains(err.Error(), "division by zero") {
+			t.Fatalf("no error: %v", err)
+		}
+		left("a read that fails")
+	})
+}

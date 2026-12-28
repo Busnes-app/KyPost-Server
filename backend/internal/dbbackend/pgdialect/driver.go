@@ -105,19 +105,14 @@ const resetSQL = `SELECT pg_advisory_unlock_all(); RESET ALL; UNLISTEN *; CLOSE 
 
 const unscopeSQL = `SELECT set_config('search_path', '""', false)`
 
-// lightResetSQL resets only the two settings scope() sets on a clean standalone
-// read-only borrow that never executed a transaction, write, advisory lock,
-// set_config, cursor, temp table, or error. Any doubt falls back to resetSQL.
-const lightResetSQL = `SELECT pg_catalog.set_config('search_path', '""', false), pg_catalog.set_config('default_transaction_read_only', 'off', false)`
-
 // connState tracks per-connection release-reset mode and distinct store schemas
 // touched by a pooled *pgx.Conn so AfterRelease can retire connections before
 // PostgreSQL's per-backend RelCache/CatCache grows unboundedly across per-user
 // schemas (kypost_f_*).
 type connState struct {
-	limited    bool   // limitSession has run
-	limits     string // SQL that sets its values again after RESET ALL
-	cleanMode  atomic.Int32
+	limited    bool        // limitSession has run
+	limits     string      // SQL that sets its values again after RESET ALL
+	clean      atomic.Bool // this release needs no reset
 	maxSchemas int
 	mu         sync.Mutex
 	schemas    map[string]struct{}
@@ -172,7 +167,7 @@ func NoteSchema(driverConn any, schema string) {
 }
 
 // Test-observable reset and retirement counters (pgdialect tests only).
-var lightResetCount, fullResetCount, schemaRetireCount, oneTripCount atomic.Int64
+var noResetCount, fullResetCount, schemaRetireCount, oneTripCount atomic.Int64
 
 // PoolOptions controls a shared pgxpool's connection sizing, lifetime, and
 // per-connection schema retirement bounds.
@@ -236,7 +231,7 @@ func limitSession(ctx context.Context, c *pgx.Conn, query string) (again string,
 // burst ceiling (MaxConns), optional idle burst reclamation (MaxConnIdleTime),
 // optional connection lifetime recycling (MaxConnLifetime + jitter), and
 // optional per-connection schema retirement (MaxSchemasPerConn).
-// Connections start Unscoped and every release resets them (resetSQL / lightResetSQL).
+// Connections start Unscoped and every release resets them (resetSQL).
 func NewPool(rawURL string, opts PoolOptions) (*pgxpool.Pool, error) {
 	cfg, err := Config(rawURL)
 	if err != nil {
@@ -331,18 +326,17 @@ func NewPool(rawURL string, opts PoolOptions) (*pgxpool.Pool, error) {
 		connStates.Delete(c)
 	}
 	pc.AfterRelease = func(c *pgx.Conn) bool {
-		var mode int32
-		var retire bool
+		var clean, retire bool
 		sqlText := fullReset
 		if v, ok := connStates.Load(c); ok {
 			st := v.(*connState)
 			sqlText += st.limits
-			mode = st.cleanMode.Swap(0)
+			clean = st.clean.Swap(false)
 			retire = st.shouldRetire()
 		}
 		if retire {
 			schemaRetireCount.Add(1)
-			if mode == 0 {
+			if !clean {
 				// Release any session advisory locks or session state before closing
 				// rather than relying solely on TCP teardown.
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -351,20 +345,15 @@ func NewPool(rawURL string, opts PoolOptions) (*pgxpool.Pool, error) {
 			}
 			return false
 		}
-		if mode == 2 {
-			// Unscoped clean read-only tx (SET LOCAL + xact advisory lock + ROLLBACK):
-			// session state was never modified, so no reset statement is needed.
-			lightResetCount.Add(1)
+		if clean {
+			// The reset went out with the borrow's own batch (QueueReset), or a read-only
+			// transaction set nothing beyond itself (WithCleanReadOnlyPGX).
+			noResetCount.Add(1)
 			return true
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		if mode == 1 {
-			sqlText = lightResetSQL
-			lightResetCount.Add(1)
-		} else {
-			fullResetCount.Add(1)
-		}
+		fullResetCount.Add(1)
 		_, err := c.Exec(ctx, sqlText)
 		return err == nil
 	}
@@ -482,7 +471,7 @@ func WithCleanReadOnlyPGX(ctx context.Context, pool *pgxpool.Pool, fn func(conte
 	clean, err := fn(ctx, pc.Conn())
 	if clean && err == nil {
 		if v, ok := connStates.Load(pc.Conn()); ok {
-			v.(*connState).cleanMode.Store(2)
+			v.(*connState).clean.Store(true)
 		}
 	}
 	return err
@@ -674,18 +663,8 @@ type conn struct {
 	atomic         bool // borrowed with the store-only search path
 	inTx           bool
 	dirty          bool // true if borrow ran a tx, write, error, or non-clean query
-	sawCleanRead   bool // true if borrow ran at least one verified clean read
 	rowWrites      bool
 	requiredSchema string
-}
-
-func (c *conn) markCleanRead(mode int32) {
-	if c.inner == nil {
-		return
-	}
-	if v, ok := connStates.Load(c.inner.Conn()); ok {
-		v.(*connState).cleanMode.Store(mode)
-	}
 }
 
 // namespaceSQL reports whether the schema $1 is there. A session answers current_schema() from its
@@ -753,11 +732,9 @@ func (c *conn) Close() error {
 	if c.inner == nil {
 		return nil
 	}
-	if !c.dirty && !c.inTx && !c.atomic {
-		if c.unscoped {
-			c.markCleanRead(2)
-		} else if c.sawCleanRead {
-			c.markCleanRead(1)
+	if c.unscoped && !c.dirty && !c.inTx { // only oneTrip used it, and each reset it
+		if v, ok := connStates.Load(c.inner.Conn()); ok {
+			v.(*connState).clean.Store(true)
 		}
 	}
 	return c.inner.Close()
@@ -896,9 +873,6 @@ func (c *conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 		r, done, err := c.oneTrip(ctx, query, args)
 		if err != nil {
 			c.dirty = true
-			if errors.Is(err, ErrScope) || errors.Is(err, ErrSchemaGone) {
-				c.discard(ctx)
-			}
 			return nil, err
 		}
 		if done {
@@ -919,7 +893,6 @@ func (c *conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 			return nil, err
 		}
 		if clean {
-			c.sawCleanRead = true
 			if single {
 				c.noteOneTrip(query, r)
 			}
@@ -963,9 +936,9 @@ func (r *cleanReadRows) Close() error {
 	return err
 }
 
-// isCleanReadQuery reports whether q is a single SELECT statement that cannot mutate
-// session state (advisory locks, set_config, SELECT INTO, multi-statement scripts).
-// Any doubt returns false so AfterRelease runs the full resetSQL.
+// isCleanReadQuery reports whether q is a single SELECT without the obvious ways to change the
+// session (advisory locks, set_config, SELECT INTO), so that oneTrip may take it. What a function
+// in it does is not to be seen here: the full reset follows every read.
 func isCleanReadQuery(q string) bool {
 	stmts, _ := Split(q)
 	if len(stmts) != 1 {
@@ -1073,7 +1046,6 @@ func (c *conn) Ping(ctx context.Context) error {
 		return err
 	}
 	if c.readOnly {
-		c.sawCleanRead = true
 		return nil
 	}
 	var ro string
@@ -1083,7 +1055,6 @@ func (c *conn) Ping(ctx context.Context) error {
 		_ = c.inner.Conn().Close(ctx)
 		return driver.ErrBadConn
 	}
-	c.sawCleanRead = true
 	return nil
 }
 

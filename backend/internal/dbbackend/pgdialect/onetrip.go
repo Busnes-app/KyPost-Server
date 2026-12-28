@@ -13,13 +13,16 @@ import (
 )
 
 // scopeOneSQL scopes one pipeline to a store: statements sent up to one Sync are one implicit
-// transaction, and these settings end with it. lightResetSQL goes last, so the connection goes back
-// to the pool as it came whatever the statement called. scopeOneCheckSQL is scope()'s check for
-// it; nothing the statement answers is handed out before it has passed.
+// transaction, and these settings end with it. scopeOneCheckSQL is scope()'s check for it, made by
+// the server: where the scope is not right it fails by dividing by zero, and PostgreSQL skips
+// everything behind a failed statement, so the store's own is never run.
 const (
 	scopeOneSQL      = `SELECT pg_catalog.set_config('search_path', $1, true), pg_catalog.set_config('transaction_read_only', $2, true)`
 	scopeOnePathSQL  = `SELECT pg_catalog.set_config('search_path', $1, true)`
-	scopeOneCheckSQL = `SELECT pg_catalog.current_setting('search_path'), COALESCE(pg_catalog.current_schema(), ''), pg_catalog.current_setting('transaction_read_only'), pg_catalog.current_setting('default_transaction_read_only')`
+	scopeOneCheckSQL = `SELECT 1 OPERATOR(pg_catalog./) CASE WHEN pg_catalog.current_setting('search_path') OPERATOR(pg_catalog.=) $1::pg_catalog.text
+ AND pg_catalog.current_schema()::pg_catalog.text OPERATOR(pg_catalog.=) $2::pg_catalog.text
+ AND pg_catalog.current_setting(CASE WHEN $3::pg_catalog.bool THEN 'transaction_read_only' ELSE 'default_transaction_read_only' END) OPERATOR(pg_catalog.=) CASE WHEN $3::pg_catalog.bool THEN 'on' ELSE 'off' END
+ THEN 1 ELSE 0 END`
 )
 
 // maxOneTrip keeps the statements a connection may send in one trip well below pgx's own cache
@@ -86,39 +89,30 @@ func (c *conn) oneTrip(ctx context.Context, query string, args []driver.NamedVal
 	} else {
 		b.Queue(scopeOnePathSQL, path)
 	}
-	b.Queue(scopeOneCheckSQL)
+	b.Queue(scopeOneCheckSQL, path, want, c.c.readOnly)
 	values := make([]any, len(args))
 	for i, a := range args {
 		values[i] = a.Value
 	}
 	b.Queue(query, values...)
-	b.Queue(lightResetSQL)
+	QueueReset(&b, pc) // last, so the connection goes back as it came whatever the statement called
 	r := pc.SendBatch(ctx, &b)
-	var path2, schema, ro, defaultRO string
 	_, err := r.Exec()
 	if err == nil {
-		err = r.QueryRow().Scan(&path2, &schema, &ro, &defaultRO)
+		_, err = r.Exec()
 	}
 	if err != nil {
 		_ = r.Close()
-		// The statement was not prepared here any more, or an argument did not encode: the long
-		// way says which. Anything else fails as scoping does.
+		// The scope was not right (22012), the statement was not prepared here any more, or an
+		// argument did not encode: the long way says which. Anything else fails as scoping does.
 		var pg *pgconn.PgError
-		if !pc.IsClosed() && ctx.Err() == nil && (!errors.As(err, &pg) || pg.Code == "42P01" || pg.Code == "3F000") {
+		if !pc.IsClosed() && ctx.Err() == nil && (!errors.As(err, &pg) || pg.Code == "22012" || pg.Code == "42P01" || pg.Code == "3F000") {
 			s.mu.Lock()
 			delete(s.oneTrip, query)
 			s.mu.Unlock()
 			return nil, false, nil
 		}
 		return nil, true, err
-	}
-	if c.c.schema != "" && schema != want && path2 == path {
-		_ = r.Close()
-		return nil, true, ErrSchemaGone
-	}
-	if path2 != path || schema != want || c.c.readOnly && ro != "on" || !c.c.readOnly && defaultRO != "off" {
-		_ = r.Close()
-		return nil, true, ErrScope
 	}
 	NoteConnSchema(pc, c.c.schema)
 	rows, _ := r.Query()
