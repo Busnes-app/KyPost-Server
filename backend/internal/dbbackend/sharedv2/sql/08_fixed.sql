@@ -35,6 +35,8 @@ ALTER TABLE kypost_catalog.releases ADD COLUMN IF NOT EXISTS rights TEXT[];
 -- count that PostgreSQL or an extension restricts, or that run as their owner and aren't as
 -- an extension made them. The views of information_schema have no row in pg_init_privs: those
 -- PostgreSQL made (below 16384) are left out. Provisioning refuses what lies elsewhere.
+-- kypost_receipt is not provisioning's either, but the stores verify receipts with its public
+-- keys: kypost_system may use that schema and read receipt_verify_keys, and nothing more.
 -- Memberships are dbbackend.CheckRoleRights'. It is kept here, not in the servers, so that
 -- one of the release before compares what this provisioning wrote in the same words. The
 -- weekly partitions come and go (07_sysfn.sql #11): they count only once somebody else owns
@@ -59,6 +61,10 @@ AS $fn$
         FROM pg_proc AS p JOIN ours AS o ON o.oid = p.pronamespace
     ), db AS (
         SELECT oid, datdba, COALESCE(datacl, acldefault('d', datdba)) AS acl FROM pg_database WHERE datname = current_database()
+    ), receipt AS (
+        SELECT 'pg_namespace'::regclass::oid AS classid, n.oid AS objid, n.nspacl AS acl FROM pg_namespace AS n WHERE n.nspname = 'kypost_receipt'
+        UNION ALL SELECT 'pg_class'::regclass, c.oid, c.relacl FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'kypost_receipt' AND c.relname = 'receipt_verify_keys' AND c.relkind = 'r'
     ), outside AS (
         SELECT 'pg_class'::regclass AS classid, c.oid AS objid, 0 AS sub, c.relacl AS acl FROM pg_class AS c
             WHERE c.oid NOT IN (SELECT oid FROM rels) AND NOT (c.relnamespace = 'information_schema'::regnamespace AND c.oid < 16384)
@@ -106,6 +112,10 @@ AS $fn$
             AND NOT (d.classid = 'pg_namespace'::regclass AND d.objid IN (SELECT oid FROM ours))
             AND NOT (d.classid = 'pg_class'::regclass AND d.objid IN (SELECT oid FROM rels))
             AND NOT (d.classid = 'pg_proc'::regclass AND d.objid IN (SELECT p.oid FROM pg_proc AS p JOIN ours AS o ON o.oid = p.pronamespace))
+            AND NOT (d.deptype = 'a' AND d.objsubid = 0 AND pg_get_userbyid(d.refobjid) = 'kypost_system' AND 'read' = ALL (
+                SELECT CASE WHEN x.privilege_type IN ('USAGE', 'SELECT') AND NOT x.is_grantable THEN 'read' ELSE 'more' END
+                FROM receipt AS t, aclexplode(t.acl) AS x WHERE t.classid = d.classid AND t.objid = d.objid AND x.grantee = d.refobjid)
+                AND (d.classid, d.objid) IN (SELECT classid, objid FROM receipt))
     UNION ALL SELECT 'policy ' || p.polname || ' on ' || r.what || CASE WHEN p.polpermissive THEN '' ELSE ', restrictive' END
         || ', for ' || p.polcmd::text || ' to ' || (SELECT string_agg(CASE m WHEN 0 THEN 'PUBLIC' ELSE pg_get_userbyid(m) END, ', ' ORDER BY m) FROM unnest(p.polroles) AS m)
         || ': ' || md5(concat_ws(' check ', pg_get_expr(p.polqual, p.polrelid), pg_get_expr(p.polwithcheck, p.polrelid)))

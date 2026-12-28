@@ -827,6 +827,20 @@ docker compose run --rm --no-deps --entrypoint /usr/local/bin/kypost-server rece
   receiving receipt-keys rotate --confirm
 ```
 
+On the [shared-table layout](OPERATIONS.md#shared-table-postgresql-foundation-pre-release) the stores
+sign in as `kypost_system`, so that role reads the receipt keys: provision the database first, then run
+`receipt-keys init --confirm kypost_system`. The signer needs a login role of its own, none of KyPost's
+six. Give it `CREATE` on the database only for `init` and take it back before you start a server:
+
+```sql
+GRANT CREATE ON DATABASE <database> TO kypost_receipt_signer;
+-- receiving receipt-keys init --confirm kypost_system
+REVOKE CREATE ON DATABASE <database> FROM kypost_receipt_signer;
+```
+
+A server refuses to start on that layout while any role has a right on the database besides `CONNECT`, or
+one of KyPost's roles has a right on the receipt tables besides that read right.
+
 The API checks the login and grants at startup. Connect directly as `kypost_app`. For an existing preview installation of receipt signing, stop the old receiving processes and repeat `init --confirm kypost_app` with the updated image before starting receiving again. This adds the seed-destruction marker and preserves existing keys.
 
 Receiving requires an active key whose seed matches the database's public key. To rotate later, run the same `rotate --confirm` command. The receiving processes acknowledge the target at most every 10 seconds during normal operation. An offline instance's lease expires after 45 seconds. Once all live instances acknowledge, maintenance commits the former key's verification cutoff and retains the public key for verification for 30 days and 5 minutes from that transition. It then deletes the former seed, syncs the directory and records destruction in PostgreSQL. If a maintenance tick logs `receipt signer seed destruction pending`, check the signer volume and database. Later ticks retry the cleanup automatically.

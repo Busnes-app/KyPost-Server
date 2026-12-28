@@ -148,6 +148,12 @@ func TestServingRefusesWidenedRoles(t *testing.T) {
 		DO $$ BEGIN EXECUTE format('GRANT CONNECT ON DATABASE %I TO `+between+`', current_database()); END $$`); err != nil {
 		t.Fatal(err)
 	}
+	// The signer's schema, with the one right a hosted server needs in it.
+	if _, err := e.super.Exec(ctx, `CREATE SCHEMA kypost_receipt; GRANT USAGE ON SCHEMA kypost_receipt TO kypost_system;
+		CREATE TABLE kypost_receipt.receipt_verify_keys (kid TEXT, public_key BYTEA); CREATE TABLE kypost_receipt.receipt_target (id INT);
+		GRANT SELECT ON kypost_receipt.receipt_verify_keys TO kypost_system`); err != nil {
+		t.Fatal(err)
+	}
 	start := func() error {
 		dbbackend.SetURLsForTest(t, e.roleURL("kypost_system"), e.roleURL("kypost"))
 		return dbbackend.Check(ctx)
@@ -199,6 +205,22 @@ func TestServingRefusesWidenedRoles(t *testing.T) {
 			"not from provisioning: elsewhere: schema planted belongs to kypost"},
 		{`CREATE TYPE kypost_mail.planted AS ENUM (); ALTER TYPE kypost_mail.planted OWNER TO kypost`, `DROP TYPE kypost_mail.planted`,
 			"not from provisioning: elsewhere: type kypost_mail.planted belongs to kypost"},
+		{`GRANT INSERT ON kypost_receipt.receipt_verify_keys TO kypost_system`, `REVOKE INSERT ON kypost_receipt.receipt_verify_keys FROM kypost_system`,
+			"not from provisioning: elsewhere: table kypost_receipt.receipt_verify_keys is granted to kypost_system"},
+		{`GRANT SELECT ON kypost_receipt.receipt_verify_keys TO kypost_system WITH GRANT OPTION`, `REVOKE GRANT OPTION FOR SELECT ON kypost_receipt.receipt_verify_keys FROM kypost_system`,
+			"not from provisioning: elsewhere: table kypost_receipt.receipt_verify_keys is granted to kypost_system"},
+		{`GRANT UPDATE (public_key) ON kypost_receipt.receipt_verify_keys TO kypost_system`, `REVOKE UPDATE (public_key) ON kypost_receipt.receipt_verify_keys FROM kypost_system`,
+			"not from provisioning: elsewhere: column public_key of table kypost_receipt.receipt_verify_keys is granted to kypost_system"},
+		{`GRANT SELECT ON kypost_receipt.receipt_verify_keys TO kypost`, `REVOKE SELECT ON kypost_receipt.receipt_verify_keys FROM kypost`,
+			"not from provisioning: elsewhere: table kypost_receipt.receipt_verify_keys is granted to kypost"},
+		{`GRANT SELECT ON kypost_receipt.receipt_verify_keys TO PUBLIC`, `REVOKE SELECT ON kypost_receipt.receipt_verify_keys FROM PUBLIC`,
+			"not from provisioning: elsewhere: table kypost_receipt.receipt_verify_keys gives PUBLIC SELECT"},
+		{`GRANT CREATE ON SCHEMA kypost_receipt TO kypost_system`, `REVOKE CREATE ON SCHEMA kypost_receipt FROM kypost_system`,
+			"not from provisioning: elsewhere: schema kypost_receipt is granted to kypost_system"},
+		{`GRANT SELECT ON kypost_receipt.receipt_target TO kypost_system`, `REVOKE SELECT ON kypost_receipt.receipt_target FROM kypost_system`,
+			"not from provisioning: elsewhere: table kypost_receipt.receipt_target is granted to kypost_system"},
+		{`ALTER TABLE kypost_receipt.receipt_verify_keys OWNER TO kypost_system`, `ALTER TABLE kypost_receipt.receipt_verify_keys OWNER TO ` + super + `; GRANT SELECT ON kypost_receipt.receipt_verify_keys TO kypost_system`,
+			"not from provisioning: elsewhere: table kypost_receipt.receipt_verify_keys belongs to kypost_system"},
 		{`GRANT SELECT ON pg_catalog.pg_authid TO kypost`, `REVOKE SELECT ON pg_catalog.pg_authid FROM kypost`,
 			"not from provisioning: elsewhere: table pg_authid is granted to kypost"},
 		{`GRANT SET ON PARAMETER session_replication_role TO kypost`, `REVOKE SET ON PARAMETER session_replication_role FROM kypost`,
