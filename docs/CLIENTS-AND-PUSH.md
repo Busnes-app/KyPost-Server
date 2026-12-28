@@ -155,7 +155,10 @@ person and their sessions, but no app erases anything for it: the phones hear `s
 holds for a change here, by the person or an administrator, and for KyIdentity's
 `user.mfa_reset` and any logout with `ky_reason: "sign_in_again"`, in either order. A logout
 without that reason still revokes the phone, also when it comes later. One that was told
-`device_revoked` before keeps that answer.
+`device_revoked` before keeps that answer. KyIdentity's update can arrive late: if it says when the
+reset took place, a phone or browser whose person signed in with KyIdentity again after that stays
+signed in. On a self-hosted server a phone paired by code names no KyIdentity sign-in, so it has to be
+paired again.
 
 **Upgrading a server with several replicas:** stop every old one before the first new one starts,
 and do the same when you go back to an older version. The two don't mix, and nothing checks that:

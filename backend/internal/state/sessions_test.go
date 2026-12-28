@@ -21,7 +21,7 @@ func TestRevokeSeveralUsers(t *testing.T) {
 			}
 		}
 	}
-	seq, err := s.RevokeUserSessions(ctx, "one-a", users[:2]...)
+	seq, err := s.RevokeUserSessions(ctx, []string{"one-a"}, users[:2]...)
 	if err != nil {
 		t.Fatal(err)
 	}

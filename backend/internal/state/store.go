@@ -1069,9 +1069,8 @@ func (s *Store) GetOrCreateSubscriberID() (string, error) {
 // working device credential on an account the admin believed was secured.
 //
 // Rotating the subscriber ID invalidates every outstanding token at once: their
-// Sub no longer resolves to any account. It is safe to do here precisely
-// because revocation also deletes every paired device — the subscriber ID is a
-// pairing-time value, and nothing that survives revocation refers to it.
+// Sub no longer resolves to any account. The subscriber ID is a pairing-time
+// value: a paired device that a revocation keeps doesn't refer to it.
 func (s *Store) RotateSubscriberID() (previous string, err error) {
 	err = s.metaTx(true, func(m metaRW) error {
 		existing, err := m.get(metaSubscriberID)

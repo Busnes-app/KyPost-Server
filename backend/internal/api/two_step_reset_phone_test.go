@@ -250,7 +250,7 @@ func TestTwoStepResetOfAPhonePairedAgain(t *testing.T) {
 	srv, _, db := nativeMultiSSOServer(t)
 	alice := provisionMember(t, srv, db, "alice", orgA)
 	removed := qrTwinOf(t, srv, alice, "same-id")
-	if err := srv.revokeUserDevices(t.Context(), alice.ID, accessEnded); err != nil {
+	if err := srv.revokeUserDevices(t.Context(), alice.ID, accessEnded, nil); err != nil {
 		t.Fatal(err)
 	}
 	expectPhone(t, srv, "removed", removed, http.StatusUnauthorized, "device_revoked")

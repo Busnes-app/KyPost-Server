@@ -528,7 +528,7 @@ func TestRepairCleanupStopsBetweenAccounts(t *testing.T) {
 	if err := f.s.revokeNativeRecoveryCredentials(ctx, []users.User{f.native}, cancel); !errors.Is(err, context.Canceled) {
 		t.Fatalf("an ended repair went on: %v", err)
 	}
-	if err := f.s.revokeSharedCredentials(ctx, nil, ""); err != nil { // nobody: no statement, whatever ctx says
+	if err := f.s.revokeSharedCredentials(ctx, nil, "", nil); err != nil { // nobody: no statement, whatever ctx says
 		t.Fatal(err)
 	}
 	if w := gatedCall(t, f.s, f.nativeCookie, "GET", "/api/admin/mail-domain", "", ""); w.Code != 401 || devices() != 1 {
@@ -658,7 +658,7 @@ func TestRepairEndsWithItsEvidence(t *testing.T) {
 		}
 		return ok
 	}
-	if err := f.s.revokeSharedCredentials(ended, []string{f.native.ID}, ""); !errors.Is(err, context.Canceled) || !signedIn() {
+	if err := f.s.revokeSharedCredentials(ended, []string{f.native.ID}, "", nil); !errors.Is(err, context.Canceled) || !signedIn() {
 		t.Fatalf("sessions were ended after the end: %v", err)
 	}
 	// The end comes while the step waits for the sessions of a server that keeps them in memory.
@@ -670,7 +670,7 @@ func TestRepairEndsWithItsEvidence(t *testing.T) {
 	waiting, end := context.WithCancel(t.Context())
 	entered, result := make(chan struct{}), make(chan error, 1)
 	go func() {
-		result <- f.s.revokeUsersSessions(announce{waiting, entered}, []string{f.native.ID}, "")
+		result <- f.s.revokeUsersSessions(announce{waiting, entered}, []string{f.native.ID}, "", nil)
 	}()
 	<-entered // it has seen that the repair goes on
 	end()
@@ -679,7 +679,7 @@ func TestRepairEndsWithItsEvidence(t *testing.T) {
 		t.Fatalf("sessions were ended after a wait past the end: %v", err)
 	}
 	f.s.shared = kept
-	if err := f.s.revokeUserDevices(ended, f.native.ID, accessEnded); !errors.Is(err, context.Canceled) {
+	if err := f.s.revokeUserDevices(ended, f.native.ID, accessEnded, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("writes were begun after the end: %v", err)
 	}
 	store, err := state.OpenNative(f.s.userStateDir(f.native.ID), f.native.NativeMailboxSource)
