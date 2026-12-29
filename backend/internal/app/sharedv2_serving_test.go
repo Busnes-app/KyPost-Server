@@ -214,7 +214,7 @@ func runSharedCell(t *testing.T, e *sharedv2test.Env, instead func(d runDeps, de
 		box, err := mailbox.OpenExisting(filepath.Join(a.Dir(stateDir), "mailbox"), a.Owner, a.Limits, a.Source)
 		ck(err)
 		_, err = box.Import(ctx, mailbox.Receipt{Gateway: "gw", Delivery: "d-" + subject, Sender: "a@example.org", Recipients: []mailbox.Recipient{{Address: a.Address, Generation: 1}}},
-			strings.NewReader("From: a@example.org\r\nTo: "+a.Address+"\r\nSubject: "+subject+"\r\nDate: Mon, 01 Jun 2026 10:00:00 +0000\r\n\r\nhello\r\n"))
+			strings.NewReader("From: a@example.org\r\nTo: "+a.Address+"\r\nCc: b@example.org, c@example.org, d@example.org, e@example.org, f@example.org\r\nSubject: "+subject+"\r\nDate: Mon, 01 Jun 2026 10:00:00 +0000\r\n\r\nhello\r\n"))
 		ck(err)
 		_ = box.Close()
 	}
