@@ -2,6 +2,7 @@ package processor
 
 import (
 	"context"
+	"errors"
 	"net/mail"
 	"net/url"
 	"regexp"
@@ -283,6 +284,8 @@ func (p *Poller) flagAppImpersonation(ctx context.Context, uc userCtx, msg imapa
 					)
 					return false
 				}
+			} else if errors.Is(err, imapadapter.ErrOpenBusy) {
+				return false // deferred: the next pass decides
 			} else if err != nil {
 				p.log.Info("app-impersonation scan: raw fetch failed, treating as unauthenticated", "user_id", uc.id, "message_id", msg.ID, "error", err.Error())
 			}

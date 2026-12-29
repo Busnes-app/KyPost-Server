@@ -311,6 +311,9 @@ func (r *receivingRuntime) importObligationWithBatch(ctx context.Context, holder
 			owner = mailbox.Owner{Issuer: b.Issuer, Subject: b.Subject, Mailbox: m}
 		}
 	}
+	if owner.Mailbox == "" {
+		return false, nil // unbound since Obligations listed it, so there is nobody to take memory for
+	}
 	ctx, done, err := mailbox.Importing(ctx, owner, size)
 	if err != nil {
 		return true, err

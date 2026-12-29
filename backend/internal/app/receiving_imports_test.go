@@ -168,6 +168,19 @@ func TestLeasedImportLeavesALargeMessageForLater(t *testing.T) {
 	holdLargeMail(t)() // the import gave its memory back
 }
 
+// A mailbox that lost its part of a delivery after the delivery was listed has nothing to import.
+func TestLeasedImportPassesOverAnUnboundMailbox(t *testing.T) {
+	r, _ := importFixture(t, receivingOrgA)
+	deliver(t, r, "one", "one@example.test")
+	tried, err := r.importObligationWithBatch(t.Context(), "replica-a", ingress.Obligation{Gateway: receivingGateway, ID: "one"}, "unbound", nil)
+	if tried || err != nil {
+		t.Fatalf("tried %v: %v", tried, err)
+	}
+	if s := stateOf(t, r, receivingGateway, "one"); s != "pending" {
+		t.Fatalf("the delivery is %s", s)
+	}
+}
+
 func assignment(t *testing.T, r *receivingRuntime, u users.User) sso.NativeAssignment {
 	t.Helper()
 	a, _, err := r.life.NativeAssignment(u.NativeMailboxIssuer, u.SSOSub)

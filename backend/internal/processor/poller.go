@@ -208,6 +208,7 @@ type userCtx struct {
 	// subscriptions, notifications and sorter data. nil means store is it.
 	store   *state.Store
 	primary *state.Store
+	raw     *rawRead // of the message being handled; nil outside of that
 	// mailbox is the native mailbox ID notifications carry ("" for IMAP).
 	mailbox  string
 	mail     imapadapter.Client
@@ -1172,9 +1173,9 @@ func (p *Poller) passMailbox(u users.User, mailboxID string, imapConfigModTime t
 	if err != nil {
 		return passFailed, err
 	}
-	mailbox.Opened(ctx, textBytes(messages))
 	mailCache := p.warmMailCache(u.ID, a, messages)
-	headersNeeded, headersErr := p.loadBatchHeaders(ctx, &uc, messages)
+	headersNeeded, headersErr := p.loadBatchHeaders(ctx, &uc, messages) // reads the same messages again
+	mailbox.Opened(ctx, textBytes(messages))
 	res := p.processBatch(ctx, uc, messages, mailCache, headersNeeded, headersErr)
 	mailbox.Opened(ctx, 0)
 	if !p.mayAct(u.ID) {
@@ -1458,8 +1459,8 @@ func (p *Poller) loadBatchHeaders(ctx context.Context, uc *userCtx, messages []i
 	switch {
 	case err == nil:
 		uc.headers = headersByUID(headerLines)
-	case headersNeeded:
-		p.log.Error("fetch message headers failed; holding messages for header rules", "user_id", uc.id, "error_kind", imapadapter.ErrorKind(err))
+	case headersNeeded || errors.Is(err, imapadapter.ErrOpenBusy):
+		p.log.Error("fetch message headers failed; holding messages", "user_id", uc.id, "error_kind", imapadapter.ErrorKind(err))
 		headersErr = fmt.Errorf("fetch message headers: %w", err)
 	default:
 		p.log.Error("fetch message headers failed; pre-sort bulk check off this tick", "user_id", uc.id, "error_kind", imapadapter.ErrorKind(err))
@@ -1503,16 +1504,29 @@ func textBytes(messages []imapadapter.Message) (n int) {
 	return n
 }
 
-// openTries is how often rawMessage asks for a message there is no memory for.
-const openTries = 3
+// rawRead is the new message being handled as it is stored, read once for all that ask for it.
+// So a large one there is no memory for is known before anything is done that could not be done
+// again: it is deferred then.
+type rawRead struct {
+	raw  []byte
+	busy bool
+}
 
-// rawMessage reads a new message again. What asks for it does so once per message, so it waits
-// longer than one opening for the memory of a large one.
-func rawMessage(ctx context.Context, uc userCtx, uid int) (raw []byte, err error) {
-	for range openTries {
-		if raw, err = uc.mail.FetchRawMessage(ctx, "", uid); !errors.Is(err, imapadapter.ErrOpenBusy) {
-			break
-		}
+// rawMessage reads the new message uc is for as it is stored.
+func rawMessage(ctx context.Context, uc userCtx, uid int) ([]byte, error) {
+	if uc.raw == nil {
+		return uc.mail.FetchRawMessage(ctx, "", uid)
+	}
+	if uc.raw.busy {
+		return nil, imapadapter.ErrOpenBusy
+	}
+	if len(uc.raw.raw) > 0 {
+		return uc.raw.raw, nil
+	}
+	raw, err := uc.mail.FetchRawMessage(ctx, "", uid)
+	uc.raw.busy = errors.Is(err, imapadapter.ErrOpenBusy)
+	if err == nil {
+		uc.raw.raw = raw
 	}
 	return raw, err
 }
@@ -1566,7 +1580,7 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 			}
 		}
 		uc := uc
-		uc.claim = lease
+		uc.claim, uc.raw = lease, &rawRead{}
 		if _, notice := imapadapter.SentMailNotice(uc.mail, msg.Keywords); notice {
 			uc.sortsNothing()
 		}
@@ -1585,6 +1599,7 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 			if phish {
 				p.mirrorPhishKeyword(mailCache, msg)
 			}
+			phish = phish || hasPhishKeyword(msg.Keywords) // by a pass that deferred it
 			if p.orgGate == nil && harvestEnabled {
 				p.harvestAutocrypt(ctx, uc, msg, harvestSuppressed)
 			}
@@ -1593,7 +1608,14 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 			if !phish && (p.orgGate == nil || !msg.PGPEncrypted) {
 				p.outOfOfficeReply(ctx, uc, msg, ownAddress)
 			}
+			busy := uc.raw.busy
+			uc.raw = nil
 			mailbox.Opened(ctx, kept) // sorting can take a while
+			if busy {
+				// No memory for it now: the next pass does all of the above, uncounted.
+				res.deferredIDs = append(res.deferredIDs, msg.ID)
+				continue
+			}
 		}
 		// Messages already sorted at import (rules and labels applied in their
 		// storing transaction) skip header re-checks, embedding/LLM rate quota,
