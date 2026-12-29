@@ -325,7 +325,13 @@ var (
 
 func repairBackoffKey(issuer, subject string) string { return issuer + "\x00" + subject }
 
+// shouldBackoffRepair reports a refusal. A temporary error is none, even one that carries a
+// refusal too: that subject is asked again in the next pass, which only the minute or a new
+// directory event starts, so an outage makes no loop.
 func shouldBackoffRepair(err error) bool {
+	if sso.Temporary(err) {
+		return false
+	}
 	return errors.Is(err, sso.ErrNativeProvisioning) || errors.Is(err, tenancy.ErrNotServed)
 }
 

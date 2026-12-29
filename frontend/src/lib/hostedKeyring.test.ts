@@ -38,6 +38,7 @@ let user: PGPBootstrap;
 let binding: Record<string, unknown> | null;
 let failPqc: boolean;
 let failClient: boolean;
+let onWrite: () => void;
 let refusal: Error | null;
 
 vi.mock("../api/client", async (original) => ({
@@ -52,6 +53,7 @@ vi.mock("../api/client", async (original) => ({
       return b;
     }
     if (path === "/api/pgp/identity/client") {
+      onWrite();
       if (failClient) throw new Error("network");
       const info = await wasmEngine.inspect(body.publicKey as string);
       user = { ...user, hasIdentity: true, protection: "client", fingerprint: info.fingerprint, publicKey: body.publicKey as string, wrappedPrivateKey: body.wrapped as string, pgpRevision: 1 };
@@ -79,7 +81,7 @@ const loc = { origin: "https://mail.example.test", pathname: "/read", search: ""
 
 beforeEach(() => {
   vi.resetModules();
-  calls = []; binding = null; failPqc = false; failClient = false; refusal = null; engine.fails = false;
+  calls = []; binding = null; failPqc = false; failClient = false; onWrite = () => {}; refusal = null; engine.fails = false;
   seeds.clear(); kekRecord = undefined; store.clear(); loc.hash = ""; loc.replace.mockClear();
   user = { hasIdentity: false, protection: "", fingerprint: "", keyId: "", publicKey: "", keySource: "", createdAt: "", wrappedPrivateKey: "", unlockRequired: false,
     canDecryptServerSide: false, migrationAvailable: false, signerKeys: [], suggestedUserIDs: ["member@example.test"], displayName: "Member", pgpRevision: 0 };
@@ -441,6 +443,35 @@ describe("hosted keyring", () => {
       expect(calls.some((c) => c.path === "/api/pgp/identity/client")).toBe(false);
       expect(loc.replace).toHaveBeenCalledTimes(1);
     } finally { vi.useRealTimers(); }
+  });
+
+  it("stops as soon as a sign-out begins, and goes on if the person comes back", async () => {
+    const { mod } = await handoff();
+    pendingMailbox();
+    timers();
+    try {
+      const run = mod.bringUpHostedKeyring(SCOPE);
+      await vi.waitFor(() => expect(mod.keyringStatus()).toEqual(waiting));
+      mod.stopHostedSetup();
+      readyMailbox();
+      await pass(3000);
+      vi.useRealTimers();
+      await run;
+      expect(mod.keyringStatus()).toMatchObject({ status: "retry" });
+      expect(calls.some((c) => c.path === "/api/pgp/identity/client")).toBe(false);
+      expect(loc.replace).toHaveBeenCalledTimes(1);
+      await mod.retryHostedSetup(SCOPE); // the key it had is still there
+      expect(mod.keyringStatus()).toEqual({ status: "ready" });
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("starts no new sign-in when a write fails after a sign-out began", async () => {
+    const { mod } = await handoff();
+    failClient = true;
+    onWrite = mod.stopHostedSetup;
+    await mod.bringUpHostedKeyring(SCOPE);
+    expect(loc.replace).toHaveBeenCalledTimes(1);
+    expect(mod.keyringStatus()).toMatchObject({ status: "retry" });
   });
 
   it("restarts sign-in once when the first write itself fails, then stops on the retry screen", async () => {

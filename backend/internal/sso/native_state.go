@@ -76,12 +76,18 @@ func matchNativeAssignment(root string, u users.User, a NativeAssignment, ok boo
 		return ErrNativeProvisioning
 	case a.Source == u.NativeMailboxSource:
 		return nil
-	case a.Source != "" || !a.DesiredActive || !u.Active:
+	case a.Source != "" || !a.DesiredActive || !u.Active || a.refused():
 		return ErrNativeProvisioning
 	case u.Role == users.RoleAdmin && !a.LegacyMixedUse:
 		return ErrNativeAdministrator // administrators get no mailbox
 	}
 	return ErrNativeMailboxPending // the account is written, its storage not acknowledged yet
+}
+
+// refused reports a set-up that ended for the address the directory gave: only another address
+// changes that. The other failures, storage and a domain not verified yet, end by themselves.
+func (a NativeAssignment) refused() bool {
+	return a.Status == "failed" && a.Failure != "storage_conflict_or_unavailable" && a.Failure != "primary_domain_unavailable"
 }
 
 // held, when non-nil, is an open client's storage; see mailbox.Prepared.

@@ -19,7 +19,7 @@ import { onSignOutElsewhere } from "./lib/exportProgress";
 import { setContactSession } from "./lib/contactBook";
 import { KeyringLockedPage, KeyringRetryPage, MailboxWaitPage, forgetKeyring, useHostedKeyring } from "./components/HostedKeyring";
 import { dropPushSubscription, renewPushSubscription } from "./lib/browserPush";
-import { dropExportKey, EXPORT_PAGE, finishSignOutWipe, startHostedSignIn, wipeForSignOut } from "./lib/hostedKeyring";
+import { dropExportKey, EXPORT_PAGE, finishSignOutWipe, startHostedSignIn, stopHostedSetup, wipeForSignOut } from "./lib/hostedKeyring";
 import { attachArchiveReencryptWatcher } from "./lib/pgpArchiveReencrypt";
 import { LoginPage } from "./pages/LoginPage";
 import { ReauthGate, clearReauth } from "./components/ReauthGate";
@@ -603,6 +603,7 @@ export function App() {
 
   // This tab's mail and decrypted key close; the screen replaces the app.
   function closeForSignOut(screen: SignOutScreen) {
+    stopHostedSetup();
     clearPGPSession();
     chooseMailbox("");
     setSignOutState(screen);
