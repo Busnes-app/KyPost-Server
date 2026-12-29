@@ -1073,7 +1073,7 @@ func (s *Server) resolveSSOUserMode(w http.ResponseWriter, settings sso.SSOSetti
 		if s.multiTenant() && !exportOnly {
 			pending, err := s.mailboxOnItsWay(context.Background(), claims.Issuer, claims.Sub, org)
 			if err != nil {
-				s.logger.Error("a sign-in without an account could not be checked", "error", "organisation or directory state unreadable")
+				s.logger.Error("a sign-in without an account could not be checked", "error", "organisation or directory state unreadable or too old")
 				writeTryLater(w)
 				return users.User{}, err
 			}

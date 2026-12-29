@@ -1038,6 +1038,9 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	secure := isRequestSecure(r)
 	http.SetCookie(w, &http.Cookie{Name: "kypost_session", Value: "", Path: "/", Expires: time.Unix(0, 0), MaxAge: -1, HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode})
 	http.SetCookie(w, &http.Cookie{Name: "csrf_token", Value: "", Path: "/", Expires: time.Unix(0, 0), MaxAge: -1, HttpOnly: false, Secure: secure, SameSite: http.SameSiteLaxMode})
+	if _, err := r.Cookie(mailboxWaitCookie); err == nil {
+		setMailboxWait(w, "", -1)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

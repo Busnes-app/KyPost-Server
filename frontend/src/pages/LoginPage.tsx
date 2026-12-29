@@ -150,22 +150,26 @@ function SignInEntry(props: LoginPageProps) {
   useEffect(() => {
     if (!waiting) return;
     let timer = 0;
-    let stopped = false;
-    const until = Date.now() + MAILBOX_WAIT_MS;
+    const left = new AbortController();
+    // Of its own, so that a question nobody answers cannot keep the page waiting.
+    const deadline = window.setTimeout(() => setWaitOver(true), MAILBOX_WAIT_MS);
     const ask = async () => {
-      // A failed question is no answer: ask again.
-      const answer = await getJSON<{ state?: string } | null>("/api/auth/oidc/wait").catch(() => null);
-      if (stopped) return;
+      // A failed question is no answer: ask again. A server that doesn't know the question, as
+      // during an update, never answers it.
+      const answer = await getJSON<{ state?: string } | null>("/api/auth/oidc/wait", undefined, left.signal)
+        .catch((err: unknown) => err instanceof HttpError && err.status === 404 ? { state: "over" } : null);
+      if (left.signal.aborted) return;
       if (answer?.state === "changed") {
-        if (!await hostedSignIn() && !stopped) setWaitOver(true);
-      } else if (answer?.state === "over" || Date.now() >= until) {
+        window.clearTimeout(deadline);
+        if (!await hostedSignIn() && !left.signal.aborted) setWaitOver(true);
+      } else if (answer?.state === "over") {
         setWaitOver(true);
       } else {
         timer = window.setTimeout(() => void ask(), MAILBOX_ASK_MS);
       }
     };
     timer = window.setTimeout(() => void ask(), MAILBOX_ASK_MS);
-    return () => { stopped = true; window.clearTimeout(timer); };
+    return () => { left.abort(); window.clearTimeout(timer); window.clearTimeout(deadline); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [waiting, returnTo]);
 

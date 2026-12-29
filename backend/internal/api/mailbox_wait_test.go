@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso/ssotest"
 )
 
 const orgJustMade = "1a2b3c4d-0000-4000-8000-00000000000c"
@@ -151,7 +152,6 @@ func TestOnlySomebodyWithAMailboxOnItsWayWaits(t *testing.T) {
 		reason string // no_mailbox unless said
 	}{
 		"new person":    {org: orgA, waits: true},
-		"old list":      {org: orgA, waits: true, setup: func(t *testing.T, srv *Server) { agePoll(t, srv.tenancy, orgA, 48*time.Hour) }},
 		"staff":         {org: staffOrg, waits: true},
 		"suspended":     {org: orgA, setup: func(t *testing.T, srv *Server) { setOrg(t, srv.tenancy, orgA, "suspended", true, `{}`) }},
 		"being deleted": {org: orgA, setup: func(t *testing.T, srv *Server) { setOrg(t, srv.tenancy, orgA, "deletion_scheduled", true, `{}`) }},
@@ -211,6 +211,54 @@ func TestOnlySomebodyWithAMailboxOnItsWayWaits(t *testing.T) {
 				t.Errorf("an account was made: %+v", u)
 			}
 		})
+	}
+}
+
+// An organisation whose last known state is too old may be stopped by now: nobody waits on it. They
+// are asked to try again, which starts a read, and its answer counts.
+func TestAnOldOrganisationListIsReadBeforeAnybodyWaits(t *testing.T) {
+	for name, ask := range map[string]func(*testing.T, *Server, *ssotest.IdP, *http.Cookie){
+		"sign-in": func(t *testing.T, srv *Server, idp *ssotest.IdP, _ *http.Cookie) {
+			back := browserSignIn(t, srv, idp)
+			if got := ssoErrorOf(t, back); got != "1" || waitCookieOf(back) != nil || sessionCookieFrom(back) != nil {
+				t.Fatalf("sign-in on an old list: %q, wait cookie %v", got, waitCookieOf(back))
+			}
+		},
+		"waiting page": func(t *testing.T, srv *Server, _ *ssotest.IdP, cookie *http.Cookie) {
+			if rec := browserGet(srv, "/api/auth/oidc/wait", cookie); rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("a page that waits on an old list: %d %s", rec.Code, rec.Body)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv, idp, db := nativeMultiSSOServer(t)
+			hostMailDomain(t, srv, idp)
+			feed := suiteFeed(t, idp)
+			feed.set(0, listed(orgA, "suspended", 1000))
+			agePoll(t, srv.tenancy, orgA, 48*time.Hour)
+			idp.SetClaims(waitClaims(orgA))
+			cookie := sealedWait(t, srv, "alice", orgA, time.Now().Add(time.Minute))
+			ask(t, srv, idp, cookie)
+			srv.orgsSoonRuns.Wait()
+			if feed.reads() == 0 || orgRow(t, db, orgA).Status != "suspended" {
+				t.Fatalf("%d reads, organisation %+v", feed.reads(), orgRow(t, db, orgA))
+			}
+			if got := waitState(t, srv, cookie); got != "changed" {
+				t.Fatalf("state %q, want changed", got)
+			}
+		})
+	}
+}
+
+// Signing out takes the wait with it: the next person at this browser learns nothing from it.
+func TestSignOutEndsTheMailboxWait(t *testing.T) {
+	srv, _, _ := nativeMultiSSOServer(t)
+	req := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
+	req.AddCookie(sealedWait(t, srv, "alice", orgA, time.Now().Add(time.Minute)))
+	rec := httptest.NewRecorder()
+	srv.handleLogout(rec, req)
+	if c := waitCookieOf(rec); rec.Code != http.StatusOK || c == nil || c.Value != "" || c.MaxAge >= 0 {
+		t.Fatalf("sign-out: %d, wait cookie %+v", rec.Code, c)
 	}
 }
 

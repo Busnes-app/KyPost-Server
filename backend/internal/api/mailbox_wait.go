@@ -73,7 +73,10 @@ func (s *Server) mailboxOnItsWay(ctx context.Context, issuer, subject, org strin
 			s.readOrgsSoon()
 			return true, nil
 		}
-		if err := o.ServeErr(time.Now()); err != nil && !errors.Is(err, tenancy.ErrStale) {
+		if err := o.ServeErr(time.Now()); errors.Is(err, tenancy.ErrStale) {
+			s.readOrgsSoon() // it may be stopped by now: "try again later" until the list says
+			return false, err
+		} else if err != nil {
 			return false, nil
 		}
 	}
@@ -179,7 +182,7 @@ func (s *Server) handleMailboxWait(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case err != nil:
-		s.logger.Error("a waiting sign-in could not be checked", "error", "account, organisation or directory state unreadable")
+		s.logger.Error("a waiting sign-in could not be checked", "error", "account, organisation or directory state unreadable or too old")
 		writeTryLater(w)
 	case waiting:
 		writeJSON(w, http.StatusOK, map[string]any{"state": "waiting"})
