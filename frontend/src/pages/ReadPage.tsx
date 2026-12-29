@@ -1287,6 +1287,8 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   }
   const [searchIncomplete, setSearchIncomplete] = useState(false);
   const [searchLost, setSearchLost] = useState(0);
+  // Why the latest search has no answer: never shown as one that found nothing.
+  const [searchFailed, setSearchFailed] = useState("");
   const searchKey = searchQuery.trim() ? `${searchField}\n${searchQuery}` : "";
   const lastSearchKeyRef = useRef("");
   async function performSearch() {
@@ -1315,11 +1317,13 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
       replaceSearchResults((response.results ?? []).filter((item) => !movedDuringSearch.has(item.messageId)));
       setSearchIncomplete(response.incomplete === true);
       setSearchLost(response.lostNotSearched ?? 0);
+      setSearchFailed("");
       setSearchMode(true);
     } catch (e) {
       if (searchId !== searchIdRef.current) return;
-      const message = toErrorMessage(e, "search failed");
-      setActionError(message);
+      replaceSearchResults([]);
+      setSearchFailed(toErrorMessage(e, "search failed"));
+      setSearchMode(true);
     } finally {
       if (searchId === searchIdRef.current) {
         searchMovesRef.current = null;
@@ -2091,7 +2095,14 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
           </button>
       </div>
 
-      {searchMode ? (
+      {searchMode && searchFailed ? (
+        <div className="inbox-list-region">
+          <p className="notice notice-error" role="alert">
+            Search didn't finish: {searchFailed}{" "}
+            <button type="button" className="link-button" disabled={searching} onClick={() => void performSearch()}>Search again</button>
+          </p>
+        </div>
+      ) : searchMode ? (
         <div className="inbox-list-region">
           <div style={{ marginBottom: 8 }}>
             <p style={{ fontSize: "0.9rem", color: "var(--ink-weaker)" }}>

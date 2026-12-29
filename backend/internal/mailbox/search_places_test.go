@@ -3,6 +3,7 @@ package mailbox
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -83,32 +84,150 @@ func TestTextSearchesAreBounded(t *testing.T) {
 	}
 }
 
-// One message larger than a search batch is read at a time in the whole process.
-func TestLargeMessagesAreSearchedOneAtATime(t *testing.T) {
+// searchBytesHeld says whether a search holds or awaits a part of searchBytes.
+func searchBytesHeld() bool {
+	if searchBytes.TryAcquire(searchBytesMax) {
+		searchBytes.Release(searchBytesMax)
+		return false
+	}
+	return true
+}
+
+// All searches of the process together hold at most searchBytesMax of mail: a message larger than
+// a batch waits for the batches of others, and one larger than that is read with nothing beside it.
+func TestSearchesShareTheirMemory(t *testing.T) {
 	limit := searchTime
-	t.Cleanup(func() { searchTime = limit })
+	t.Cleanup(func() { searchTime, searchFetched = limit, nil })
+	limits := Limits{MessageBytes: 12 << 20, PayloadBytes: 40 << 20, Records: 100}
+	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, limits)
+	c, err := NewClient(s, "alice@example.test")
+	must(t, err)
+	large := func(size int) []byte {
+		return []byte("From: a@outside.test\r\nTo: alice@example.test\r\nSubject: large\r\n\r\n" + strings.Repeat(strings.Repeat("long ", 12)+"\r\n", size/60) + "needle\r\n")
+	}
+	importClient(t, s, "largest", large(searchBytesMax))
+	importClient(t, s, "large", large(searchBatchBytes))
+	small := importClient(t, s, "small", []byte("From: a@outside.test\r\nTo: alice@example.test\r\nSubject: small\r\n\r\nneedle\r\n"))
+
+	must(t, searchBytes.Acquire(t.Context(), searchBytesMax-searchBatchBytes)) // the batches of three others
+	searchTime = 200 * time.Millisecond
+	found, err := c.SearchMessages(t.Context(), "", "body", "needle", 10, 0)
+	if !errors.Is(err, imapadapter.ErrIncomplete) || len(found) != 1 || found[0].UID != small {
+		t.Fatalf("beside three other searches: %d found, %v", len(found), err)
+	}
+	searchBytes.Release(searchBytesMax - searchBatchBytes)
+
+	searchTime = time.Minute
+	alone := 0
+	searchFetched = func([]int64) {
+		if searchBytes.TryAcquire(1) {
+			searchBytes.Release(1)
+		} else {
+			alone++
+		}
+	}
+	for _, n := range []int{1, 2, 3, 10} { // 2 and 3: a large message fills the page
+		found, err = c.SearchMessages(t.Context(), "", "body", "needle", n, 0)
+		must(t, err)
+		if len(found) != min(n, 3) || searchBytesHeld() || len(bodySearches) != 0 {
+			t.Fatalf("limit %d: %d found, memory held %v, %d searches held", n, len(found), searchBytesHeld(), len(bodySearches))
+		}
+	}
+	if alone != 2 { // in the searches for 3 and 10
+		t.Fatalf("the largest message was read alone %d times", alone)
+	}
+}
+
+// A search whose browser went away, whose request ran out of time, or that used up its own time
+// gives back every place it holds or waits for, and the next search gets them at once.
+func TestEndedSearchGivesItsPlacesBack(t *testing.T) {
+	limit, wait := searchTime, searchWait
+	searchWait = 50 * time.Millisecond
+	t.Cleanup(func() { searchTime, searchWait, searchFetched = limit, wait, nil })
 	limits := Limits{MessageBytes: 12 << 20, PayloadBytes: 40 << 20, Records: 100}
 	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, limits)
 	c, err := NewClient(s, "alice@example.test")
 	must(t, err)
 	text := strings.Repeat(strings.Repeat("long ", 12)+"\r\n", searchBatchBytes/60)
 	importClient(t, s, "large", []byte("From: a@outside.test\r\nTo: alice@example.test\r\nSubject: large\r\n\r\n"+text+"needle\r\n"))
-	small := importClient(t, s, "small", []byte("From: a@outside.test\r\nTo: alice@example.test\r\nSubject: small\r\n\r\nneedle\r\n"))
 
-	largeSearches <- struct{}{} // another search reads a large message
-	searchTime = 200 * time.Millisecond
-	found, err := c.SearchMessages(t.Context(), "", "body", "needle", 10, 0)
-	if !errors.Is(err, imapadapter.ErrIncomplete) || len(found) != 1 || found[0].UID != small {
-		t.Fatalf("beside another large message: %d found, %v", len(found), err)
+	browser := func(ctx context.Context) (context.Context, func()) { return context.WithCancel(ctx) }
+	request := func(ctx context.Context) (context.Context, func()) {
+		ctx, stop := context.WithTimeout(ctx, 500*time.Millisecond)
+		return ctx, func() { <-ctx.Done(); stop() }
 	}
-	<-largeSearches
-
-	searchTime = time.Minute
-	for _, n := range []int{1, 2, 10} { // 2: the large message fills the page
-		found, err = c.SearchMessages(t.Context(), "", "body", "needle", n, 0)
-		must(t, err)
-		if len(found) != min(n, 2) || len(largeSearches) != 0 || len(bodySearches) != 0 {
-			t.Fatalf("limit %d: %d found, %d large and %d searches held", n, len(found), len(largeSearches), len(bodySearches))
+	for _, e := range []struct {
+		name  string
+		time  time.Duration
+		begin func(context.Context) (context.Context, func())
+		want  error
+	}{
+		{"the browser went away", time.Minute, browser, context.Canceled},
+		{"the request timed out", time.Minute, request, context.DeadlineExceeded},
+		{"the search used up its time", 500 * time.Millisecond, func(ctx context.Context) (context.Context, func()) {
+			return ctx, func() { time.Sleep(600 * time.Millisecond) }
+		}, imapadapter.ErrIncomplete},
+	} {
+		for _, waits := range []bool{false, true} { // for memory that others hold
+			t.Run(fmt.Sprintf("%s, waits %v", e.name, waits), func(t *testing.T) {
+				searchTime = e.time
+				ctx, end := e.begin(t.Context())
+				if waits {
+					must(t, searchBytes.Acquire(t.Context(), searchBytesMax))
+				} else {
+					searchFetched = func([]int64) {
+						if !searchBytesHeld() || len(bodySearches) != 1 || len(accountSearches) != 1 {
+							t.Errorf("reading with memory held %v, %d server and %d account places", searchBytesHeld(), len(bodySearches), len(accountSearches))
+						}
+						end()
+					}
+				}
+				answer := make(chan error, 1)
+				go func() {
+					_, err := c.SearchMessages(ctx, "", "body", "needle", 10, 0)
+					answer <- err
+				}()
+				if waits {
+					for len(bodySearches) == 0 {
+						time.Sleep(time.Millisecond)
+					}
+					end()
+				}
+				if err := <-answer; !errors.Is(err, e.want) {
+					t.Errorf("answered %v", err)
+				}
+				if waits {
+					searchBytes.Release(searchBytesMax)
+				}
+				if searchBytesHeld() || len(bodySearches) != 0 || len(accountSearches) != 0 {
+					t.Fatalf("memory held %v, %d server and %d account places are left over", searchBytesHeld(), len(bodySearches), len(accountSearches))
+				}
+				searchTime, searchFetched = time.Minute, nil
+				if found, err := c.SearchMessages(t.Context(), "", "body", "needle", 10, 0); err != nil || len(found) != 1 {
+					t.Fatalf("the next search: %d found, %v", len(found), err)
+				}
+			})
 		}
+	}
+}
+
+// A large message that has only HTML is searched in its HTML: with its text version it would be
+// over the size limit, and that failed the whole search.
+func TestSearchReadsLargeHTML(t *testing.T) {
+	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, Limits{MessageBytes: 24 << 20, PayloadBytes: 60 << 20, Records: 100})
+	html := func(end string, size int) []byte {
+		line := "<p>" + strings.Repeat("some text ", 6) + "</p>\r\n"
+		return []byte("From: a@example.test\r\nTo: alice@example.test\r\nSubject: large\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" +
+			strings.Repeat(line, size/len(line)) + "<p>" + end + "</p>\r\n")
+	}
+	importClient(t, s, "small", html("findable, small", 1<<10))
+	importClient(t, s, "middle", html("findable, middle", 2<<20))
+	importClient(t, s, "large", html("findable, large", 20<<20))
+	c, err := NewClient(s, "alice@example.test")
+	must(t, err)
+	got, err := c.SearchMessages(t.Context(), "", "body", "findable", 10, 0)
+	must(t, err)
+	if len(got) != 3 {
+		t.Fatalf("found %d of 3", len(got))
 	}
 }

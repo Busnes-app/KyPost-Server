@@ -347,10 +347,13 @@ func (s *Store) resolveMany(ctx context.Context, bodies []storedBody, limit int6
 	return out
 }
 
+// pageBatchBytes bounds the bodies readAhead reads together.
+const pageBatchBytes = 8 << 20
+
 // readAhead returns a reader of ids' bodies, asked for by index in ascending order with
 // the bytes the caller's budget has left. With object storage it reads up to four ahead at
 // once, so a page of bodies does not wait for one object after another, but never more than
-// searchBatchBytes or that budget together: a larger body is read alone, when it is asked
+// pageBatchBytes or that budget together: a larger body is read alone, when it is asked
 // for. Each body keeps its own error. After maxUnanswered reads without an answer it still
 // returns the bodies the rows hold. The shared layout reads the rows themselves together
 // too, up to the same bytes; today's layout without object storage reads one per call.
@@ -395,7 +398,7 @@ func (s *Store) readAhead(ctx context.Context, folder string, ids []int64, limit
 			if s.shared != nil {
 				if i >= rowsEnd {
 					held := total
-					for rowsEnd = i + 1; rowsEnd < len(ids) && held+sizes[ids[rowsEnd]] <= min(room, searchBatchBytes); rowsEnd++ {
+					for rowsEnd = i + 1; rowsEnd < len(ids) && held+sizes[ids[rowsEnd]] <= min(room, pageBatchBytes); rowsEnd++ {
 						held += sizes[ids[rowsEnd]]
 					}
 					var err error
@@ -406,7 +409,7 @@ func (s *Store) readAhead(ctx context.Context, folder string, ids []int64, limit
 				}
 				end = rowsEnd
 			}
-			for n < most && i+n < end && total+sizes[ids[i+n]] <= min(room, searchBatchBytes) {
+			for n < most && i+n < end && total+sizes[ids[i+n]] <= min(room, pageBatchBytes) {
 				total += sizes[ids[i+n]]
 				n++
 			}

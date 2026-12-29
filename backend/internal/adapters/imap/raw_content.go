@@ -158,18 +158,27 @@ func ParseRawContent(raw []byte) (ParsedContent, error) {
 // set is plainly right is read as it says, not guessed. MIMEWarnings leaves the guess's
 // warnings out; what admits, encrypts and sorts arriving mail uses ParseRawContent.
 func ParseStoredContent(raw []byte) (ParsedContent, error) {
-	return parseContent(raw, readDeclared)
+	return parseContent(raw, func(raw []byte) (*enmime.Envelope, error) { return readDeclared(raw) })
+}
+
+// ParseLargeStoredContent is ParseStoredContent for searching a large message: one that has only
+// HTML gets no text version. Making it takes ten times the size of the HTML, and both together
+// may be over the size limit.
+func ParseLargeStoredContent(raw []byte) (ParsedContent, error) {
+	return parseContent(raw, func(raw []byte) (*enmime.Envelope, error) {
+		return readDeclared(raw, enmime.DisableTextConversion(true))
+	})
 }
 
 // readDeclared parses raw without guessing the character set of the texts that name one, as
 // long as each name is certain to be right; else it guesses all. The guess compares each text
 // with every known character set, which was nearly all the work of a search.
-func readDeclared(raw []byte) (*enmime.Envelope, error) {
-	env, err := enmime.NewParser(enmime.DisableCharacterDetection(true)).ReadEnvelope(bytes.NewReader(raw))
+func readDeclared(raw []byte, options ...enmime.Option) (*enmime.Envelope, error) {
+	env, err := enmime.NewParser(append(options, enmime.DisableCharacterDetection(true))...).ReadEnvelope(bytes.NewReader(raw))
 	if err != nil || env.Root == nil || env.Root.BreadthMatchFirst(charsetInDoubt) == nil {
 		return env, err
 	}
-	return enmime.ReadEnvelope(bytes.NewReader(raw))
+	return enmime.NewParser(options...).ReadEnvelope(bytes.NewReader(raw))
 }
 
 // charsetInDoubt reports whether p is a text that names a character set, and is neither valid

@@ -14,7 +14,7 @@ vi.mock("../api/client", () => ({
   selectedMailboxId: () => "",
   postJSON: (url: string, body: unknown) => postJSON(url, body),
   downloadFile: vi.fn(),
-  toErrorMessage: (_e: unknown, fallback: string) => fallback
+  toErrorMessage: (e: unknown, fallback: string) => e instanceof Error ? e.message : fallback
 }));
 
 vi.mock("../api/pgp", () => ({ getPGPMessagePayload: vi.fn() }));
@@ -248,6 +248,31 @@ describe("ReadPage request ordering", () => {
       await type("");
       await wait(300);
       expect(signals()).toEqual([true, true]);
+    });
+
+    it("says that a search has no answer yet, not that nothing was found", async () => {
+      const busy = "too many searches are running; try again shortly";
+      const nothingFound = () => screen.queryByText(/^Found|^No emails match/);
+      routes["/api/mail/search"] = async (url) => {
+        if (query(url) === "older") throw new Error(busy);
+        return answers[query(url)] ?? { results: [] };
+      };
+      await type("old");
+      await enter();
+      await type("older");
+      await enter();
+      expect(screen.getByRole("alert").textContent).toContain(busy);
+      expect(nothingFound()).toBeNull();
+      expect(screen.queryByText("Old result")).toBeNull();
+
+      const again = deferred<unknown>();
+      routes["/api/mail/search"] = () => again.promise;
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Search again" })); });
+      expect(nothingFound()).toBeNull();
+      await act(async () => again.resolve(answers.older));
+      expect(searches()).toEqual(["old", "older", "older"]);
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(screen.getByText("Older result")).toBeTruthy();
     });
 
     it("searches again for a second Enter, and keeps the results", async () => {

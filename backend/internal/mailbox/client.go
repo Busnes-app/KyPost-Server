@@ -20,6 +20,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/receipt"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 	"github.com/jhillyerd/enmime/v2"
+	"golang.org/x/sync/semaphore"
 )
 
 // Client implements the existing mail interface over a permanent store.
@@ -564,15 +565,24 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit,
 		return nil, err
 	}
 	defer cancel()
-	large := false // this search holds largeSearches
-	freeLarge := func() {
-		if large {
-			runtime.GC() // reading one leaves about 200 MiB behind, too much for the next to add to
-			<-largeSearches
-			large = false
+	var held int64 // this search's part of searchBytes
+	free := func() {
+		if held > searchBatchBytes {
+			runtime.GC() // a large message leaves several times its size behind
 		}
+		searchBytes.Release(held)
+		held = 0
 	}
-	defer freeLarge()
+	defer free()
+	take := func(n int64) error {
+		free()
+		n = min(n, searchBytesMax)
+		if err := searchBytes.Acquire(ctx, n); err != nil {
+			return err
+		}
+		held = n
+		return nil
+	}
 	// ponytail: bounded full scan, no plaintext search index. Add an index only
 	// after representative storage tests; encrypted bodies are never decrypted.
 	for {
@@ -610,9 +620,11 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit,
 			need = append(need, m.ID)
 			sizes[m.ID] = m.Size
 		}
-		body := c.store.searchBodies(ctx, folder, need, sizes)
+		body := c.store.searchBodies(ctx, folder, need, sizes, take)
 		for i, m := range messages {
-			freeLarge()
+			if held > searchBatchBytes {
+				free() // others wait for it; nothing of it is left to read
+			}
 			if err := ctx.Err(); err != nil {
 				return stop(err)
 			}
@@ -623,14 +635,6 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit,
 			}
 			if unanswered == maxUnanswered && !found[i] {
 				continue
-			}
-			if sizes[m.ID] > searchBatchBytes {
-				select {
-				case largeSearches <- struct{}{}:
-					large = true
-				case <-ctx.Done():
-					return stop(ctx.Err())
-				}
 			}
 			raw, fetched, err := body(m.ID)
 			if errors.Is(err, errUnavailable) && ctx.Err() == nil {
@@ -669,15 +673,14 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit,
 	return out, incomplete
 }
 
-// A search through message texts holds up to searchBatchBytes of mail and its decoded copies,
-// about 14 MiB; a message of the largest size costs about 200 MiB. So one process runs four such
-// searches at once, two of them in the mailboxes of one account, and reads one message over
-// searchBatchBytes at a time: together under 240 MiB, however many are asked for.
+// Searching a message text needs several times its size in memory. So one process runs four such
+// searches at once, two of them in the mailboxes of one account, and together they hold at most
+// searchBytesMax of mail: a batch each, or one larger message and nothing beside it.
 // ponytail: fixed numbers, for a server with 512 MiB.
 var (
-	bodySearches  = make(chan struct{}, 4)
-	largeSearches = make(chan struct{}, 1)
-	searchWait    = 2 * time.Second // a variable for the tests
+	bodySearches = make(chan struct{}, 4)
+	searchBytes  = semaphore.NewWeighted(searchBytesMax)
+	searchWait   = 2 * time.Second // a variable for the tests
 
 	accountSearchesMu sync.Mutex
 	accountSearches   = map[Owner]*accountSearch{} // by Owner without Mailbox
@@ -750,7 +753,11 @@ func bodyMatches(raw []byte, field, query string, used *int64) (bool, error) {
 			}
 		}
 	}
-	p, err := imapadapter.ParseStoredContent(raw)
+	parse := imapadapter.ParseStoredContent
+	if len(raw) > searchBatchBytes {
+		parse = imapadapter.ParseLargeStoredContent
+	}
+	p, err := parse(raw)
 	if errors.Is(err, imapadapter.ErrMalformedMIME) {
 		return false, nil
 	}
@@ -766,7 +773,10 @@ func bodyMatches(raw []byte, field, query string, used *int64) (bool, error) {
 
 // searchBatchBytes bounds one batched search fetch (a larger message
 // comes alone).
-const searchBatchBytes = 8 << 20
+const searchBatchBytes = 2 << 20
+
+// searchBytesMax bounds what all searches of the process hold; a larger message takes all of it.
+const searchBytesMax = 4 * searchBatchBytes
 
 // searchFetched, when set by a test, sees every search body fetch.
 var searchFetched func(ids []int64)
@@ -775,9 +785,9 @@ var searchFetched func(ids []int64)
 // any other ID reads as absent. With object storage or shared_v2 it reads the
 // next messages up to searchBatchBytes together (rawMany), so a search does not
 // wait for one object after another; otherwise one message per call. A page
-// never holds more than that. A body that cannot be read is an error only when its message
+// never holds more than that, and take grants their size before they are read. A body that cannot be read is an error only when its message
 // is reached: a page may be full before.
-func (s *Store) searchBodies(ctx context.Context, folder string, ids []int64, sizes map[int64]int64) func(id int64) ([]byte, bool, error) {
+func (s *Store) searchBodies(ctx context.Context, folder string, ids []int64, sizes map[int64]int64, take func(int64) error) func(id int64) ([]byte, bool, error) {
 	var batch map[int64]bodyResult
 	return func(id int64) ([]byte, bool, error) {
 		if r, ok := batch[id]; ok {
@@ -791,6 +801,9 @@ func (s *Store) searchBodies(ctx context.Context, folder string, ids []int64, si
 		for (s.shared != nil || s.objects != nil) && n < len(ids) && total+sizes[ids[n]] <= searchBatchBytes {
 			total += sizes[ids[n]]
 			n++
+		}
+		if err := take(total); err != nil {
+			return nil, false, err
 		}
 		if searchFetched != nil {
 			searchFetched(ids[:n])
