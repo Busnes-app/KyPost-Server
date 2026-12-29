@@ -456,6 +456,20 @@ func turnsFor(pool *pgxpool.Pool) *turns {
 	return t.(*turns)
 }
 
+// acquire borrows a connection from pool in its turn. While a server runs, nothing may take one
+// from the pool past the turns: a fence holder that waits for its turn would lose it.
+func acquire(ctx context.Context, pool *pgxpool.Pool) (c *pgxpool.Conn, release func(), err error) {
+	turns := turnsFor(pool)
+	if err := turns.take(ctx); err != nil {
+		return nil, nil, err
+	}
+	if c, err = pool.Acquire(ctx); err != nil {
+		turns.give()
+		return nil, nil, err
+	}
+	return c, func() { c.Release(); turns.give() }, nil
+}
+
 // QueueReset adds the full reset a release sends to the end of b, for a borrow that wants no round
 // trip of its own for it. It reports false when c is no connection of a pool here.
 func QueueReset(b *pgx.Batch, c *pgx.Conn) bool {
@@ -504,16 +518,11 @@ func WithCleanReadOnlyPGX(ctx context.Context, pool *pgxpool.Pool, fn func(conte
 		return timedOut(err)
 	}
 	defer freeSlot()
-	turns := turnsFor(pool)
-	if err := turns.take(wait); err != nil {
-		return timedOut(err)
-	}
-	defer turns.give()
-	pc, err := pool.Acquire(wait)
+	pc, release, err := acquire(wait, pool)
 	if err != nil {
 		return timedOut(err)
 	}
-	defer pc.Release()
+	defer release()
 	clean, err := fn(ctx, pc.Conn())
 	if clean && err == nil {
 		if v, ok := connStates.Load(pc.Conn()); ok {

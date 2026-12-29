@@ -6,6 +6,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func take(t *testing.T, s *Slots, org string) (func(), error) {
@@ -148,5 +150,38 @@ func TestTurnsUnderCancellation(t *testing.T) {
 	all.Wait()
 	if s.all.free != s.n || len(s.all.queue[0])+len(s.all.queue[1]) != 0 || len(s.orgs) != 0 {
 		t.Fatal("slots leaked", s.all.free, s.all.queue, s.orgs)
+	}
+}
+
+// Questions about a commit and the clean-up of marks wait for their turn too: a connection taken
+// past the turns is one that a fence holder waits for. No server listens here, so whoever gets as
+// far as the pool gets a refusal and not the end of its context.
+func TestMarksWaitForTheirTurn(t *testing.T) {
+	pool, err := pgxpool.New(t.Context(), "postgres://nobody@127.0.0.1:1/none?pool_max_conns=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	asks := map[string]func(context.Context) error{
+		"the question": func(ctx context.Context) error { _, err := markStored(ctx, pool, "mark"); return err },
+		"the clean-up": func(ctx context.Context) error { return PruneMarks(ctx, pool) },
+	}
+	turns := turnsFor(pool)
+	for name, ask := range asks {
+		if err := turns.take(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		if err := ask(ctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("%s did not wait: %v", name, err)
+		}
+		cancel()
+		turns.give()
+		if err := ask(t.Context()); err == nil || errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("%s in its turn: %v", name, err)
+		}
+		if turns.free != 1 {
+			t.Errorf("%s left %d turns, want 1", name, turns.free)
+		}
 	}
 }

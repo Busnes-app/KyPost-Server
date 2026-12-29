@@ -11,7 +11,7 @@ type firstKey struct{}
 // First marks ctx as the work of a fence holder (state.HoldFences). Everybody who wants that
 // fence waits for its holder, so the holder's next transaction slot and connection come before
 // those of callers that hold none. Fence sessions are at most a quarter of the pool, so holders
-// are few and the others' turn still comes.
+// are few and the others' turn still comes. The question what became of a commit goes first too.
 func First(ctx context.Context) context.Context { return context.WithValue(ctx, firstKey{}, true) }
 
 // SameTurn is a fresh context with ctx's place in the queue and nothing else of it: for a step
