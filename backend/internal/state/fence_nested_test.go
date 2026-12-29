@@ -229,3 +229,37 @@ func TestStalledNestedReleaseIsBoundedAndEndsOwnership(t *testing.T) {
 		t.Fatal("a fence left held did not end ownership", context.Cause(owned))
 	}
 }
+
+// With every connection taken, the next one goes to the holder of a fence, before callers that
+// waited longer: whoever wants that fence waits for its holder.
+func TestFenceHolderBorrowsFirst(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	a, _ := twoReplicas(t)
+	owned, release, err := a.HoldFences(t.Context(), []Fence{{Name: vol.FenceNativeDomains, Shared: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	giveOne := dbbackend.FillPoolForTest(t, 0)
+	served := make(chan string, 4)
+	ask := func(ctx context.Context, who string) {
+		go func() {
+			var one int
+			if err := a.db.QueryRowContext(ctx, `SELECT 1`).Scan(&one); err != nil {
+				who += ": " + err.Error()
+			}
+			served <- who
+		}()
+		time.Sleep(50 * time.Millisecond) // it queues
+	}
+	for range 3 {
+		ask(t.Context(), "another")
+	}
+	ask(owned, "the holder")
+	giveOne()
+	for i := range 4 {
+		if who := <-served; (who == "the holder") != (i == 0) {
+			t.Fatal("served", i, who)
+		}
+	}
+}

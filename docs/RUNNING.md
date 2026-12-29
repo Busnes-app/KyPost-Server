@@ -561,8 +561,9 @@ from 0 to `KYPOST_DATABASE_POOL_SIZE`), bursts up to `KYPOST_DATABASE_POOL_SIZE`
 and closes idle burst connections above the warm floor after 5 minutes while leaving PgBouncer
 session-pool headroom for other pods and rolling upgrades. Every store borrows
 one per statement or transaction. Role, backup and pairing locks and fence sessions borrow
-from the same pool, with fence sessions capped at a quarter of it; transactions take at most half, so single
-statements retain headroom in a suitably sized pool. Native admission can hold three
+from the same pool, with fence sessions capped at a quarter of it; transactions take at most half. A fence
+holder's next connection comes before those of callers that hold no fence. A fence held for more
+than a second is logged as `fences held for long`, with its kind and the operation. Native admission can hold three
 runtime sessions, a directory fence and an authority transaction while reading a
 document, so six connections are its startup floor, not a concurrent-load guarantee.
 Keep the default 16 and qualify the configured workload; include rollout overlap.

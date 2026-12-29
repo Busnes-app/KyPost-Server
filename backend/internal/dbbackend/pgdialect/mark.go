@@ -186,8 +186,7 @@ func (c *conn) settle(err error, mark string) error {
 	}
 	c.freeSlot()
 	if c.inner != nil {
-		_ = c.inner.Close()
-		c.inner = nil
+		_ = c.giveBack()
 	}
 	return Settle(c.c.pool, err, mark)
 }

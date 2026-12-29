@@ -516,3 +516,45 @@ func FailBorrowForTest(t testing.TB) (fail func(n int32), failed func() bool) {
 	}))
 	return left.Store, func() bool { return left.Swap(0) <= 0 }
 }
+
+// FillPoolForTest borrows every free connection of the shared pool but free, until the test ends.
+// The returned func gives one back.
+func FillPoolForTest(t testing.TB, free int) (giveOne func()) {
+	t.Helper()
+	RequirePostgres(t)
+	db, err := Pool("", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var held []*sql.Conn
+	giveOne = func() {
+		if len(held) == 0 {
+			t.Fatal("the test holds no connection")
+		}
+		_ = held[len(held)-1].Close()
+		held = held[:len(held)-1]
+	}
+	t.Cleanup(func() {
+		for len(held) > 0 {
+			giveOne()
+		}
+	})
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		c, err := db.Conn(ctx)
+		if err == nil {
+			if _, err = c.ExecContext(ctx, `SELECT 1`); err != nil {
+				_ = c.Close()
+			}
+		}
+		cancel()
+		if err != nil {
+			break
+		}
+		held = append(held, c)
+	}
+	for range free {
+		giveOne()
+	}
+	return giveOne
+}

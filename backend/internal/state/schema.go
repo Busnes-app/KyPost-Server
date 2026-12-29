@@ -1,6 +1,7 @@
 package state
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -748,7 +749,14 @@ const (
 // OpenReadOnly inspects an existing bootstrapped database without migrations,
 // imports, metadata writes or creating instance storage. SQLite may maintain
 // existing live WAL shared-memory companions, as for other advisory inspectors.
-func OpenReadOnly(baseDir string) (*Store, error) {
+//
+// A caller that may hold a fence passes its context: the reads keep the holder's place in the
+// queue for connections. The end of that context does not stop them.
+func OpenReadOnly(baseDir string, holder ...context.Context) (*Store, error) {
+	ctx := context.Background()
+	if len(holder) > 0 {
+		ctx = dbbackend.SameTurn(holder[0])
+	}
 	if s, shared, err := openTenant(baseDir, false); err != nil {
 		return nil, errors.New("existing instance state unavailable")
 	} else if shared {
@@ -762,7 +770,7 @@ func OpenReadOnly(baseDir string) (*Store, error) {
 		return nil, errors.New("existing instance state unavailable")
 	}
 	if pg {
-		if db, err = dbbackend.Open(path, dbbackend.Options{Kind: Kind, ReadOnly: true}); err != nil {
+		if db, err = dbbackend.Open(path, dbbackend.Options{Kind: Kind, ReadOnly: true, Context: ctx}); err != nil {
 			return nil, errors.New("existing instance state unavailable")
 		}
 	} else {
@@ -777,8 +785,8 @@ func OpenReadOnly(baseDir string) (*Store, error) {
 		db.SetMaxOpenConns(1)
 	}
 	var source string
-	if err = db.QueryRow("SELECT value FROM meta WHERE key='mail_source'").Scan(&source); err == nil {
-		rows, e := db.Query("SELECT id,action FROM backup_audit LIMIT 0")
+	if err = db.QueryRowContext(ctx, "SELECT value FROM meta WHERE key='mail_source'").Scan(&source); err == nil {
+		rows, e := db.QueryContext(ctx, "SELECT id,action FROM backup_audit LIMIT 0")
 		err = e
 		if rows != nil {
 			_ = rows.Close()

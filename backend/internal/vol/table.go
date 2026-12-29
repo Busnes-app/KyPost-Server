@@ -248,6 +248,15 @@ func (t *Table) write(ctx context.Context, path string, body []byte, rev, limit 
 	if !t.snapshot && own != "" {
 		txCtx = pgdialect.ScopedWrite(ctx, pgdialect.VolOwner.Key(own))
 	}
+	// orgFor may read on a connection of its own, so it is asked before the transaction holds
+	// one: writes that each wait for a second connection can empty the pool for each other. The
+	// account row, locked below, has the last word on it.
+	var org string
+	if own != "" {
+		if org, err = t.orgFor(ctx, own); err != nil {
+			return 0, err
+		}
+	}
 	tx, err := t.db.BeginTx(txCtx, nil)
 	if err != nil {
 		return 0, err
@@ -298,12 +307,7 @@ func (t *Table) write(ctx context.Context, path string, body []byte, rev, limit 
 			return 0, ErrDirectoryFull
 		}
 	}
-	var org string
 	if own != "" {
-		org, err = t.orgFor(ctx, own)
-		if err != nil {
-			return 0, err
-		}
 		if !t.snapshot {
 			var record []byte
 			if err := tx.QueryRowContext(ctx, `SELECT record FROM accounts WHERE id=? FOR KEY SHARE`, own).Scan(&record); err != nil {

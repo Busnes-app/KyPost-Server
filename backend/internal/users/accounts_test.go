@@ -780,3 +780,24 @@ func TestLinkedSubjects(t *testing.T) {
 		check(t, b, nil, map[string]bool{})
 	})
 }
+
+// Looking at accounts keeps no connection for what the caller does with them: with one free
+// connection the action can still borrow it.
+func TestAccountSnapshotIsOverBeforeItsAction(t *testing.T) {
+	a, b, _ := accountStores(t)
+	u, err := a.CreateSSOUser("looked-at", RoleUser, "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbbackend.FillPoolForTest(t, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := a.accountSnapshotByIDs(ctx, []string{u.ID}, true, func(seen []User) error {
+		if len(seen) != 1 || seen[0].ID != u.ID {
+			t.Error("the snapshot shows", seen)
+		}
+		return b.accountSnapshotByIDs(ctx, []string{u.ID}, true, func([]User) error { return nil })
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

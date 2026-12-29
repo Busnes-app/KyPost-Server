@@ -9,11 +9,14 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 	"io"
 	"maps"
+	mathrand "math/rand/v2"
 	"net"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,6 +33,43 @@ const NativeDomainsFile = "native-domains.json"
 // nativeProofReuse is how much of a saved five-minute proof must remain for
 // VerifyDomain to return it rather than rewrite the set.
 const nativeProofReuse = 4 * time.Minute
+
+// nativeProofMargin is how much of a saved proof must remain for VerifyDomain to return it
+// while another caller renews it: twice the 30 seconds a send, a local delivery or a set-up may
+// take after the proof. Below it every caller renews. Whoever uses a proof still compares it
+// with the set under the fence (CurrentProof).
+const nativeProofMargin = time.Minute
+
+// nativeRenewalWait bounds an early renewal's wait for the fence: sends that come after an
+// exclusive waiter queue behind it.
+const nativeRenewalWait = 3 * time.Second
+
+// proofRenewal lets one caller per process renew a domain's proof early. due is how much of the
+// proof is left when the next early renewal starts; it differs between processes, so whichever
+// comes first renews for all of them.
+type proofRenewal struct {
+	running sync.Mutex
+	due     atomic.Int64
+}
+
+// proofRenewals holds one proofRenewal per set and configured domain.
+var proofRenewals sync.Map
+
+func proofRenewalOf(path, domain string) *proofRenewal {
+	r := &proofRenewal{}
+	r.renewed()
+	held, _ := proofRenewals.LoadOrStore(path+"\x00"+domain, r)
+	return held.(*proofRenewal)
+}
+
+func (r *proofRenewal) renewed() { r.due.Store(int64(nativeProofReuse - mathrand.N(time.Minute))) }
+
+// failed starts the next attempt 10 to 20 seconds later.
+func (r *proofRenewal) failed(left time.Duration) {
+	r.due.Store(int64(left - 10*time.Second - mathrand.N(10*time.Second)))
+}
+
+func (d NativeDomain) proofLeft() time.Duration { return time.Until(time.Unix(d.VerifiedUntil, 0)) }
 
 const legacyNativeDomainFile = "native-domain.json"
 
@@ -500,7 +540,8 @@ func (s *NativeDomainStore) Verify(ctx context.Context) (NativeDomain, error) {
 
 // VerifyDomain refreshes one domain's proof. It fences only on that domain,
 // so re-verifying one domain never invalidates proofs of the others.
-func (s *NativeDomainStore) VerifyDomain(ctx context.Context, domain string) (NativeDomain, error) {
+func (s *NativeDomainStore) VerifyDomain(ctx context.Context, domain string) (result NativeDomain, err error) {
+	caller := ctx
 	ctx, lockCancel := context.WithTimeout(ctx, 30*time.Second)
 	defer lockCancel()
 	set, err := s.ReadSet()
@@ -535,8 +576,26 @@ func (s *NativeDomainStore) VerifyDomain(ctx context.Context, domain string) (Na
 	}
 	// Fresh evidence agreeing with a proof saved within the last minute needs
 	// no write; every fence still compares it under the lock (CurrentProof).
-	if match && d.Established && d.VerifiedUntil-time.Now().Unix() >= int64(nativeProofReuse.Seconds()) {
-		return d, nil
+	// After that one caller renews and the others go on with the proof while
+	// enough of it is left: an exclusive waiter holds up every send behind it.
+	before := d
+	if left := d.proofLeft(); match && d.Established && left >= nativeProofMargin {
+		renewal := proofRenewalOf(s.path, domain)
+		if left >= nativeProofReuse || left >= time.Duration(renewal.due.Load()) || !renewal.running.TryLock() {
+			return d, nil
+		}
+		defer renewal.running.Unlock()
+		defer func() {
+			if err == nil {
+				renewal.renewed()
+				return
+			}
+			renewal.failed(before.proofLeft())
+			if Temporary(err) && caller.Err() == nil && before.proofLeft() >= nativeProofMargin {
+				result, err = before, nil
+			}
+		}()
+		ctx = vol.WithLockDeadline(ctx, time.Now().Add(nativeRenewalWait))
 	}
 	ctx, release, err := vol.Lock(ctx, s.path, vol.FenceNativeDomains, vol.Gated)
 	if err != nil {
@@ -547,7 +606,6 @@ func (s *NativeDomainStore) VerifyDomain(ctx context.Context, domain string) (Na
 		return NativeDomain{}, err
 	}
 	doc := vol.OpenDocument(s.path)
-	var result NativeDomain
 	err = vol.Retry(func() error {
 		var attemptErr error
 		result, attemptErr = func() (NativeDomain, error) {
@@ -562,6 +620,13 @@ func (s *NativeDomainStore) VerifyDomain(ctx context.Context, domain string) (Na
 			if cur.Domain != d.Domain || cur.Issuer != d.Issuer || cur.Token != d.Token || cur.ExpiresAt != d.ExpiresAt ||
 				!cur.Established && cur.ExpiresAt <= time.Now().Unix() {
 				return cur, ErrNativeDomain
+			}
+			if match && before.VerifiedUntil != 0 && cur.VerifiedUntil == 0 {
+				// Cleared since this caller read the set, so its answer may be the older one.
+				return cur, ErrNativeDomain
+			}
+			if match && cur.Established && cur.proofLeft() >= nativeProofReuse {
+				return cur, nil // renewed while this caller waited
 			}
 			wasProven := cur.Established && cur.VerifiedUntil != 0
 			d = cur

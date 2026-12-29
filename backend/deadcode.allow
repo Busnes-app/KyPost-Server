@@ -85,8 +85,9 @@ github.com/Busnes-app/kypost-server/backend/internal/dbbackend.IsolateForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.KindsForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.KnowFixedDDLForTest
 
-# Fails one borrow from the pool for other packages' tests; panics outside a test
-# binary.
+# Fails one borrow from the pool, or leaves only a few connections in it, for other
+# packages' tests; the first panics outside a test binary.
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.FillPoolForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.FailBorrowForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect.BorrowFaultForTest
 

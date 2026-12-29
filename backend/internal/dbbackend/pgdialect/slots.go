@@ -31,23 +31,25 @@ func OrgFrom(ctx context.Context) string {
 
 // Slots is a semaphore of n slots in which one org holds at most max(1, n/2).
 type Slots struct {
-	all  chan struct{}
+	n    int
+	all  *turns
 	mu   sync.Mutex
 	orgs map[string]*orgSlots
 }
 
 type orgSlots struct {
-	ch    chan struct{}
+	turns *turns
 	users int
 }
 
 // NewSlots is a semaphore of max(1, n) slots.
 func NewSlots(n int) *Slots {
-	return &Slots{all: make(chan struct{}, max(1, n)), orgs: map[string]*orgSlots{}}
+	n = max(1, n)
+	return &Slots{n: n, all: newTurns(n), orgs: map[string]*orgSlots{}}
 }
 
 // Cap is the number of slots.
-func (s *Slots) Cap() int { return cap(s.all) }
+func (s *Slots) Cap() int { return s.n }
 
 // Take waits until ctx ends for the org's share (OrgFrom(ctx)) and then a global slot. The
 // returned release frees both once; it is nil on error.
@@ -58,30 +60,26 @@ func (s *Slots) Take(ctx context.Context) (release func(), err error) {
 		s.mu.Lock()
 		mine = s.orgs[org]
 		if mine == nil {
-			mine = &orgSlots{ch: make(chan struct{}, max(1, cap(s.all)/2))}
+			mine = &orgSlots{turns: newTurns(max(1, s.n/2))}
 			s.orgs[org] = mine
 		}
 		mine.users++
 		s.mu.Unlock()
-		select {
-		case mine.ch <- struct{}{}:
-		case <-ctx.Done():
+		if err := mine.turns.take(ctx); err != nil {
 			s.leave(org, mine, false)
-			return nil, ctx.Err()
+			return nil, err
 		}
 	}
-	select {
-	case s.all <- struct{}{}:
-	case <-ctx.Done():
+	if err := s.all.take(ctx); err != nil {
 		if mine != nil {
 			s.leave(org, mine, true)
 		}
-		return nil, ctx.Err()
+		return nil, err
 	}
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			<-s.all
+			s.all.give()
 			if mine != nil {
 				s.leave(org, mine, true)
 			}
@@ -91,7 +89,7 @@ func (s *Slots) Take(ctx context.Context) (release func(), err error) {
 
 func (s *Slots) leave(org string, mine *orgSlots, held bool) {
 	if held {
-		<-mine.ch
+		mine.turns.give()
 	}
 	s.mu.Lock()
 	if mine.users--; mine.users == 0 {

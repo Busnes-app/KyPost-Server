@@ -3,6 +3,7 @@ package pgdialect
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 )
@@ -50,8 +51,8 @@ func TestSlotsOrgShare(t *testing.T) {
 	quiet()
 	none()
 	held[1]()
-	if len(s.all) != 0 || len(s.orgs) != 0 {
-		t.Fatalf("slots leaked: %d held, %d orgs", len(s.all), len(s.orgs))
+	if s.all.free != s.n || len(s.orgs) != 0 {
+		t.Fatalf("slots leaked: %d held, %d orgs", s.n-s.all.free, len(s.orgs))
 	}
 }
 
@@ -65,5 +66,87 @@ func TestTrackBusy(t *testing.T) {
 	MarkBusy(ctx)
 	if !busy() {
 		t.Fatal("mark not seen")
+	}
+}
+
+// Work marked First gets the next free slot before those who came earlier; each kind is served in
+// its order, and a wait that ends leaves nothing behind.
+func TestTurnsServeFenceHoldersFirst(t *testing.T) {
+	s := NewSlots(1)
+	hold, err := s.Take(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	waiting := func() int {
+		s.all.mu.Lock()
+		defer s.all.mu.Unlock()
+		return len(s.all.queue[0]) + len(s.all.queue[1])
+	}
+	quit, cancel := context.WithCancel(context.Background())
+	order, gone := make(chan string, 4), make(chan error, 2)
+	n := 0
+	queue := func(ctx context.Context, name string) {
+		go func() {
+			release, err := s.Take(ctx)
+			if err != nil {
+				gone <- err
+				return
+			}
+			order <- name
+			release()
+		}()
+		for n++; waiting() != n; time.Sleep(time.Millisecond) {
+		}
+	}
+	ctx := context.Background()
+	queue(quit, "gone")
+	queue(ctx, "other 1")
+	queue(ctx, "other 2")
+	queue(First(quit), "gone first")
+	queue(First(ctx), "first 1")
+	queue(SameTurn(First(quit)), "first 2") // it outlives its caller, in the same place
+	cancel()
+	for range 2 {
+		if err := <-gone; !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	}
+	hold()
+	for _, want := range []string{"first 1", "first 2", "other 1", "other 2"} {
+		if got := <-order; got != want {
+			t.Fatalf("%s came when %s should have", got, want)
+		}
+	}
+	if r, err := take(t, s, ""); err != nil {
+		t.Fatal("a slot leaked", err)
+	} else {
+		r()
+	}
+	if isFirst(SameTurn(ctx)) || isFirst(ctx) {
+		t.Fatal("an unmarked context comes first")
+	}
+}
+
+// Waits that end just as their turn comes lose no slot.
+func TestTurnsUnderCancellation(t *testing.T) {
+	s := NewSlots(3)
+	var all sync.WaitGroup
+	for i := range 24 {
+		all.Go(func() {
+			for j := range 200 {
+				ctx, cancel := context.WithTimeout(WithOrg(context.Background(), []string{"", "a", "b"}[i%3]), time.Duration(j%40)*time.Microsecond)
+				if i%4 == 0 {
+					ctx = First(ctx)
+				}
+				if release, err := s.Take(ctx); err == nil {
+					release()
+				}
+				cancel()
+			}
+		})
+	}
+	all.Wait()
+	if s.all.free != s.n || len(s.all.queue[0])+len(s.all.queue[1]) != 0 || len(s.orgs) != 0 {
+		t.Fatal("slots leaked", s.all.free, s.all.queue, s.orgs)
 	}
 }

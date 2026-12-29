@@ -8,7 +8,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -37,10 +39,10 @@ var fenceOrder = []string{"org", "settings", "native-domains", "sso", "sso-lifec
 // fencePools holds one handle for fence sessions per schema, shared by every Store in the
 // process. Only a successful open is kept, and a handle is never closed: it keeps no idle
 // connection. A held fence keeps its connection, borrowed from the process's shared pool, for
-// the whole section, and a fenced request borrows more under it (a read transaction, then a
-// statement), so fence sessions across every schema may take at most a quarter of that pool
-// (fenceSlots): fenced requests cannot take every connection and wait on each other for one
-// more. A set that cannot get a session within fenceWait is ErrFenceWait.
+// the whole section, and a fenced request borrows more under it, so fence sessions across every
+// schema may take at most a quarter of that pool (fenceSlots), and what their holders borrow
+// comes before other callers' (dbbackend.First): fenced requests cannot take every connection and
+// wait on each other for one more. A set that cannot get a session within fenceWait is ErrFenceWait.
 //
 // A change of the sign-on settings takes the one session of settings instead: sends waiting
 // for a slot must not keep it from PostgreSQL's queue, where it comes before later ones. Its
@@ -147,6 +149,44 @@ type fenceSession struct {
 	mu            sync.Mutex
 	lockTimeoutMS int64                   // current PostgreSQL session lock_timeout in ms (under mu)
 	lost          context.CancelCauseFunc // ends ownership: a fence a failed unlock left held
+	since         time.Time               // when the outermost set was held
+	kinds         []string                // every kind taken on it, for logLongHold (under mu)
+}
+
+// longHold is how long a session may hold its fences before its release is logged.
+const longHold = time.Second
+
+// logLongHold names the kinds of fence a session held for more than longHold and the operation
+// that held them, never a fence's own name: that can carry an ID.
+func (f *fenceSession) logLongHold(held time.Duration) {
+	if held <= longHold {
+		return
+	}
+	pcs := make([]uintptr, 24)
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs)])
+	var by []string
+	for more := true; more && len(by) < 3; {
+		var fr runtime.Frame
+		fr, more = frames.Next()
+		if _, name, ours := strings.Cut(fr.Function, "/backend/internal/"); ours && !strings.HasPrefix(name, "state.") && !strings.HasPrefix(name, "vol.") {
+			by = append(by, name)
+		}
+	}
+	f.mu.Lock()
+	kinds := strings.Join(f.kinds, " ")
+	f.mu.Unlock()
+	slog.Warn("fences held for long", "fences", kinds, "ms", held.Milliseconds(), "operation", strings.Join(by, " < "))
+}
+
+// fenceKinds is set's kinds as logLongHold names them.
+func fenceKinds(set []Fence) []string {
+	kinds := make([]string, len(set))
+	for i, f := range set {
+		if kinds[i] = fenceKind(f.Name); f.Shared {
+			kinds[i] += "(shared)"
+		}
+	}
+	return kinds
 }
 
 // heldFences is what an owned context carries: its session and the highest kind rank held.
@@ -290,8 +330,8 @@ func (s *Store) HoldFences(ctx context.Context, fences []Fence) (context.Context
 		}
 		return nil, nil, err
 	}
-	owned, cancel := context.WithCancelCause(ctx)
-	session := &fenceSession{schema: schema, conn: conn, lockTimeoutMS: timeoutMS, lost: cancel}
+	owned, cancel := context.WithCancelCause(dbbackend.First(ctx))
+	session := &fenceSession{schema: schema, conn: conn, lockTimeoutMS: timeoutMS, lost: cancel, since: time.Now(), kinds: fenceKinds(set)}
 	probeDone := make(chan struct{})
 	go func() {
 		defer close(probeDone)
@@ -303,7 +343,9 @@ func (s *Store) HoldFences(ctx context.Context, fences []Fence) (context.Context
 			cancel(nil)
 			<-probeDone
 			discard(conn)
+			held := time.Since(session.since)
 			free()
+			session.logLongHold(held)
 		})
 	}, nil
 }
@@ -349,6 +391,13 @@ func (f *fenceSession) nest(ctx context.Context, set []Fence, rank int) (context
 				if uerr := unlockFences(f.conn, set); uerr != nil {
 					err = errors.Join(err, errFenceStuck, uerr)
 				}
+			}
+		}
+	}
+	if err == nil {
+		for _, kind := range fenceKinds(set) {
+			if !slices.Contains(f.kinds, kind) {
+				f.kinds = append(f.kinds, kind)
 			}
 		}
 	}

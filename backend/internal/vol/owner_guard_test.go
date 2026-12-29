@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
@@ -63,5 +64,35 @@ func TestPurgedOwnerCannotRecreateDocumentOrOrgKey(t *testing.T) {
 	var noAccount int
 	if err = accounts.QueryRow(`SELECT count(*) FROM accounts`).Scan(&noAccount); err != nil || noAccount != 0 {
 		t.Fatal(noAccount, err)
+	}
+}
+
+// A write whose owner's org must be looked up in the database first needs one connection at a
+// time: writers that each held one while they waited for the next could stop each other.
+func TestWriteNeedsOneConnectionAtATime(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	dir := t.TempDir()
+	db, err := volumes.Open(dir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	accounts, err := volumes.OpenAccounts(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer accounts.Close()
+	var asked atomic.Int32
+	table, _, _ := twoTablesWithOptions(t, "state", vol.TableOptions{MasterKey: make([]byte, 32), Org: func(ctx context.Context, _ string) (string, error) {
+		asked.Add(1)
+		var n int
+		return "", accounts.QueryRowContext(ctx, `SELECT count(*) FROM accounts`).Scan(&n)
+	}})
+	asked.Store(0)
+	dbbackend.FillPoolForTest(t, 1)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if _, err := table.Write(ctx, "users/u/contacts.json", []byte("one"), 0); err != nil || asked.Load() == 0 {
+		t.Fatal("a write with one free connection:", asked.Load(), err)
 	}
 }
