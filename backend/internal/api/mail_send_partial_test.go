@@ -17,10 +17,12 @@ package api
 // written, and they do not run at all when the primary delivery failed.
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 )
@@ -91,6 +93,37 @@ func TestFinishMailSendSkipsFollowOnDeliveriesWhenPrimaryFails(t *testing.T) {
 	}
 	if called {
 		t.Fatal("blind copies and pickup links were sent even though the primary delivery failed; a retry now duplicates them")
+	}
+}
+
+// To and Cc can be split over several encrypted copies, so a warning about a
+// later one must not call it a blind copy.
+func TestEncryptedSendNamesUnconfirmedCopiesNeutrally(t *testing.T) {
+	const want = "delivery could not be confirmed for 1 of 1 further copies (To, Cc or blind copies); some may already have arrived; check provider evidence before retrying to avoid duplicates"
+	f := newScheduledFixture(t, smtpTakesOne)
+	clearMustChangePassword(t, f.srv, f.userID)
+	delivery := scheduledPGPDelivery("alice@example.com", time.Now())
+	rec := f.post("/api/mail/send-pgp", clientEncryptedSendRequest{
+		Deliveries: []clientEncryptedDelivery{
+			{Recipients: []string{"bob@example.com"}, Ciphertext: delivery},
+			{Recipients: []string{"carol@example.com"}, Ciphertext: delivery},
+		},
+		To: []string{"bob@example.com"},
+		CC: []string{"carol@example.com"},
+	})
+	var got struct {
+		OK      bool   `json:"ok"`
+		Warning string `json:"warning"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); rec.Code != http.StatusOK || err != nil || !got.OK || got.Warning != want {
+		t.Fatalf("send-pgp: %d %s, want warning %q", rec.Code, rec.Body.String(), want)
+	}
+	// KyPost for Linux (MailController.cpp) finds a possible Bcc failure by these words.
+	if !strings.Contains(strings.ToLower(got.Warning), "blind cop") {
+		t.Fatalf("the Linux client would not warn about Bcc: %q", got.Warning)
+	}
+	if got := unconfirmedCopiesWarning(0, 3); got != "" {
+		t.Fatalf("everything delivered, but the warning is %q", got)
 	}
 }
 

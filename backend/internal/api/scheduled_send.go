@@ -673,7 +673,7 @@ func (s *Server) dispatchScheduled(ctx context.Context, j scheduledJob, now func
 	failed, saved, err := s.deliverIMAP(ctx, j.UserID, account, j.Job.From, groups, j.Sent)
 	switch {
 	case err == nil:
-		warning := partialDeliveryWarning(failed, len(groups)-1, 0, 0)
+		warning := unconfirmedCopiesWarning(failed, len(groups)-1)
 		if j.Sent != nil && !saved {
 			warning = joinWarnings(warning, "the Sent copy could not be saved")
 		}
