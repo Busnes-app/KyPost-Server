@@ -10,8 +10,8 @@ type firstKey struct{}
 
 // First marks ctx as the work of a fence holder (state.HoldFences). Everybody who wants that
 // fence waits for its holder, so the holder's next transaction slot and connection come before
-// those of callers that hold none. Fence sessions are at most a quarter of the pool, so holders
-// are few and the others' turn still comes. The question what became of a commit goes first too.
+// those of callers that hold none; the others still get every fourth turn (firstInRow). The
+// question what became of a commit goes first too.
 func First(ctx context.Context) context.Context { return context.WithValue(ctx, firstKey{}, true) }
 
 // SameTurn is a fresh context with ctx's place in the queue and nothing else of it: for a step
@@ -28,10 +28,16 @@ func isFirst(ctx context.Context) bool {
 	return first
 }
 
-// turns is a semaphore that serves waiters marked First before the others, each in order.
+// firstInRow is how many turns in a row go to waiters marked First while others wait: however
+// many of them there are, the others' turn comes.
+const firstInRow = 3
+
+// turns is a semaphore that serves waiters marked First before the others (firstInRow), each in
+// order.
 type turns struct {
 	mu    sync.Mutex
 	free  int
+	row   int                // turns given to First in a row
 	queue [2][]chan struct{} // First, then the others
 }
 
@@ -74,12 +80,19 @@ func (t *turns) take(ctx context.Context) error {
 func (t *turns) give() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	for i := range t.queue {
-		if q := t.queue[i]; len(q) > 0 {
-			close(q[0])
-			t.queue[i] = q[1:]
-			return
-		}
+	i := 0
+	if len(t.queue[0]) == 0 || t.row >= firstInRow && len(t.queue[1]) > 0 {
+		i = 1
 	}
-	t.free++
+	q := t.queue[i]
+	if len(q) == 0 {
+		t.free++
+		t.row = 0
+		return
+	}
+	close(q[0])
+	t.queue[i] = q[1:]
+	if t.row++; i == 1 {
+		t.row = 0
+	}
 }

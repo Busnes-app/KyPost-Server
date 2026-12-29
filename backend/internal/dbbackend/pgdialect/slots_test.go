@@ -129,6 +129,41 @@ func TestTurnsServeFenceHoldersFirst(t *testing.T) {
 	}
 }
 
+// Fence holders that never stop asking don't keep the others out.
+func TestTurnsLeaveOthersTheirShare(t *testing.T) {
+	q := newTurns(1)
+	if err := q.take(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	wait := func(first int) chan struct{} {
+		turn := make(chan struct{})
+		q.queue[first] = append(q.queue[first], turn)
+		return turn
+	}
+	for range 3 * firstInRow {
+		wait(0)
+	}
+	for round := range 3 {
+		other := wait(1)
+		for n := 1; ; n++ {
+			wait(0) // the next holder is there before the turn is given
+			q.give()
+			select {
+			case <-other:
+			default:
+				if n <= firstInRow {
+					continue
+				}
+				t.Fatalf("round %d: %d turns passed the others by", round, n)
+			}
+			if n != firstInRow+1 {
+				t.Fatalf("round %d: the others' turn was number %d, want %d", round, n, firstInRow+1)
+			}
+			break
+		}
+	}
+}
+
 // Waits that end just as their turn comes lose no slot.
 func TestTurnsUnderCancellation(t *testing.T) {
 	s := NewSlots(3)
