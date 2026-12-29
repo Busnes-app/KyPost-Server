@@ -75,6 +75,7 @@ var holdRulings = map[string]string{
 	"GET /api/auth/oidc/login":                    "starts a sign-in; the callback decides",
 	"POST /api/auth/oidc/login":                   "starts a sign-in; the callback decides",
 	"GET /auth/sso/login":                         "starts a sign-in; the callback decides",
+	"GET /api/auth/oidc/wait":                     "says whether to sign in again; the callback decides",
 	"POST /api/auth/native/oidc/start":            "starts a sign-in; the exchange decides",
 	"GET /auth/android/callback":                  "a static page",
 	"GET /auth/ios/callback":                      "a static page",

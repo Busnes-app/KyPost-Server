@@ -68,7 +68,7 @@ func (s *Server) UseSharedState(st *state.Store) {
 		"notification-test": s.notificationTestCooldown, "native-relay-check": s.nativeRelayCheckCooldown,
 		"deliverability": s.deliverabilityCooldown, "pow-challenges": s.powChallenges, "login-params": s.loginParamsLimiter,
 		"native-oidc-exchange": s.nativeExchangeLimiter, "keyring-binding": s.keyringBindingLimiter,
-		"calendar-asks": s.calendarAsks,
+		"calendar-asks": s.calendarAsks, "orgs-soon": s.orgsSoon,
 	} {
 		l.shared, l.name = st, "meter:"+name
 	}

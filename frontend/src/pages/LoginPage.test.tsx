@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
 import type { AuthState } from "../auth";
@@ -23,6 +23,7 @@ import { LoginPage } from "./LoginPage";
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -465,6 +466,92 @@ describe("browser SSO sign-in", () => {
     expect(startHostedSignIn).not.toHaveBeenCalled();
     expect(replace).not.toHaveBeenCalled();
     expect(fetchStub.mock.calls.map(([path]) => path)).toEqual(["/api/auth/sso-config?browser=1"]);
+  });
+
+  // Runs the waiting page on a fake clock. answers are what the server says, one per question; the
+  // last one stays. A number is a failed question with that status, "silence" one nobody answers.
+  async function openWait(answers: (string | number)[]) {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const { replace, fetchStub } = setupSSO({ hosted: true });
+    const others = fetchStub.getMockImplementation()!;
+    let asked = 0;
+    let dropped = 0;
+    fetchStub.mockImplementation(async (url, init) => {
+      if (url !== "/api/auth/oidc/wait") return others(url, init);
+      const answer = answers[Math.min(asked++, answers.length - 1)];
+      if (answer === "silence") {
+        return new Promise((_, reject) => init?.signal?.addEventListener("abort", () => { dropped++; reject(new DOMException("left", "AbortError")); }));
+      }
+      return typeof answer === "number" ? plainTextResponse(answer, "try later") : jsonResponse(200, { state: answer });
+    });
+    const page = renderLoginPage("/login?ssoError=mailbox_pending&returnTo=%2Fscheduled");
+    expect(await screen.findByText("Your mailbox is being set up")).toBeTruthy();
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(replace).not.toHaveBeenCalled();
+    return { page, asked: () => asked, dropped: () => dropped, pass: (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms)) };
+  }
+
+  it("waits for a new mailbox and signs in once when the server says so", async () => {
+    const { asked, pass } = await openWait(["waiting", 503, 502, "changed"]);
+    await pass(16_000);
+    expect(asked()).toBe(3); // a failed question is asked again
+    expect(startHostedSignIn).not.toHaveBeenCalled();
+    await pass(20_000);
+    expect(startHostedSignIn).toHaveBeenCalledOnce();
+    expect(startHostedSignIn).toHaveBeenCalledWith("/scheduled", "https://identity.example.test");
+    expect(asked()).toBe(4);
+    expect(screen.getByRole("status").textContent).toBe("Your mailbox is being set up"); // until the page is gone
+  });
+
+  it.each([
+    ["the server gives up", "over", 6_000],
+    ["the server doesn't know the question", 404, 6_000],
+    ["nobody answers for three minutes", "silence", 190_000],
+    ["three minutes are over", "waiting", 190_000]
+  ])("offers another try and says whom to ask when %s", async (_name, answer, ms) => {
+    const { asked, dropped, pass } = await openWait([answer]);
+    if (ms > 170_000) {
+      await pass(170_000);
+      expect(screen.getByRole("status").textContent).toBe("Your mailbox is being set up");
+      await pass(ms - 170_000);
+    } else {
+      await pass(ms);
+    }
+    expect(screen.getByRole("alert").textContent).toBe("Your mailbox isn't ready yet");
+    expect(screen.getByText(/ask your organisation's administrator/)).toBeTruthy();
+    const questions = asked();
+    expect(dropped()).toBe(answer === "silence" ? 1 : 0); // the open question is dropped
+    await pass(60_000);
+    expect(asked()).toBe(questions);
+    expect(startHostedSignIn).not.toHaveBeenCalled();
+    await userEvent.setup({ advanceTimers: vi.advanceTimersByTime }).click(screen.getByRole("button", { name: "Try again" }));
+    expect(startHostedSignIn).toHaveBeenCalledOnce();
+  });
+
+  it("says why when the sign-in after the wait cannot start", async () => {
+    vi.mocked(startHostedSignIn).mockRejectedValueOnce(new Error("offline"));
+    const { pass } = await openWait(["changed"]);
+    await pass(6_000);
+    expect(screen.getByText("Could not open single sign-on. Try again.")).toBeTruthy();
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Try again" }).disabled).toBe(false);
+  });
+
+  it("offers another try when the sign-in after the wait never answers", async () => {
+    vi.mocked(startHostedSignIn).mockImplementationOnce(() => new Promise(() => {}));
+    const { pass } = await openWait(["changed"]);
+    await pass(30_000);
+    expect(screen.getByRole("status").textContent).toBe("Your mailbox is being set up");
+    await pass(6_000);
+    expect(screen.getByRole("alert").textContent).toBe("Your mailbox isn't ready yet");
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Try again" }).disabled).toBe(false);
+  });
+
+  it("stops asking when the waiting page is left", async () => {
+    const { page, asked, pass } = await openWait(["waiting"]);
+    await pass(6_000);
+    page.unmount();
+    await pass(60_000);
+    expect(asked()).toBe(1);
   });
 
   it("continues with SSO and sends the selected email as the hint", async () => {
