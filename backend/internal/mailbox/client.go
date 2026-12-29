@@ -324,7 +324,9 @@ func (c *Client) EachMessageBody(ctx context.Context, folder string, uids []int,
 		case errors.Is(err, mailmsg.ErrMessageTooLarge):
 			content = imapadapter.MessageContent{TooLarge: true}
 		default:
-			content.DeliveredTo = delivered[int64(uid)]
+			if content.DeliveredTo, err = delivered[int64(uid)].recipients(); err != nil {
+				return err
+			}
 		}
 		if !fn(uid, content) {
 			return nil
@@ -437,7 +439,11 @@ func (c *Client) ListUnreadInbox(ctx context.Context, checkpoint string) ([]imap
 			break
 		}
 		used += size
-		out = append(out, imapadapter.Message{DeliveredTo: delivered[m.ID], ID: o.MessageID, Subject: o.Subject, Sender: o.Sender, SentTo: o.SentTo, CC: o.CC, BCC: o.BCC, Keywords: o.Keywords, AtUTC: o.AtUTC, Body: p.Text, BodyHTML: p.HTML, HasAttachments: p.Content.HasAttachments, PGPEncrypted: p.Content.PGPEncrypted, TooLarge: tooLarge, ParseError: malformed, Lost: lost})
+		to, err := delivered[m.ID].recipients()
+		if err != nil {
+			return nil, checkpoint, err
+		}
+		out = append(out, imapadapter.Message{DeliveredTo: to, ID: o.MessageID, Subject: o.Subject, Sender: o.Sender, SentTo: o.SentTo, CC: o.CC, BCC: o.BCC, Keywords: o.Keywords, AtUTC: o.AtUTC, Body: p.Text, BodyHTML: p.HTML, HasAttachments: p.Content.HasAttachments, PGPEncrypted: p.Content.PGPEncrypted, TooLarge: tooLarge, ParseError: malformed, Lost: lost})
 		next = m.ID
 	}
 	return out, strconv.FormatInt(next, 10), nil
@@ -818,8 +824,13 @@ func bodyMatches(raw []byte, field, query string, used *int64) (bool, error) {
 // pageShows reports whether what page says to a reader contains query, which is lower case: its
 // text without tags and entities, each run of white space as one space, or the address of a link
 // or the description of a picture. It keeps only a small part at a time, for a page whose whole
-// text version would take too much memory.
+// text version would take too much memory. A text version writes the address of a link behind
+// it, "text ( address )", so a query with a bracket is looked for in that form as well.
 func pageShows(page, query string) bool {
+	return pageSays(page, query, false) || strings.ContainsAny(query, "()") && pageSays(page, query, true)
+}
+
+func pageSays(page, query string, addresses bool) bool {
 	space := func(r rune) rune {
 		if unicode.IsSpace(r) {
 			return ' '
@@ -845,27 +856,69 @@ func pageShows(page, query string) bool {
 		}
 		return false
 	}
+	// The open link: its address, its picture's description, and whether its text is only the address.
+	var address, picture string
+	var bare, empty, after bool
+	closeLink := func() bool {
+		link, alt := address, picture
+		address, picture = "", ""
+		if empty && add([]byte(alt)) {
+			return true
+		}
+		if link == "" || bare {
+			return false
+		}
+		after = true
+		return add([]byte(" ( " + link + " )"))
+	}
 	hidden := false
 	for tokens := html.NewTokenizer(strings.NewReader(page)); ; {
 		switch kind := tokens.Next(); kind {
 		case html.ErrorToken:
-			return bytes.Contains(seen, []byte(query))
+			return closeLink() || bytes.Contains(seen, []byte(query))
 		case html.TextToken:
-			if !hidden && add(tokens.Text()) {
+			if hidden {
+				continue
+			}
+			text := tokens.Text()
+			bare = empty && string(text) == address
+			empty = empty && len(bytes.TrimSpace(text)) == 0
+			if after && !bytes.HasPrefix(text, []byte(".")) && add([]byte(" ")) {
+				return true
+			}
+			after = false
+			if add(text) {
 				return true
 			}
 		case html.StartTagToken, html.SelfClosingTagToken, html.EndTagToken:
 			name, more := tokens.TagName()
 			tag := atom.Lookup(name)
 			hidden = kind == html.StartTagToken && (tag == atom.Style || tag == atom.Script)
+			if addresses && tag == atom.A {
+				if closeLink() {
+					return true
+				}
+				bare, empty = false, kind == html.StartTagToken
+			}
 			if !inlineTags[tag] && add([]byte(" ")) {
 				return true
 			}
 			for more {
 				var key, value []byte
 				key, value, more = tokens.TagAttr()
-				if k := string(key); (k == "href" || k == "alt") && strings.Contains(strings.Map(space, string(value)), query) {
+				k := string(key)
+				if k != "href" && k != "alt" {
+					continue
+				}
+				if strings.Contains(strings.Map(space, string(value)), query) {
 					return true
+				}
+				switch {
+				case !addresses:
+				case k == "href" && tag == atom.A && kind == html.StartTagToken:
+					address = strings.TrimPrefix(strings.TrimSpace(string(value)), "mailto:")
+				case k == "alt" && tag == atom.Img && empty:
+					picture = string(value)
 				}
 			}
 		}

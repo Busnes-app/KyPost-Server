@@ -148,3 +148,41 @@ func TestSharedPageReadsOnlyAFewAhead(t *testing.T) {
 		}
 	}
 }
+
+// A body that grew after its size was read does not come with others that no longer fit
+// beside it, and every message is still answered.
+func TestSharedPageFitsWhatTheRowsHold(t *testing.T) {
+	e := sharedv2test.Setup(t)
+	cell := objecttest.Cell()
+	objects, _ := objecttest.NewFake(t, true, cell)
+	mailbox.SetObjectBodies(func(mailbox.Owner) (*vol.Object, mailbox.BodyScope, error) {
+		return objects, mailbox.BodyScope{Cell: cell, Org: "0d6c8d5e-5f4e-4c1a-9a43-6f2b1c0e7a01"}, nil
+	})
+	t.Cleanup(func() { mailbox.SetObjectBodies(nil) })
+	s := sharedStore(t, "mbxA")
+	filler := strings.Repeat(strings.Repeat("x", 62)+"\r\n", 3<<20>>6)
+	var ids []int64
+	for i := range 4 {
+		ids = append(ids, importMsg(t, s, fmt.Sprint("d", i), "s", fmt.Sprintf("needle%d.\r\n", i)+filler))
+	}
+	if _, err := e.Super.Exec(t.Context(), `UPDATE kypost_mail.messages SET size_bytes = 100 WHERE mailbox_id = 'mbxA'`); err != nil {
+		t.Fatal(err)
+	}
+	read := mailbox.ReadAhead(s, t.Context(), "INBOX", ids)
+	if _, err := read(0); err != nil {
+		t.Fatal(err)
+	}
+	// Two of 3 MiB were read together; the third waits for its turn.
+	if err := s.Move(t.Context(), "INBOX", ids[2], "Trash"); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := read(1); err != nil || !strings.Contains(string(raw), "needle1.") {
+		t.Errorf("the second message: %v", err)
+	}
+	if _, err := read(2); !errors.Is(err, mailbox.ErrNotFound) {
+		t.Errorf("the third message was read before its turn: %v", err)
+	}
+	if raw, err := read(3); err != nil || !strings.Contains(string(raw), "needle3.") {
+		t.Errorf("the fourth message: %v", err)
+	}
+}
