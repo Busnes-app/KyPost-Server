@@ -21,6 +21,7 @@ import {
   SEED_TTL_MS,
   sealEnvelope,
   stashReturnTo,
+  wipeSeed,
   type CachedKek,
   type HandoffBinding,
   type KeyringErrorCode,
@@ -106,13 +107,15 @@ export function captureHandoffFragment(): void {
   fragment = captureFragment();
 }
 
-/** Signs in with a fresh X-Wing key, so KyIdentity can hand this browser the mail subkey. wanted: asked once more before the page leaves. */
+/** Signs in with a fresh X-Wing key, so KyIdentity can hand this browser the mail subkey. wanted: asked after each wait, so a sign-out stops it. */
 export async function startHostedSignIn(returnTo: string, issuerUrl: string, start = "/api/auth/oidc/login", wanted = () => true): Promise<void> {
   const keyringPk = await beginHandoff({ adapter, store: getStore() });
+  // The sign-out's own wipe may have run before this seed was stored.
+  if (!wanted()) return void (await wipeSeed(getStore(), keyringPk));
   const path = stashReturnTo(returnTo);
   const result = await postJSON<{ authorizeUrl?: string }>(start, { returnTo: path, keyring_pk: keyringPk });
   const url = assertAuthorizeUrl(String(result.authorizeUrl ?? ""), { issuerOrigin: issuerUrl, keyringPk });
-  if (!wanted()) return;
+  if (!wanted()) return void (await wipeSeed(getStore(), keyringPk));
   sessionStorage.setItem(PENDING, "1");
   location.replace(url);
 }
@@ -299,7 +302,11 @@ export async function openExportRing(scope: KeyringScope, wrapped: string): Prom
 async function restartOnce(scope: KeyringScope, message: string, session: number): Promise<void> {
   if (sessionStorage.getItem(RESTARTED)) return set({ status: "retry", message });
   sessionStorage.setItem(RESTARTED, "1");
-  await startHostedSignIn("/read", scope.issuer, undefined, () => session === keyringDrops);
+  try {
+    await startHostedSignIn("/read", scope.issuer, undefined, () => session === keyringDrops);
+  } finally {
+    if (session !== keyringDrops) sessionStorage.removeItem(RESTARTED); // stopped: that one didn't count
+  }
 }
 
 let identityExists = false;
@@ -385,7 +392,10 @@ export async function ensureMailKey(scope: KeyringScope, record: CachedKek, fres
     source: "generated",
   };
   if (session !== keyringDrops) return;
-  const identity = await withSSOStepUp((h) => postJSON<{ fingerprint: string; publicKey: string; pgpRevision?: number }>("/api/pgp/identity/client", body, h));
+  const identity = await withSSOStepUp((h) => {
+    if (session !== keyringDrops) throw new Error("signed out");
+    return postJSON<{ fingerprint: string; publicKey: string; pgpRevision?: number }>("/api/pgp/identity/client", body, h);
+  }, undefined, { headers: {}, signal: setupStopped.signal });
   if (session !== keyringDrops) return;
   identityExists = true;
   await addV6(scope, record, v4.armoredPrivateKey, { ...boot, fingerprint: identity.fingerprint, publicKey: identity.publicKey, pgpRevision: requirePGPRevision(identity) }, session);
@@ -409,6 +419,7 @@ async function addV6(scope: KeyringScope, record: CachedKek, privateRing: string
     keyring: metadata,
     credentialSecret: "",
     isCurrent: () => session === keyringDrops,
+    signal: setupStopped.signal,
   });
   const current = (await loadPGPSession()).bootstrap;
   if (session !== keyringDrops) return;
@@ -438,6 +449,7 @@ export async function addHostedAddressSecret(scope: KeyringScope): Promise<void>
     keyring: metadata,
     credentialSecret: "",
     isCurrent: () => session === keyringDrops,
+    signal: setupStopped.signal,
   });
   const current = (await loadPGPSession()).bootstrap;
   if (session !== keyringDrops) return;
@@ -468,6 +480,14 @@ export async function forgetHostedKeyring(): Promise<void> {
 
 // A running bring-up goes on only while this is what it was at its start.
 let keyringDrops = 0;
+// Closes a confirmation that such a bring-up has open.
+let setupStopped = new AbortController();
+
+function stopRunning(): void {
+  keyringDrops++;
+  setupStopped.abort();
+  setupStopped = new AbortController();
+}
 
 /**
  * A sign-out has begun: a bring-up still running stops, so it neither writes a key nor starts
@@ -475,12 +495,12 @@ let keyringDrops = 0;
  * app comes back without that, the retry button goes on.
  */
 export function stopHostedSetup(): void {
-  keyringDrops++;
+  stopRunning();
   if (state.status === "checking") set({ status: "retry", message: "Email encryption setup did not finish." });
 }
 
 async function dropHostedKeyring(): Promise<void> {
-  keyringDrops++;
+  stopRunning();
   dropExportKey();
   setContactSession();
   dropAddressKeys();
