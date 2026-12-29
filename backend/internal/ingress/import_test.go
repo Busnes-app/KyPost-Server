@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 )
@@ -570,5 +571,53 @@ func TestArchivedOwnDomainRecipients(t *testing.T) {
 	var left int
 	if err := s.db.QueryRow("SELECT count(*) FROM mail_block_rcpts").Scan(&left); err != nil || left != 0 {
 		t.Errorf("%d tokens left, %v", left, err)
+	}
+}
+
+// A small message with very many lines is parsed only with memory for it: without, it stays held
+// and is imported by a later pass.
+func TestImportOfManyLinesWaitsForMemory(t *testing.T) {
+	ctx, root := t.Context(), t.TempDir()
+	s, err := Open(filepath.Join(root, "holding"), proofLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	raw := []byte("From: sender@outside.test\r\nTo: alice@example.test\r\nSubject: lines\r\n\r\n" + strings.Repeat("a\n", 200_000))
+	if err := s.SetRoute(ctx, proofRoute("alice@example.test", "alice", 1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Bind(ctx, "maddy", "d", "sender@outside.test", "alice@example.test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Accept(ctx, "maddy", "d", "sender@outside.test", bytes.NewReader(raw)); err != nil {
+		t.Fatal(err)
+	}
+	d, err := s.Get(ctx, "maddy", "d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := mailbox.Owner{Issuer: "https://identity.example.test", Subject: "alice", Mailbox: "alice"}
+	store := openMailbox(t, root, owner)
+	var held []func()
+	for _, subject := range []string{"x", "y"} {
+		_, done, err := mailbox.Importing(ctx, mailbox.Owner{Issuer: owner.Issuer, Subject: subject}, 25<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, done)
+	}
+	err = s.ImportMailbox(ctx, d, "INBOX", store)
+	for _, done := range held {
+		done()
+	}
+	if !errors.Is(err, imapadapter.ErrOpenBusy) {
+		t.Fatalf("without memory: %v", err)
+	}
+	if err := s.ImportMailbox(ctx, d, "INBOX", store); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := store.List(ctx, "INBOX", 0, 10); err != nil || len(list) != 1 || list[0].Subject != "lines" {
+		t.Fatalf("with memory: %+v, %v", list, err)
 	}
 }

@@ -247,6 +247,10 @@ func HeaderRoom(raw []byte) (n int) {
 	return n
 }
 
+// LineRoom is about what raw takes with each of its lines kept on its own, as a parse keeps those
+// of every header.
+func LineRoom(raw []byte) int { return len(raw) + bytes.Count(raw, []byte("\n"))*HeaderLineRoom }
+
 // largeContent is the size above which a parse avoids what takes many times a message's size.
 const largeContent = 1 << 20
 

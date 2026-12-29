@@ -723,3 +723,23 @@ func TestSearchPassesATooLargeText(t *testing.T) {
 		t.Fatalf("%v, %v", found, err)
 	}
 }
+
+// Only a small message whose lines take as much as a large message asks for memory because of them.
+func TestManyLines(t *testing.T) {
+	for _, c := range []struct {
+		line string
+		size int
+		asks bool
+	}{
+		{"a\n", 1 << 20, true},
+		{"\n", 100_000, true},
+		{"a\n", 100_000, false},
+		{strings.Repeat("a", 70) + "\r\n", 1 << 20, false},
+		{"a\n", 1<<20 + 2, false}, // large already
+	} {
+		raw := []byte(strings.Repeat(c.line, c.size/len(c.line)))
+		if n := ManyLines(raw); (n > hugeOpen) != c.asks || !c.asks && n != 0 {
+			t.Errorf("%d bytes in lines of %d ask for %d", len(raw), len(c.line), n)
+		}
+	}
+}

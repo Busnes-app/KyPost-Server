@@ -8,6 +8,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
+	"os"
 	"slices"
 	"sync/atomic"
 
@@ -24,7 +26,9 @@ import (
 // Copy is one bound mailbox's sealed copy of an edge-sealed delivery.
 type Copy struct {
 	Raw     []byte
-	size    int64  // of the stored raw, read with it or not
+	spilled io.ReaderAt // holds the bytes instead of Raw, from at on
+	at      int64
+	size    int64  // of the stored or spilled raw, read with it or not
 	Kind    string // CopyOwner or CopyOrg
 	Members []string
 	Verdict *mailbox.Verdict
@@ -32,6 +36,37 @@ type Copy struct {
 	Calendar *CalendarPart
 	// CalendarLooked is what the stored copy says about CalendarPart.Looked.
 	CalendarLooked bool
+}
+
+// Spill moves c's bytes to the end of file, from where AcceptStamped reads them when it stores c.
+// After an error c still has its bytes.
+func (c *Copy) Spill(file *os.File) error {
+	at, err := file.Seek(0, io.SeekEnd)
+	if err != nil {
+		return err
+	}
+	if _, err := file.Write(c.Raw); err != nil {
+		_ = file.Truncate(at)
+		return err
+	}
+	c.spilled, c.at, c.size, c.Raw = file, at, int64(len(c.Raw)), nil
+	return nil
+}
+
+func (c Copy) length() int64 {
+	if c.spilled != nil {
+		return c.size
+	}
+	return int64(len(c.Raw))
+}
+
+func (c Copy) bytes() ([]byte, error) {
+	if c.spilled == nil {
+		return c.Raw, nil
+	}
+	raw := make([]byte, c.size)
+	_, err := io.ReadFull(io.NewSectionReader(c.spilled, c.at, c.size), raw)
+	return raw, err
 }
 
 const (
@@ -170,7 +205,7 @@ func (s *Store) AcceptStamped(ctx context.Context, gateway, id, sender string, r
 	var size int64
 	for m, c := range copies {
 		// One copy per bound mailbox, and never the received bytes.
-		if !bound[m] || len(c.Raw) == 0 || bytes.Equal(c.Raw, raw) || c.Kind != CopyOwner && c.Kind != CopyOrg {
+		if !bound[m] || c.length() == 0 || c.Kind != CopyOwner && c.Kind != CopyOrg {
 			return ErrConflict
 		}
 		if localSeal && (c.Kind != CopyOwner || len(c.Members) != 0 || c.Verdict == nil || !c.Verdict.ForwardClean || c.Verdict.Hosted || c.Verdict.AutoReplyPeriod != "") {
@@ -182,10 +217,10 @@ func (s *Store) AcceptStamped(ctx context.Context, gateway, id, sender string, r
 		if c.Kind == CopyOrg && len(c.Members) != 0 {
 			return ErrConflict
 		}
-		if int64(len(c.Raw)) > 2*s.limits.MessageBytes {
+		if c.length() > 2*s.limits.MessageBytes {
 			return ErrCapacity
 		}
-		size += int64(len(c.Raw))
+		size += c.length()
 	}
 	if err := s.admitPayload(ctx, tx, size); err != nil {
 		return err
@@ -194,6 +229,13 @@ func (s *Store) AcceptStamped(ctx context.Context, gateway, id, sender string, r
 		return err
 	}
 	for m, c := range copies {
+		stored, err := c.bytes() // one at a time
+		if err != nil {
+			return err
+		}
+		if bytes.Equal(stored, raw) {
+			return ErrConflict
+		}
 		members, err := json.Marshal(c.Members)
 		if err != nil {
 			return err
@@ -202,7 +244,7 @@ func (s *Store) AcceptStamped(ctx context.Context, gateway, id, sender string, r
 		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, "INSERT INTO sealed(gateway,id,mailbox,raw,kind,members,forward_verdict) VALUES(?,?,?,?,?,?,?)", gateway, id, m, c.Raw, c.Kind, string(members), string(verdictJSON)); err != nil {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO sealed(gateway,id,mailbox,raw,kind,members,forward_verdict) VALUES(?,?,?,?,?,?,?)", gateway, id, m, stored, c.Kind, string(members), string(verdictJSON)); err != nil {
 			return err
 		}
 		if c.Calendar != nil {
@@ -285,9 +327,9 @@ func (d Delivery) FitsMessage(m string, limit int64) bool {
 // received bytes it opens to.
 func CopySize(c Copy) int64 {
 	if c.Kind == CopyOrg {
-		return int64(len(c.Raw)) - vol.OrgSealOverhead
+		return c.length() - vol.OrgSealOverhead
 	}
-	return int64(len(c.Raw))
+	return c.length()
 }
 
 // payload is what owner's mailbox imports for d: the received bytes (checked against the
@@ -351,6 +393,13 @@ func (d Delivery) importInto(ctx context.Context, store *mailbox.Store, r mailbo
 	if presealed {
 		_, err = store.ImportSealed(ctx, r, raw, d.Digest, d.Copies[store.Owner().Mailbox].Members)
 	} else {
+		if n := mailbox.ManyLines(raw); n > 0 {
+			done, err := mailbox.ImportingNow(ctx, store.Owner(), n)
+			if err != nil {
+				return err // it stays here for the next pass
+			}
+			defer done()
+		}
 		_, err = store.Import(ctx, r, bytes.NewReader(raw))
 	}
 	return err
