@@ -57,6 +57,10 @@ func replicaOf(t *testing.T, a *Server) *Server {
 		t.Fatal(err)
 	}
 	b.globalStore = gs
+	t.Cleanup(func() { // its set-ups write to a's folders, which are removed next
+		b.orgsSoonRuns.Wait()
+		b.stopProvisioning(context.Background())
+	})
 	return b
 }
 

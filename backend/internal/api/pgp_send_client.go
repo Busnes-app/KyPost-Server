@@ -424,7 +424,7 @@ func (s *Server) handleMailSendPGP(w http.ResponseWriter, r *http.Request) {
 		sentSaved = false
 		warning = "email sent but could not be saved to Sent folder"
 	}
-	warning = joinWarnings(warning, partialDeliveryWarning(failed, len(req.Deliveries)-1, 0, 0))
+	warning = joinWarnings(warning, unconfirmedCopiesWarning(failed, len(req.Deliveries)-1))
 	s.logger.Info("client-encrypted mail send completed",
 		"user_id", ac.UserID, "deliveries", strconv.Itoa(len(req.Deliveries)), "failed", strconv.Itoa(failed))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "sentSaved": sentSaved, "warning": warning})
@@ -460,7 +460,7 @@ func (s *Server) deliverIMAP(ctx context.Context, userID string, a smtpAccount, 
 			return 0, false, sendErr
 		}
 		failed++
-		s.logger.Error("client-encrypted bcc send failed", "recipient_count", strconv.Itoa(len(g.recipients)), "error_kind", mailmsg.SMTPErrorKind(sendErr))
+		s.logger.Error("client-encrypted copy send failed", "recipient_count", strconv.Itoa(len(g.recipients)), "error_kind", mailmsg.SMTPErrorKind(sendErr))
 	}
 	if sent == nil {
 		return failed, false, nil

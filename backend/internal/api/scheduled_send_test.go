@@ -81,12 +81,16 @@ func (s *scriptedSMTP) serve(conn net.Conn, reply string) {
 		case inData && line == ".\r\n":
 			s.mu.Lock()
 			s.data = append(s.data, data.String())
+			answer := reply
+			if reply == smtpTakesOne && len(s.data) > 1 {
+				answer = "451 not now"
+			}
 			s.mu.Unlock()
 			if reply == "" {
 				return
 			}
 			inData = false
-			_, _ = conn.Write([]byte(reply + "\r\n"))
+			_, _ = conn.Write([]byte(answer + "\r\n"))
 		case inData:
 			data.WriteString(line)
 		case strings.HasPrefix(line, "QUIT"):
@@ -107,6 +111,9 @@ func (s *scriptedSMTP) serve(conn net.Conn, reply string) {
 
 // smtpDropsQuit accepts the message, then hangs up on QUIT unanswered.
 const smtpDropsQuit = "250 queued, then no answer to QUIT"
+
+// smtpTakesOne accepts the first message and refuses every later one.
+const smtpTakesOne = "250 queued, the only one"
 
 func (s *scriptedSMTP) counts() (dials, data int) {
 	s.mu.Lock()
