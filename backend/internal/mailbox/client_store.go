@@ -308,21 +308,29 @@ func (s *Store) rawCounted(ctx context.Context, folder string, id, limit, counte
 	var raw []byte
 	var size int64
 	var copyID string
-	err := s.db.QueryRowContext(ctx, `SELECT CASE WHEN length(raw)<=CASE WHEN copy_id='' THEN CAST(? AS BIGINT) ELSE CAST(? AS BIGINT) END AND length(raw)<=CAST(? AS BIGINT) THEN raw ELSE NULL END,
-	    length(raw),copy_id FROM messages WHERE folder=? AND id=? AND raw IS NOT NULL`, limit, StampedCopyLimit(limit), counted, folder, id).Scan(&raw, &size, &copyID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
-	}
-	if err != nil {
-		return nil, err
+	for room := openRoom(ctx); ; room = size {
+		err := s.db.QueryRowContext(ctx, `SELECT CASE WHEN length(raw)<=CASE WHEN copy_id='' THEN CAST(? AS BIGINT) ELSE CAST(? AS BIGINT) END AND length(raw)<=CAST(? AS BIGINT) THEN raw ELSE NULL END,
+	    length(raw),copy_id FROM messages WHERE folder=? AND id=? AND raw IS NOT NULL`, limit, StampedCopyLimit(limit), min(counted, room), folder, id).Scan(&raw, &size, &copyID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+		if size > copyReadLimit(limit, copyID) {
+			return nil, mailmsg.ErrMessageTooLarge
+		}
+		if size > counted {
+			return nil, errGrown
+		}
+		if size <= room {
+			break
+		}
+		if err := s.admitOpening(ctx, size); err != nil {
+			return nil, err
+		}
 	}
 	limit = copyReadLimit(limit, copyID)
-	if size > limit {
-		return nil, mailmsg.ErrMessageTooLarge
-	}
-	if size > counted {
-		return nil, errGrown
-	}
 	if s.objects == nil || size > 0 {
 		return raw, nil
 	}

@@ -820,20 +820,10 @@ func change(ctx context.Context, tx *sql.Tx, id int64, folder string, removed bo
 	_, err := tx.ExecContext(ctx, "INSERT INTO changes(message_id,folder,removed) VALUES(?,?,?)", id, folder, removed)
 	return err
 }
+
+// Raw returns a live message's stored bytes.
 func (s *Store) Raw(ctx context.Context, folder string, id int64) ([]byte, error) {
-	if s.shared != nil {
-		return s.rawShared(ctx, folder, id, s.limits.MessageBytes)
-	}
-	var raw []byte
-	var copyID string
-	err := s.db.QueryRowContext(ctx, "SELECT raw,copy_id FROM messages WHERE folder=? AND id=? AND raw IS NOT NULL", folder, id).Scan(&raw, &copyID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	return s.body(ctx, s.db, id, raw, copyReadLimit(s.limits.MessageBytes, copyID))
+	return s.rawWithin(ctx, folder, id, s.limits.MessageBytes)
 }
 
 // DeliveredTo lists the frozen envelope recipients of a received message: the

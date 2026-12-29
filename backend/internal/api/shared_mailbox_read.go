@@ -164,6 +164,13 @@ func (s *Server) serveSharedMailbox(w http.ResponseWriter, r *http.Request, a ss
 		if !s.stillServed(w, r) {
 			return
 		}
+		if mailbox.WaitedToOpen(ctx) || len(raw) > 1<<20 {
+			// The membership asked for at the start is old by now.
+			if _, ok := s.sharedMailboxAssignment(r, ac, a.Owner.Mailbox); !ok {
+				http.Error(w, "message not found", http.StatusNotFound)
+				return
+			}
+		}
 		payload, err := pgpmail.ExtractPGPMIMEEncryptedPayload(raw)
 		if err != nil {
 			http.Error(w, "message not found", http.StatusNotFound)
@@ -187,6 +194,9 @@ func (s *Server) serveSharedMailbox(w http.ResponseWriter, r *http.Request, a ss
 func writeSharedMailboxReadError(w http.ResponseWriter, err error) {
 	if errors.Is(err, imapadapter.ErrUnsafeMailbox) {
 		http.Error(w, "invalid mail folder", http.StatusBadRequest)
+		return
+	}
+	if writeOpenBusy(w, err) {
 		return
 	}
 	writeUnavailable(w)

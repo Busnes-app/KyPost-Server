@@ -588,6 +588,11 @@ func (s *Server) handleCalendarRSVP(w http.ResponseWriter, r *http.Request) {
 	// receipt doesn't say, is answered by mail.
 	if len(settings.MaskedAddresses) > 0 {
 		bodies, err := mailClient.GetMessageBodies(r.Context(), req.Mailbox, []int{uid})
+		if errors.Is(err, imapadapter.ErrOpenBusy) {
+			w.Header().Set("Retry-After", openRetryAfter)
+			writeITIP(w, http.StatusServiceUnavailable, "mailbox_unavailable", err.Error())
+			return
+		}
 		if err != nil {
 			writeITIP(w, http.StatusBadGateway, "mailbox_unavailable", "could not read the invitation")
 			return
@@ -600,6 +605,11 @@ func (s *Server) handleCalendarRSVP(w http.ResponseWriter, r *http.Request) {
 	info, content, err := mailClient.GetAttachment(r.Context(), req.Mailbox, uid, req.Index)
 	if errors.Is(err, imapadapter.ErrAttachmentNotFound) {
 		writeITIP(w, http.StatusNotFound, "not_found", "invitation not found")
+		return
+	}
+	if errors.Is(err, imapadapter.ErrOpenBusy) {
+		w.Header().Set("Retry-After", openRetryAfter)
+		writeITIP(w, http.StatusServiceUnavailable, "mailbox_unavailable", err.Error())
 		return
 	}
 	if err != nil {
@@ -622,6 +632,7 @@ func (s *Server) handleCalendarRSVP(w http.ResponseWriter, r *http.Request) {
 		writeITIP(w, http.StatusServiceUnavailable, "unavailable", "retry later")
 		return
 	}
+	mailOpened(r.Context(), len(content))
 	status, answer, err := s.kycal.Post(r.Context(), "/api/itip/respond", kycalendar.EventRespond, eventID, body)
 	if err != nil {
 		s.logger.Error("kycalendar respond failed", "event_id", eventID, "reason", "network")

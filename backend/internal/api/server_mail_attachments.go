@@ -59,11 +59,15 @@ func (s *Server) serveAttachmentList(w http.ResponseWriter, r *http.Request, mai
 		return
 	}
 	infos, err := mailClient.ListAttachments(r.Context(), mailbox, uid)
+	if writeOpenBusy(w, err) {
+		return
+	}
 	if err != nil {
 		s.logger.Error("attachment list failed", "uid", strconv.Itoa(uid), "error_kind", imapadapter.ErrorKind(err))
 		http.Error(w, "failed to list attachments", http.StatusBadGateway)
 		return
 	}
+	mailOpened(r.Context(), 0)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "attachments": infos})
 }
 
@@ -101,6 +105,9 @@ func (s *Server) serveAttachmentDownload(w http.ResponseWriter, r *http.Request,
 		http.Error(w, "attachment not found", http.StatusNotFound)
 		return
 	}
+	if writeOpenBusy(w, err) {
+		return
+	}
 	if err != nil {
 		s.logger.Error("attachment fetch failed", "uid", strconv.Itoa(uid), "error_kind", imapadapter.ErrorKind(err))
 		http.Error(w, "failed to fetch attachment", http.StatusBadGateway)
@@ -131,6 +138,7 @@ func (s *Server) serveAttachmentDownload(w http.ResponseWriter, r *http.Request,
 	// Not cacheable: the URL is a small integer pair, so a cached response is a
 	// per-URL gadget that outlives the message.
 	w.Header().Set("Cache-Control", "no-store")
+	mailOpened(r.Context(), len(content))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(content)
 }
