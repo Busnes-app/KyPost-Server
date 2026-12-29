@@ -146,3 +146,9 @@ func DueNowForTest(t *testing.T, s *Store, id string) {
 		t.Fatal(err)
 	}
 }
+
+// ReadAhead is readAhead without a limit, for the tests of the shared layout.
+func ReadAhead(s *Store, ctx context.Context, folder string, ids []int64) func(int) ([]byte, error) {
+	read := s.readAhead(ctx, folder, ids, 1<<30)
+	return func(i int) ([]byte, error) { return read(i, 1<<30) }
+}

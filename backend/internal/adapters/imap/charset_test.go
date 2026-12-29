@@ -2,6 +2,7 @@ package imap
 
 import (
 	"encoding/base64"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -72,6 +73,33 @@ func TestStoredTextWithAPlainCharsetIsNotGuessed(t *testing.T) {
 			}
 			if c.want != "" && strings.TrimSpace(read) != strings.TrimSpace(c.want) {
 				t.Errorf("read as %.90q", read)
+			}
+		})
+	}
+}
+
+// One text in doubt, wherever it is, and every text of the message reads as before.
+func TestStoredTextInDoubtGuessesTheWholeMessage(t *testing.T) {
+	latin := strings.Repeat("Sch\xf6ne Gr\xfc\xdfe aus K\xf6ln, wir m\xf6chten \xfcber die Vertr\xe4ge sprechen. ", 5)
+	plain := strings.Repeat("The meeting has moved to the small room. ", 5)
+	part := func(contentType, body string) string {
+		return "--b\r\nContent-Type: " + contentType + "\r\n\r\n" + body + "\r\n"
+	}
+	for name, parts := range map[string]string{
+		"second part":      part("text/plain; charset=utf-8", plain) + part("text/html; charset=utf-8", "<p>"+latin+"</p>"),
+		"attached text":    part("text/plain; charset=utf-8", plain) + part("text/plain; charset=utf-8; name=a.txt\r\nContent-Disposition: attachment; filename=a.txt", latin),
+		"two charsets":     part("text/plain; charset=utf-8; charset=iso-8859-1", latin),
+		"unknown charset":  part("text/plain; charset=x-none", latin),
+		"nul bytes":        part("text/plain; charset=us-ascii", "a\x00b\x00c\x00d\x00"),
+		"utf-7":            part("text/plain; charset=utf-7", "+AGEAYg- "+plain),
+		"meta contradicts": part("text/html; charset=utf-8", `<meta charset="iso-8859-1"><p>`+latin+"</p>"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw := []byte("From: a@example.org\r\nTo: b@example.org\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n" + parts + "--b--\r\n")
+			before, errBefore := ParseRawContent(raw)
+			got, err := ParseStoredContent(raw)
+			if !errors.Is(err, errBefore) || !reflect.DeepEqual(got, before) {
+				t.Errorf("read as %.90q %.90q (%v), before %.90q %.90q (%v)", got.Text, got.HTML, err, before.Text, before.HTML, errBefore)
 			}
 		})
 	}

@@ -358,17 +358,17 @@ const pageBatchBytes = 8 << 20
 // once, so a page of bodies does not wait for one object after another, but never more than
 // pageBatchBytes or that budget together: a larger body is read alone, when it is asked
 // for. Each body keeps its own error. After maxUnanswered reads without an answer it still
-// returns the bodies the rows hold. The shared layout reads the rows themselves together
-// too, up to the same bytes; today's layout without object storage reads one per call.
+// returns the bodies the rows hold. The shared layout reads the rows of those four in one
+// query, and no further ahead: a message moved or deleted meanwhile is then not found.
+// Today's layout without object storage reads one per call.
 func (s *Store) readAhead(ctx context.Context, folder string, ids []int64, limit int64) func(i int, room int64) ([]byte, error) {
 	var ahead [maxUnanswered]bodyResult
 	var sizes map[int64]int64
 	first, n, unanswered := 0, 0, 0
 	one := func(ctx context.Context, i int) ([]byte, error) { return s.rawWithin(ctx, folder, ids[i], limit) }
-	// The rows read together on the shared layout: ids[:rowsEnd] without those handed over.
+	// On the shared layout, the rows of the bodies read ahead.
 	var rows map[int64]storedBody
 	var tooLarge map[int64]bool
-	rowsEnd := 0
 	if s.shared != nil {
 		one = func(ctx context.Context, i int) ([]byte, error) {
 			if tooLarge[ids[i]] {
@@ -397,32 +397,24 @@ func (s *Store) readAhead(ctx context.Context, folder string, ids []int64, limit
 			if most == 0 {
 				ctx, most = context.WithValue(ctx, bucketSilent{}, true), len(ahead)
 			}
-			end := len(ids)
-			if s.shared != nil {
-				if i >= rowsEnd {
-					held := total
-					for rowsEnd = i + 1; rowsEnd < len(ids) && held+sizes[ids[rowsEnd]] <= min(room, pageBatchBytes); rowsEnd++ {
-						held += sizes[ids[rowsEnd]]
-					}
-					var err error
-					if rows, tooLarge, err = s.bodyRowsShared(ctx, folder, ids[i:rowsEnd], limit); err != nil {
-						first, n, rowsEnd = 0, 0, i
-						return nil, err
-					}
-				}
-				end = rowsEnd
-			}
-			for n < most && i+n < end && total+sizes[ids[i+n]] <= min(room, pageBatchBytes) {
+			for n < most && i+n < len(ids) && total+sizes[ids[i+n]] <= min(room, pageBatchBytes) {
 				total += sizes[ids[i+n]]
 				n++
+			}
+			if s.shared != nil {
+				var err error
+				if rows, tooLarge, err = s.bodyRowsShared(ctx, folder, ids[i:i+n], limit); err != nil {
+					first, n = 0, 0
+					return nil, err
+				}
 			}
 			var wg sync.WaitGroup
 			for k := range n {
 				wg.Go(func() { ahead[k].raw, ahead[k].err = one(ctx, first+k) })
 			}
 			wg.Wait()
-			for k, r := range ahead[:n] {
-				delete(rows, ids[first+k])
+			rows = nil
+			for _, r := range ahead[:n] {
 				if vol.NoAnswer(r.err) {
 					unanswered++
 				}

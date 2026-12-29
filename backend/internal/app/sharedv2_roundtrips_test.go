@@ -124,8 +124,8 @@ func TestRequestRoundTrips(t *testing.T) {
 			ByTab map[string][]struct{ MessageID string }
 		}
 		do(http.MethodGet, "/api/auth/me", "") // the server is up
-		// The first list opens the stores and reads every message, all of them together: it took
-		// 136 round trips for 30 messages as for 60, and 196 with two for each message.
+		// The first list opens the stores and reads every message, four with each query: it took
+		// 142 round trips for 30 messages, and 196 with two for each message.
 		before := quiet()
 		if err := json.Unmarshal([]byte(do(http.MethodGet, "/api/inbox", "")), &inbox); err != nil {
 			t.Fatal(err)
