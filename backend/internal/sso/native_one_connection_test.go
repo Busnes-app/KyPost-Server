@@ -63,7 +63,7 @@ func TestLongFenceHoldIsLogged(t *testing.T) {
 	}
 	hold(1100 * time.Millisecond)
 	line := log.String()
-	for _, want := range []string{`fences="native-domains(shared) mailbox"`, "sso.TestLongFenceHoldIsLogged"} {
+	for _, want := range []string{`target="native-domains(shared) mailbox"`, "duration_ms=1", "sso.TestLongFenceHoldIsLogged"} {
 		if !strings.Contains(line, want) {
 			t.Error("missing", want, "in", line)
 		}

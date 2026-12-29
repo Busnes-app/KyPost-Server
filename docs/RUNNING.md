@@ -564,7 +564,7 @@ one per statement or transaction. Role, backup and pairing locks and fence sessi
 from the same pool, with fence sessions capped at a quarter of it; transactions take at most half. A fence
 holder's next connection comes before those of callers that hold no fence, up to three times in a row
 while others wait. A fence held for more
-than a second is logged as `fences held for long`, with its kind and the operation. A send or a delivery needs
+than a second is logged as `fences held for long`, with its kind (`target`), `duration_ms` and the operation (`action`). A send or a delivery needs
 one connection at a time beside its fence. A mailbox set-up can hold a transaction beside its
 fence while it reads on one more connection; with the three runtime sessions that makes six, the
 startup floor, not a concurrent-load guarantee.

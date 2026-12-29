@@ -175,7 +175,7 @@ func (f *fenceSession) logLongHold(held time.Duration) {
 	f.mu.Lock()
 	kinds := strings.Join(f.kinds, " ")
 	f.mu.Unlock()
-	slog.Warn("fences held for long", "fences", kinds, "ms", held.Milliseconds(), "operation", strings.Join(by, " < "))
+	slog.Warn("fences held for long", "target", kinds, "duration_ms", held.Milliseconds(), "action", strings.Join(by, " < "))
 }
 
 // fenceKinds is set's kinds as logLongHold names them.
