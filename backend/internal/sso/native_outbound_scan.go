@@ -162,13 +162,9 @@ func (s NativeOutbound) checkSafety(ctx context.Context, mailboxID, id string, j
 	if s.Safety == nil || s.Accounts == nil {
 		return outboundscan.ErrPending
 	}
-	a, ok, err := NewLifecycleStore(s.ConfigDir).NativeMailboxAssignment(mailboxID)
-	if err != nil || !ok {
-		return ErrNativeProvisioning
-	}
-	u, err := s.Accounts.Get(a.UserID())
+	a, u, err := s.sender(NewLifecycleStore(s.ConfigDir), mailboxID)
 	if err != nil {
-		return ErrNativeProvisioning
+		return err
 	}
 	// Before anything counts against them, or is said to them about somebody else's mail.
 	if queuedByAnother(job, u, a) {

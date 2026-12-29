@@ -236,7 +236,9 @@ func (s NativeOutbound) withAuthority(ctx context.Context, mailboxID, from strin
 						return ErrNativeOutboundStale
 					}
 					var known bool
-					if d, known, err = r.Directory(current.Issuer, u.SSOSub); err != nil || !known {
+					if d, known, err = r.Directory(current.Issuer, u.SSOSub); err != nil {
+						return err
+					} else if !known {
 						return ErrNativeProvisioning
 					}
 					for _, rcpt := range localCheck {
@@ -1058,24 +1060,28 @@ func (s NativeOutbound) recordSESMessage(ctx context.Context, c nativeOutboundCl
 
 // openStorage proves immutable historical storage only. It deliberately allows
 // inactive users' and disabled mailboxes' accepted Sent obligations to finish,
-// without network authority.
+// without network authority. What it can't read now is Temporary, never a refusal: the caller
+// may end a delivery for one.
 func (s NativeOutbound) openStorage(mailboxID string) (*mailbox.Store, []byte, error) {
 	if !fsutil.SafePathComponent(mailboxID) || s.Accounts == nil {
 		return nil, nil, ErrNativeProvisioning
 	}
 	life := NewLifecycleStore(s.ConfigDir)
-	a, known, err := life.NativeMailboxAssignment(mailboxID)
-	if err != nil || !known || a.Source == "" {
-		return nil, nil, ErrNativeProvisioning
+	a, u, err := s.sender(life, mailboxID)
+	if err != nil {
+		return nil, nil, err
 	}
-	u, err := s.Accounts.Get(a.UserID())
-	if err != nil || u.NativeMailboxIssuer != a.Owner.Issuer || !a.extra && u.SSOSub != a.Owner.Subject || u.NativeMailboxSource == "" {
+	if a.Source == "" || u.NativeMailboxIssuer != a.Owner.Issuer || !a.extra && u.SSOSub != a.Owner.Subject || u.NativeMailboxSource == "" {
 		return nil, nil, ErrNativeProvisioning
 	}
 	if err := life.ValidateNativeUserStorage(s.StateRoot, u); err != nil {
 		return nil, nil, err
 	}
-	if source, err := mailbox.ValidatePreparedMailbox(filepath.Dir(a.Dir(s.StateRoot)), a.Owner, a.Address, a.Limits); err != nil || source != a.Source {
+	source, err := mailbox.ValidatePreparedMailbox(filepath.Dir(a.Dir(s.StateRoot)), a.Owner, a.Address, a.Limits)
+	if err != nil {
+		return nil, nil, undecided(err)
+	}
+	if source != a.Source {
 		return nil, nil, ErrNativeProvisioning
 	}
 	key, err := cryptutil.LoadKey(s.keyPath())
@@ -1084,6 +1090,23 @@ func (s NativeOutbound) openStorage(mailboxID string) (*mailbox.Store, []byte, e
 	}
 	box, err := mailbox.OpenExisting(filepath.Join(a.Dir(s.StateRoot), "mailbox"), a.Owner, a.Limits, a.Source)
 	return box, key, err
+}
+
+// sender is the mailbox and the account it belongs to. ErrNativeProvisioning says that one of
+// them is gone; what can't be read is Temporary.
+func (s NativeOutbound) sender(life *LifecycleStore, mailboxID string) (NativeAssignment, users.User, error) {
+	a, known, err := life.NativeMailboxAssignment(mailboxID)
+	if err != nil {
+		return NativeAssignment{}, users.User{}, undecided(err)
+	}
+	if !known {
+		return NativeAssignment{}, users.User{}, ErrNativeProvisioning
+	}
+	u, err := s.Accounts.Get(a.UserID())
+	if errors.Is(err, users.ErrNotFound) {
+		return NativeAssignment{}, users.User{}, ErrNativeProvisioning
+	}
+	return a, u, undecided(err)
 }
 
 // Stored reports whether the outbox has job id, finished or not.
@@ -1165,9 +1188,41 @@ func tooLarge(err error) bool {
 	return errors.Is(err, state.ErrExternalCellTooLarge) || errors.Is(err, state.ErrSendTooLarge)
 }
 
-// endsDelivery reports an error after which the worker gives an unsent delivery up.
+// endsDelivery reports an error after which the worker gives an unsent delivery up. A Temporary
+// one never is, whatever else it says: authorityErr marks a failed read as both.
 func endsDelivery(err error) bool {
+	if Temporary(err) {
+		return false
+	}
 	return errors.Is(err, ErrNativeOutboundStale) || errors.Is(err, ErrNativeProvisioning) || errors.Is(err, state.ErrNativeSendDevice) || errors.Is(err, ErrNativeOutboundSuppressed) || errors.Is(err, ErrNativeOutboundUnsealed) || tooLarge(err) || Refused(err)
+}
+
+// endReason names what ended a delivery, for logs. It never holds a name, address or path.
+func endReason(err error) string {
+	for _, r := range []struct {
+		err  error
+		name string
+	}{
+		{ErrNativeOutboundStale, "stale_authority"},
+		{state.ErrNativeSendDevice, "device"},
+		{ErrNativeOutboundSuppressed, "suppressed"},
+		{ErrNativeOutboundUnsealed, "unsealed"},
+		{ErrNativeMailDisabled, "mail_disabled"},
+		{ErrNativeAdministrator, "administrator"},
+		{ErrNativeMailboxUnknown, "mailbox_unknown"},
+		{ErrNativeProvisioning, "provisioning"},
+	} {
+		if errors.Is(err, r.err) {
+			return r.name
+		}
+	}
+	switch {
+	case tooLarge(err):
+		return "too_large"
+	case Refused(err):
+		return "send_safety"
+	}
+	return "other"
 }
 
 // CalendarEnd is the code KyCalendar gets for a message of class that ends because of err.
@@ -1323,6 +1378,9 @@ func (s NativeOutbound) recoverDeliveries(ctx context.Context, mailboxID, id str
 			if endsDelivery(submitErr) {
 				if quarantineErr := s.Quarantine(ctx, mailboxID, id, status.Sequence); quarantineErr != nil {
 					return refused, quarantineErr
+				}
+				if s.Logger != nil {
+					s.Logger.Error("native outbox delivery ended unsent", "correlation_id", id, "slot", strconv.Itoa(status.Sequence), "reason", endReason(submitErr))
 				}
 			}
 			failed = errors.Join(failed, submitErr)

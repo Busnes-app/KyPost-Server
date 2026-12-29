@@ -96,6 +96,18 @@ var ErrPoolWait = errors.New("database: no connection free in the pool")
 // shorten it.
 var PoolWait = 10 * time.Second
 
+// borrowFault, set by tests only, can fail a borrow.
+var borrowFault atomic.Pointer[func() error]
+
+// BorrowFaultForTest asks fault at every borrow until the returned func is called.
+func BorrowFaultForTest(fault func() error) (restore func()) {
+	if !testing.Testing() {
+		panic("borrow fault set outside tests")
+	}
+	old := borrowFault.Swap(&fault)
+	return func() { borrowFault.Store(old) }
+}
+
 // resetSQL runs as a connection returns to the pool, off the caller's goroutine: it drops
 // every session lock, setting (scope, read-only, lock_timeout), listener, cursor and temp
 // table the borrower left. RESET ALL goes back to what the server session started with, which
@@ -316,6 +328,11 @@ func NewPool(rawURL string, opts PoolOptions) (*pgxpool.Pool, error) {
 	// One opened before LimitSessions, or while it was being switched on, is closed here and
 	// the borrow takes another.
 	pc.PrepareConn = func(_ context.Context, c *pgx.Conn) (bool, error) {
+		if fault := borrowFault.Load(); fault != nil {
+			if err := (*fault)(); err != nil {
+				return true, err
+			}
+		}
 		if limits == "" || !LimitSessions.Load() {
 			return true, nil
 		}
