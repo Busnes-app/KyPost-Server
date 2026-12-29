@@ -43,8 +43,15 @@ func TestSnoozeMessage(t *testing.T) {
 	t.Cleanup(func() { _ = st.Close() })
 	ctx := context.Background()
 	fake := &fakeMailClient{headerLines: map[int][]string{7: {"Message-ID: <m7@example.com>"}}}
+	snooze := func(c imapadapter.Client, wakeAt int64) error {
+		id, err := snoozeID(ctx, c, "7", "")
+		if err != nil {
+			return err
+		}
+		return snoozeMessage(ctx, c, st, "7", id, "", wakeAt)
+	}
 
-	if err := snoozeMessage(ctx, fake, st, "7", "", 100); err != nil {
+	if err := snooze(fake, 100); err != nil {
 		t.Fatalf("snoozeMessage: %v", err)
 	}
 	if rows, _ := st.ListSnoozes(); len(rows) != 1 || rows[0].MessageID != "<m7@example.com>" {
@@ -53,7 +60,7 @@ func TestSnoozeMessage(t *testing.T) {
 
 	// A failed move must not leave a row that would later "wake" a message
 	// that never left the inbox.
-	if err := snoozeMessage(ctx, failingMoveClient{fake}, st, "7", "", 200); err == nil {
+	if err := snooze(failingMoveClient{fake}, 200); err == nil {
 		t.Fatal("failed move reported success")
 	}
 	if rows, _ := st.ListSnoozes(); len(rows) != 0 {
@@ -61,7 +68,7 @@ func TestSnoozeMessage(t *testing.T) {
 	}
 
 	fake.headerLines = map[int][]string{7: {}}
-	if err := snoozeMessage(ctx, fake, st, "7", "", 100); !errors.Is(err, imapadapter.ErrNoMessageID) {
+	if err := snooze(fake, 100); !errors.Is(err, imapadapter.ErrNoMessageID) {
 		t.Fatalf("no Message-ID: err=%v", err)
 	}
 }

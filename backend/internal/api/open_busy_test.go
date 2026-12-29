@@ -3,12 +3,16 @@ package api
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
@@ -274,5 +278,163 @@ func TestListShowsAMessageWithoutMemory(t *testing.T) {
 	rows := []mailcache.Entry{{UID: 5, BodyLarge: true}}
 	if _, complete, err := srv.fillLarge(t.Context(), users[0].ID, busy, "INBOX", rows, maxInboxTexts); err != nil || complete || rows[0].Body != "" || !busy.only("listing") {
 		t.Errorf("a large text without memory: complete %v, %v, marked %q", complete, err, busy.kinds)
+	}
+}
+
+// busyFor is a mailbox without memory for the headers of one message.
+type busyFor struct {
+	*fakeMailClient
+	uid int
+}
+
+func (c busyFor) FetchHeaderFields(ctx context.Context, folder string, uids []int, fields ...string) (map[int][]string, error) {
+	if slices.Contains(uids, c.uid) {
+		return nil, imapadapter.ErrOpenBusy
+	}
+	return c.fakeMailClient.FetchHeaderFields(ctx, folder, uids, fields...)
+}
+
+// Snoozing several messages is all or nothing while the server is busy: the caller repeats the
+// request as it was.
+func TestBusySnoozeMovesNothing(t *testing.T) {
+	srv, fake, userID := setupRulesRunTest(t, inboxTestOverviews(2), nil)
+	fake.headerLines = map[int][]string{1: {"Message-ID: <one@example.com>"}, 2: {"Message-ID: <two@example.com>"}}
+	snoozes, err := srv.userStore(userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"action":"snooze","messageIds":["1","2"],"wakeAt":"` + time.Now().Add(time.Hour).UTC().Format(time.RFC3339) + `"}`
+	for _, busy := range []int{2, 0} {
+		srv.userMu.Lock()
+		srv.userMail[userID] = &serverMailEntry{client: busyFor{fake, busy}, updatedAt: "test"}
+		srv.userMu.Unlock()
+		rec := requestBodyAs(srv, userID, "POST", "/api/inbox/actions", body)
+		rows, err := snoozes.ListSnoozes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if busy != 0 && (rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != openRetryAfter || len(rows) != 0 || len(fake.inboxActions) != 0) {
+			t.Fatalf("busy: %d %s, %v, %q", rec.Code, rec.Body, rows, fake.inboxActions)
+		}
+		if busy == 0 && (rec.Code != http.StatusOK || len(rows) != 2 || len(fake.inboxActions) != 2) {
+			t.Fatalf("repeated: %d %s, %v, %q", rec.Code, rec.Body, rows, fake.inboxActions)
+		}
+	}
+}
+
+// A task isn't made without the subject that a later try would find.
+func TestBusyFlagMakesNoTask(t *testing.T) {
+	f := newKyCalFixture(t)
+	f.srv.serverBaseURL = "https://mail.example.com"
+	posted := 0
+	cal := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		posted++
+		_, _ = w.Write([]byte(`{"outcome":"created"}`))
+	}))
+	defer cal.Close()
+	base, err := url.Parse(cal.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.srv.SetKyCalendar(kycalendar.New(base, kycalSecret, cal.Client().Transport))
+	for _, busy := range []int{5, 0} {
+		f.fake.inboxActions = nil
+		f.srv.userMail[f.userID].client = busyFor{f.fake, busy}
+		rec := requestBodyAs(f.srv, f.userID, "POST", "/api/inbox/actions", `{"action":"flag","messageIds":["5"],"mailbox":"INBOX"}`)
+		want, posts := `"5":"failed"`, 0
+		if busy == 0 {
+			want, posts = `"5":"created"`, 1
+		}
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), want) || posted != posts || len(f.fake.inboxActions) != 1 {
+			t.Fatalf("busy %d: %d %s, %d posted, %q", busy, rec.Code, rec.Body, posted, f.fake.inboxActions)
+		}
+	}
+}
+
+// headersInTurn reads headers as the native client does.
+type headersInTurn struct {
+	*fakeMailClient
+}
+
+func (c headersInTurn) FetchHeaderFields(context.Context, string, []int, ...string) (map[int][]string, error) {
+	return nil, errors.New("all of them together")
+}
+
+func (c headersInTurn) EachHeader(_ context.Context, _ string, uids []int, fn func(int, []string), _ ...string) error {
+	for _, uid := range uids {
+		if lines, ok := c.headerLines[uid]; ok {
+			fn(uid, slices.Clone(lines))
+		}
+	}
+	return nil
+}
+
+// A rules run keeps only so much header of one message and of all. What it leaves out is
+// unknown to a rule, not absent, and counted.
+func TestRulesRunKeepsBoundedHeaders(t *testing.T) {
+	const each = maxRuleHeader - 1024
+	fits := maxRuleHeaders / each
+	n := fits + 3
+	srv, fake, userID := setupRulesRunTest(t, inboxTestOverviews(n), nil)
+	fake.headerLines = map[int][]string{}
+	for i, ov := range fake.overviews {
+		size := each
+		if i == 0 {
+			size = maxRuleHeader
+		}
+		fake.headerLines[ov.UID] = []string{"X-Kind: " + strings.Repeat("k", size)}
+	}
+	store, err := srv.userRulesStore(userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Upsert(rules.Rule{
+		Name: "no such header", Enabled: true,
+		Match:   rules.MatchGroup{Op: "allof", Conditions: []rules.Condition{{Field: "header", Header: "X-Kind", Comparator: "contains", Value: "other", Negate: true}}},
+		Actions: []rules.Action{{Type: "archive"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srv.userMu.Lock()
+	srv.userMail[userID] = &serverMailEntry{client: headersInTurn{fake}, updatedAt: "test"}
+	srv.userMu.Unlock()
+	rec := requestBodyAs(srv, userID, "POST", "/api/rules/run", `{}`)
+	var got rulesRunResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	left := n - got.Matched
+	if got.Scanned != n || got.Applied != got.Matched || left < 3 || left > 4 || got.Unjudged != left {
+		t.Fatalf("%d messages, %d fit: %+v", n, fits, got)
+	}
+}
+
+// An agent's thread looks at so much of each field: the start, but the end of References.
+func TestThreadHeaderIsBounded(t *testing.T) {
+	pad := strings.Repeat(" <pad@example.com>", maxThreadHeader/10)
+	h := threadHeader([]string{"Message-ID: <own@example.com>" + pad, "References: <root@example.com>" + pad + " <parent@example.com>", "Subject: Plan", "Subject: B"})
+	ids := threadIDs(h)
+	if !ids["<own@example.com>"] || !ids["<parent@example.com>"] || ids["<root@example.com>"] || len(h["Subject"]) != 1 || h["Subject"][0] != "Plan B" {
+		t.Errorf("%d ids, subject %q", len(ids), h["Subject"])
+	}
+	for name, values := range h {
+		if len(values[0]) > maxThreadHeader {
+			t.Errorf("%s: %d bytes", name, len(values[0]))
+		}
+	}
+}
+
+// The same for a list that reads headers in turn: nothing of the page is left out or mixed up.
+func TestConversationsReadHeadersInTurn(t *testing.T) {
+	fake := &fakeMailClient{overviews: inboxTestOverviews(3), headerLines: map[int][]string{1: {"Message-ID: <a@x>"}, 3: {"In-Reply-To: <a@x>"}}}
+	members, err := listThreadMembers(t.Context(), headersInTurn{fake}, 0, "INBOX", 10)
+	if err != nil || len(members) != 3 {
+		t.Fatalf("%d members, %v", len(members), err)
+	}
+	for i, m := range members {
+		uid := fake.overviews[i].UID
+		if m.ov.UID != uid || m.known != (uid != 2) || (m.own != "") != (uid == 1) || (len(m.parents) == 1) != (uid == 3) {
+			t.Errorf("%d: %+v", uid, m)
+		}
 	}
 }

@@ -254,9 +254,16 @@ func parseStored(raw []byte, err error) (imapadapter.ParsedContent, int64, error
 	return parseWith(imapadapter.ParseStoredContent, raw, err)
 }
 
+// maxShownHeader is the largest header of a message that is read for a page. Reading a header
+// takes many times its size, since every line of it is kept on its own.
+const maxShownHeader = 1 << 20
+
 // parseShown is parseStored for a caller that takes only what a page shows. A message that has
 // only HTML gets no text version: nobody would see it, and making it takes many times its size.
 func parseShown(raw []byte, err error) (imapadapter.ParsedContent, int64, error) {
+	if err == nil && imapadapter.HeaderBlockExceeds(raw, maxShownHeader) {
+		return imapadapter.ParsedContent{}, int64(len(raw)), imapadapter.ErrMalformedMIME
+	}
 	return parseWith(imapadapter.ParseLargeStoredContent, raw, err)
 }
 
@@ -473,47 +480,64 @@ func (c *Client) GetAttachment(ctx context.Context, folder string, uid, index in
 	}
 	return imapadapter.NewAttachmentInfo(index, p.Attachments[index]), p.Attachments[index].Content, nil
 }
+
+// FetchHeaderFields collects what EachHeader reads.
 func (c *Client) FetchHeaderFields(ctx context.Context, folder string, uids []int, fields ...string) (map[int][]string, error) {
-	defer runtime.KeepAlive(c)
-	if err := c.checkAccess(ctx); err != nil {
+	out := map[int][]string{}
+	if err := c.EachHeader(ctx, folder, uids, func(uid int, lines []string) { out[uid] = lines }, fields...); err != nil {
 		return nil, err
 	}
+	return out, nil
+}
+
+// EachHeader hands fn the named header lines of each message of uids in their order, once, as
+// soon as they are read, so that a caller which keeps little of them never holds the page. It
+// leaves out a message that is gone, lost or too large, and ends with the work one batch may
+// cost.
+func (c *Client) EachHeader(ctx context.Context, folder string, uids []int, fn func(uid int, lines []string), fields ...string) error {
+	defer runtime.KeepAlive(c)
+	if err := c.checkAccess(ctx); err != nil {
+		return err
+	}
 	if len(uids) > batchCount || len(fields) > 100 {
-		return nil, errors.New("mailbox header batch exceeds limit")
+		return errors.New("mailbox header batch exceeds limit")
 	}
 	for _, field := range fields {
 		if err := imapadapter.ValidateHeaderFieldName(field); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	folder, err := normalizeFolder(folder)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	read := c.store.readAhead(ctx, folder, int64s(uids), mailmsg.MaxInboundMessageBytes, nil)
-	out := map[int][]string{}
+	done := make(map[int]bool, len(uids))
 	var used int64
 	for i, uid := range uids {
-		if _, exists := out[uid]; exists {
+		if done[uid] {
 			continue
 		}
 		raw, err := read(i, batchBytes-used)
 		if denied := c.accessAfterWait(ctx); denied != nil {
-			return nil, denied
+			return denied
 		}
 		if errors.Is(err, ErrNotFound) || errors.Is(err, mailmsg.ErrMessageTooLarge) || err != nil && c.bodyLost(ctx, int64(uid), err) {
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if used+int64(len(raw)) > batchBytes {
 			break
 		}
 		used += int64(len(raw))
+		if OpeningKind(ctx) != "" && imapadapter.HeaderBlockExceeds(raw, maxShownHeader) {
+			continue
+		}
 		m, err := mail.ReadMessage(bytes.NewReader(raw))
 		if err != nil {
-			return nil, err
+			return err
 		}
 		lines := []string{}
 		seen := map[string]bool{}
@@ -531,9 +555,10 @@ func (c *Client) FetchHeaderFields(ctx context.Context, folder string, uids []in
 				}
 			}
 		}
-		out[uid] = lines
+		done[uid] = true
+		fn(uid, lines)
 	}
-	return out, nil
+	return nil
 }
 
 // SearchMessages returns the newest matches. When it cannot look at every message (one that

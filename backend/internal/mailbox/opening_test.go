@@ -323,9 +323,11 @@ func TestOpeningWaitsForALargeReadOnlySoLong(t *testing.T) {
 	}
 	done()
 	ctx, done = Listing(t.Context())
+	openWait = time.Hour // which a list doesn't wait
 	if got, err := c.GetMessageBodies(ctx, "INBOX", []int{id}); err != nil || !got[id].Unavailable || got[id].Lost {
 		t.Errorf("a list without a turn: %+v, %v", got[id], err)
 	}
+	openWait = 50 * time.Millisecond
 	done()
 	for range cap(largeReads) {
 		<-largeReads
@@ -335,5 +337,37 @@ func TestOpeningWaitsForALargeReadOnlySoLong(t *testing.T) {
 	}
 	if openingsLeft() {
 		t.Fatal("memory is left over")
+	}
+}
+
+// Headers are handed on one message after the other, each once. A page leaves out a message
+// that is nearly all header, which takes many times its size to read; background work reads it.
+func TestHeadersAreReadInTurn(t *testing.T) {
+	limits := Limits{MessageBytes: 12 << 20, PayloadBytes: 40 << 20, Records: 100}
+	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, limits)
+	raw := func(subject, more string) []byte {
+		return []byte("From: a@outside.test\r\nTo: alice@example.test\r\nSubject: " + subject + "\r\n" + more + "\r\ntext\r\n")
+	}
+	first := importClient(t, s, "first", raw("first", ""))
+	long := importClient(t, s, "long", raw("long", strings.Repeat("X-Line: filler\r\n", maxShownHeader/16+1)))
+	last := importClient(t, s, "last", raw("last", ""))
+	c, err := NewClient(s, "alice@example.test")
+	must(t, err)
+	read := func(ctx context.Context) (got []string) {
+		must(t, c.EachHeader(ctx, "INBOX", []int{last, long, last + 1000, first, last}, func(_ int, lines []string) {
+			got = append(got, strings.Join(lines, "|"))
+		}, "Subject"))
+		return got
+	}
+	ctx, done := Opening(t.Context())
+	defer done()
+	if got := strings.Join(read(ctx), ","); got != "Subject: last,Subject: first" {
+		t.Errorf("for a page: %s", got)
+	}
+	if got := strings.Join(read(t.Context()), ","); got != "Subject: last,Subject: long,Subject: first" {
+		t.Errorf("in the background: %s", got)
+	}
+	if content, err := c.GetMessageBodies(ctx, "INBOX", []int{long}); err != nil || !content[long].ParseError || content[long].Body != "" {
+		t.Errorf("opened: %+v, %v", content[long], err)
 	}
 }

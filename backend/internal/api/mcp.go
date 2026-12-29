@@ -960,6 +960,25 @@ func threadIDs(h map[string][]string) map[string]bool {
 	return out
 }
 
+// maxThreadHeader is how much of each header field an agent's thread looks at.
+const maxThreadHeader = 64 << 10
+
+// threadHeader is HeaderMap with at most maxThreadHeader of each field: its start, but the end
+// of References, where the nearest ancestors are. Nothing of it keeps lines in memory.
+func threadHeader(lines []string) map[string][]string {
+	h := imapadapter.HeaderMap(lines)
+	for key, values := range h {
+		value := strings.Join(values, " ")
+		if over := len(value) - maxThreadHeader; over > 0 && key == "References" {
+			value = value[over:]
+		} else if over > 0 {
+			value = value[:maxThreadHeader]
+		}
+		h[key] = []string{strings.Clone(value)}
+	}
+	return h
+}
+
 // sentFoldersBesides is where your own replies to mail in folder live: the
 // folders with the RFC 6154 \Sent role other than folder, else "Sent".
 func sentFoldersBesides(ctx context.Context, client imapadapter.Client, folder string) []string {
@@ -1004,7 +1023,8 @@ func (t mcpTools) readThread(ctx context.Context, _ *mcp.CallToolRequest, in rea
 	fields := []string{"Message-ID", "In-Reply-To", "References", "Subject"}
 	reading, done := openingMail(ctx)
 	defer done()
-	lines, err := client.FetchHeaderFields(reading, folder, []int{uid}, fields...)
+	var root map[string][]string
+	err = imapadapter.EachHeader(reading, client, folder, []int{uid}, func(_ int, lines []string) { root = threadHeader(lines) }, fields...)
 	mailOpened(reading, 0)
 	if errors.Is(err, imapadapter.ErrOpenBusy) {
 		return nil, threadOut{}, err
@@ -1012,11 +1032,9 @@ func (t mcpTools) readThread(ctx context.Context, _ *mcp.CallToolRequest, in rea
 	if err != nil {
 		return nil, threadOut{}, errors.New(msgMailUnavailable)
 	}
-	got, ok := lines[uid]
-	if !ok {
+	if root == nil {
 		return nil, threadOut{}, errors.New(msgNoMessage)
 	}
-	root := imapadapter.HeaderMap(got)
 	ids := threadIDs(root)
 	// Membership comes from headers senders wrote, so a stranger can claim a place
 	// in a thread, and Date is whatever they chose. Ranking uses neither: first
@@ -1060,16 +1078,8 @@ func (t mcpTools) readThread(ctx context.Context, _ *mcp.CallToolRequest, in rea
 			if len(uids) == 0 {
 				continue
 			}
-			heads, err := client.FetchHeaderFields(reading, f, uids, fields[:3]...)
-			mailOpened(reading, 0)
-			if errors.Is(err, imapadapter.ErrOpenBusy) {
-				return nil, threadOut{}, err
-			}
-			if err != nil {
-				return nil, threadOut{}, errors.New(msgMailUnavailable)
-			}
-			for _, n := range uids {
-				h := imapadapter.HeaderMap(heads[n])
+			err = imapadapter.EachHeader(reading, client, f, uids, func(n int, lines []string) {
+				h := threadHeader(lines)
 				linked := false
 				for id := range threadIDs(h) {
 					if ids[id] {
@@ -1078,7 +1088,7 @@ func (t mcpTools) readThread(ctx context.Context, _ *mcp.CallToolRequest, in rea
 					}
 				}
 				if !linked {
-					continue
+					return
 				}
 				m := member{f, order, n, -1, dates[n], imapadapter.MessageReference(client, strconv.Itoa(n)), sizes[n]}
 				for _, id := range messageIDToken.FindAllString(strings.Join(h["Message-Id"], " "), 1) {
@@ -1087,6 +1097,13 @@ func (t mcpTools) readThread(ctx context.Context, _ *mcp.CallToolRequest, in rea
 					}
 				}
 				others = append(others, m)
+			}, fields[:3]...)
+			mailOpened(reading, 0)
+			if errors.Is(err, imapadapter.ErrOpenBusy) {
+				return nil, threadOut{}, err
+			}
+			if err != nil {
+				return nil, threadOut{}, errors.New(msgMailUnavailable)
 			}
 		}
 	}

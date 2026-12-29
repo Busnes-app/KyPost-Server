@@ -220,14 +220,16 @@ func listThreadMembers(ctx context.Context, client imapadapter.Client, ver int, 
 		}
 		return out, nil
 	}
-	lines, err := client.FetchHeaderFields(ctx, folder, uids, threadHeaderFields...)
-	if err != nil {
-		return nil, err
-	}
 	out := make([]threadMember, 0, len(overviews))
-	for _, ov := range overviews {
-		got, known := lines[ov.UID]
-		out = append(out, newThreadMember(folder, ov, got, known))
+	at := make(map[int]int, len(overviews))
+	for i, ov := range overviews {
+		at[ov.UID] = i
+		out = append(out, newThreadMember(folder, ov, nil, false))
+	}
+	if err := imapadapter.EachHeader(ctx, client, folder, uids, func(uid int, lines []string) {
+		out[at[uid]] = newThreadMember(folder, overviews[at[uid]], lines, true)
+	}, threadHeaderFields...); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -311,6 +313,7 @@ func (s *Server) handleInboxConversations(w http.ResponseWriter, r *http.Request
 		// folder must not break the inbox.
 		members = append(members, more...)
 	}
+	mailOpened(ctx, 0)
 	groups, err := groupThreads(ctx, members)
 	if err != nil {
 		http.Error(w, "request cancelled", http.StatusServiceUnavailable)

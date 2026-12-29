@@ -99,7 +99,7 @@ func waitEnded(ctx context.Context) {
 	}
 }
 
-// OpeningKind names what ctx is marked as: "opening", "listing" or nothing; for api's tests.
+// OpeningKind names what ctx is marked as: "opening", "listing" or nothing.
 func OpeningKind(ctx context.Context) string {
 	o, ok := ctx.Value(openingKey{}).(*opening)
 	switch {
@@ -159,8 +159,8 @@ func openRoom(ctx context.Context) int64 {
 	return math.MaxInt64
 }
 
-// largeTurn takes one of largeReads. A marked request waits for it no longer than for the
-// memory of the same message; a list, no longer than openWait for all its messages.
+// largeTurn takes one of largeReads. An opening waits for it no longer than for the memory of
+// the same message, a list not at all.
 func largeTurn(ctx context.Context) error {
 	select {
 	case largeReads <- struct{}{}:
@@ -169,6 +169,9 @@ func largeTurn(ctx context.Context) error {
 	}
 	var over <-chan time.Time
 	o, ok := ctx.Value(openingKey{}).(*opening)
+	if ok && o.list {
+		return o.busy()
+	}
 	if ok {
 		o.mu.Lock()
 		if o.until.IsZero() {
@@ -204,9 +207,7 @@ func (s *Store) admitOpening(request context.Context, size int64) error {
 	if o.closed {
 		return o.busy()
 	}
-	if !o.list || o.until.IsZero() {
-		o.until = time.Now().Add(openWait)
-	}
+	o.until = time.Now().Add(openWait)
 	more := min(size*openCost, accountOpenMax) - o.held
 	if more <= 0 {
 		o.largest = max(o.largest, size)

@@ -317,6 +317,13 @@ func (s *Server) handleRuleSieve(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// A rules run keeps the headers its rules ask for until it has applied them: this much of one
+// message and of all. A message with more is left unjudged by the rules about headers.
+const (
+	maxRuleHeader  = 256 << 10
+	maxRuleHeaders = 8 << 20
+)
+
 // rulesRunResult is the wire response of POST /api/rules/run.
 type rulesRunResult struct {
 	Scanned     int `json:"scanned"`
@@ -324,9 +331,9 @@ type rulesRunResult struct {
 	Applied     int `json:"applied"`
 	Failed      int `json:"failed"`
 	ArrivalOnly int `json:"arrivalOnly,omitempty"`
-	// Unjudged counts messages a rule could not be judged on, because they are encrypted or
-	// can't be read. A message that no rule would have matched either way is not read, and is
-	// counted only when its subject shows that KyPost encrypted it.
+	// Unjudged counts messages a rule could not be judged on, because they are encrypted, can't
+	// be read or have more header than a run keeps. A message that no rule would have matched
+	// either way is not read, and is counted only when its subject shows that KyPost encrypted it.
 	Unjudged int `json:"unjudged,omitempty"`
 }
 
@@ -410,14 +417,26 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var headerLines map[int][]string
-	headersFetched := false
+	headers := map[int]map[string][]string{}
+	leftOut := map[int]bool{} // messages with more header than a run keeps
 	if names := rules.HeaderNames(activeRules); len(names) > 0 && len(overviews) > 0 {
 		uids := make([]int, 0, len(overviews))
 		for _, ov := range overviews {
 			uids = append(uids, ov.UID)
 		}
-		headerLines, err = mailClient.FetchHeaderFields(r.Context(), mailbox, uids, names...)
+		var kept int
+		err = imapadapter.EachHeader(r.Context(), mailClient, mailbox, uids, func(uid int, lines []string) {
+			size := 0
+			for _, l := range lines {
+				size += len(l) + 32
+			}
+			if size > maxRuleHeader || kept+size > maxRuleHeaders {
+				leftOut[uid] = true
+				return
+			}
+			kept += size
+			headers[uid] = imapadapter.HeaderMap(lines)
+		}, names...)
 		if writeOpenBusy(w, err) {
 			return
 		}
@@ -425,7 +444,7 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "failed to fetch message headers", http.StatusBadGateway)
 			return
 		}
-		headersFetched = true
+		mailOpened(r.Context(), 0)
 	}
 
 	input := func(ov imapadapter.Overview) rules.EvalInput {
@@ -439,12 +458,10 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 			Subject:   ov.Subject,
 			Keywords:  imapadapter.ShownKeywords(ov.Keywords),
 			Folder:    mailbox,
-		}
-		// A UID missing from the result was not fetched (oversized, or past
-		// the byte budget): nil Headers keeps its header conditions unevaluable
-		// instead of letting "NOT exists" match mail nobody read.
-		if lines, ok := headerLines[ov.UID]; headersFetched && ok {
-			in.Headers = imapadapter.HeaderMap(lines)
+			// A UID missing from headers was not fetched (oversized, or past a
+			// byte budget): nil keeps its header conditions unevaluable instead
+			// of letting "NOT exists" match mail nobody read.
+			Headers: headers[ov.UID],
 		}
 		return in
 	}
@@ -529,7 +546,7 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 			in.Encrypted = true
 			outcome = rules.Evaluate(r.Context(), in, activeRules)
 		}
-		if _, asked := toRead[ov.UID]; outcome.Unjudged && (asked || ov.Subject == pgpmail.OuterPlaceholderSubject) {
+		if _, asked := toRead[ov.UID]; outcome.Unjudged && (asked || leftOut[ov.UID] || ov.Subject == pgpmail.OuterPlaceholderSubject) {
 			result.Unjudged++
 		}
 		if len(outcome.Matched) == 0 {

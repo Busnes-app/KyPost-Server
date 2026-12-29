@@ -1471,6 +1471,19 @@ func (s *Server) handleInboxActions(w http.ResponseWriter, r *http.Request) {
 	for i, messageID := range uniqueIDs {
 		internalIDs[i], errs[i] = imapadapter.ResolveMessageReference(mailClient, messageID)
 	}
+	// Before anything is snoozed: a busy server answers for the whole request, which the
+	// caller then repeats as it was.
+	snoozeIDs := make([]string, len(uniqueIDs))
+	if action == "snooze" {
+		for i, err := range errs {
+			if err != nil || r.Context().Err() != nil {
+				continue
+			}
+			if snoozeIDs[i], errs[i] = snoozeID(r.Context(), mailClient, internalIDs[i], mailbox); writeOpenBusy(w, errs[i]) {
+				return
+			}
+		}
+	}
 	// One call for the whole batch where the client can (one IMAP command per
 	// UID set, one native admission). label, unlabel and snooze stay per
 	// message.
@@ -1509,7 +1522,7 @@ func (s *Server) handleInboxActions(w http.ResponseWriter, r *http.Request) {
 			case "label", "unlabel":
 				err = setLabelIn(r.Context(), mailClient, mailbox, internalID, keyword, action == "label")
 			case "snooze":
-				err = snoozeMessage(r.Context(), mailClient, snoozeStore, internalID, mailbox, wakeAt)
+				err = snoozeMessage(r.Context(), mailClient, snoozeStore, internalID, snoozeIDs[i], mailbox, wakeAt)
 			default:
 				err = mailClient.ApplyInboxAction(r.Context(), internalID, action, mailbox, targetMailbox)
 			}

@@ -127,15 +127,15 @@ func ParseRawContentBounded(raw []byte, maxRawBytes, maxHeaderBytes, maxMIMEPart
 	if maxRawBytes > 0 && len(raw) > maxRawBytes {
 		return ParsedContent{}, ErrInlineParseLimit
 	}
-	if maxHeaderBytes > 0 && headerBlockExceeds(raw, maxHeaderBytes) {
+	if maxHeaderBytes > 0 && HeaderBlockExceeds(raw, maxHeaderBytes) {
 		return ParsedContent{}, ErrInlineParseLimit
 	}
 	return parseRawContent(raw, maxMIMEParts)
 }
 
-// headerBlockExceeds reports whether the RFC 5322 header block of raw exceeds
+// HeaderBlockExceeds reports whether the RFC 5322 header block of raw exceeds
 // limit bytes without allocating or scanning beyond limit+2 bytes.
-func headerBlockExceeds(raw []byte, limit int) bool {
+func HeaderBlockExceeds(raw []byte, limit int) bool {
 	if len(raw) <= limit {
 		return false
 	}

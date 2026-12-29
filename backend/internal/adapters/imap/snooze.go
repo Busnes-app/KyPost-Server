@@ -3,6 +3,8 @@ package imap
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 )
@@ -46,25 +48,19 @@ func MessageIDRefs(ctx context.Context, c Client, folder string, n int) (refs ma
 	refs = map[string]int{}
 	// A batch stops at its byte budget; fetch the rest until a call makes no progress.
 	for len(pending) > 0 {
-		got, err := c.FetchHeaderFields(ctx, folder, pending, "Message-ID")
-		if err != nil {
+		got := map[int]bool{}
+		if err := EachHeader(ctx, c, folder, pending, func(uid int, lines []string) {
+			got[uid] = true
+			if id := singleMessageID(lines); id != "" && uid > refs[id] {
+				refs[id] = uid
+			}
+		}, "Message-ID"); err != nil {
 			return nil, false, err
 		}
 		if len(got) == 0 {
 			return refs, false, nil
 		}
-		for uid, lines := range got {
-			if id := singleMessageID(lines); id != "" && uid > refs[id] {
-				refs[id] = uid
-			}
-		}
-		rest := pending[:0]
-		for _, uid := range pending {
-			if _, ok := got[uid]; !ok {
-				rest = append(rest, uid)
-			}
-		}
-		pending = rest
+		pending = slices.DeleteFunc(pending, func(uid int) bool { return got[uid] })
 	}
 	return refs, true, nil
 }
@@ -99,6 +95,28 @@ func EachBody(ctx context.Context, c Client, folder string, uids []int, fn func(
 	return nil
 }
 
+// EachHeader hands fn the named header lines of each of uids that could be read, in their
+// order. The native client reads them one after the other or a few at a time, so the headers
+// of a page are never in memory together when fn keeps little of them. fn must not use c.
+func EachHeader(ctx context.Context, c Client, folder string, uids []int, fn func(uid int, lines []string), fields ...string) error {
+	if each, ok := c.(interface {
+		EachHeader(ctx context.Context, folder string, uids []int, fn func(uid int, lines []string), fields ...string) error
+	}); ok {
+		return each.EachHeader(ctx, folder, uids, fn, fields...)
+	}
+	got, err := c.FetchHeaderFields(ctx, folder, uids, fields...)
+	if err != nil {
+		return err
+	}
+	for _, uid := range uids {
+		if lines, ok := got[uid]; ok {
+			delete(got, uid)
+			fn(uid, lines)
+		}
+	}
+	return nil
+}
+
 func singleMessageID(lines []string) string {
 	values := HeaderMap(lines)["Message-Id"]
 	if len(values) != 1 {
@@ -108,5 +126,5 @@ func singleMessageID(lines []string) string {
 	if len(ids) != 1 {
 		return ""
 	}
-	return ids[0]
+	return strings.Clone(ids[0]) // not the whole line with it
 }
