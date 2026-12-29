@@ -149,6 +149,7 @@ func TestCalendarSenderDuringATemporaryError(t *testing.T) {
 // An edit that can't check an old redirect now is answered "try again" and changes nothing:
 // saved without the redirect's authority, the rule would stay but forward no more.
 func TestTemporaryErrorKeepsARedirectsAuthority(t *testing.T) {
+	dbbackend.RequirePostgres(t) // the fault is in its pool
 	const origin, address = "https://mail.example.test", "target@outside.test"
 	s := newNativeRuntimeServer(t)
 	s.serverBaseURL = origin

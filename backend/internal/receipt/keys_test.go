@@ -1153,7 +1153,9 @@ func TestPostgresReceiptFlood(t *testing.T) {
 	}
 
 	// Cleaning up after it goes in steps, and registering goes on in between.
-	mustExec(t, root, `UPDATE kypost_receipt.receipt_signers SET lease_until=clock_timestamp()-interval '1 hour'`)
+	// Not for the keys that never signed: a run deletes those, and whether their random IDs come first is chance.
+	mustExec(t, root, `UPDATE kypost_receipt.receipt_signers SET lease_until=clock_timestamp()-interval '1 hour'
+	    WHERE active_kid IN (SELECT kid FROM kypost_receipt.receipt_verify_keys WHERE last_signed_t IS NOT NULL)`)
 	if err := s.Maintain(ctx); err != nil {
 		t.Fatal(err)
 	}

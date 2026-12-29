@@ -127,7 +127,7 @@ func (s *Server) reconcileNativeSubjectHeld(ctx context.Context, issuer, subject
 			return err
 		}
 		if _, logged := s.releaseFloorLogged.LoadOrStore(issuer+"\x00"+subject, true); !logged {
-			s.logger.Info("native subject held below restore release floor; run a KyIdentity resync", "target", subject)
+			s.logger.Info("native subject held below restore release floor; run a KyIdentity resync")
 		}
 		return nil
 	}
@@ -300,7 +300,7 @@ func (s *Server) reconcileNativeAdminHeld(ctx context.Context, issuer, subject s
 			return err
 		}
 		if _, logged := s.releaseFloorLogged.LoadOrStore(issuer+"\x00"+subject, true); !logged {
-			s.logger.Info("native subject held below restore release floor; run a KyIdentity resync", "target", subject)
+			s.logger.Info("native subject held below restore release floor; run a KyIdentity resync")
 		}
 		return nil
 	}
@@ -483,7 +483,7 @@ func (s *Server) repairPass(ctx context.Context, issuer string) {
 			rctx, sink := withRepairVersionSink(ctx)
 			// Whoever waits for an organisation on hold isn't failing: asked again next pass.
 			if err := s.reconcileNativeSubject(rctx, issuer, subject); err != nil && !errors.Is(err, sso.ErrOrgOnHold) {
-				s.logger.Error("native mailbox repair pending", "error", err.Error())
+				s.logger.Error("native mailbox repair pending", "error", logging.WithoutAddresses(err.Error(), subject))
 				s.repairFailingSince.LoadOrStore(repairBackoffKey(issuer, subject), now)
 				if domainErr == nil && sink.ok && shouldBackoffRepair(err) {
 					s.recordRepairBackoff(issuer, subject, sink.ver, domainGen)
