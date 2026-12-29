@@ -142,3 +142,23 @@ func TestLargeTextThatCannotBeReadNow(t *testing.T) {
 		t.Fatalf("complete %v, %v, row %+v", complete, err, rows[0])
 	}
 }
+
+// Texts that fit into no answer are read in vain only a few times for one list.
+func TestFillLargePassesOverAFew(t *testing.T) {
+	for _, large := range []int{maxPassedTexts, maxPassedTexts + 1} {
+		fake := &fakeMailClient{bodies: map[int]string{1: "short"}}
+		rows := []mailcache.Entry{{UID: 1, BodyLarge: true}}
+		tooLarge := strings.Repeat("x", maxInboxTexts+1)
+		for uid := 2; uid < 2+large; uid++ {
+			fake.bodies[uid] = tooLarge
+			rows = append(rows, mailcache.Entry{UID: uid, BodyLarge: true})
+		}
+		complete, err := fillLarge(context.Background(), fake, "INBOX", rows, maxInboxTexts)
+		if err != nil || !complete {
+			t.Fatalf("%v %v", complete, err)
+		}
+		if got, want := rows[0].Body != "", large == maxPassedTexts; got != want {
+			t.Errorf("behind %d texts that fit into no answer: read %v, want %v", large, got, want)
+		}
+	}
+}

@@ -558,11 +558,14 @@ func (s *Server) serveInboxBefore(w http.ResponseWriter, ctx context.Context, us
 // most 16 MiB of an answer; the rest is for everything else in 500 rows.
 const maxInboxTexts = 12 << 20
 
+// maxPassedTexts is how many texts that fit into no answer fillLarge reads in vain.
+const maxPassedTexts = 4
+
 // fillLarge reads the texts the cache is too small for (mailcache.Entry.BodyLarge) into rows,
 // the newest first, until one doesn't fit into room; one that fits into no answer is passed
-// over. Only for an app that asks for texts and
-// previews: it shows a message from the list, others ask for a text that is missing. It
-// reports whether every text it asked for could be read.
+// over, up to maxPassedTexts of them. Only for an app that asks for texts and previews: it
+// shows a message from the list, others ask for a text that is missing. It reports whether
+// every text it asked for could be read.
 func fillLarge(ctx context.Context, mailClient imapadapter.Client, mailbox string, rows []mailcache.Entry, room int) (bool, error) {
 	at := map[int]int{}
 	var uids []int
@@ -575,11 +578,12 @@ func fillLarge(ctx context.Context, mailClient imapadapter.Client, mailbox strin
 	if len(uids) == 0 || room <= 0 {
 		return true, nil
 	}
-	complete := true
+	complete, passed := true, 0
 	err := imapadapter.EachBody(ctx, mailClient, mailbox, uids, func(uid int, c imapadapter.MessageContent) bool {
 		size := mailcache.EncodedSize(c.Body)
 		if size > room {
-			return size > maxInboxTexts
+			passed++
+			return size > maxInboxTexts && passed <= maxPassedTexts
 		}
 		room -= size
 		rows[at[uid]].Body, rows[at[uid]].BodyMode = c.Body, c.BodyMode
