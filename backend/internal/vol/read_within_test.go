@@ -14,7 +14,7 @@ import (
 // so the next write replaces it. The limit counts the body, not its sealed form.
 func TestReadWithin(t *testing.T) {
 	const limit = 100 << 10
-	run := func(t *testing.T, open func() *vol.Document) {
+	run := func(t *testing.T, head int, open func() *vol.Document) {
 		t.Helper()
 		d := open()
 		if _, err := d.ReadWithin(ctx, limit); !errors.Is(err, fs.ErrNotExist) {
@@ -31,7 +31,7 @@ func TestReadWithin(t *testing.T) {
 				}
 				continue
 			}
-			if !errors.Is(err, vol.ErrTooLarge) || body != nil {
+			if !errors.Is(err, vol.ErrTooLarge) || len(body) != head {
 				t.Fatalf("%d bytes: read %d, %v", size, len(body), err)
 			}
 		}
@@ -47,7 +47,7 @@ func TestReadWithin(t *testing.T) {
 	}
 	t.Run("file", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "mailcache.json")
-		run(t, func() *vol.Document { return vol.OpenDocument(path) })
+		run(t, 4<<10, func() *vol.Document { return vol.OpenDocument(path) })
 	})
 	mounted := func(t *testing.T, table vol.Vol, path string) func() *vol.Document {
 		t.Helper()
@@ -60,8 +60,8 @@ func TestReadWithin(t *testing.T) {
 		return func() *vol.Document { return vol.OpenDocument(filepath.Join(root, path)) }
 	}
 	table, _, db := twoTables(t, "state")
-	t.Run("sealed", func(t *testing.T) { run(t, mounted(t, table, "users/u/mailcache.json")) })
-	t.Run("without an owner", func(t *testing.T) { run(t, mounted(t, table, "server/large.json")) })
+	t.Run("sealed", func(t *testing.T) { run(t, 0, mounted(t, table, "users/u/mailcache.json")) })
+	t.Run("without an owner", func(t *testing.T) { run(t, 0, mounted(t, table, "server/large.json")) })
 	t.Run("the owner is checked first", func(t *testing.T) {
 		open := mounted(t, table, "users/u-a/mailcache.json")
 		if err := open().Replace(bytes.Repeat([]byte{'x'}, 2*limit)); err != nil {

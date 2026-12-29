@@ -347,6 +347,57 @@ func TestExistingLargeDocumentIsNotLoaded(t *testing.T) {
 	t.Run("table", func(t *testing.T) { run(t, tableDir(t), 53) }) // 70 MiB as stored
 }
 
+// Who turned the texts off keeps them off when a document that isn't loaded is replaced. A
+// sealed document can't say, so its replacement holds none either.
+func TestReplacedDocumentKeepsTextsOff(t *testing.T) {
+	const secret = "the text itself"
+	run := func(t *testing.T, dir string, cf mailCacheFile, want bool) {
+		t.Helper()
+		if err := json.Unmarshal(oversized(t, 20), &struct {
+			Mailboxes *map[string]*mailboxWindow `json:"mailboxes"`
+		}{&cf.Mailboxes}); err != nil {
+			t.Fatal(err)
+		}
+		b, err := json.Marshal(cf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := vol.OpenDocument(filepath.Join(dir, "mailcache.json")).Replace(b); err != nil {
+			t.Fatal(err)
+		}
+		s, err := New(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Sync("INBOX", 1, []Overview{ov(1, "m", "unread")}, 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Upsert("INBOX", []Entry{entry(1, "m", "unread", secret)}); err != nil {
+			t.Fatal(err)
+		}
+		got := storedDocument(t, s)
+		if kept := got.Mailboxes["INBOX"].Entries[0].Body == secret; kept != want || got.OmitBodies == want {
+			t.Fatalf("text kept %v, texts off %v", kept, got.OmitBodies)
+		}
+	}
+	t.Run("file, texts off", func(t *testing.T) {
+		run(t, t.TempDir(), mailCacheFile{ReferencePrefix: "p", SourceIdentity: "s", OmitBodies: true}, false)
+	})
+	t.Run("file, texts on", func(t *testing.T) {
+		run(t, t.TempDir(), mailCacheFile{ReferencePrefix: "p", SourceIdentity: "s"}, true)
+	})
+	t.Run("sealed", func(t *testing.T) { run(t, tableDir(t), mailCacheFile{}, false) })
+	for head, want := range map[string]bool{
+		"": true, "{": true, "[]": true, `{"omitBodies":null`: true, `{"other":{"mailboxes":1}`: true,
+		`{"referencePrefix":"mailboxes`: true, `{"referencePrefix":"mailboxes","omitBodies":true`: true,
+		`{"omitBodies":false,`: false, `{"sourceIdentity":"omitBodies","mailboxes":{`: false,
+	} {
+		if got := omitsBodies([]byte(head)); got != want {
+			t.Errorf("%s: %v", head, got)
+		}
+	}
+}
+
 func tableDir(t *testing.T) string {
 	t.Helper()
 	dbbackend.RequirePostgres(t)

@@ -1,6 +1,7 @@
 package mailcache
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/hex"
@@ -261,9 +262,9 @@ func (s *Store) readDiskLocked() error {
 	b, err := s.document.ReadWithin(context.Background(), maxDocument)
 	if errors.Is(err, vol.ErrTooLarge) {
 		// Written before the limits, or by an older server beside this one. It is treated as
-		// lost, never loaded: the next list builds the window again and replaces it. What it
-		// said besides, omitBodies too, is said again by whoever set it.
-		s.applyFile(mailCacheFile{})
+		// lost, never loaded: the next list builds the window again and replaces it. Only
+		// omitBodies outlives it.
+		s.applyFile(mailCacheFile{OmitBodies: omitsBodies(b)})
 		s.loaded, s.sum = true, 0
 		s.docRev = s.document.Revision()
 		return nil
@@ -289,6 +290,35 @@ func (s *Store) readDiskLocked() error {
 	s.loaded, s.sum = true, sum
 	s.docRev = s.document.Revision()
 	return nil
+}
+
+// omitsBodies reads omitBodies from the first bytes of a document, where it stands before
+// the messages. When they don't tell, as for a sealed document, the answer is true: fewer
+// texts are kept than may be, never more.
+func omitsBodies(head []byte) bool {
+	d := json.NewDecoder(bytes.NewReader(head))
+	if t, err := d.Token(); err != nil || t != json.Delim('{') {
+		return true
+	}
+	for {
+		key, err := d.Token()
+		if err != nil {
+			return true
+		}
+		if key == "mailboxes" {
+			return false
+		}
+		value, err := d.Token()
+		if err != nil {
+			return true
+		}
+		if key == "omitBodies" {
+			return value != false
+		}
+		if _, ok := value.(string); !ok {
+			return true
+		}
+	}
 }
 
 func (s *Store) persistLocked() error {
