@@ -2,10 +2,13 @@ package mailbox
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,7 +33,7 @@ func TestTextSearchesAreBounded(t *testing.T) {
 	}
 	hold := func(c *Client) func() {
 		t.Helper()
-		done, err := c.store.bodySearch(ctx)
+		done, _, err := c.store.bodySearch(ctx)
 		must(t, err)
 		return done
 	}
@@ -55,13 +58,16 @@ func TestTextSearchesAreBounded(t *testing.T) {
 	}
 	ended, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, err := carol.store.bodySearch(ended); !errors.Is(err, context.Canceled) {
+	if _, _, err := carol.store.bodySearch(ended); !errors.Is(err, context.Canceled) {
 		t.Fatalf("a request that ended: %v", err)
 	}
 
 	// A place given back goes to who waits, and access is asked only then.
 	searchWait = time.Minute
-	carol.admit = func(context.Context, *Prepared) error {
+	carol.admit = func(ctx context.Context, _ *Prepared) error {
+		if !LiveAccess(ctx) {
+			t.Error("access after a wait was not asked live")
+		}
 		if len(bodySearches) != 4 || accountSearches[Owner{Issuer: testOwner.Issuer, Subject: "carol"}] == nil {
 			t.Error("access was asked before the search had its place")
 		}
@@ -137,6 +143,92 @@ func TestSearchesShareTheirMemory(t *testing.T) {
 	}
 	if alone != 2 { // in the searches for 3 and 10
 		t.Fatalf("the largest message was read alone %d times", alone)
+	}
+}
+
+// Access that ends while a search waits for memory ends the search, also with something found.
+func TestSearchAsksForAccessAfterItsWait(t *testing.T) {
+	t.Cleanup(func() { searchFetched = nil })
+	s, c := newTestClient(t)
+	for i := range 2 {
+		importClient(t, s, fmt.Sprint(i), []byte("From: a@outside.test\r\nTo: alice@example.test\r\nSubject: s\r\n\r\nneedle\r\n"))
+	}
+	var ended atomic.Bool
+	c.admit = func(ctx context.Context, _ *Prepared) error {
+		if ended.Load() && LiveAccess(ctx) {
+			return ErrOwner
+		}
+		return nil
+	}
+	fetched := 0
+	searchFetched = func([]int64) {
+		if fetched++; fetched > 1 {
+			return
+		}
+		go func() { // the next in line, for all of it
+			must(t, searchBytes.Acquire(context.Background(), searchBytesMax))
+			ended.Store(true)
+			searchBytes.Release(searchBytesMax)
+		}()
+		for searchBytes.TryAcquire(1) {
+			searchBytes.Release(1)
+			time.Sleep(time.Millisecond)
+		}
+	}
+	found, err := c.SearchMessages(t.Context(), "", "body", "needle", 10, 0)
+	if !errors.Is(err, ErrOwner) || len(found) != 0 || fetched != 1 {
+		t.Fatalf("%d found after %d fetches, %v", len(found), fetched, err)
+	}
+	if searchBytesHeld() || len(bodySearches) != 0 {
+		t.Fatal("the search kept its memory or its place")
+	}
+}
+
+// A message replaced by a larger one while a search runs is read alone, with all the memory
+// searches share, and the search still answers for every message.
+func TestSearchReadsAGrownMessageAlone(t *testing.T) {
+	limits := Limits{MessageBytes: 12 << 20, PayloadBytes: 40 << 20, Records: 100}
+	body := func(text string) []byte {
+		return []byte("From: a@outside.test\r\nTo: alice@example.test\r\nSubject: s\r\n\r\n" + text + "needle\r\n")
+	}
+	small, grown := body(""), body(strings.Repeat(strings.Repeat("long ", 12)+"\r\n", searchBytesMax/60))
+	sum := sha256.Sum256(small)
+	for _, objects := range []bool{false, true} {
+		for which := range 3 {
+			t.Run(fmt.Sprintf("objects %v, message %d", objects, which), func(t *testing.T) {
+				if objects {
+					watchedBodies(t).watchFree()
+				}
+				t.Cleanup(func() { searchFetched = nil })
+				s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, limits)
+				c, err := NewClient(s, "alice@example.test")
+				must(t, err)
+				var ids []int
+				for i := range 3 {
+					ids = append(ids, importClient(t, s, fmt.Sprint(i), small))
+				}
+				first, alone := true, 0
+				searchFetched = func(fetch []int64) {
+					if first {
+						first = false
+						_, err := c.ReplaceRawMessageCAS(t.Context(), "INBOX", ids[which], hex.EncodeToString(sum[:]), grown)
+						must(t, err)
+						return
+					}
+					if searchBytes.TryAcquire(1) {
+						searchBytes.Release(1)
+						return
+					}
+					if alone++; len(fetch) != 1 || fetch[0] != int64(ids[which]) {
+						t.Errorf("%v read with all of the memory", fetch)
+					}
+				}
+				found, err := c.SearchMessages(t.Context(), "", "body", "needle", 10, 0)
+				if err != nil || len(found) != 3 || alone != 1 || searchBytesHeld() {
+					t.Fatalf("%d found, read alone %d times, memory held %v: %v", len(found), alone, searchBytesHeld(), err)
+				}
+			})
+		}
 	}
 }
 

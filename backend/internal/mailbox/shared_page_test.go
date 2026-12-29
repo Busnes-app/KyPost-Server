@@ -1,6 +1,8 @@
 package mailbox_test
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -140,17 +142,103 @@ func TestSharedPageFitsWhatTheRowsHold(t *testing.T) {
 	if _, err := read(0); err != nil {
 		t.Fatal(err)
 	}
-	// Two of 3 MiB were read together; the third waits for its turn.
-	if err := s.Move(t.Context(), "INBOX", ids[2], "Trash"); err != nil {
+	// Each is larger than its size said, so it waits for its turn.
+	if err := s.Move(t.Context(), "INBOX", ids[1], "Trash"); err != nil {
 		t.Fatal(err)
 	}
-	if raw, err := read(1); err != nil || !strings.Contains(string(raw), "needle1.") {
-		t.Errorf("the second message: %v", err)
+	if _, err := read(1); !errors.Is(err, mailbox.ErrNotFound) {
+		t.Errorf("the second message was read before its turn: %v", err)
 	}
-	if _, err := read(2); !errors.Is(err, mailbox.ErrNotFound) {
-		t.Errorf("the third message was read before its turn: %v", err)
+	if raw, err := read(2); err != nil || !strings.Contains(string(raw), "needle2.") {
+		t.Errorf("the third message: %v", err)
 	}
 	if raw, err := read(3); err != nil || !strings.Contains(string(raw), "needle3.") {
 		t.Errorf("the fourth message: %v", err)
+	}
+}
+
+// Bodies in their rows that were replaced by larger ones since their sizes were read stay in the
+// database until each is read alone.
+func TestSharedRowsThatGrewAreReadAlone(t *testing.T) {
+	e := sharedv2test.Setup(t)
+	s := sharedStore(t, "mbxA")
+	c, err := mailbox.NewClient(s, "b@example.org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids, sizes []int64
+	for i := range 8 {
+		body := fmt.Sprintf("needle%d.", i)
+		ids, sizes = append(ids, importMsg(t, s, fmt.Sprint("d", i), "s", body)), append(sizes, int64(len(msg("s", body))))
+	}
+	read := mailbox.ReadAhead(s, t.Context(), "INBOX", ids)
+	if _, err := read(0); err != nil { // the sizes of all, and the first four
+		t.Fatal(err)
+	}
+	filler := strings.Repeat(strings.Repeat("x", 62)+"\r\n", 3<<20>>6)
+	for i := 4; i < 8; i++ {
+		body := fmt.Sprintf("needle%d.", i)
+		sum := sha256.Sum256(msg("s", body))
+		if _, err := c.ReplaceRawMessageCAS(t.Context(), "INBOX", int(ids[i]), hex.EncodeToString(sum[:]), msg("s", body+"\r\n"+filler)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var org string
+	if err := e.Super.QueryRow(t.Context(), `SELECT org_id::text FROM kypost_mail.messages WHERE mailbox_id = 'mbxA' LIMIT 1`).Scan(&org); err != nil {
+		t.Fatal(err)
+	}
+	var sent, rows int
+	if err := e.Super.QueryRow(t.Context(), `SELECT count(raw), count(*) FROM (`+mailbox.BodiesCounted+`) AS b (id, copy_id, size_bytes, raw, object, size, sha256)`,
+		1<<30, 1<<30, org, "mbxA", "INBOX", ids[2:], sizes[2:]).Scan(&sent, &rows); err != nil {
+		t.Fatal(err)
+	}
+	if sent != 2 || rows != 6 {
+		t.Errorf("%d of %d bodies left the database, want the 2 that did not grow of 6", sent, rows)
+	}
+	for i := 1; i < 8; i++ {
+		if i == 5 {
+			if err := s.Move(t.Context(), "INBOX", ids[6], "Trash"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		raw, err := read(i)
+		if i == 6 {
+			if !errors.Is(err, mailbox.ErrNotFound) {
+				t.Errorf("a grown message was read before its turn: %d bytes, %v", len(raw), err)
+			}
+		} else if err != nil || !strings.Contains(string(raw), fmt.Sprintf("needle%d.", i)) {
+			t.Errorf("message %d: %v", i, err)
+		}
+	}
+}
+
+// A search reads a message that grew since it was listed alone, and finds every message.
+func TestSharedSearchReadsAGrownMessageAlone(t *testing.T) {
+	sharedv2test.Setup(t)
+	s := sharedStore(t, "mbxA")
+	c, err := mailbox.NewClient(s, "b@example.org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []int64
+	for i := range 3 {
+		ids = append(ids, importMsg(t, s, fmt.Sprint("d", i), "s", "needle"))
+	}
+	sum := sha256.Sum256(msg("s", "needle"))
+	large := msg("s", strings.Repeat(strings.Repeat("x", 62)+"\r\n", 3<<20>>6)+"needle")
+	var fetches [][]int64
+	defer mailbox.OnSearchFetchForTest(func(fetch []int64) {
+		if fetches = append(fetches, slices.Clone(fetch)); len(fetches) == 1 {
+			if _, err := c.ReplaceRawMessageCAS(t.Context(), "INBOX", int(ids[1]), hex.EncodeToString(sum[:]), large); err != nil {
+				t.Error(err)
+			}
+		}
+	})()
+	found, err := c.SearchMessages(t.Context(), "INBOX", "body", "needle", 10, 0)
+	if err != nil || len(found) != 3 {
+		t.Fatalf("%d found: %v", len(found), err)
+	}
+	if want := [][]int64{{ids[2], ids[1], ids[0]}, {ids[1]}, {ids[0]}}; !slices.EqualFunc(fetches, want, slices.Equal) {
+		t.Errorf("read %v, want %v", fetches, want)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"net/mail"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -271,7 +272,7 @@ func (c *Client) GetMessageBodies(ctx context.Context, folder string, uids []int
 	if err != nil {
 		return nil, err
 	}
-	read := c.store.readAhead(ctx, folder, int64s(uids), mailmsg.MaxInboundMessageBytes)
+	read := c.store.readAhead(ctx, folder, int64s(uids), mailmsg.MaxInboundMessageBytes, nil)
 	out := map[int]imapadapter.MessageContent{}
 	var used int64
 	for i, uid := range uids {
@@ -395,7 +396,7 @@ func (c *Client) ListUnreadInbox(ctx context.Context, checkpoint string) ([]imap
 	if err != nil {
 		return nil, checkpoint, err
 	}
-	read := c.store.readAhead(ctx, "INBOX", ids, mailmsg.MaxInboundMessageBytes)
+	read := c.store.readAhead(ctx, "INBOX", ids, mailmsg.MaxInboundMessageBytes, nil)
 	out := []imapadapter.Message{}
 	var used int64
 	next := after
@@ -474,7 +475,7 @@ func (c *Client) FetchHeaderFields(ctx context.Context, folder string, uids []in
 	if err != nil {
 		return nil, err
 	}
-	read := c.store.readAhead(ctx, folder, int64s(uids), mailmsg.MaxInboundMessageBytes)
+	read := c.store.readAhead(ctx, folder, int64s(uids), mailmsg.MaxInboundMessageBytes, nil)
 	out := map[int][]string{}
 	var used int64
 	for i, uid := range uids {
@@ -543,15 +544,19 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit,
 		field = "all"
 	}
 	query = strings.TrimSpace(query)
+	access := ctx
 	if query != "" && (field == "body" || field == "all") {
-		done, err := c.store.bodySearch(ctx)
+		done, waited, err := c.store.bodySearch(ctx)
 		if err != nil {
 			return nil, err
 		}
 		defer done()
+		if waited {
+			access = WithLiveAccess(ctx)
+		}
 	}
 	// After the wait, so that it answers for the reads that follow.
-	if err := c.checkAccess(ctx); err != nil {
+	if err := c.checkAccess(access); err != nil {
 		return nil, err
 	}
 	if limit <= 0 {
@@ -581,9 +586,10 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit,
 	unanswered := 0
 	caller := ctx
 	ctx, cancel := context.WithTimeout(ctx, searchTime)
+	var denied error // access that ended while the search waited
 	// stop ends the scan at err: with what was found if it is this search's own time or budget.
 	stop := func(err error) ([]imapadapter.Overview, error) {
-		if caller.Err() == nil && (ctx.Err() != nil || errors.Is(err, errSearchBudget)) {
+		if denied == nil && caller.Err() == nil && (ctx.Err() != nil || errors.Is(err, errSearchBudget)) {
 			return out, fmt.Errorf("%w: %w", imapadapter.ErrIncomplete, err)
 		}
 		return nil, err
@@ -601,11 +607,19 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit,
 	take := func(n int64) error {
 		free()
 		n = min(n, searchBytesMax)
-		if err := searchBytes.Acquire(ctx, n); err != nil {
-			return err
+		if searchBytes.TryAcquire(n) {
+			held = n
+			return nil
 		}
-		held = n
-		return nil
+		err := searchBytes.Acquire(ctx, n)
+		if err == nil {
+			held = n
+		}
+		// After a wait access is asked live, also for what was found before it.
+		if denied = c.checkAccess(WithLiveAccess(caller)); denied != nil {
+			return denied
+		}
+		return err
 	}
 	// ponytail: bounded full scan, no plaintext search index. Add an index only
 	// after representative storage tests; encrypted bodies are never decrypted.
@@ -716,9 +730,9 @@ type accountSearch struct {
 }
 
 // bodySearch waits up to searchWait for a place to search message texts, and returns what gives
-// it back, or imapadapter.ErrSearchBusy. A search that waits for a place of its account holds
-// none of the server's.
-func (s *Store) bodySearch(ctx context.Context) (done func(), err error) {
+// it back and whether it waited, or imapadapter.ErrSearchBusy. A search that waits for a place
+// of its account holds none of the server's.
+func (s *Store) bodySearch(ctx context.Context) (done func(), waited bool, err error) {
 	key := Owner{Issuer: s.owner.Issuer, Subject: s.owner.Subject}
 	accountSearchesMu.Lock()
 	a := accountSearches[key]
@@ -745,15 +759,22 @@ func (s *Store) bodySearch(ctx context.Context) (done func(), err error) {
 		select {
 		case places <- struct{}{}:
 			held = append(held, places)
+			continue
+		default:
+			waited = true
+		}
+		select {
+		case places <- struct{}{}:
+			held = append(held, places)
 		case <-ctx.Done():
 			done()
-			return nil, ctx.Err()
+			return nil, true, ctx.Err()
 		case <-timer.C:
 			done()
-			return nil, imapadapter.ErrSearchBusy
+			return nil, true, imapadapter.ErrSearchBusy
 		}
 	}
-	return done, nil
+	return done, waited, nil
 }
 
 // searchTime is how long one search may read; a variable for the tests of what it reads.
@@ -928,14 +949,22 @@ var searchFetched func(ids []int64)
 // any other ID reads as absent. With object storage or shared_v2 it reads the
 // next messages up to searchBatchBytes together (rawMany), so a search does not
 // wait for one object after another; otherwise one message per call. A page
-// never holds more than that, and take grants their size before they are read. A body that cannot be read is an error only when its message
-// is reached: a page may be full before.
-func (s *Store) searchBodies(ctx context.Context, folder string, ids []int64, sizes map[int64]int64, take func(int64) error) func(id int64) ([]byte, bool, error) {
+// never holds more than that, and take grants their size before they are read:
+// one replaced by a larger one since is granted and read alone. A body that
+// cannot be read is an error only when its message is reached: a page may be
+// full before.
+func (s *Store) searchBodies(ctx context.Context, folder string, ids []int64, sizes map[int64]int64, take func(int64) error) (body func(id int64) ([]byte, bool, error)) {
 	var batch map[int64]bodyResult
-	return func(id int64) ([]byte, bool, error) {
+	all := ids
+	body = func(id int64) ([]byte, bool, error) {
 		if r, ok := batch[id]; ok {
 			delete(batch, id)
-			return r.raw, true, r.err
+			if !errors.Is(r.err, errGrown) {
+				return r.raw, true, r.err
+			}
+			// Replaced by a larger one since it was listed: it is read alone, and the rest
+			// of its batch again after it.
+			batch, sizes[id], ids = nil, aloneSize, all[slices.Index(all, id):]
 		}
 		if len(ids) == 0 || ids[0] != id {
 			return nil, false, nil
@@ -952,28 +981,33 @@ func (s *Store) searchBodies(ctx context.Context, folder string, ids []int64, si
 			searchFetched(ids[:n])
 		}
 		var err error
-		if batch, err = s.rawMany(ctx, folder, ids[:n], mailmsg.MaxInboundMessageBytes); err != nil {
+		if batch, err = s.rawMany(ctx, folder, ids[:n], mailmsg.MaxInboundMessageBytes, sizes); err != nil {
 			return nil, false, err
 		}
 		ids = ids[n:]
 		r, ok := batch[id]
+		if errors.Is(r.err, errGrown) {
+			return body(id)
+		}
 		delete(batch, id)
 		return r.raw, ok, r.err
 	}
+	return body
 }
 
-// rawMany reads the live messages among ids in folder, each within limit,
-// omitting missing ones, each other failure under its own ID; the shared_v2 layout reads them in one query, and
-// today's layout up to four at once when bodies may be objects.
-func (s *Store) rawMany(ctx context.Context, folder string, ids []int64, limit int64) (map[int64]bodyResult, error) {
+// rawMany reads the live messages among ids in folder, each within limit and its size
+// (errGrown), omitting missing ones, each other failure under its own ID; the shared_v2
+// layout reads them in one query, and today's layout up to four at once when bodies may be
+// objects.
+func (s *Store) rawMany(ctx context.Context, folder string, ids []int64, limit int64, sizes map[int64]int64) (map[int64]bodyResult, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
 	if s.shared != nil {
-		return s.rawManyShared(ctx, folder, ids, limit)
+		return s.rawManyShared(ctx, folder, ids, limit, sizes)
 	}
 	out := make(map[int64]bodyResult, len(ids))
-	read := s.readAhead(ctx, folder, ids, limit)
+	read := s.readAhead(ctx, folder, ids, limit, sizes)
 	for i, id := range ids {
 		raw, err := read(i, searchBatchBytes)
 		if errors.Is(err, ErrNotFound) {
