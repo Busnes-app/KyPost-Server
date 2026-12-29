@@ -3,14 +3,17 @@ package imap
 import (
 	"bytes"
 	"errors"
+	"io"
 	"net/mail"
 	"regexp"
+	"runtime"
 	"strings"
 	"unicode/utf8"
 
 	goimap "github.com/BrianLeishman/go-imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/jhillyerd/enmime/v2"
+	"github.com/jhillyerd/enmime/v2/mediatype"
 )
 
 var ErrMalformedMIME = errors.New("mail MIME cannot be parsed; original mail retained")
@@ -174,11 +177,11 @@ func ParseLargeStoredContent(raw []byte) (ParsedContent, error) {
 // long as each name is certain to be right; else it guesses all. The guess compares each text
 // with every known character set, which was nearly all the work of a search.
 func readDeclared(raw []byte, options ...enmime.Option) (*enmime.Envelope, error) {
-	env, err := enmime.NewParser(append(options, enmime.DisableCharacterDetection(true))...).ReadEnvelope(bytes.NewReader(raw))
+	env, err := readEnvelope(bytes.NewReader(raw), append(options, enmime.DisableCharacterDetection(true))...)
 	if err != nil || env.Root == nil || env.Root.BreadthMatchFirst(charsetInDoubt) == nil {
 		return env, err
 	}
-	return enmime.NewParser(options...).ReadEnvelope(bytes.NewReader(raw))
+	return readEnvelope(bytes.NewReader(raw), options...)
 }
 
 // charsetInDoubt reports whether p is a text that names a character set, and is neither valid
@@ -209,12 +212,68 @@ func plainASCII(b []byte) bool {
 	return true
 }
 
+// maxNesting limits how multiparts nest in one message: each counts two to the power of its depth
+// for each look at its header, of which there are two. That is room for 16 in each other, or for
+// thousands side by side. Mail nests a handful; a forwarded message is one part, whatever it holds.
+const maxNesting = 1 << 17
+
+var errNesting = errors.New("message nests too many multiparts")
+
+// ReadParts is enmime's, and fails above maxNesting. Every parse of a message goes through here
+// (TestEveryParseIsLimited).
+func ReadParts(raw io.Reader, options ...enmime.Option) (*enmime.Part, error) {
+	_, root, err := readParts(raw, options)
+	return root, err
+}
+
+func readParts(raw io.Reader, options []enmime.Option) (*enmime.Parser, *enmime.Part, error) {
+	reading, first, nesting := true, 0, 0
+	limit := enmime.SetCustomParseMediaType(func(value string) (string, map[string]string, []string, error) {
+		kind, params, invalid, err := mediatype.Parse(value)
+		if !reading {
+			return kind, params, invalid, err
+		}
+		// enmime doesn't say how deep a part is, but calls itself once for each multipart
+		// around it: the depth is how much longer the stack is than for the message itself.
+		var stack [512]uintptr
+		frames := runtime.Callers(0, stack[:])
+		if first == 0 {
+			first = frames
+		}
+		// Every part that names a boundary is opened, whatever its type.
+		if params["boundary"] != "" {
+			nesting += 1 << min(max(frames-first, 0), 30)
+		}
+		if nesting > maxNesting || frames == len(stack) {
+			return "", nil, nil, errNesting
+		}
+		return kind, params, invalid, err
+	})
+	parser := enmime.NewParser(append([]enmime.Option{limit}, options...)...)
+	root, err := parser.ReadParts(raw)
+	reading = false // the envelope asks for every header again
+	return parser, root, err
+}
+
+// readEnvelope is enmime.ReadEnvelope through readParts.
+func readEnvelope(raw io.Reader, options ...enmime.Option) (*enmime.Envelope, error) {
+	parser, root, err := readParts(raw, options)
+	if err != nil {
+		return nil, err
+	}
+	env, err := parser.EnvelopeFromPart(root)
+	if err != nil {
+		return nil, err
+	}
+	return env, env.GatherNestedErrors()
+}
+
 func parseRawContent(raw []byte, maxMIMEParts int) (ParsedContent, error) {
 	return parseContent(raw, func(raw []byte) (*enmime.Envelope, error) {
 		if maxMIMEParts <= 0 {
-			return enmime.ReadEnvelope(bytes.NewReader(raw))
+			return readEnvelope(bytes.NewReader(raw))
 		}
-		env, err := enmime.NewParser(enmime.MaxMIMEParts(maxMIMEParts)).ReadEnvelope(bytes.NewReader(raw))
+		env, err := readEnvelope(bytes.NewReader(raw), enmime.MaxMIMEParts(maxMIMEParts))
 		var tooMany *enmime.TooManyPartsError
 		if errors.As(err, &tooMany) {
 			return nil, ErrInlineParseLimit

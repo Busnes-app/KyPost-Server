@@ -407,6 +407,33 @@ func TestLeasedImportSuspendedOrgImports(t *testing.T) {
 	}
 }
 
+// A message whose parts can't be read is stored once and shown, and the mail behind it goes on.
+func TestLeasedImportNestedMultiparts(t *testing.T) {
+	r, created := importFixture(t, receivingOrgA)
+	ctx := context.Background()
+	raw := fmt.Sprintf("From: %s\r\nTo: one@example.test\r\nSubject: nested\r\n", tlsSender)
+	for i := range 200 {
+		raw += fmt.Sprintf("Content-Type: multipart/mixed; boundary=b%d\r\n\r\n--b%d\r\n", i, i)
+	}
+	if err := r.bind(ctx, "nested", tlsSender, "one@example.test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.accept(ctx, "nested", tlsSender, strings.NewReader(raw+"\r\ntext\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	deliver(t, r, "behind", "one@example.test")
+	pass(t, r, "w")
+	pass(t, r, "w")
+	for _, id := range []string{"nested", "behind"} {
+		if s := stateOf(t, r, receivingGateway, id); s != "archived" {
+			t.Errorf("%s is %s", id, s)
+		}
+	}
+	if got := inbox(t, r, created[0]); !slices.Equal(got, []string{"nested", "behind"}) {
+		t.Fatalf("inbox: %v", got)
+	}
+}
+
 // The app turned off between accepting a message and storing it: the message is stored.
 func TestLeasedImportAppOffImports(t *testing.T) {
 	r, created := importFixture(t, receivingOrgA, receivingOrgB)
