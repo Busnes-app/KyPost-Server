@@ -86,9 +86,13 @@ func (s *Server) inboxVersionAt(ctx context.Context, ac AuthContext, mail imapad
 	return at
 }
 
-// addressBookReadable reports whether the contacts can be read now. A signature verdict on the
-// page rests on them, and the list drops every verdict when they can't be: then it is asked.
-func (s *Server) addressBookReadable(userID string) bool {
+// listInputsReadable reports whether the label settings and the contacts can be read now. The
+// tabs and the signature verdicts on the page rest on them, and the list falls back to the house
+// labels and drops every verdict when they can't be: then it is asked.
+func (s *Server) listInputsReadable(userID string) bool {
+	if _, ok := s.readUserLabels(userID); !ok {
+		return false
+	}
 	store, err := s.userContactsStore(userID)
 	if err == nil {
 		_, err = store.PGPKeyGeneration()

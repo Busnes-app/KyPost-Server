@@ -138,7 +138,7 @@ func TestRequestRoundTrips(t *testing.T) {
 			budget                   int64
 		}{
 			{"the inbox list", http.MethodGet, "/api/inbox", "", 18},
-			{"the unchanged inbox", http.MethodGet, page, "", 14},
+			{"the unchanged inbox", http.MethodGet, page, "", 15},
 			{"opening a message", http.MethodGet, "/api/mail/body?messageId=" + url.QueryEscape(id), "", 14},
 			{"sending", http.MethodPost, "/api/mail/send", `{"to":"friend@example.org","subject":"hi","body":"hi","mode":"plain"}`, 245}, // with the delivery behind it: 226 to 241
 		} {
@@ -236,24 +236,27 @@ func TestRequestRoundTrips(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
-		// A verdict on a signature needs the address book: while that can't be read, the list says so.
-		const book = `kypost_volumes.documents WHERE root = 'state' AND path = 'users/' || $1 || '/contacts.json'`
-		var kept []byte
-		if err := e.Super.QueryRow(t.Context(), `SELECT body FROM `+book, members[0].ID).Scan(&kept); err != nil {
-			t.Fatal(err)
-		}
-		contactsBody := func(body []byte) {
-			t.Helper()
-			if done, err := e.Super.Exec(t.Context(), strings.Replace(`UPDATE `+book, " WHERE", " SET body = $2 WHERE", 1), members[0].ID, body); err != nil || done.RowsAffected() != 1 {
-				t.Fatal(done, err)
+		// The tabs need the label settings and a verdict on a signature the address book: while
+		// one can't be read, the list says so, though its revision is the same.
+		for _, file := range []string{"config.yaml", "contacts.json"} {
+			const document = `kypost_volumes.documents WHERE path = 'users/' || $1 || '/' || $2`
+			var kept []byte
+			if err := e.Super.QueryRow(t.Context(), `SELECT body FROM `+document, members[0].ID, file).Scan(&kept); err != nil {
+				t.Fatal(file, err)
 			}
+			write := func(body []byte) {
+				t.Helper()
+				if done, err := e.Super.Exec(t.Context(), strings.Replace(`UPDATE `+document, " WHERE", " SET body = $3 WHERE", 1), members[0].ID, file, body); err != nil || done.RowsAffected() != 1 {
+					t.Fatal(file, done, err)
+				}
+			}
+			write([]byte("unreadable"))
+			if l, raw := poll(); l.Unchanged || l.Version != "" || len(l.Tabs) == 0 {
+				t.Errorf("without %s: %.300s", file, raw)
+			}
+			write(kept)
+			settle(file + " is back")
 		}
-		contactsBody([]byte("unreadable"))
-		if l, raw := poll(); l.Unchanged || l.Version != "" || len(l.Tabs) == 0 {
-			t.Errorf("without the address book: %.300s", raw)
-		}
-		contactsBody(kept)
-		settle("the address book is back")
 		box, err := state.OpenShared(t.Context(), members[0].OrgID, members[0].ID)
 		if err != nil {
 			t.Fatal(err)

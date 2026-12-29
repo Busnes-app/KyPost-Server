@@ -488,7 +488,7 @@ func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if r.URL.Query().Has("version") {
 		at := s.inboxVersionAt(ctx, ac, mailClient, mailbox, limit, withBodies, withPreview)
-		if at.version != "" && at.version == r.URL.Query().Get("version") && s.addressBookReadable(ac.UserID) {
+		if at.version != "" && at.version == r.URL.Query().Get("version") && s.listInputsReadable(ac.UserID) {
 			writeJSON(w, http.StatusOK, map[string]any{"unchanged": true, "version": at.version})
 			return
 		}
