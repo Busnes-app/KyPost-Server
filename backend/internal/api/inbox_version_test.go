@@ -12,6 +12,7 @@ import (
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailcache"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 )
 
 // A list with something missing must be asked for again: it names no version, so the next
@@ -74,5 +75,53 @@ func TestServeInboxNamesNoVersionWhenTheBodiesAreNotKept(t *testing.T) {
 	srv.serveInbox(rec, ctx, u.ID, fake, cache, config.Default(), "", 500, 0, true, false, true)
 	if got := rec.Body.String(); rec.Code != 200 || fake.bodiesCalls != 1 || !strings.Contains(got, `"tabs"`) || strings.Contains(got, `"version"`) {
 		t.Fatalf("status %d after %d reads: %s", rec.Code, fake.bodiesCalls, got)
+	}
+}
+
+// A pin whose message left the inbox is dropped by the list. While that fails, every list
+// must try again.
+func TestServeInboxNamesNoVersionWhileAPinCannotBeDropped(t *testing.T) {
+	srv := newTestServer(t)
+	u := clientProtectedUser(t, srv)
+	st, err := state.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	load := func() string {
+		t.Helper()
+		pins := map[int]state.Snooze{9: {MessageID: "<gone@example.com>", InboxID: "9", WokenAt: 1}}
+		ctx := context.WithValue(t.Context(), inboxVersionKey{}, inboxVersion{version: "now", pins: pins, pinStore: st})
+		rec := httptest.NewRecorder()
+		srv.serveInbox(rec, ctx, u.ID, &fakeMailClient{overviews: inboxTestOverviews(1), bodies: map[int]string{1: "one"}}, testInboxCache(t), config.Default(), "", 500, 0, true, false, true)
+		return rec.Body.String()
+	}
+	if got := load(); !strings.Contains(got, `"version":"now"`) {
+		t.Fatalf("the pin was dropped: %s", got)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := load(); !strings.Contains(got, `"tabs"`) || strings.Contains(got, `"version"`) {
+		t.Fatalf("the pin is still there: %s", got)
+	}
+}
+
+// A delta leaves rows as they are, so only a whole list may name a version.
+func TestServeInboxNamesNoVersionForADelta(t *testing.T) {
+	srv := newTestServer(t)
+	u := clientProtectedUser(t, srv)
+	cache := testInboxCache(t)
+	fake := &fakeMailClient{overviews: inboxTestOverviews(2), bodies: map[int]string{1: "one", 2: "two"}}
+	ctx := context.WithValue(t.Context(), inboxVersionKey{}, inboxVersion{version: "now"})
+	for _, c := range []struct {
+		since     int64
+		versioned bool
+	}{{0, true}, {1, false}} {
+		rec := httptest.NewRecorder()
+		srv.serveInbox(rec, ctx, u.ID, fake, cache, config.Default(), "", 500, c.since, true, false, true)
+		if got := strings.Contains(rec.Body.String(), `"version"`); rec.Code != 200 || got != c.versioned {
+			t.Fatalf("since=%d: %s", c.since, rec.Body.String())
+		}
 	}
 }

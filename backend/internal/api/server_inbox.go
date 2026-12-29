@@ -1017,7 +1017,9 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 			}
 		}
 		if !found {
-			_ = pinStore.DropSnooze(z.MessageID) // left INBOX
+			if pinStore.DropSnooze(z.MessageID) != nil { // left INBOX
+				settled = false // the next list tries again
+			}
 			continue
 		}
 		if readableLater(imapadapter.MessageContent{}, ov.Subject) {
@@ -1080,7 +1082,8 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 		}
 		resp["nextBefore"] = imapadapter.MessageReference(mailClient, oldest.MessageID)
 	}
-	if settled && at.version != "" {
+	// A delta leaves rows of the client's list as they were, so it names none either.
+	if settled && since == 0 && at.version != "" {
 		resp["version"] = at.version
 	}
 	writeJSON(w, http.StatusOK, resp)

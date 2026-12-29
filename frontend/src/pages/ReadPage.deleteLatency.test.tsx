@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
 
@@ -168,6 +168,40 @@ describe("the inbox list syncs by cursor instead of refetching the window", () =
     await selectAndDelete(user);
     await waitFor(() => expect(inboxUrls().length).toBe(4));
     expect(inboxUrls()[3]).toMatch(/&version=$/);
+  });
+
+  it("does not let a list already on its way undo a message marked read", async () => {
+    let late: (list: unknown) => void = () => {};
+    let loads = 0;
+    const list = (status: string) => ({ tabs: ["Primary"], byTab: { Primary: [{ ...keeper, status }, doomed] }, delta: false, cursor: 0 });
+    getJSON.mockImplementation((url: string) => {
+      if (url.startsWith("/api/inbox?")) {
+        loads += 1;
+        if (loads === 2) return new Promise((resolve) => { late = resolve; });
+        return Promise.resolve(list(loads === 1 ? "unread" : "read"));
+      }
+      if (url.startsWith("/api/labels")) return Promise.resolve({ configured: [], imap: [] });
+      return Promise.resolve({});
+    });
+    postJSON.mockResolvedValue({ ok: true, action: "read", processed: 1, failed: [] });
+    const user = userEvent.setup();
+    const { container } = render(
+      <MemoryRouter>
+        <ReadPage />
+      </MemoryRouter>
+    );
+    const unread = () => container.querySelectorAll(".inbox-row-unread").length;
+    await screen.findByText("Keep This");
+    const before = unread();
+    document.dispatchEvent(new Event("visibilitychange"));
+    await waitFor(() => expect(loads).toBe(2));
+
+    await user.click(screen.getByLabelText("Select email Keep This"));
+    await user.click(screen.getByRole("button", { name: /^mark read$/i }));
+    await waitFor(() => expect(unread()).toBe(before - 1));
+    await waitFor(() => expect(loads).toBe(3));
+    await act(async () => late(list("unread")));
+    expect(unread()).toBe(before - 1);
   });
 
   it("prunes rows the delta reports as removed and keeps the ones it does not mention", async () => {

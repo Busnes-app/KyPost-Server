@@ -277,6 +277,11 @@ func TestRequestRoundTrips(t *testing.T) {
 		}
 		settle("before the last change")
 		changed("a message gone", `"tabs"`, act(`{"action":"archive",`+of(late)+`}`))
+		// Whatever cursor a page kept, it gets the whole list with the version, never a delta.
+		answer := do(http.MethodGet, strings.Replace(page, "since=0", "since=999999", 1), "")
+		if err := json.Unmarshal([]byte(answer), &full); err != nil || full.Version == "" || !strings.Contains(answer, `"delta":false`) || !strings.Contains(answer, `"cursor":0`) || !strings.Contains(answer, id) {
+			t.Errorf("with an old cursor (%v): %.600s", err, answer)
+		}
 		// Another request, another list: a version belongs to the one it was given for.
 		for _, other := range []string{"/api/inbox?limit=100&bodies=0&preview=1&since=0&version=", "/api/inbox?limit=500&preview=1&since=0&version=", "/api/inbox?limit=500&bodies=0&since=0&version=", page + version + "x&unused="} {
 			if answer := do(http.MethodGet, other+version, ""); strings.Contains(answer, `"unchanged"`) {

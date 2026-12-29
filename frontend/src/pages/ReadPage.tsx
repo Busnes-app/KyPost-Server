@@ -564,6 +564,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   }
 
   const loadIdRef = useRef(0);
+  const loadingRef = useRef(false);
   // The cursor from the last inbox response, per mailbox — reset alongside the
   // rest of the window when the mailbox changes.
   const cursorRef = useRef(0);
@@ -601,6 +602,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   }
   async function loadInbox() {
     const loadId = ++loadIdRef.current;
+    loadingRef.current = true;
     setLoading(true);
     setError("");
     try {
@@ -655,7 +657,10 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
       // state this client no longer holds.
       cursorRef.current = 0;
     } finally {
-      if (loadId === loadIdRef.current) setLoading(false);
+      if (loadId === loadIdRef.current) {
+        loadingRef.current = false;
+        setLoading(false);
+      }
     }
   }
   // Timers and listeners load with the current render's state, not the one they were set up in.
@@ -1181,6 +1186,8 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
           if (!current || !updated.has(current.messageId)) return current;
           return { ...current, status: action };
         });
+        // A list already on its way may predate the change and would undo it here.
+        if (loadingRef.current) void loadInbox();
       }
       if (options?.closeModal && !removes) {
         setSelected(null);
