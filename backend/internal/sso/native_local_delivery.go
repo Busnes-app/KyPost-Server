@@ -188,6 +188,14 @@ func (s NativeOutbound) storeLocal(ctx context.Context, c nativeOutboundClaim, r
 			var rx NativeAddress
 			var ru users.User
 			var tagged bool
+			var admit admissionCheck
+			refuse := func(err error) {
+				if errors.Is(err, ErrNativeMailboxUnknown) || errors.Is(err, ErrNativeAdministrator) {
+					result = &textproto.Error{Code: 550, Msg: "unknown recipient"}
+				} else {
+					result = &textproto.Error{Code: 451, Msg: "recipient mailbox unavailable"}
+				}
+			}
 			viewErr := life.authority().View(ctx, func(r authorityReader) error {
 				addrKey := rcpt
 				x, ok, err := r.Address(rcpt)
@@ -235,16 +243,9 @@ func (s NativeOutbound) storeLocal(ctx context.Context, c nativeOutboundClaim, r
 					result = &textproto.Error{Code: 451, Msg: "recipient mailbox unavailable"}
 					return nil
 				}
-				admitted, err := life.admitForMembers(ctx, r, s.StateRoot, current.Issuer, ru, x.Mailbox)
-				if err != nil {
-					if errors.Is(err, ErrNativeMailboxUnknown) || errors.Is(err, ErrNativeAdministrator) {
-						result = &textproto.Error{Code: 550, Msg: "unknown recipient"}
-					} else {
-						result = &textproto.Error{Code: 451, Msg: "recipient mailbox unavailable"}
-					}
-					return nil
+				if admit, err = life.admitForMembers(r, s.StateRoot, current.Issuer, ru, x.Mailbox); err != nil {
+					refuse(err)
 				}
-				ra = admitted
 				return nil
 			})
 			if viewErr != nil {
@@ -252,6 +253,10 @@ func (s NativeOutbound) storeLocal(ctx context.Context, c nativeOutboundClaim, r
 				return nil
 			}
 			if result != nil {
+				return nil
+			}
+			if ra, err = admit(ctx); err != nil {
+				refuse(err)
 				return nil
 			}
 			now := time.Now()

@@ -215,9 +215,10 @@ func (s NativeOutbound) withAuthority(ctx context.Context, mailboxID, from strin
 					}
 					ledgerKey = func(address string) string { return customKey(address, grant.Scope) }
 				}
+				var admit admissionCheck
 				err := life.authority().View(ctx, func(r authorityReader) error {
 					var err error
-					if a, err = life.admitNativeMailbox(ctx, r, s.StateRoot, current.Issuer, u, mailboxID, nil); err != nil {
+					if admit, err = life.admitNativeMailbox(r, s.StateRoot, current.Issuer, u, mailboxID, nil); err != nil {
 						return err
 					}
 					// A plus-tagged From sends as its base address's record,
@@ -271,6 +272,12 @@ func (s NativeOutbound) withAuthority(ctx context.Context, mailboxID, from strin
 					}
 					return nil
 				})
+				if admit != nil { // a refused sender goes before anything read after it
+					var refused error
+					if a, refused = admit(ctx); refused != nil {
+						return refused
+					}
+				}
 				if err != nil {
 					return err
 				}

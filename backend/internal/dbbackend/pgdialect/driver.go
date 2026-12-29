@@ -431,20 +431,43 @@ func newConnector(pool *pgxpool.Pool, readOnly, rowWrites bool, schema string) d
 		lock = schema + ",public" // names the lock on every version, whatever the path is
 	}
 	writer, _ := LockKeys(lock)
-	return &connector{base: stdlib.GetPoolConnector(pool), pool: pool, txSlots: txSlotsFor(pool), readOnly: readOnly, lockKey: writer, rowWrites: rowWrites, schema: schema}
+	return &connector{base: stdlib.GetPoolConnector(pool), pool: pool, txSlots: txSlotsFor(pool), turns: turnsFor(pool), readOnly: readOnly, lockKey: writer, rowWrites: rowWrites, schema: schema}
 }
 
-// Transactions may hold at most half of a pool, and fence sessions (state) a quarter, so a
-// quarter is always left for single statements. A statement never waits on another borrow
-// while it holds one, so a transaction that needs one more connection (a catalog lookup, a
-// second store's read) always gets it: holders cannot take every connection and wait on each
-// other. A transaction takes its slot before it borrows.
+// Transactions may hold at most half of a pool, and fence sessions (state) a quarter. The rest is
+// for single statements, less what the process keeps for good (its roles and instance lock): in a
+// small pool nothing may be left. So nobody should ask for one more connection inside a
+// transaction (a catalog lookup, a second store's read): holders could take every connection and
+// wait on each other. A transaction takes its slot before it borrows.
 // One org may hold at most half of the transaction slots (Slots).
 var txSlots sync.Map // *pgxpool.Pool -> *Slots
 
 func txSlotsFor(pool *pgxpool.Pool) *Slots {
 	s, _ := txSlots.LoadOrStore(pool, NewSlots(int(pool.Config().MaxConns/2)))
 	return s.(*Slots)
+}
+
+// connTurns orders the borrows of a pool: fence holders come first (First). The pool itself
+// serves its waiters in the order they came.
+var connTurns sync.Map // *pgxpool.Pool -> *turns
+
+func turnsFor(pool *pgxpool.Pool) *turns {
+	t, _ := connTurns.LoadOrStore(pool, newTurns(int(pool.Config().MaxConns)))
+	return t.(*turns)
+}
+
+// acquire borrows a connection from pool in its turn. While a server runs, nothing may take one
+// from the pool past the turns: a fence holder that waits for its turn would lose it.
+func acquire(ctx context.Context, pool *pgxpool.Pool) (c *pgxpool.Conn, release func(), err error) {
+	turns := turnsFor(pool)
+	if err := turns.take(ctx); err != nil {
+		return nil, nil, err
+	}
+	if c, err = pool.Acquire(ctx); err != nil {
+		turns.give()
+		return nil, nil, err
+	}
+	return c, func() { c.Release(); turns.give() }, nil
 }
 
 // QueueReset adds the full reset a release sends to the end of b, for a borrow that wants no round
@@ -495,11 +518,11 @@ func WithCleanReadOnlyPGX(ctx context.Context, pool *pgxpool.Pool, fn func(conte
 		return timedOut(err)
 	}
 	defer freeSlot()
-	pc, err := pool.Acquire(wait)
+	pc, release, err := acquire(wait, pool)
 	if err != nil {
 		return timedOut(err)
 	}
-	defer pc.Release()
+	defer release()
 	clean, err := fn(ctx, pc.Conn())
 	if clean && err == nil {
 		if v, ok := connStates.Load(pc.Conn()); ok {
@@ -535,6 +558,7 @@ type connector struct {
 	base      driver.Connector
 	pool      *pgxpool.Pool
 	txSlots   *Slots
+	turns     *turns
 	readOnly  bool
 	lockKey   int64
 	rowWrites bool
@@ -602,8 +626,12 @@ func (c *conn) connect(ctx context.Context) error {
 	if c.inner != nil {
 		return nil
 	}
+	if err := c.c.turns.take(ctx); err != nil {
+		return err
+	}
 	inner, err := c.c.base.Connect(ctx)
 	if err != nil {
+		c.c.turns.give()
 		return err
 	}
 	c.inner, c.unscoped = inner.(*stdlib.Conn), true
@@ -613,9 +641,17 @@ func (c *conn) connect(ctx context.Context) error {
 // discard closes a connection whose scope is in doubt, so that the pool destroys it.
 func (c *conn) discard(ctx context.Context) {
 	_ = c.inner.Conn().Close(ctx)
-	_ = c.inner.Close()
-	c.inner, c.unscoped = nil, false
+	_ = c.giveBack()
+	c.unscoped = false
 	c.freeSlot()
+}
+
+// giveBack returns the borrowed connection to the pool.
+func (c *conn) giveBack() error {
+	defer c.c.turns.give()
+	inner := c.inner
+	c.inner = nil
+	return inner.Close()
 }
 
 func (c *conn) freeSlot() {
@@ -769,7 +805,7 @@ func (c *conn) Close() error {
 			v.(*connState).clean.Store(true)
 		}
 	}
-	return c.inner.Close()
+	return c.giveBack()
 }
 
 func (c *conn) Begin() (driver.Tx, error) { return c.BeginTx(context.Background(), driver.TxOptions{}) }

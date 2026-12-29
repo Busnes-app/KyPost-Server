@@ -13,7 +13,6 @@ import (
 	"sync"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
-	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/volumes"
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -184,18 +183,13 @@ func (s *Store) accountSnapshotByIDs(ctx context.Context, ids []string, filter b
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	if pgdialect.OrgFrom(ctx) != "" {
-		// This observation is not a commit fence. Free the tagged slot before
-		// the callback opens another transaction for the same org.
-		if err := tx.Commit(); err != nil {
-			return err
-		}
-		return action(f.Users)
-	}
-	if err := action(f.Users); err != nil {
+	// This observation is not a commit fence: a read-only snapshot holds off no writer. End it
+	// before action borrows again, so that a caller never holds one connection for it while it
+	// waits for the next.
+	if err := tx.Commit(); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return action(f.Users)
 }
 
 // HoldPreparedStorage makes the account being published in table mode depend on the storage

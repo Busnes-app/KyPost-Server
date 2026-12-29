@@ -59,7 +59,7 @@ func (s *Store) withCurrentSettings(ctx context.Context, shared bool, action fun
 // The instance store already exists in table mode. Opening it read-only gives
 // the fence its logical namespace without creating state or changing authority.
 func (s *Store) withSettingsFence(ctx context.Context, shared bool, action func(context.Context) error) error {
-	root, err := state.OpenReadOnly(s.stateDir)
+	root, err := state.OpenReadOnly(s.stateDir, ctx)
 	if err != nil {
 		return err
 	}
