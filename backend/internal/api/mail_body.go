@@ -58,6 +58,9 @@ func (s *Server) handleMailBody(w http.ResponseWriter, r *http.Request) {
 	// only worth it if opening a message measures slow — add mailcache.Store.Body
 	// and try it here first if it does.
 	contents, err := mailClient.GetMessageBodies(r.Context(), mailbox, []int{uid})
+	if writeOpenBusy(w, err) {
+		return
+	}
 	if err != nil {
 		s.logger.Error("message body fetch failed", "uid", strconv.Itoa(uid), "error_kind", imapadapter.ErrorKind(err))
 		http.Error(w, "failed to fetch message", http.StatusBadGateway)
@@ -115,5 +118,6 @@ func (s *Server) handleMailBody(w http.ResponseWriter, r *http.Request) {
 	if content.Receipt != "" {
 		answer["receipt"] = content.Receipt
 	}
+	mailOpened(r.Context(), len(content.Body))
 	writeJSON(w, http.StatusOK, answer)
 }

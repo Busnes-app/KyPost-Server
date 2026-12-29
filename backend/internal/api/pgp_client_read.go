@@ -67,6 +67,9 @@ func (s *Server) handlePGPPayload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	contents, err := mailClient.GetMessageBodies(r.Context(), mailbox, []int{uid})
+	if writeOpenBusy(w, err) {
+		return
+	}
 	if err != nil {
 		s.logger.Error("pgp payload fetch failed", "uid", strconv.Itoa(uid), "error_kind", imapadapter.ErrorKind(err))
 		http.Error(w, "failed to fetch message", http.StatusBadGateway)
@@ -181,6 +184,7 @@ func (s *Server) handlePGPPayload(w http.ResponseWriter, r *http.Request) {
 	if imapadapter.MailSourceIdentity(mailClient) != "imap" {
 		responseID = imapadapter.MessageReference(mailClient, strconv.Itoa(uid))
 	}
+	mailOpened(r.Context(), len(encrypted)+len(signedPartBase64)+len(responseBody))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"messageId":        responseID,
 		"mailbox":          mailbox,

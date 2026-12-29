@@ -731,6 +731,8 @@ func overviewOf(ctx context.Context, client imapadapter.Client, folder string, u
 // payload, comes back with addresses only: its body, subject and attachment
 // names never leave this function.
 func readForAgent(ctx context.Context, client imapadapter.Client, folder string, uid, bodyCap int) (mcpMessage, error) {
+	ctx, done := openingMail(ctx)
+	defer done()
 	ov, err := overviewOf(ctx, client, folder, uid)
 	if err != nil {
 		return mcpMessage{}, err
@@ -738,6 +740,9 @@ func readForAgent(ctx context.Context, client imapadapter.Client, folder string,
 	raw, err := client.FetchRawMessage(ctx, folder, uid)
 	if errors.Is(err, mailmsg.ErrMessageTooLarge) {
 		return mcpMessage{}, errors.New("this message is too large to read here; the user can open it in KyPost")
+	}
+	if errors.Is(err, imapadapter.ErrOpenBusy) {
+		return mcpMessage{}, err
 	}
 	if err != nil {
 		return mcpMessage{}, errors.New(msgMailUnavailable)

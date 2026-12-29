@@ -221,6 +221,9 @@ func (c *Client) raw(ctx context.Context, folder string, uid int) ([]byte, error
 	if uid <= 0 {
 		return nil, ErrNotFound
 	}
+	if err := c.store.admitInline(ctx, folder, int64(uid)); err != nil {
+		return nil, err
+	}
 	return c.store.rawWithin(ctx, folder, int64(uid), mailmsg.MaxInboundMessageBytes)
 }
 

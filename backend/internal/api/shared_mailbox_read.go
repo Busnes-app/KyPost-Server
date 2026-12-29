@@ -189,5 +189,8 @@ func writeSharedMailboxReadError(w http.ResponseWriter, err error) {
 		http.Error(w, "invalid mail folder", http.StatusBadRequest)
 		return
 	}
+	if writeOpenBusy(w, err) {
+		return
+	}
 	writeUnavailable(w)
 }

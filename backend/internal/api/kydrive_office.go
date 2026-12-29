@@ -85,6 +85,11 @@ func (s *Server) driveAttachment(w http.ResponseWriter, r *http.Request) (driveA
 		writeDrive(w, http.StatusNotFound, "not_found", "attachment not found")
 		return req, info, nil, false
 	}
+	if errors.Is(err, imapadapter.ErrOpenBusy) {
+		w.Header().Set("Retry-After", openRetryAfter)
+		writeDrive(w, http.StatusServiceUnavailable, "mailbox_unavailable", err.Error())
+		return req, info, nil, false
+	}
 	if err != nil {
 		writeDrive(w, http.StatusBadGateway, "mailbox_unavailable", "could not read the attachment")
 		return req, info, nil, false
@@ -143,6 +148,7 @@ func (s *Server) handleKyDriveViewAttachment(w http.ResponseWriter, r *http.Requ
 		// Keep the extension: KyDrive and Euro-Office read the type from it.
 		name = "attachment" + strings.ToLower(filepath.Ext(name))
 	}
+	mailOpened(r.Context(), len(content))
 	status, body, err := s.drivePost(r.Context(), u, kydrive.PathView, kydrive.EventView, map[string]any{"name": name, "size": len(content)})
 	var t struct {
 		UploadURL string `json:"upload_url"`

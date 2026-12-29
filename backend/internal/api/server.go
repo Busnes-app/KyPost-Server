@@ -950,7 +950,7 @@ func (s *Server) routesAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/calendar/recipients", withPublicRoute(s.handleCalendarRecipients))
 	mux.HandleFunc("POST /api/calendar/itip/states", withPublicRoute(s.handleCalendarStates))
 	mux.HandleFunc("POST /api/calendar/booking/sealed", withPublicRoute(s.handleBookingSealed))
-	mux.HandleFunc("POST /api/calendar/rsvp", s.withMailAuth(s.withMailbox(s.handleCalendarRSVP)))
+	mux.HandleFunc("POST /api/calendar/rsvp", s.withMailAuth(s.withMailbox(opensMail(s.handleCalendarRSVP))))
 	mux.HandleFunc("POST /api/calendar/tasks/state", withPublicRoute(s.handleTaskState))
 	mux.HandleFunc("GET /api/mail/flags", s.withMailAuth(s.withMailbox(s.handleListFlags)))
 	mux.HandleFunc("GET /api/mail/flags/{ref}", s.withMailAuth(s.handleFlagRef))
@@ -984,8 +984,8 @@ func (s *Server) routesAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/kydrive/links", s.withMailAuth(s.handleKyDriveLink))
 	mux.HandleFunc("POST /api/kydrive/copies", s.withMailAuth(s.handleKyDriveCopy))
 	mux.HandleFunc("POST /api/kydrive/recipients", s.withMailAuth(s.handleKyDriveRecipients))
-	mux.HandleFunc("POST /api/kydrive/save-attachment", s.withMailAuth(s.withMailbox(s.handleKyDriveSaveAttachment)))
-	mux.HandleFunc("POST /api/kydrive/view-attachment", s.withMailAuth(s.withMailbox(s.handleKyDriveViewAttachment)))
+	mux.HandleFunc("POST /api/kydrive/save-attachment", s.withMailAuth(s.withMailbox(opensMail(s.handleKyDriveSaveAttachment))))
+	mux.HandleFunc("POST /api/kydrive/view-attachment", s.withMailAuth(s.withMailbox(opensMail(s.handleKyDriveViewAttachment))))
 	mux.HandleFunc("POST /api/kymessage/people", s.withMailAuth(s.handleKyMessagePeople))
 	mux.HandleFunc("POST /api/kymessage/chat", s.withMailAuth(s.handleKyMessageChat))
 	mux.HandleFunc("POST /api/kymessage/status", s.withMailAuth(s.handleKyMessageStatus))
@@ -1066,8 +1066,8 @@ func (s *Server) routesMail(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/mail/send-pgp", withUploadDeadline(s.withMailAuth(s.withMailbox(s.handleMailSendPGP))))
 	// Read path for end-to-end keys: lazy per-message ciphertext fetch, since
 	// the inbox DTO cannot carry it. See pgp_client_read.go.
-	mux.HandleFunc("GET /api/mail/body", s.withMailAuth(admittedOnce(s.withMailboxRead(s.handleMailBody))))
-	mux.HandleFunc("GET /api/mail/pgp-payload", s.withMailAuth(admittedOnce(s.withMailboxRead(s.handlePGPPayload))))
+	mux.HandleFunc("GET /api/mail/body", s.withMailAuth(admittedOnce(s.withMailboxRead(opensMail(s.handleMailBody)))))
+	mux.HandleFunc("GET /api/mail/pgp-payload", s.withMailAuth(admittedOnce(s.withMailboxRead(opensMail(s.handlePGPPayload)))))
 	// Archive re-encryption (Spec A P6): client-driven v4 -> v6 ciphertext replacement.
 	mux.HandleFunc("GET /api/mail/pgp-reencrypt/candidates", s.withMailAuth(s.withMailbox(s.handlePGPReencryptCandidates)))
 	mux.HandleFunc("GET /api/mail/pgp-reencrypt/raw", s.withMailAuth(s.withMailbox(s.handlePGPReencryptRaw)))
@@ -1100,8 +1100,8 @@ func (s *Server) routesMail(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/mail/send-delay", s.withAuth(s.handleSendDelay))
 	mux.HandleFunc("GET /api/mail/out-of-office", s.withMailAuth(s.handleOutOfOffice))
 	mux.HandleFunc("PUT /api/mail/out-of-office", s.withAuth(withActionDigest(s.withSettingStepUp(true, s.handleOutOfOffice))))
-	mux.HandleFunc("GET /api/mail/attachments", s.withMailAuth(admittedOnce(s.withMailbox(s.handleMailAttachmentList))))
-	mux.HandleFunc("GET /api/mail/attachment", s.withMailAuth(admittedOnce(s.withMailbox(s.handleMailAttachmentDownload))))
+	mux.HandleFunc("GET /api/mail/attachments", s.withMailAuth(admittedOnce(s.withMailbox(opensMail(s.handleMailAttachmentList)))))
+	mux.HandleFunc("GET /api/mail/attachment", s.withMailAuth(admittedOnce(s.withMailbox(opensMail(s.handleMailAttachmentDownload)))))
 }
 
 // routesAgents registers AI agent access: token management for the signed-in
@@ -1290,7 +1290,7 @@ func (s *Server) routesRules(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/rules/reorder", s.withAuth(s.withSameOrigin(withActionDigestLimit(1<<20, s.handleRulesReorder))))
 	mux.HandleFunc("GET /api/rules/{id}/sieve", s.withMailAuth(s.handleRuleSieve))
 	mux.HandleFunc("PUT /api/rules/{id}/sieve", s.withAuth(s.withSameOrigin(withActionDigestLimit(1<<20, s.handleRuleSieve))))
-	mux.HandleFunc("POST /api/rules/run", s.withMailAuth(s.withMailbox(s.handleRulesRun)))
+	mux.HandleFunc("POST /api/rules/run", s.withMailAuth(s.withMailbox(opensMail(s.handleRulesRun))))
 }
 
 // routesFrontend registers the SPA fallback. "/" is the least specific

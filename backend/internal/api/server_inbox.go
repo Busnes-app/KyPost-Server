@@ -579,6 +579,8 @@ func fillLarge(ctx context.Context, mailClient imapadapter.Client, mailbox strin
 		return true, nil
 	}
 	complete, passed := true, 0
+	ctx, done := listingMail(ctx)
+	defer done()
 	err := imapadapter.EachBody(ctx, mailClient, mailbox, uids, func(uid int, c imapadapter.MessageContent) bool {
 		size := mailcache.EncodedSize(c.Body)
 		if size > room {
@@ -887,7 +889,8 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 		// classic-path load doesn't re-fetch them live.
 		warmEntries := make([]mailcache.Entry, 0, len(needBodies))
 		kept := 0
-		err := imapadapter.EachBody(ctx, mailClient, mailbox, needBodies, func(uid int, c imapadapter.MessageContent) bool {
+		reading, done := listingMail(ctx)
+		err := imapadapter.EachBody(reading, mailClient, mailbox, needBodies, func(uid int, c imapadapter.MessageContent) bool {
 			if c.PGPEncryptedPayload != "" {
 				c = s.decryptPGPMessageContent(userID, senderByUID[uid], c)
 			} else if c.PGPSignaturePayload != "" {
@@ -939,6 +942,7 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 			contents[uid] = c
 			return true
 		})
+		done()
 		if err != nil {
 			http.Error(w, "failed to fetch inbox", http.StatusBadGateway)
 			return

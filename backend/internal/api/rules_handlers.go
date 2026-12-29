@@ -470,6 +470,9 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 	var bodies map[int]imapadapter.MessageContent
 	if len(uids) > 0 {
 		bodies, err = mailClient.GetMessageBodies(r.Context(), mailbox, uids)
+		if writeOpenBusy(w, err) {
+			return
+		}
 		if err != nil {
 			http.Error(w, "failed to fetch message bodies", http.StatusBadGateway)
 			return

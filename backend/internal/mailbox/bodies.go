@@ -400,6 +400,9 @@ func (s *Store) readAhead(ctx context.Context, folder string, ids []int64, limit
 	}
 	read = func(i int, room int64) ([]byte, error) {
 		if s.objects == nil && s.shared == nil {
+			if err := s.admitInline(ctx, folder, ids[i]); err != nil {
+				return nil, err
+			}
 			return one(ctx, i)
 		}
 		if sizes == nil && len(ids) > 1 {

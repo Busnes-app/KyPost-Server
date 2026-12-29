@@ -25,6 +25,10 @@ var ErrIncomplete = errors.New("some messages could not be searched")
 // ErrSearchBusy means that no search ran, because the server runs too many already.
 var ErrSearchBusy = errors.New("too many searches are running; try again shortly")
 
+// ErrOpenBusy means that a large message was not opened, because the server opens too many
+// already.
+var ErrOpenBusy = errors.New("too many large messages are being opened; try again shortly")
+
 // ErrInlineParseLimit reports that a message exceeded the raw-size, header-size,
 // or MIME-part budget for synchronous inline parsing.
 var ErrInlineParseLimit = errors.New("message exceeds inline MIME parse limits")

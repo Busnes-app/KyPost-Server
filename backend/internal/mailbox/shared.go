@@ -618,6 +618,9 @@ func (s *Store) resolve(ctx context.Context, b storedBody, limit int64) ([]byte,
 	if b.size > limit {
 		return nil, mailmsg.ErrMessageTooLarge
 	}
+	if err := s.admitOpening(ctx, b.size); err != nil {
+		return nil, err
+	}
 	return s.readObject(ctx, b.object, b.size, b.sum)
 }
 

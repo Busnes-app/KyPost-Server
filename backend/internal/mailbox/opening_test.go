@@ -1,0 +1,113 @@
+package mailbox
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
+)
+
+// openingsLeft reports memory or accounts that no opening should hold any more.
+func openingsLeft() bool {
+	if !openBytes.TryAcquire(openBytesMax) {
+		return true
+	}
+	openBytes.Release(openBytesMax)
+	return len(accountOpens) != 0
+}
+
+// Large messages are opened as long as there is memory for them, for the account and for all;
+// the next one waits, then answers that the server is busy. Small ones never wait.
+func TestLargeOpeningsAreBounded(t *testing.T) {
+	ctx, wait := t.Context(), openWait
+	openWait = 50 * time.Millisecond
+	t.Cleanup(func() { openWait = wait })
+	limits := Limits{MessageBytes: 12 << 20, PayloadBytes: 40 << 20, Records: 100}
+	const largest = 25 << 20
+	raw := func(size int) []byte {
+		return []byte("From: a@outside.test\r\nTo: alice@example.test\r\nSubject: large\r\n\r\n" + strings.Repeat(strings.Repeat("long ", 12)+"\r\n", size/62))
+	}
+	var large, small int
+	client := func(subject, mailbox string) *Client {
+		s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), Owner{Issuer: testOwner.Issuer, Subject: subject, Mailbox: mailbox}, limits)
+		large, small = importClient(t, s, "large", raw(largeOpen+1<<20)), importClient(t, s, "small", testRaw)
+		c, err := NewClient(s, "alice@example.test")
+		must(t, err)
+		return c
+	}
+	alice, extra, bob, carol := client("alice", "a1"), client("alice", "a2"), client("bob", "b1"), client("carol", "c1")
+	hold := func(c *Client, size int64) (context.Context, func()) {
+		t.Helper()
+		ctx, done := Opening(ctx)
+		must(t, c.store.admitOpening(ctx, size))
+		return ctx, done
+	}
+	read := func(ctx context.Context, c *Client, id int) error {
+		_, err := c.FetchRawMessage(ctx, "INBOX", id)
+		return err
+	}
+	open := func(c *Client, id int) error {
+		ctx, done := Opening(ctx)
+		defer done()
+		return read(ctx, c, id)
+	}
+
+	held, first := hold(alice, largest)
+	must(t, alice.store.admitOpening(held, largest)) // the same request again takes no more
+	_, second := hold(extra, largeOpen+1<<20)
+	_, third := hold(extra, 6<<20)
+	if err := open(alice, large); !errors.Is(err, imapadapter.ErrOpenBusy) {
+		t.Fatalf("an account over its memory: %v", err)
+	}
+	_, fourth := hold(bob, largest)
+	_, fifth := hold(carol, 15<<20)
+	if err := open(carol, large); !errors.Is(err, imapadapter.ErrOpenBusy) {
+		t.Fatalf("a server without memory: %v", err)
+	}
+	must(t, open(carol, small))
+	must(t, read(ctx, carol, large)) // unmarked: background work has none of these limits
+
+	// A page tells a message without memory from one that failed, and reads the others.
+	bodies := func(ctx context.Context) map[int]imapadapter.MessageContent {
+		t.Helper()
+		got, err := carol.GetMessageBodies(ctx, "INBOX", []int{large, small})
+		must(t, err)
+		return got
+	}
+	listing, listed := Listing(ctx)
+	openWait = time.Minute
+	if got := bodies(listing); !got[large].Unavailable || got[large].Lost || got[small].Unavailable || got[small].Body == "" {
+		t.Fatalf("a list without memory: %v", got[large])
+	}
+
+	// Who waits gets what an answer gives back, or ends with its request.
+	ended, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	gone, stop := Opening(ended)
+	if err := read(gone, carol, large); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a request that ended: %v", err)
+	}
+	stop()
+	answer := make(chan error)
+	go func() { answer <- open(carol, large) }()
+	select {
+	case err := <-answer:
+		t.Fatalf("a message was opened without memory: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	Opened(held, 1<<20)
+	must(t, <-answer)
+	if got := bodies(listing); got[large].Unavailable || got[large].Body == "" {
+		t.Fatal("a list with memory left the message out")
+	}
+	for _, done := range []func(){first, second, third, fourth, fifth, listed, first} {
+		done()
+	}
+	if openingsLeft() {
+		t.Fatalf("memory or %d accounts are left over", len(accountOpens))
+	}
+}
