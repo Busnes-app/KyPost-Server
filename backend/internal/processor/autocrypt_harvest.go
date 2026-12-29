@@ -275,6 +275,9 @@ func (p *Poller) harvestAutocrypt(ctx context.Context, uc userCtx, msg imapadapt
 	}
 	fields, err := uc.mail.FetchHeaderFields(ctx, "", []int{uid}, "Autocrypt", "From")
 	if err != nil {
+		if uc.raw != nil && errors.Is(err, imapadapter.ErrOpenBusy) {
+			uc.raw.busy = true // the next pass harvests
+		}
 		p.log.Info("autocrypt harvest: header fetch failed", "user_id", uc.id, "message_id", msg.ID, "error_kind", imapadapter.ErrorKind(err))
 		return
 	}

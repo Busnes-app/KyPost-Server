@@ -34,7 +34,10 @@ type Message struct {
 	ParseError bool
 	// Lost is set with ParseError when the content is gone from object storage for good
 	// (ErrBodyLost).
-	Lost     bool
+	Lost bool
+	// Busy marks a message there is no memory for now (ErrOpenBusy): it has only its envelope,
+	// and a later listing reads it.
+	Busy     bool
 	ID       string
 	Subject  string
 	Sender   string

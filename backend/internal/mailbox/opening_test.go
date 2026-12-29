@@ -388,6 +388,10 @@ func TestShownHeaderIsBounded(t *testing.T) {
 		start := "X: y\r\n"
 		raw := []byte(start + strings.Repeat(line, (maxShownHeader-len(start)-2)/len(line)) + "\r\ntext")
 		ctx, done := Opening(t.Context())
+		over := slices.Concat(raw[:len(raw)-len("\r\ntext")], raw)
+		if passed, _ := Passing(t.Context()); unshownHeader(passed, over) || !unshownHeader(ctx, over) {
+			t.Fatalf("%q: a header over the limit is left out by a pass, or by nobody", line)
+		}
 		if unshownHeader(ctx, raw) {
 			t.Fatalf("%q: a header under the limit is left out", line)
 		}
@@ -552,8 +556,8 @@ func textMail(size int) []byte {
 	return []byte("From: a@outside.test\r\nTo: alice@example.test\r\nSubject: large\r\n\r\n" + strings.Repeat("some words\r\n", size/12))
 }
 
-// New mail is handed over in parts whose texts there is memory for, up to a message there is no
-// memory for now: neither that nor a very large one keeps the others from the caller.
+// New mail is handed over in parts whose texts there is memory for. A message there is no memory
+// for now is only named, and keeps neither the others nor their headers from the caller.
 func TestUnreadMailComesInParts(t *testing.T) {
 	wait := openWait
 	t.Cleanup(func() { openWait = wait })
@@ -587,10 +591,35 @@ func TestUnreadMailComesInParts(t *testing.T) {
 	last := importClient(t, s, "last", testRaw)
 	openWait = 50 * time.Millisecond
 	must(t, openBytes.Acquire(t.Context(), openBytesMax))
-	unread(t.Context(), ids[3], small)
-	ctx, done := Opening(t.Context())
-	if got, next, err := c.ListUnreadInbox(ctx, strconv.Itoa(small)); !errors.Is(err, imapadapter.ErrOpenBusy) || len(got) != 0 || next != strconv.Itoa(small) {
-		t.Fatalf("a message without memory: %d messages up to %s, %v", len(got), next, err)
+	busy := func(ctx context.Context) {
+		t.Helper()
+		got, next, err := c.ListUnreadInbox(ctx, strconv.Itoa(ids[3]))
+		if err != nil || len(got) != 3 || next != strconv.Itoa(last) {
+			t.Fatalf("beside a message without memory: %d messages up to %s, %v", len(got), next, err)
+		}
+		for i, m := range got {
+			if m.Busy != (i == 1) || m.Subject == "" || (m.Body == "") != m.Busy {
+				t.Errorf("message %s: %+v", m.ID, m)
+			}
+		}
+	}
+	ctx, done := Passing(t.Context())
+	busy(ctx)
+	openWait = time.Minute // it waited once
+	begun := time.Now()
+	busy(ctx)
+	fields, err := c.FetchHeaderFields(ctx, "", []int{small, large, last}, "Subject")
+	if !errors.Is(err, imapadapter.ErrOpenBusy) || len(fields) != 2 || len(fields[small]) == 0 || len(fields[last]) == 0 {
+		t.Fatalf("headers beside a message without memory: %v, %v", fields, err)
+	}
+	if took := time.Since(begun); took > 30*time.Second {
+		t.Fatalf("a pass waited again: %s", took)
+	}
+	done()
+	openWait = 50 * time.Millisecond
+	ctx, done = Opening(t.Context())
+	if fields, err := c.FetchHeaderFields(ctx, "", []int{small, large, last}, "Subject"); !errors.Is(err, imapadapter.ErrOpenBusy) || fields != nil {
+		t.Fatalf("headers for a request: %v, %v", fields, err)
 	}
 	done()
 	openBytes.Release(openBytesMax)

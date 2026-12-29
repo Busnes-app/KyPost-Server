@@ -3,7 +3,6 @@ package processor
 import (
 	"bytes"
 	"context"
-	"errors"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -12,19 +11,22 @@ import (
 	"time"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/rules"
 )
 
-// busyMail has no memory for message 1 the first busy times it is asked for.
+// busyMail has no memory for message 1 the first busy times it is asked for, nor for its header
+// the first busyHeader times.
 type busyMail struct {
 	*noopMailClient
-	raw    map[int][]byte
-	fields map[int][]string
-	busy   int
-	reads  map[int]int
-	labels map[string][]string
-	saved  int
+	raw              map[int][]byte
+	fields           map[int][]string
+	busy, busyHeader int
+	reads            map[int]int
+	labels           map[string][]string
+	saved            int
 }
 
 func (b *busyMail) FetchRawMessage(_ context.Context, _ string, uid int) ([]byte, error) {
@@ -36,12 +38,26 @@ func (b *busyMail) FetchRawMessage(_ context.Context, _ string, uid int) ([]byte
 }
 
 func (b *busyMail) FetchHeaderFields(_ context.Context, _ string, uids []int, _ ...string) (map[int][]string, error) {
-	return b.fields, nil
+	out := map[int][]string{}
+	var err error
+	for _, uid := range uids {
+		if uid == 1 && b.busyHeader > 0 {
+			b.busyHeader--
+			err = imapadapter.ErrOpenBusy
+			continue
+		}
+		out[uid] = b.fields[uid]
+	}
+	return out, err
 }
 
 func (b *busyMail) ApplyLabel(_ context.Context, id, label string) error {
 	b.labels[id] = append(b.labels[id], label)
 	return nil
+}
+
+func (b *busyMail) ApplyInboxAction(_ context.Context, id, action, _, _ string) error {
+	return b.ApplyLabel(context.Background(), id, action)
 }
 
 func (b *busyMail) SaveSent(context.Context, imapadapter.DraftMessage) error {
@@ -52,6 +68,11 @@ func (b *busyMail) SaveSent(context.Context, imapadapter.DraftMessage) error {
 // A new message there is no memory for keeps what is done once for each message for the next
 // pass, and the mail behind it goes on.
 func TestBusyMessageIsHandledByTheNextPass(t *testing.T) {
+	t.Run("message", func(t *testing.T) { busyMessageIsHandledByTheNextPass(t, 1, 0) })
+	t.Run("key header", func(t *testing.T) { busyMessageIsHandledByTheNextPass(t, 0, 1) })
+}
+
+func busyMessageIsHandledByTheNextPass(t *testing.T, busy, busyHeader int) {
 	h := newOOOHarness(t)
 	h.member = true
 	p := h.p
@@ -63,7 +84,7 @@ func TestBusyMessageIsHandledByTheNextPass(t *testing.T) {
 	t.Cleanup(func() { verifyAutocryptDKIM = previous })
 
 	raw := append([]byte("Date: "+time.Now().Format(time.RFC1123Z)+"\r\nMessage-ID: <m1@example.com>\r\n"), inviteMail("alice@example.com", forwardICS)...)
-	mail := &busyMail{noopMailClient: &noopMailClient{}, busy: 1, reads: map[int]int{}, labels: map[string][]string{},
+	mail := &busyMail{noopMailClient: &noopMailClient{}, busy: busy, busyHeader: busyHeader, reads: map[int]int{}, labels: map[string][]string{},
 		raw:    map[int][]byte{1: raw, 2: []byte("From: carol@example.net\r\n\r\nsmall\r\n")},
 		fields: map[int][]string{1: {"Autocrypt: " + autocryptHeaderFor(t, "Alice", "alice@example.com"), "From: alice@example.com"}}}
 	uc := h.ctx(t, oooOn())
@@ -82,7 +103,7 @@ func TestBusyMessageIsHandledByTheNextPass(t *testing.T) {
 	if !slices.Equal(res.deferredIDs, []string{"1"}) || res.processed != 1 || res.failed != 0 || len(mail.labels["2"]) == 0 {
 		t.Fatalf("busy: %+v, labels %v", res, mail.labels)
 	}
-	if len(mail.labels["1"]) != 0 || harvested() || len(calendar.bodies) != 0 || len(h.sent) != 0 || mail.reads[1] != 1 {
+	if len(mail.labels["1"]) != 0 || harvested() || len(calendar.bodies) != 0 || len(h.sent) != 0 || mail.reads[1] != busy {
 		t.Fatalf("busy: labels %v, harvested %v, forwarded %d, answered %d, %d reads", mail.labels, harvested(), len(calendar.bodies), len(h.sent), mail.reads[1])
 	}
 
@@ -90,7 +111,7 @@ func TestBusyMessageIsHandledByTheNextPass(t *testing.T) {
 	if len(res.deferredIDs) != 0 || res.processed != 1 || len(mail.labels["1"]) == 0 {
 		t.Fatalf("next pass: %+v, labels %v", res, mail.labels)
 	}
-	if !harvested() || len(calendar.bodies) != 1 || len(h.sent) != 1 || mail.reads[1] != 2 {
+	if !harvested() || len(calendar.bodies) != 1 || len(h.sent) != 1 || mail.reads[1] != busy+1 {
 		t.Fatalf("next pass: harvested %v, forwarded %d, answered %d, %d reads", harvested(), len(calendar.bodies), len(h.sent), mail.reads[1])
 	}
 }
@@ -118,19 +139,80 @@ func TestBusyMessageIsNotFlaggedUnchecked(t *testing.T) {
 	}
 }
 
-// Headers there is no memory for are not taken for missing ones.
-func TestBusyHeadersHoldTheMessages(t *testing.T) {
-	p, _ := newTickTestPoller(t, nil)
-	uc := userCtx{id: "u1", mail: busyHeaders{&noopMailClient{}}}
-	if _, err := p.loadBatchHeaders(t.Context(), &uc, []imapadapter.Message{{ID: "1"}}); !errors.Is(err, imapadapter.ErrOpenBusy) {
-		t.Fatalf("got %v", err)
+// A message listed without its text is not judged by its envelope, though there is memory again.
+func TestBusyMessageIsNotJudgedUnread(t *testing.T) {
+	h := newOOOHarness(t)
+	h.member = true
+	mail := &busyMail{noopMailClient: &noopMailClient{}, reads: map[int]int{}, labels: map[string][]string{},
+		raw: map[int][]byte{1: []byte("Date: " + time.Now().Format(time.RFC1123Z) + "\r\n" + oooBase + "\r\nhello\r\n")}}
+	uc := h.ctx(t, oooOn())
+	uc.mail = mail
+	res := h.p.processBatch(t.Context(), uc, []imapadapter.Message{{ID: "1", Sender: "alice@example.com", Subject: "Lunch?", Busy: true}}, nil, false, nil)
+	if !slices.Equal(res.deferredIDs, []string{"1"}) || res.busy != 1 || len(mail.labels) != 0 || len(mail.reads) != 0 || len(h.sent) != 0 {
+		t.Fatalf("%+v, labels %v, %d replies", res, mail.labels, len(h.sent))
 	}
 }
 
-type busyHeaders struct{ *noopMailClient }
+// A message there is no memory to encrypt waits too, and is no failure.
+func TestBusyMessageIsEncryptedLater(t *testing.T) {
+	p, uc, mail := incomingPollerForTest(t)
+	mail.prepareErr = imapadapter.ErrOpenBusy
+	res := p.processBatch(t.Context(), uc, []imapadapter.Message{{ID: "7", Sender: "bob@example.com", Subject: "secret subject", Body: "secret body"}}, nil, false, nil)
+	if !slices.Equal(res.deferredIDs, []string{"7"}) || res.busy != 1 || res.failed != 0 || res.ledgerErr != nil || mail.prepared != 1 || mail.calls != 0 {
+		t.Fatalf("%+v, prepared %d, replaced %d", res, mail.prepared, mail.calls)
+	}
+}
 
-func (busyHeaders) FetchHeaderFields(context.Context, string, []int, ...string) (map[int][]string, error) {
-	return nil, imapadapter.ErrOpenBusy
+// Without the headers a rule tests, that message alone waits: no reply is sent before the rule
+// has decided. Without such a rule nothing waits for them.
+func TestBusyHeadersHoldOnlyTheirMessage(t *testing.T) {
+	h := newOOOHarness(t)
+	h.member = true
+	h.p.contactsStores = map[string]*contacts.Store{}
+	date := "Date: " + time.Now().Format(time.RFC1123Z) + "\r\n"
+	mail := &busyMail{noopMailClient: &noopMailClient{}, reads: map[int]int{}, labels: map[string][]string{},
+		raw: map[int][]byte{1: []byte(date + oooBase + "\r\nhello\r\n"), 2: []byte("From: carol@example.net\r\n\r\nsmall\r\n")}, fields: map[int][]string{1: {"X-Bulk: yes"}, 2: {"X-Bulk: no"}}}
+	messages := []imapadapter.Message{{ID: "1", Sender: "alice@example.com", Subject: "Lunch?"}, {ID: "2", Sender: "carol@example.net", Subject: "Small"}}
+	toJunk := []rules.Rule{{Name: "bulk", Enabled: true, Match: rules.MatchGroup{Op: "anyof", Conditions: []rules.Condition{{Field: "header", Header: "X-Bulk", Comparator: "is", Value: "yes"}}},
+		Actions: []rules.Action{{Type: "spam"}}}}
+	for name, c := range map[string]struct {
+		ooo      config.OutOfOffice
+		rules    []rules.Rule
+		deferred []string
+		replies  int
+	}{
+		"rule and reply": {ooo: oooOn(), rules: toJunk, deferred: []string{"1"}},
+		"rule":           {rules: toJunk, deferred: []string{"1"}},
+		"no rule":        {ooo: oooOn(), replies: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h.store, h.sent, mail.busyHeader = nil, nil, 1
+			clear(mail.labels)
+			uc := h.ctx(t, c.ooo)
+			uc.mail, uc.rules = mail, c.rules
+			pass := func() tickResult {
+				needed, err := h.p.loadBatchHeaders(t.Context(), &uc, messages)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return h.p.processBatch(t.Context(), uc, messages, nil, needed, err)
+			}
+			res := pass()
+			if !slices.Equal(res.deferredIDs, c.deferred) || res.busy != len(c.deferred) || res.failed != 0 || res.ledgerErr != nil || res.processed != 2-len(c.deferred) {
+				t.Fatalf("busy: %+v", res)
+			}
+			if len(mail.labels["2"]) == 0 || len(h.sent) != c.replies {
+				t.Fatalf("busy: labels %v, %d replies", mail.labels, len(h.sent))
+			}
+			res = pass()
+			if len(res.deferredIDs) != 0 || res.processed != len(c.deferred) || len(h.sent) != c.replies {
+				t.Fatalf("next pass: %+v, %d replies", res, len(h.sent))
+			}
+			if slices.Contains(mail.labels["1"], "spam") != (c.rules != nil) {
+				t.Fatalf("the rule did not decide: labels %v", mail.labels)
+			}
+		})
+	}
 }
 
 // labelling runs then when a message gets its label.
@@ -190,4 +272,84 @@ func TestTickHoldsOnlyTextsWhileItSorts(t *testing.T) {
 		t.Fatalf("after the pass: %v", err)
 	}
 	done()
+}
+
+// A message there is no memory for keeps no other mail waiting, however much there is, and is
+// handled once there is some.
+func TestTickGoesOnBehindBusyMessages(t *testing.T) {
+	owner := mailbox.Owner{Issuer: "https://identity.example.test", Subject: "tick-sub", Mailbox: "tick"}
+	store, err := mailbox.Open(filepath.Join(t.TempDir(), "mailbox"), owner, mailbox.Limits{MessageBytes: 8 << 20, PayloadBytes: 40 << 20, Records: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	client, err := mailbox.NewClient(store, "alice@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const small = 250 // more than one page
+	var smalls, larges []string
+	for i := range small + 2 {
+		text, to := "text\r\n", &smalls
+		if i == 0 || i == small {
+			text, to = strings.Repeat("some words\r\n", 2<<20/12), &larges
+		}
+		id, err := store.Import(t.Context(), mailbox.Receipt{Gateway: "maddy", Delivery: strconv.Itoa(i), Sender: "bob@example.com", Recipients: []mailbox.Recipient{{Address: "alice@example.com", Generation: 1}}},
+			strings.NewReader("From: bob@example.com\r\nTo: alice@example.com\r\nSubject: new\r\n\r\n"+text))
+		if err != nil {
+			t.Fatal(err)
+		}
+		*to = append(*to, strconv.FormatInt(id, 10))
+	}
+	var labelled []string
+	p, u := newTickTestPoller(t, labelling{Client: client, then: func(id string) { labelled = append(labelled, id) }})
+
+	_, release, err := mailbox.Importing(t.Context(), owner, 25<<20) // all that this person may have
+	if err != nil {
+		t.Fatal(err)
+	}
+	begun := time.Now()
+	left, err := p.passMailbox(u, "", time.Now())
+	if err != nil || left != passWaiting {
+		t.Fatalf("busy: %v, %v", left, err)
+	}
+	if took := time.Since(begun); took > 9*time.Second {
+		t.Errorf("waited for memory more than once: %s", took)
+	}
+	if !slices.Equal(labelled, smalls) {
+		t.Fatalf("busy: labelled %v, want %v", labelled, smalls)
+	}
+	first, _ := strconv.Atoi(larges[0])
+	if at, _ := strconv.Atoi(checkpointOf(t, p.stores[u.ID])); at >= first {
+		t.Fatalf("the checkpoint %d is past message %d", at, first)
+	}
+	cached := func() (n int) {
+		t.Helper()
+		rows, err := p.mailCaches[u.ID].ByUID("INBOX")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range larges {
+			uid, _ := strconv.Atoi(id)
+			if _, ok := rows[uid]; ok {
+				n++
+			}
+		}
+		return n
+	}
+	if n := cached(); n != 0 {
+		t.Fatalf("%d messages are in the cache without their text", n)
+	}
+
+	release()
+	labelled = nil
+	if left, err = p.passMailbox(u, "", time.Now()); err != nil || left != passMore {
+		t.Fatalf("next pass: %v, %v", left, err)
+	}
+	if left, err = p.passMailbox(u, "", time.Now()); err != nil || !slices.Equal(labelled, larges) {
+		t.Fatalf("next pass: labelled %v, want %v, %v", labelled, larges, err)
+	}
+	if n := cached(); n != len(larges) {
+		t.Fatalf("%d large messages are in the cache", n)
+	}
 }

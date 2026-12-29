@@ -68,6 +68,8 @@ type openingKey struct{}
 // opening is the memory one request holds for the messages it opens.
 type opening struct {
 	list    bool
+	pass    bool        // Passing
+	refused atomic.Bool // a pass was told busy once: it waits no more
 	mu      sync.Mutex
 	key     Owner
 	account *accountOpen
@@ -86,6 +88,20 @@ type opening struct {
 func Opening(ctx context.Context) (_ context.Context, done func()) {
 	o := &opening{}
 	return context.WithValue(ctx, openingKey{}, o), o.done
+}
+
+// Passing is Opening for a pass over a mailbox's new mail, which goes on behind a message there
+// is no memory for: once told so it waits no more, so that a page of such messages does not
+// take openWait for each.
+func Passing(ctx context.Context) (_ context.Context, done func()) {
+	o := &opening{pass: true}
+	return context.WithValue(ctx, openingKey{}, o), o.done
+}
+
+// passing reports whether ctx is marked by Passing.
+func passing(ctx context.Context) bool {
+	o, ok := ctx.Value(openingKey{}).(*opening)
+	return ok && o.pass
 }
 
 // Listing is Opening for a list, which shows other mail too: it never waits, and a message
@@ -177,10 +193,19 @@ func (o *opening) done() {
 
 // busy is what a request hears when the wait is over.
 func (o *opening) busy() error {
+	o.refused.Store(o.pass)
 	if o.list {
 		return fmt.Errorf("%w: %w", errUnavailable, imapadapter.ErrOpenBusy)
 	}
 	return imapadapter.ErrOpenBusy
+}
+
+// waitEnd is when a wait that begins now is over.
+func (o *opening) waitEnd() time.Time {
+	if o.refused.Load() {
+		return time.Now()
+	}
+	return time.Now().Add(openWait)
 }
 
 // openRoom is the largest body that ctx's request may read before it asks admitOpening. The
@@ -211,7 +236,7 @@ func largeTurn(ctx context.Context) error {
 	if ok {
 		o.mu.Lock()
 		if o.until.IsZero() {
-			o.until = time.Now().Add(openWait)
+			o.until = o.waitEnd()
 		}
 		left := time.Until(o.until)
 		o.mu.Unlock()
@@ -247,7 +272,7 @@ func admit(request context.Context, owner Owner, size int64) error {
 	if o.closed {
 		return o.busy()
 	}
-	o.until = time.Now().Add(openWait)
+	o.until = o.waitEnd()
 	more := min(size*openCost, accountOpenMax) - o.held
 	if more <= 0 {
 		o.largest = max(o.largest, size)
