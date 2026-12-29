@@ -28,20 +28,24 @@ const (
 )
 
 // parsing lets one message over largeOpen be parsed at a time for a page, an agent or a search.
-var parsing sync.Mutex
+var parsing = semaphore.NewWeighted(1)
 
-// ParseTurn waits until no other marked request or search parses a message over largeOpen; done ends the turn. A
-// text in another character set than UTF-8 can take nine times its size for the moment it is
-// decoded, which the openings of two such messages have room for only one after the other.
-func ParseTurn(ctx context.Context, size int) (done func()) {
+// ParseTurn waits until no other marked request or search parses a message over largeOpen, or
+// until ctx ends, which is its only error; done ends the turn. A text in another character set
+// than UTF-8 can take nine times its size for the moment it is decoded, which the openings of
+// two such messages have room for only one after the other.
+func ParseTurn(ctx context.Context, size int) (done func(), err error) {
 	if size <= largeOpen || OpeningKind(ctx) == "" {
-		return func() {}
+		return func() {}, nil
 	}
-	if !parsing.TryLock() {
-		parsing.Lock()
+	if !parsing.TryAcquire(1) {
+		err := parsing.Acquire(ctx, 1)
 		waitEnded(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
-	return parsing.Unlock
+	return func() { parsing.Release(1) }, nil
 }
 
 // openWait is how long an opening waits for its memory; a variable for the tests.
@@ -89,6 +93,21 @@ func Opening(ctx context.Context) (_ context.Context, done func()) {
 func Listing(ctx context.Context) (_ context.Context, done func()) {
 	o := &opening{list: true}
 	return context.WithValue(ctx, openingKey{}, o), o.done
+}
+
+// Importing is Opening for the import of one message of size bytes into owner's mailbox. What
+// that takes is there when it returns, so nothing waits later on, under the import's locks.
+// ErrOpenBusy means that there is no room now: the message stays where it is.
+func Importing(ctx context.Context, owner Owner, size int64) (_ context.Context, done func(), err error) {
+	if size <= largeOpen {
+		return ctx, func() {}, nil
+	}
+	ctx, done = Opening(ctx)
+	if err := admit(ctx, owner, 2*size); err != nil { // sealed, it can be twice as large
+		done()
+		return nil, nil, err
+	}
+	return ctx, done, nil
 }
 
 // Opened says that the request holds no more than n bytes from here on, so that a slow reader
@@ -214,6 +233,10 @@ func largeTurn(ctx context.Context) error {
 // admitOpening waits up to openWait for the memory a message of size bytes takes, when ctx is
 // an Opening. One that waits for its account holds none of the server's.
 func (s *Store) admitOpening(request context.Context, size int64) error {
+	return admit(request, s.owner, size)
+}
+
+func admit(request context.Context, owner Owner, size int64) error {
 	ctx := request
 	o, ok := ctx.Value(openingKey{}).(*opening)
 	if !ok || size <= largeOpen {
@@ -231,7 +254,7 @@ func (s *Store) admitOpening(request context.Context, size int64) error {
 		return nil
 	}
 	if o.account == nil {
-		o.key = Owner{Issuer: s.owner.Issuer, Subject: s.owner.Subject}
+		o.key = Owner{Issuer: owner.Issuer, Subject: owner.Subject}
 		accountOpensMu.Lock()
 		if o.account = accountOpens[o.key]; o.account == nil {
 			o.account = &accountOpen{bytes: semaphore.NewWeighted(accountOpenMax)}

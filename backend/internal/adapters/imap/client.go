@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"mime"
 	"os"
 	"slices"
@@ -1478,7 +1477,7 @@ func init() {
 	goimap.MaxLiteralSize = maxIMAPLiteral
 	goimap.MaxLineSize = maxIMAPLine
 	goimap.MaxResponseSize = maxIMAPResponse
-	goimap.ReadEnvelope = func(r io.Reader) (*enmime.Envelope, error) { return readEnvelope(r) }
+	goimap.ReadEnvelope = func(raw string) (*enmime.Envelope, error) { return withText(readEnvelope, []byte(raw)) }
 }
 
 // Close tears down this client's IMAP connection, if it has opened one.

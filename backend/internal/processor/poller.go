@@ -29,6 +29,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/health"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailcache"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
@@ -1135,6 +1136,9 @@ func (p *Poller) passMailbox(u users.User, mailboxID string, imapConfigModTime t
 	// IMAP fetch, classifier call and state writes that Wait() blocks on.
 	ctx, cancel := context.WithTimeout(p.lifetimeCtx(), tickTimeout)
 	defer cancel()
+	// The passes, the imports and whoever opens mail share the memory for large messages.
+	ctx, done := mailbox.Opening(ctx)
+	defer done()
 
 	// Resume a durable replacement even when the user disabled future encryption,
 	// or another mail client has marked the original read.
@@ -1168,9 +1172,11 @@ func (p *Poller) passMailbox(u users.User, mailboxID string, imapConfigModTime t
 	if err != nil {
 		return passFailed, err
 	}
+	mailbox.Opened(ctx, textBytes(messages))
 	mailCache := p.warmMailCache(u.ID, a, messages)
 	headersNeeded, headersErr := p.loadBatchHeaders(ctx, &uc, messages)
 	res := p.processBatch(ctx, uc, messages, mailCache, headersNeeded, headersErr)
+	mailbox.Opened(ctx, 0)
 	if !p.mayAct(u.ID) {
 		p.commitCheckpoint(uc, checkpoint, nextCheckpoint, res.deferredIDs)
 		return passFailed, res.ledgerErr
@@ -1489,6 +1495,28 @@ func (r *tickResult) deferFrom(msgs []imapadapter.Message) {
 	}
 }
 
+// textBytes is what the texts of messages take.
+func textBytes(messages []imapadapter.Message) (n int) {
+	for _, m := range messages {
+		n += len(m.Body) + len(m.BodyHTML)
+	}
+	return n
+}
+
+// openTries is how often rawMessage asks for a message there is no memory for.
+const openTries = 3
+
+// rawMessage reads a new message again. What asks for it does so once per message, so it waits
+// longer than one opening for the memory of a large one.
+func rawMessage(ctx context.Context, uc userCtx, uid int) (raw []byte, err error) {
+	for range openTries {
+		if raw, err = uc.mail.FetchRawMessage(ctx, "", uid); !errors.Is(err, imapadapter.ErrOpenBusy) {
+			break
+		}
+	}
+	return raw, err
+}
+
 // processBatch runs each unprocessed message through handleMessage, deferring
 // what this tick cannot finish.
 func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapadapter.Message, mailCache *mailcache.Store, headersNeeded bool, headersErr error) tickResult {
@@ -1503,7 +1531,9 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 	var res tickResult
 	claimed := p.messageClaims()
 	defer claimed.release()
+	kept := textBytes(messages)
 	for i, msg := range messages {
+		mailbox.Opened(ctx, kept)
 		seen, err := uc.store.Seen(msg.ID)
 		if err != nil {
 			// Unknown is not unprocessed. Reprocessing re-labels the message and
@@ -1563,6 +1593,7 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 			if !phish && (p.orgGate == nil || !msg.PGPEncrypted) {
 				p.outOfOfficeReply(ctx, uc, msg, ownAddress)
 			}
+			mailbox.Opened(ctx, kept) // sorting can take a while
 		}
 		// Messages already sorted at import (rules and labels applied in their
 		// storing transaction) skip header re-checks, embedding/LLM rate quota,

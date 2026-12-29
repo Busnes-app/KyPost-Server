@@ -24,6 +24,7 @@ import (
 // Copy is one bound mailbox's sealed copy of an edge-sealed delivery.
 type Copy struct {
 	Raw     []byte
+	size    int64  // of the stored raw, read with it or not
 	Kind    string // CopyOwner or CopyOrg
 	Members []string
 	Verdict *mailbox.Verdict
@@ -224,8 +225,14 @@ func (s *Store) AcceptStamped(ctx context.Context, gateway, id, sender string, r
 	return tx.Commit()
 }
 
-func readCopies(ctx context.Context, tx *sql.Tx, gateway, id string) (map[string]Copy, error) {
-	rows, err := tx.QueryContext(ctx, "SELECT mailbox,raw,kind,members,forward_verdict,calendar_looked FROM sealed WHERE gateway=? AND id=?", gateway, id)
+// readCopies reads every sealed copy, or the bytes of only the mailbox named: the others are
+// there without theirs.
+func readCopies(ctx context.Context, tx *sql.Tx, gateway, id string, only ...string) (map[string]Copy, error) {
+	raw, args := "raw", []any{gateway, id}
+	if len(only) == 1 {
+		raw, args = "CASE WHEN mailbox=? THEN raw ELSE NULL END", []any{only[0], gateway, id}
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT mailbox,"+raw+",COALESCE(length(raw),0),kind,members,forward_verdict,calendar_looked FROM sealed WHERE gateway=? AND id=?", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -235,7 +242,7 @@ func readCopies(ctx context.Context, tx *sql.Tx, gateway, id string) (map[string
 		var m, members, verdict string
 		var c Copy
 		var looked int
-		if err := rows.Scan(&m, &c.Raw, &c.Kind, &members, &verdict, &looked); err != nil {
+		if err := rows.Scan(&m, &c.Raw, &c.size, &c.Kind, &members, &verdict, &looked); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(members), &c.Members); err != nil {

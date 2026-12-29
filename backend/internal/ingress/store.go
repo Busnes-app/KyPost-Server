@@ -75,6 +75,7 @@ type Delivery struct {
 	Sender   string
 	Digest   string
 	Raw      []byte
+	size     int64 // of the stored raw, read with it or not
 	State    string
 	Bindings []Binding
 	Scan     ScanVerdict
@@ -891,14 +892,16 @@ func (s *Store) Quarantine(ctx context.Context, gateway, id, sender string, b Bi
 	return tx.Commit()
 }
 
-func readDelivery(ctx context.Context, tx *sql.Tx, gateway, id string, metadataOnly bool) (Delivery, error) {
+// readDelivery reads the bytes of only one mailbox's copy when one is named, and with
+// metadataOnly none, only their sizes.
+func readDelivery(ctx context.Context, tx *sql.Tx, gateway, id string, metadataOnly bool, only ...string) (Delivery, error) {
 	d := Delivery{Gateway: gateway, ID: id}
-	const tail = ",state,lease,CASE WHEN state='pending' THEN scan_verdict ELSE 0 END FROM deliveries WHERE gateway=? AND id=?"
+	const tail = ",state,lease,CASE WHEN state='pending' THEN scan_verdict ELSE 0 END,COALESCE(length(raw),0) FROM deliveries WHERE gateway=? AND id=?"
 	query := "SELECT sender,digest,raw" + tail
 	if metadataOnly {
 		query = "SELECT sender,digest,NULL" + tail
 	}
-	err := tx.QueryRowContext(ctx, query, gateway, id).Scan(&d.Sender, &d.Digest, &d.Raw, &d.State, &d.Lease, &d.Scan)
+	err := tx.QueryRowContext(ctx, query, gateway, id).Scan(&d.Sender, &d.Digest, &d.Raw, &d.State, &d.Lease, &d.Scan, &d.size)
 	if errors.Is(err, sql.ErrNoRows) {
 		t, err := archivedDelivery(ctx, tx, gateway, id)
 		d.Sender, d.Digest, d.State, d.Disposition = t.sender, t.digest, "archived", t.disposition
@@ -910,10 +913,13 @@ func readDelivery(ctx context.Context, tx *sql.Tx, gateway, id string, metadataO
 	if d.Bindings, err = readBindings(ctx, tx, gateway, id); err != nil {
 		return d, err
 	}
-	if !metadataOnly {
-		if d.Copies, err = readCopies(ctx, tx, gateway, id); err == nil {
+	switch {
+	case !metadataOnly:
+		if d.Copies, err = readCopies(ctx, tx, gateway, id, only...); err == nil {
 			d.stamps, err = readCopyReceipts(ctx, tx, gateway, id)
 		}
+	case len(only) == 1:
+		d.Copies, err = readCopies(ctx, tx, gateway, id, "")
 	}
 	return d, err
 }
@@ -955,12 +961,23 @@ func (s *Store) Get(ctx context.Context, gateway, id string) (Delivery, error) {
 	return s.get(ctx, gateway, id, false)
 }
 
+// GetFor is Get with no other sealed copy than mailbox's.
+func (s *Store) GetFor(ctx context.Context, gateway, id, mailbox string) (Delivery, error) {
+	return s.get(ctx, gateway, id, false, mailbox)
+}
+
+// SizeFor is how many bytes of a delivery GetFor reads, 0 when it holds none.
+func (s *Store) SizeFor(ctx context.Context, gateway, id, mailbox string) (int64, error) {
+	d, err := s.get(ctx, gateway, id, true, mailbox)
+	return d.size + d.Copies[mailbox].size, err
+}
+
 // GetMetadata omits the raw message and sealed copies from the snapshot.
 func (s *Store) GetMetadata(ctx context.Context, gateway, id string) (Delivery, error) {
 	return s.get(ctx, gateway, id, true)
 }
 
-func (s *Store) get(ctx context.Context, gateway, id string, metadataOnly bool) (Delivery, error) {
+func (s *Store) get(ctx context.Context, gateway, id string, metadataOnly bool, only ...string) (Delivery, error) {
 	var opts *sql.TxOptions
 	if s.postgres {
 		opts = &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead}
@@ -970,7 +987,7 @@ func (s *Store) get(ctx context.Context, gateway, id string, metadataOnly bool) 
 		return Delivery{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	d, err := readDelivery(ctx, tx, gateway, id, metadataOnly)
+	d, err := readDelivery(ctx, tx, gateway, id, metadataOnly, only...)
 	if err != nil {
 		return d, err
 	}

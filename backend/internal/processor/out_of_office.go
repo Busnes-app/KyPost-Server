@@ -236,7 +236,7 @@ func (p *Poller) outOfOfficeReply(ctx context.Context, uc userCtx, msg imapadapt
 	if err != nil {
 		return
 	}
-	raw, err := uc.mail.FetchRawMessage(ctx, "", uid)
+	raw, err := rawMessage(ctx, uc, uid)
 	if err != nil || len(raw) == 0 {
 		skip("unreadable")
 		return

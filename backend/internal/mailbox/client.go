@@ -47,6 +47,10 @@ func (c *Client) MessageReferenceGeneration() string { return c.store.MessageRef
 const batchBytes = int64(192 << 20)
 const batchCount = 1000
 
+// unreadBytes is how much text ListUnreadInbox hands over at once, or one message. What
+// follows is there for the next call.
+const unreadBytes = 8 << 20
+
 // NewClient borrows the store; the caller owns its lifetime and closure.
 func NewClient(store *Store, from string) (*Client, error) {
 	a, err := mail.ParseAddress(from)
@@ -256,8 +260,8 @@ func (c *Client) parsed(ctx context.Context, folder string, uid int) (imapadapte
 }
 
 // parseStored parses a stored message as read (or its read error) and prices the work.
-func parseStored(raw []byte, err error) (imapadapter.ParsedContent, int64, error) {
-	return parseWith(imapadapter.ParseStoredContent, raw, err)
+func parseStored(ctx context.Context, raw []byte, err error) (imapadapter.ParsedContent, int64, error) {
+	return parseWith(ctx, imapadapter.ParseStoredContent, raw, err)
 }
 
 // maxShownHeader is the largest header of a message that a marked request (Opening) reads.
@@ -275,14 +279,18 @@ func parseShown(ctx context.Context, raw []byte, err error) (imapadapter.ParsedC
 	if err == nil && unshownHeader(ctx, raw) {
 		return imapadapter.ParsedContent{}, int64(len(raw)), imapadapter.ErrMalformedMIME
 	}
-	defer ParseTurn(ctx, len(raw))()
-	return parseWith(imapadapter.ParseLargeStoredContent, raw, err)
+	return parseWith(ctx, imapadapter.ParseLargeStoredContent, raw, err)
 }
 
-func parseWith(parse func([]byte) (imapadapter.ParsedContent, error), raw []byte, err error) (imapadapter.ParsedContent, int64, error) {
+func parseWith(ctx context.Context, parse func([]byte) (imapadapter.ParsedContent, error), raw []byte, err error) (imapadapter.ParsedContent, int64, error) {
 	if err != nil {
 		return imapadapter.ParsedContent{}, 0, err
 	}
+	done, err := ParseTurn(ctx, len(raw))
+	if err != nil {
+		return imapadapter.ParsedContent{}, 0, err
+	}
+	defer done()
 	parsed, err := parse(raw)
 	if err == nil && parsed.Content.PGPEncryptedPayload == "" && bytes.HasPrefix(raw, []byte(receipt.HeaderName+": ")) {
 		if line, _, ok := bytes.Cut(raw, []byte("\r\n")); ok && len(line) <= receipt.MaxHeader {
@@ -432,17 +440,21 @@ func (c *Client) ListUnreadInbox(ctx context.Context, checkpoint string) ([]imap
 	}
 	read := c.store.readAhead(ctx, "INBOX", ids, mailmsg.MaxInboundMessageBytes, nil)
 	out := []imapadapter.Message{}
-	var used int64
+	var used, kept int64
 	next := after
 	for i, m := range messages {
 		o := nativeOverview(m)
-		p, size, err := parseStored(read(i, batchBytes-used))
+		raw, err := read(i, batchBytes-used)
+		p, size, err := parseStored(ctx, raw, err)
+		if denied := c.accessAfterWait(ctx); denied != nil {
+			return nil, checkpoint, denied
+		}
 		if errors.Is(err, ErrNotFound) {
 			continue
 		}
 		lost := err != nil && c.bodyLost(ctx, m.ID, err)
 		// Hand over the mail before an unreadable body; the checkpoint stays before it.
-		if errors.Is(err, errUnavailable) && !lost && len(out) > 0 {
+		if (errors.Is(err, errUnavailable) && !lost || errors.Is(err, imapadapter.ErrOpenBusy)) && len(out) > 0 {
 			break
 		}
 		tooLarge := errors.Is(err, mailmsg.ErrMessageTooLarge)
@@ -450,7 +462,8 @@ func (c *Client) ListUnreadInbox(ctx context.Context, checkpoint string) ([]imap
 		if err != nil && !tooLarge && !malformed {
 			return nil, checkpoint, err
 		}
-		if !tooLarge && used+size > batchBytes {
+		kept += int64(len(p.Text) + len(p.HTML))
+		if !tooLarge && used+size > batchBytes || kept > unreadBytes && len(out) > 0 {
 			break
 		}
 		used += size
@@ -758,7 +771,7 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit,
 				if used > batchBytes {
 					return stop(errSearchBudget)
 				}
-				ok, err := bodyMatches(raw, field, query, &used)
+				ok, err := bodyMatches(ctx, raw, field, query, &used)
 				if err != nil {
 					return stop(err)
 				}
@@ -848,7 +861,7 @@ var errSearchBudget = errors.New("mailbox search byte budget exceeded; narrow th
 
 // bodyMatches reports whether raw's headers ("all") or decoded text contain
 // query, charging the decoded text to used.
-func bodyMatches(raw []byte, field, query string, used *int64) (bool, error) {
+func bodyMatches(ctx context.Context, raw []byte, field, query string, used *int64) (bool, error) {
 	if field == "all" {
 		headers, err := mail.ReadMessage(bytes.NewReader(raw))
 		if err != nil {
@@ -863,15 +876,17 @@ func bodyMatches(raw []byte, field, query string, used *int64) (bool, error) {
 		}
 	}
 	if len(raw) > largeOpen { // one at a time with the openings, as ParseTurn says
-		parsing.Lock()
-		defer parsing.Unlock()
+		if err := parsing.Acquire(ctx, 1); err != nil {
+			return false, err
+		}
+		defer parsing.Release(1)
 	}
 	parse := imapadapter.ParseStoredContent
 	if len(raw) > searchBatchBytes {
 		parse = imapadapter.ParseLargeStoredContent
 	}
 	p, err := parse(raw)
-	if errors.Is(err, imapadapter.ErrMalformedMIME) {
+	if errors.Is(err, imapadapter.ErrMalformedMIME) || errors.Is(err, mailmsg.ErrMessageTooLarge) {
 		return false, nil
 	}
 	if err != nil {
@@ -944,7 +959,7 @@ func pageSays(page io.Reader, query string, addresses bool) bool {
 		return add([]byte(" ( " + link + " )"))
 	}
 	hidden := false
-	for tokens := html.NewTokenizer(fullReader{page}); ; {
+	for tokens := html.NewTokenizer(imapadapter.FullReader{Reader: page}); ; {
 		switch kind := tokens.Next(); kind {
 		case html.ErrorToken:
 			return closeLink() || bytes.Contains(seen, []byte(query))
@@ -995,19 +1010,6 @@ func pageSays(page io.Reader, query string, addresses bool) bool {
 			}
 		}
 	}
-}
-
-// fullReader fills what it is given and tells the end together with the last bytes. The tokenizer
-// doubles a buffer that is over half full before it asks for more, so a reader that answers in
-// parts, or tells the end by itself, makes it hold one long text twice over.
-type fullReader struct{ io.Reader }
-
-func (r fullReader) Read(p []byte) (int, error) {
-	n, err := io.ReadFull(r.Reader, p)
-	if err == io.ErrUnexpectedEOF {
-		err = io.EOF
-	}
-	return n, err
 }
 
 // pageShowsBatch is how much text PageShows gathers before it looks for a match.

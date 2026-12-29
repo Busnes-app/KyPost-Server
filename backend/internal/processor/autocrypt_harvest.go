@@ -311,7 +311,7 @@ func (p *Poller) harvestAutocrypt(ctx context.Context, uc userCtx, msg imapadapt
 	// folder, so the DKIM gate below authenticated bytes that had nothing to do
 	// with the key being pinned — and, in the common case, found no such UID at
 	// all and killed harvesting silently.
-	raw, err := uc.mail.FetchRawMessage(ctx, "", uid)
+	raw, err := rawMessage(ctx, uc, uid)
 	if err != nil || len(raw) == 0 {
 		return
 	}

@@ -86,7 +86,12 @@ func (p *Poller) sortIncoming(ctx context.Context, owner mailbox.Owner, raw []by
 	if local {
 		parsed, err = localParseRaw(raw, maxInlineRawBytes, maxInlineHeaderBytes, maxInlineMIMEParts)
 	} else {
+		turn, ended := mailbox.ParseTurn(ctx, len(raw))
+		if ended != nil {
+			return mailbox.Verdict{}, false, ended
+		}
 		parsed, err = imapadapter.ParseRawContent(raw)
+		turn()
 	}
 	if err != nil {
 		return mailbox.Verdict{}, false, nil // malformed, too large, or exceeds inline parse limits: defer to poller

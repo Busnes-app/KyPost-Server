@@ -973,8 +973,11 @@ func TestRawEncryptedLargeNestedMessage(t *testing.T) {
 	checked := make(chan bool, 1)
 	go func() {
 		checked <- rawEncrypted(ctx, []byte(raw))
-		mailbox.ParseTurn(ctx, len(raw))()
-		checked <- true
+		turn, err := mailbox.ParseTurn(ctx, len(raw))
+		if err == nil {
+			turn()
+		}
+		checked <- err == nil
 	}()
 	for range 2 {
 		select {
@@ -1468,6 +1471,53 @@ func TestListingFetchesOnlyMessagesItWalks(t *testing.T) {
 	}
 	if got["1"] || !got["2"] || !got["3"] || !got["4"] {
 		t.Errorf("verdicts %v, want 1 readable and 2-4 withheld", got)
+	}
+}
+
+// An account put on hold while its last message waits to be checked gets no list and no result.
+func TestAgentListsAskAgainAfterTheirReading(t *testing.T) {
+	w := newMCPWorld(t)
+	w.deliver(t, "From: friend@outside.test\nTo: one@example.test\nSubject: large plan\n\n"+strings.Repeat("some words\n", 110_000))
+	tools := mcpTools{s: w.srv, caller: mcpCaller{user: w.user}}
+	for name, read := range map[string]func() (messagesOut, error){
+		"list": func() (messagesOut, error) {
+			_, out, err := tools.listMessages(t.Context(), nil, listMessagesIn{})
+			return out, err
+		},
+		"search": func() (messagesOut, error) {
+			_, out, err := tools.searchMessages(t.Context(), nil, searchMessagesIn{Query: "plan", Field: "subject"})
+			return out, err
+		},
+	} {
+		if out, err := read(); err != nil || len(out.Messages) != 1 || out.Messages[0].Encrypted {
+			t.Fatalf("%s: %+v, %v", name, out, err)
+		}
+		ctx, done := mailbox.Opening(t.Context())
+		turn, err := mailbox.ParseTurn(ctx, 2<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		type answer struct {
+			out messagesOut
+			err error
+		}
+		got := make(chan answer, 1)
+		go func() {
+			out, err := read()
+			got <- answer{out, err}
+		}()
+		time.Sleep(200 * time.Millisecond)
+		if _, err := w.srv.users.SetPaused(w.user.ID, true); err != nil {
+			t.Fatal(err)
+		}
+		turn()
+		done()
+		if a := <-got; a.err == nil || len(a.out.Messages) != 0 {
+			t.Errorf("%s of an account on hold: %+v, %v", name, a.out, a.err)
+		}
+		if _, err := w.srv.users.SetPaused(w.user.ID, false); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

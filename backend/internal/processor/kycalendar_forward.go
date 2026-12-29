@@ -22,6 +22,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/kycalendar"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
@@ -122,11 +123,16 @@ func (p *Poller) forwardInvitation(ctx context.Context, uc userCtx, msg imapadap
 	if err != nil {
 		return
 	}
-	raw, err := uc.mail.FetchRawMessage(ctx, "", uid)
+	raw, err := rawMessage(ctx, uc, uid)
 	if err != nil || len(raw) == 0 {
 		return
 	}
+	turn, err := mailbox.ParseTurn(ctx, len(raw))
+	if err != nil {
+		return
+	}
 	parsed, err := imapadapter.ParseRawContent(raw)
+	turn()
 	if err != nil {
 		return
 	}

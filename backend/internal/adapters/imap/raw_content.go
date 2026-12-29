@@ -3,7 +3,6 @@ package imap
 import (
 	"bytes"
 	"errors"
-	"io"
 	"net/mail"
 	"regexp"
 	"runtime"
@@ -161,11 +160,25 @@ func ParseRawContent(raw []byte) (ParsedContent, error) {
 	return parseRawContent(raw, 0)
 }
 
+// PGPEncrypted reports whether raw is OpenPGP-encrypted mail, as Content.PGPEncrypted does, and
+// looks only at the header of any that doesn't say so.
+func PGPEncrypted(raw []byte) bool {
+	if HeaderBlockExceeds(raw, MaxHeader) {
+		return false
+	}
+	m, err := mail.ReadMessage(bytes.NewReader(raw))
+	if err != nil || !SealedRoot(m.Header) {
+		return false
+	}
+	parsed, err := ParseLargeStoredContent(raw)
+	return err == nil && parsed.Content.PGPEncrypted
+}
+
 // ParseStoredContent is ParseRawContent for a page or a search: a text whose own character
 // set is plainly right is read as it says, not guessed. MIMEWarnings leaves the guess's
 // warnings out; what admits, encrypts and sorts arriving mail uses ParseRawContent.
 func ParseStoredContent(raw []byte) (ParsedContent, error) {
-	return parseContent(raw, func(raw []byte) (*enmime.Envelope, error) { return readDeclared(raw) })
+	return parseContent(raw, func(raw []byte) (*enmime.Envelope, error) { return withText(readDeclared, raw) })
 }
 
 // ParseLargeStoredContent is ParseStoredContent for showing a message and searching a large one: one that has only
@@ -181,11 +194,11 @@ func ParseLargeStoredContent(raw []byte) (ParsedContent, error) {
 // long as each name is certain to be right; else it guesses all. The guess compares each text
 // with every known character set, which was nearly all the work of a search.
 func readDeclared(raw []byte, options ...enmime.Option) (*enmime.Envelope, error) {
-	env, err := readEnvelope(bytes.NewReader(raw), append(options, enmime.DisableCharacterDetection(true))...)
+	env, err := readEnvelope(raw, append(options, enmime.DisableCharacterDetection(true))...)
 	if err != nil || env.Root == nil || env.Root.BreadthMatchFirst(charsetInDoubt) == nil {
 		return env, err
 	}
-	return readEnvelope(bytes.NewReader(raw), options...)
+	return readEnvelope(raw, options...)
 }
 
 // charsetInDoubt reports whether p is a text that names a character set, and is neither valid
@@ -216,22 +229,73 @@ func plainASCII(b []byte) bool {
 	return true
 }
 
+// MaxHeader is the largest header a message may have.
+const MaxHeader = 1 << 20
+
+// largeContent is the size above which a parse avoids what takes many times a message's size.
+const largeContent = 1 << 20
+
+// maxPartHeaders is how much all headers of a message's parts may hold together: far more than
+// mail has. A header takes many times its size, as every line is kept on its own.
+const maxPartHeaders = 2 << 20
+
+// maxBoundaries is how many boundaries of a message over largeContent are looked for one by one.
+const maxBoundaries = 64
+
+// maxPartErrors is how many of its faults a part keeps. Each quotes the text it is about.
+const maxPartErrors = 100
+
+// partHeaders is the size of the headers that follow the lines of raw with delimiter in them.
+func partHeaders(raw, delimiter []byte) int {
+	size := 0
+	for {
+		at := bytes.Index(raw, delimiter)
+		if at < 0 {
+			return size
+		}
+		raw = raw[at:]
+		for first := true; len(raw) > 0; first = false {
+			line := raw
+			if end := bytes.IndexByte(raw, '\n'); end >= 0 {
+				line = raw[:end+1]
+			}
+			raw = raw[len(line):]
+			if len(line) <= 2 && len(bytes.Trim(line, "\r\n")) == 0 {
+				break
+			}
+			if !first {
+				size += len(line)
+			}
+		}
+	}
+}
+
 // maxNesting limits how multiparts nest in one message: each counts two to the power of its depth
 // for each look at its header, of which there are two. That is room for 16 in each other, or for
 // thousands side by side. Mail nests a handful; a forwarded message is one part, whatever it holds.
 const maxNesting = 1 << 17
 
-var errNesting = errors.New("message nests too many multiparts")
+var (
+	errNesting = errors.New("message nests too many multiparts")
+	errHeaders = errors.New("message has too much header")
+)
 
-// ReadParts is enmime's, and fails above maxNesting. Every parse of a message goes through here
-// (TestEveryParseIsLimited).
-func ReadParts(raw io.Reader, options ...enmime.Option) (*enmime.Part, error) {
+// ReadParts is enmime's, and fails above maxNesting, MaxHeader and maxPartHeaders. Every parse of a
+// message goes through here (TestEveryParseIsLimited).
+func ReadParts(raw []byte, options ...enmime.Option) (*enmime.Part, error) {
 	_, root, err := readParts(raw, options)
 	return root, err
 }
 
-func readParts(raw io.Reader, options []enmime.Option) (*enmime.Parser, *enmime.Part, error) {
-	reading, refused, first, nesting := true, false, 0, 0
+func readParts(raw []byte, options []enmime.Option) (*enmime.Parser, *enmime.Part, error) {
+	if HeaderBlockExceeds(raw, MaxHeader) {
+		return nil, nil, errHeaders
+	}
+	// What follows any two dashes is at least what follows the boundaries, and mostly little.
+	looked, headers := map[string]bool{}, 0
+	look := len(raw) > largeContent && partHeaders(raw, []byte("--")) > maxPartHeaders
+	var refused error
+	reading, first, nesting := true, 0, 0
 	limit := enmime.SetCustomParseMediaType(func(value string) (string, map[string]string, []string, error) {
 		kind, params, invalid, err := mediatype.Parse(value)
 		if !reading {
@@ -245,26 +309,35 @@ func readParts(raw io.Reader, options []enmime.Option) (*enmime.Parser, *enmime.
 			first = frames
 		}
 		// Every part that names a boundary is opened, whatever its type.
-		if params["boundary"] != "" {
+		boundary := params["boundary"]
+		if boundary != "" {
 			nesting += 1 << min(max(frames-first, 0), 30)
 		}
 		if nesting > maxNesting || frames == len(stack) {
-			refused = true
-			return "", nil, nil, errNesting
+			refused = errNesting
+			return "", nil, nil, refused
+		}
+		if look && boundary != "" && !looked[boundary] {
+			looked[boundary] = true
+			headers += partHeaders(raw, []byte("--"+boundary))
+			if headers > maxPartHeaders || len(looked) > maxBoundaries {
+				refused = errHeaders
+				return "", nil, nil, refused
+			}
 		}
 		return kind, params, invalid, err
 	})
-	parser := enmime.NewParser(append([]enmime.Option{limit}, options...)...)
-	root, err := parser.ReadParts(raw)
+	parser := enmime.NewParser(append([]enmime.Option{limit, enmime.MaxStoredPartErrors(maxPartErrors)}, options...)...)
+	root, err := parser.ReadParts(bytes.NewReader(raw))
 	reading = false // the envelope asks for every header again
-	if err == nil && refused {
-		err = errNesting // enmime ignores an error about a Content-Disposition
+	if err == nil {
+		err = refused // enmime ignores an error about a Content-Disposition
 	}
 	return parser, root, err
 }
 
 // readEnvelope is enmime.ReadEnvelope through readParts.
-func readEnvelope(raw io.Reader, options ...enmime.Option) (*enmime.Envelope, error) {
+func readEnvelope(raw []byte, options ...enmime.Option) (*enmime.Envelope, error) {
 	parser, root, err := readParts(raw, options)
 	if err != nil {
 		return nil, err
@@ -276,12 +349,25 @@ func readEnvelope(raw io.Reader, options ...enmime.Option) (*enmime.Envelope, er
 	return env, env.GatherNestedErrors()
 }
 
+// withText parses raw with read for a caller that needs its text: a message over largeContent that
+// has only HTML gets pageText.
+func withText(read func([]byte, ...enmime.Option) (*enmime.Envelope, error), raw []byte, options ...enmime.Option) (*enmime.Envelope, error) {
+	if len(raw) <= largeContent {
+		return read(raw, options...)
+	}
+	env, err := read(raw, append(options, enmime.DisableTextConversion(true))...)
+	if err == nil && env.Text == "" {
+		env.Text = pageText(env.HTML)
+	}
+	return env, err
+}
+
 func parseRawContent(raw []byte, maxMIMEParts int) (ParsedContent, error) {
 	return parseContent(raw, func(raw []byte) (*enmime.Envelope, error) {
 		if maxMIMEParts <= 0 {
-			return readEnvelope(bytes.NewReader(raw))
+			return withText(readEnvelope, raw)
 		}
-		env, err := readEnvelope(bytes.NewReader(raw), enmime.MaxMIMEParts(maxMIMEParts))
+		env, err := withText(readEnvelope, raw, enmime.MaxMIMEParts(maxMIMEParts))
 		var tooMany *enmime.TooManyPartsError
 		if errors.As(err, &tooMany) {
 			return nil, ErrInlineParseLimit
@@ -293,6 +379,9 @@ func parseRawContent(raw []byte, maxMIMEParts int) (ParsedContent, error) {
 func parseContent(raw []byte, read func([]byte) (*enmime.Envelope, error)) (ParsedContent, error) {
 	if int64(len(raw)) > mailmsg.MaxInboundMessageBytes {
 		return ParsedContent{}, mailmsg.ErrMessageTooLarge
+	}
+	if HeaderBlockExceeds(raw, MaxHeader) {
+		return ParsedContent{}, ErrMalformedMIME
 	}
 	m, err := mail.ReadMessage(bytes.NewReader(raw))
 	if err != nil {
