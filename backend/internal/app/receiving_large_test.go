@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
@@ -172,6 +174,15 @@ func TestSealedCopiesWaitInAFile(t *testing.T) {
 	if n := inMemory(current); n < 6<<20 {
 		t.Errorf("without a file two copies hold %d bytes", n)
 	}
+	if !unspilled.TryAcquire(unspilledMax) {
+		t.Fatal("copies that are gone still count")
+	}
+	var spill copySpill
+	if _, err := r.sealCopies(t.Context(), "d", noise, current, nil, &spill); !errors.Is(err, imapadapter.ErrOpenBusy) {
+		t.Errorf("without a file and without memory: %v", err)
+	}
+	spill.close()
+	unspilled.Release(unspilledMax)
 	t.Setenv("TMPDIR", temp)
 	delete(current, assignment(t, r, created[1]).Owner.Mailbox)
 	if n := inMemory(current); n < 3<<20 {

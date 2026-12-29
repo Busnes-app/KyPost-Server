@@ -344,8 +344,9 @@ queue drain at the selected values before claiming a supported staff count.
   refusal (exit 1), so senders retry; smaller mail goes on. On a multi-tenant server
   the sealed copies of one delivery above 4 MiB together wait in a file without a
   name in `TMPDIR` until they are stored: ciphertext only, up to the buffer's
-  payload limit. Copies it has no room for stay in memory, so give that directory
-  disk space, not a small `tmpfs`.
+  payload limit. Give that directory disk space, not a small `tmpfs`: copies it has
+  no room for stay in memory, 64 MiB for the whole process, and a delivery that
+  needs more gets the same temporary refusal.
 - A recipient mailbox without room for one more 25 MiB message under its
   [quota](NATIVE_PROVISIONING.md#mailbox-quotas) (mail waiting in the buffer
   counted) answers `452 4.2.2 Mailbox full` (helper exit 9) at RCPT, for that
