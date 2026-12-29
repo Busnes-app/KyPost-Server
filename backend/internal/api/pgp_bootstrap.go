@@ -184,7 +184,7 @@ func (s *Server) suggestedKeyUserIDsWhy(userID string) ([]string, string) {
 		case errors.Is(err, sso.ErrNativeMailDisabled):
 			s.logger.Error("native mailbox refused for key user IDs", "user_id", userID, "error", err.Error())
 			return out, mailboxUnavailable
-		case mailboxBeingSetUp(err):
+		case errors.Is(err, sso.ErrNativeProvisioning) && !errors.Is(err, sso.ErrNativeUnavailable):
 			return out, mailboxPending
 		case err != nil:
 			s.logger.Error("failed to resolve native mailbox for key user IDs", "user_id", userID, "error", err.Error())

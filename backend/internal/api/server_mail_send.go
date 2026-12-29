@@ -907,7 +907,7 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 
 	contactsStore, cerr := s.userContactsStore(ac.UserID)
 	if cerr != nil {
-		writeOpenError(w, "contacts store", err)
+		writeOpenError(w, "contacts store", cerr)
 		return
 	}
 	discoverySettings, derr := pgpdiscovery.Load(s.userStateDir(ac.UserID))

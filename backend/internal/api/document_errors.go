@@ -24,16 +24,9 @@ func documentStatus(w http.ResponseWriter, err error, fallback int) int {
 
 const mailboxRetryAfter = "2"
 
-// mailboxBeingSetUp reports a refusal that ends by itself: not one that can't be decided right now,
-// and none that waiting never changes.
-func mailboxBeingSetUp(err error) bool {
-	for _, other := range []error{sso.ErrNativeUnavailable, sso.ErrNativeMailDisabled, sso.ErrNativeAdministrator, sso.ErrNativeMailboxUnknown} {
-		if errors.Is(err, other) {
-			return false
-		}
-	}
-	return errors.Is(err, sso.ErrNativeProvisioning)
-}
+// mailboxBeingSetUp reports the one refusal that ends by itself. A page waits on it, so no other
+// may count: somebody disabled, moved or unknown would wait for nothing.
+func mailboxBeingSetUp(err error) bool { return errors.Is(err, sso.ErrNativeMailboxPending) }
 
 // writeOpenError answers a person's store that could not be opened. While their mailbox is still
 // being set up, or cannot be checked right now, that is a 503 to ask again after.
