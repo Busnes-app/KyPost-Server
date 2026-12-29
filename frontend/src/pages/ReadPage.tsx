@@ -1273,6 +1273,8 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
 
   // Only the newest search (or clear) may write results.
   const searchIdRef = useRef(0);
+  // Ends the request of a search that nobody waits for any more: the server runs only a few at once.
+  const searchAbortRef = useRef<AbortController | null>(null);
   // Exclude rows moved after the active search request began. A later search
   // starts with a clean set, so messages moved back can appear again.
   const searchMovesRef = useRef<Set<string> | null>(null);
@@ -1289,6 +1291,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   const lastSearchKeyRef = useRef("");
   async function performSearch() {
     const searchId = ++searchIdRef.current;
+    searchAbortRef.current?.abort();
     lastSearchKeyRef.current = searchKey;
     if (!searchQuery.trim()) {
       searchMovesRef.current = null;
@@ -1299,11 +1302,14 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     }
     const movedDuringSearch = new Set<string>();
     searchMovesRef.current = movedDuringSearch;
+    const abort = searchAbortRef.current = new AbortController();
     setSearching(true);
     setActionError("");
     try {
       const response = await getJSON<{ results: InboxEmail[]; incomplete?: boolean; lostNotSearched?: number }>(
-        `/api/mail/search?q=${encodeURIComponent(searchQuery)}&field=${encodeURIComponent(searchField)}${mailbox ? `&mailbox=${encodeURIComponent(mailbox)}` : ""}&limit=100`
+        `/api/mail/search?q=${encodeURIComponent(searchQuery)}&field=${encodeURIComponent(searchField)}${mailbox ? `&mailbox=${encodeURIComponent(mailbox)}` : ""}&limit=100`,
+        undefined,
+        abort.signal
       );
       if (searchId !== searchIdRef.current) return;
       replaceSearchResults((response.results ?? []).filter((item) => !movedDuringSearch.has(item.messageId)));
@@ -1335,6 +1341,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
 
   function clearSearch() {
     searchIdRef.current++;
+    searchAbortRef.current?.abort();
     searchMovesRef.current = null;
     lastSearchKeyRef.current = "";
     setSearching(false);

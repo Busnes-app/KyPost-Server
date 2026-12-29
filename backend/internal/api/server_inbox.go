@@ -1524,6 +1524,11 @@ func (s *Server) handleMailSearch(w http.ResponseWriter, r *http.Request) {
 	} else {
 		results, err = mailClient.SearchMessages(r.Context(), mailbox, field, q, limit, 0)
 	}
+	if errors.Is(err, imapadapter.ErrSearchBusy) {
+		w.Header().Set("Retry-After", "2")
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
 	incomplete := errors.Is(err, imapadapter.ErrIncomplete)
 	if err != nil && !incomplete {
 		http.Error(w, fmt.Sprintf("search failed: %v", err), http.StatusServiceUnavailable)

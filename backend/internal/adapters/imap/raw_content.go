@@ -22,6 +22,9 @@ var ErrBodyLost = errors.New("the content of this message was lost in storage; o
 // beside it matches, but there may be more.
 var ErrIncomplete = errors.New("some messages could not be searched")
 
+// ErrSearchBusy means that no search ran, because the server runs too many already.
+var ErrSearchBusy = errors.New("too many searches are running; try again shortly")
+
 // ErrInlineParseLimit reports that a message exceeded the raw-size, header-size,
 // or MIME-part budget for synchronous inline parsing.
 var ErrInlineParseLimit = errors.New("message exceeds inline MIME parse limits")

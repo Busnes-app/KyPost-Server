@@ -644,6 +644,9 @@ func (t mcpTools) searchMessages(ctx context.Context, _ *mcp.CallToolRequest, in
 	var msgs []mcpMessage
 	for before := 0; len(msgs) < limit; {
 		results, err := client.SearchMessages(ctx, folder, field, query, maxAgentList, before)
+		if errors.Is(err, imapadapter.ErrSearchBusy) {
+			return nil, messagesOut{}, err
+		}
 		if err != nil {
 			return nil, messagesOut{}, errors.New(msgMailUnavailable)
 		}

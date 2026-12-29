@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
@@ -509,6 +510,22 @@ func (c *Client) SearchCountingLost(ctx context.Context, folder, field, query st
 
 func (c *Client) search(ctx context.Context, folder, field, query string, limit, before int, lost *int) ([]imapadapter.Overview, error) {
 	defer runtime.KeepAlive(c)
+	field = strings.ToLower(strings.TrimSpace(field))
+	if field == "from" {
+		field = "sender"
+	}
+	if field == "" {
+		field = "all"
+	}
+	query = strings.TrimSpace(query)
+	if query != "" && (field == "body" || field == "all") {
+		done, err := c.store.bodySearch(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer done()
+	}
+	// After the wait, so that it answers for the reads that follow.
 	if err := c.checkAccess(ctx); err != nil {
 		return nil, err
 	}
@@ -518,14 +535,6 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit,
 	if limit > 200 {
 		limit = 200
 	}
-	field = strings.ToLower(strings.TrimSpace(field))
-	if field == "from" {
-		field = "sender"
-	}
-	if field == "" {
-		field = "all"
-	}
-	query = strings.TrimSpace(query)
 	if query == "" {
 		return []imapadapter.Overview{}, nil
 	}
@@ -555,6 +564,15 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit,
 		return nil, err
 	}
 	defer cancel()
+	large := false // this search holds largeSearches
+	freeLarge := func() {
+		if large {
+			runtime.GC() // reading one leaves about 200 MiB behind, too much for the next to add to
+			<-largeSearches
+			large = false
+		}
+	}
+	defer freeLarge()
 	// ponytail: bounded full scan, no plaintext search index. Add an index only
 	// after representative storage tests; encrypted bodies are never decrypted.
 	for {
@@ -594,6 +612,7 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit,
 		}
 		body := c.store.searchBodies(ctx, folder, need, sizes)
 		for i, m := range messages {
+			freeLarge()
 			if err := ctx.Err(); err != nil {
 				return stop(err)
 			}
@@ -604,6 +623,14 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit,
 			}
 			if unanswered == maxUnanswered && !found[i] {
 				continue
+			}
+			if sizes[m.ID] > searchBatchBytes {
+				select {
+				case largeSearches <- struct{}{}:
+					large = true
+				case <-ctx.Done():
+					return stop(ctx.Err())
+				}
 			}
 			raw, fetched, err := body(m.ID)
 			if errors.Is(err, errUnavailable) && ctx.Err() == nil {
@@ -642,6 +669,66 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit,
 	return out, incomplete
 }
 
+// A search through message texts holds up to searchBatchBytes of mail and its decoded copies,
+// about 14 MiB; a message of the largest size costs about 200 MiB. So one process runs four such
+// searches at once, two of them in the mailboxes of one account, and reads one message over
+// searchBatchBytes at a time: together under 240 MiB, however many are asked for.
+// ponytail: fixed numbers, for a server with 512 MiB.
+var (
+	bodySearches  = make(chan struct{}, 4)
+	largeSearches = make(chan struct{}, 1)
+	searchWait    = 2 * time.Second // a variable for the tests
+
+	accountSearchesMu sync.Mutex
+	accountSearches   = map[Owner]*accountSearch{} // by Owner without Mailbox
+)
+
+type accountSearch struct {
+	places chan struct{}
+	users  int // searches that hold or wait for a place
+}
+
+// bodySearch waits up to searchWait for a place to search message texts, and returns what gives
+// it back, or imapadapter.ErrSearchBusy. A search that waits for a place of its account holds
+// none of the server's.
+func (s *Store) bodySearch(ctx context.Context) (done func(), err error) {
+	key := Owner{Issuer: s.owner.Issuer, Subject: s.owner.Subject}
+	accountSearchesMu.Lock()
+	a := accountSearches[key]
+	if a == nil {
+		a = &accountSearch{places: make(chan struct{}, 2)}
+		accountSearches[key] = a
+	}
+	a.users++
+	accountSearchesMu.Unlock()
+	held := []chan struct{}{}
+	done = func() {
+		for _, places := range held {
+			<-places
+		}
+		accountSearchesMu.Lock()
+		defer accountSearchesMu.Unlock()
+		if a.users--; a.users == 0 {
+			delete(accountSearches, key)
+		}
+	}
+	timer := time.NewTimer(searchWait)
+	defer timer.Stop()
+	for _, places := range []chan struct{}{a.places, bodySearches} {
+		select {
+		case places <- struct{}{}:
+			held = append(held, places)
+		case <-ctx.Done():
+			done()
+			return nil, ctx.Err()
+		case <-timer.C:
+			done()
+			return nil, imapadapter.ErrSearchBusy
+		}
+	}
+	return done, nil
+}
+
 // searchTime is how long one search may read; a variable for the tests of what it reads.
 var searchTime = 5 * time.Second
 
@@ -674,7 +761,7 @@ func bodyMatches(raw []byte, field, query string, used *int64) (bool, error) {
 	if *used > batchBytes {
 		return false, errSearchBudget
 	}
-	return !p.Content.PGPEncrypted && strings.Contains(strings.ToLower(p.Text+"\n"+p.HTML), query), nil
+	return !p.Content.PGPEncrypted && (strings.Contains(strings.ToLower(p.Text), query) || strings.Contains(strings.ToLower(p.HTML), query)), nil
 }
 
 // searchBatchBytes bounds one batched search fetch (a larger message

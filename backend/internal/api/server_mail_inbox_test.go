@@ -1071,6 +1071,14 @@ func TestHandleMailSearch_PopulatesKeywords(t *testing.T) {
 		t.Fatalf("incomplete search: status %d, body=%s", rec.Code, rec.Body.String())
 	}
 
+	// A server with too many searches says so, and when to come back.
+	fake.searchErr = imapadapter.ErrSearchBusy
+	rec = httptest.NewRecorder()
+	srv.routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "2" || !strings.Contains(rec.Body.String(), "try again shortly") {
+		t.Fatalf("busy search: status %d, Retry-After %q, body=%s", rec.Code, rec.Header().Get("Retry-After"), rec.Body.String())
+	}
+
 	// Lost text is told with its number: the search is complete, and stays without it.
 	fake.searchErr = nil
 	srv.userMu.Lock()

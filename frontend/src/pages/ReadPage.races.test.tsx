@@ -10,7 +10,7 @@ const postJSON = vi.fn();
 
 vi.mock("../api/client", () => ({
   apiURL: (path: string) => path,
-  getJSON: (url: string) => getJSON(url),
+  getJSON: (url: string, headers?: unknown, signal?: AbortSignal) => signal ? getJSON(url, headers, signal) : getJSON(url),
   selectedMailboxId: () => "",
   postJSON: (url: string, body: unknown) => postJSON(url, body),
   downloadFile: vi.fn(),
@@ -236,6 +236,20 @@ describe("ReadPage request ordering", () => {
       expect(screen.queryByText("Old result")).toBeNull();
     });
 
+    it("ends the request of a search that a newer one or an empty field replaces", async () => {
+      routes["/api/mail/search"] = () => deferred<unknown>().promise;
+      const signals = () => getJSON.mock.calls.filter(([url]) => String(url).startsWith("/api/mail/search")).map((call) => (call[2] as AbortSignal).aborted);
+      await type("old");
+      await enter();
+      expect(signals()).toEqual([false]);
+      await type("older");
+      await wait(300);
+      expect(signals()).toEqual([true, false]);
+      await type("");
+      await wait(300);
+      expect(signals()).toEqual([true, true]);
+    });
+
     it("searches again for a second Enter, and keeps the results", async () => {
       await type("old");
       await enter();
@@ -299,7 +313,7 @@ describe("ReadPage request ordering", () => {
     await user.click(screen.getByRole("button", { name: "Delete" }));
     await user.clear(input);
     await user.type(input, "new{Enter}");
-    expect(getJSON).toHaveBeenCalledWith(expect.stringMatching(/\/api\/mail\/search\?q=new/));
+    expect(getJSON).toHaveBeenCalledWith(expect.stringMatching(/\/api\/mail\/search\?q=new/), undefined, expect.any(AbortSignal));
 
     const reply = () => act(async () => newerSearch.resolve({ results: [hit, other] }));
     if (order === "before") await reply();
