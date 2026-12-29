@@ -146,7 +146,7 @@ func TestListShowsAMessageWithoutMemory(t *testing.T) {
 	// The same for a text the cache is too small for: the answer isn't final.
 	busy := &busyMailClient{fakeMailClient: &fakeMailClient{}}
 	rows := []mailcache.Entry{{UID: 5, BodyLarge: true}}
-	if complete, err := fillLarge(t.Context(), busy, "INBOX", rows, maxInboxTexts); err != nil || complete || rows[0].Body != "" || !busy.only("listing") {
+	if _, complete, err := srv.fillLarge(t.Context(), users[0].ID, busy, "INBOX", rows, maxInboxTexts); err != nil || complete || rows[0].Body != "" || !busy.only("listing") {
 		t.Errorf("a large text without memory: complete %v, %v, marked %q", complete, err, busy.kinds)
 	}
 }
