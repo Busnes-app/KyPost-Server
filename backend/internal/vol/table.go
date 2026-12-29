@@ -96,15 +96,18 @@ func (t *Table) Read(ctx context.Context, path string) ([]byte, int64, error) {
 	if err := CheckPath(path); err != nil {
 		return nil, 0, err
 	}
+	// A body over the caller's limit (Document.ReadWithin) stays in the database.
+	limit := readLimit(ctx)
+	stored := storedLimit(limit)
 	expected, ownerErr := owner(path)
 	if ownerErr == nil && expected != "" {
 		if org, orgErr := t.orgFor(ctx, expected); orgErr == nil {
 			var body, wrapped []byte
-			var rev int64
+			var rev, size int64
 			var own sql.NullString
 			err := t.db.QueryRowContext(ctx,
-				`SELECT d.body, d.revision, d.owner, k.wrapped FROM documents d LEFT JOIN doc_keys k ON k.org_id = ? WHERE d.root = ? AND d.path = ?`,
-				org, t.root, path).Scan(&body, &rev, &own, &wrapped)
+				`SELECT CASE WHEN octet_length(d.body) <= ?::bigint THEN d.body END, octet_length(d.body), d.revision, d.owner, k.wrapped FROM documents d LEFT JOIN doc_keys k ON k.org_id = ? WHERE d.root = ? AND d.path = ?`,
+				stored, org, t.root, path).Scan(&body, &size, &rev, &own, &wrapped)
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil, 0, fs.ErrNotExist
 			}
@@ -113,6 +116,9 @@ func (t *Table) Read(ctx context.Context, path string) ([]byte, int64, error) {
 			}
 			if !own.Valid || own.String != expected {
 				return nil, 0, errOwner
+			}
+			if size > stored {
+				return nil, rev, ErrTooLarge
 			}
 			if len(wrapped) == 0 {
 				return nil, 0, errSealed
@@ -125,13 +131,16 @@ func (t *Table) Read(ctx context.Context, path string) ([]byte, int64, error) {
 			if err != nil {
 				return nil, 0, err
 			}
+			if int64(len(body)) > limit {
+				return nil, rev, ErrTooLarge
+			}
 			return body, rev, nil
 		}
 	}
 	var body []byte
-	var rev int64
+	var rev, size int64
 	var own sql.NullString
-	err := t.db.QueryRowContext(ctx, `SELECT body, revision, owner FROM documents WHERE root = ? AND path = ?`, t.root, path).Scan(&body, &rev, &own)
+	err := t.db.QueryRowContext(ctx, `SELECT CASE WHEN octet_length(body) <= ?::bigint THEN body END, octet_length(body), revision, owner FROM documents WHERE root = ? AND path = ?`, stored, t.root, path).Scan(&body, &size, &rev, &own)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, 0, fs.ErrNotExist
 	}
@@ -141,6 +150,9 @@ func (t *Table) Read(ctx context.Context, path string) ([]byte, int64, error) {
 	// A user path cannot be downgraded into an unsealed platform document by changing metadata.
 	if ownerErr == nil && expected != own.String || errors.Is(ownerErr, errNoOwner) && !own.Valid {
 		return nil, 0, errOwner
+	}
+	if size > stored {
+		return nil, rev, ErrTooLarge
 	}
 	if own.Valid {
 		org, err := t.orgFor(ctx, own.String)
@@ -155,6 +167,9 @@ func (t *Table) Read(ctx context.Context, path string) ([]byte, int64, error) {
 		if err != nil {
 			return nil, 0, err
 		}
+	}
+	if int64(len(body)) > limit {
+		return nil, rev, ErrTooLarge
 	}
 	return body, rev, nil
 }

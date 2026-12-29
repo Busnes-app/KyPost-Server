@@ -1,12 +1,12 @@
 package mailcache
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"hash/maphash"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -81,9 +81,10 @@ type Store struct {
 	sourceIdentity  string
 	referencePrefix string
 	sealed          map[int]sealedSubject
-	// raw is the file the in-memory state was decoded from; nil once memory
-	// may differ from it (persistLocked clears it before any write lands).
-	raw      []byte
+	// loaded says the in-memory state is what the document held when it was read, and
+	// sum is that document's hash; persistLocked clears it before any write lands.
+	loaded   bool
+	sum      uint64
 	docRev   int64
 	document *vol.Document
 }
@@ -176,6 +177,7 @@ func clearPGPVerdict(e *Entry) {
 	e.PGPBodyOmitted = false
 	e.Body = ""
 	e.BodyMode = ""
+	e.BodyLarge, e.Preview = false, ""
 }
 
 // InvalidatePGPVerdicts drops every cached signature verdict for this user, in
@@ -238,15 +240,17 @@ func (s *Store) refreshFromDiskLocked() error {
 	return nil
 }
 
+var sumSeed = maphash.MakeSeed()
+
 func (s *Store) readDiskLocked() error {
-	if s.document.IsTable() && s.raw != nil && s.docRev > 0 {
+	if s.document.IsTable() && s.loaded && s.docRev > 0 {
 		rev, _, err := s.document.TableRevision(context.Background())
 		if err == nil && rev == s.docRev {
 			return nil
 		}
 		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, os.ErrNotExist) {
 			s.applyFile(mailCacheFile{})
-			s.raw = nil
+			s.loaded = false
 			s.docRev = 0
 			return os.ErrNotExist
 		}
@@ -254,16 +258,26 @@ func (s *Store) readDiskLocked() error {
 			return err
 		}
 	}
-	b, err := s.document.Read()
+	b, err := s.document.ReadWithin(context.Background(), maxDocument)
+	if errors.Is(err, vol.ErrTooLarge) {
+		// Written before the limits, or by an older server beside this one. It is treated as
+		// lost, never loaded: the next list builds the window again and replaces it. What it
+		// said besides, omitBodies too, is said again by whoever set it.
+		s.applyFile(mailCacheFile{})
+		s.loaded, s.sum = true, 0
+		s.docRev = s.document.Revision()
+		return nil
+	}
 	if errors.Is(err, os.ErrNotExist) && s.document.IsTable() {
 		s.applyFile(mailCacheFile{})
-		s.raw = nil
+		s.loaded = false
 		s.docRev = 0
 	}
 	if err != nil {
 		return err
 	}
-	if s.raw != nil && bytes.Equal(b, s.raw) {
+	sum := maphash.Bytes(sumSeed, b)
+	if s.loaded && sum == s.sum {
 		s.docRev = s.document.Revision()
 		return nil
 	}
@@ -272,13 +286,13 @@ func (s *Store) readDiskLocked() error {
 		return err
 	}
 	s.applyFile(cf)
-	s.raw = b
+	s.loaded, s.sum = true, sum
 	s.docRev = s.document.Revision()
 	return nil
 }
 
 func (s *Store) persistLocked() error {
-	s.raw = nil
+	s.loaded = false
 	s.docRev = 0
 	now := time.Now().Unix()
 	for uid, p := range s.sealed {
@@ -292,6 +306,7 @@ func (s *Store) persistLocked() error {
 		for i, e := range win.Entries {
 			if p, ok := s.sealed[e.UID]; ok {
 				win.Entries[i].Subject, win.Entries[i].Body, win.Entries[i].PGPProtectedSubject = p.Subject, "", ""
+				win.Entries[i].BodyLarge, win.Entries[i].Preview = false, ""
 			}
 		}
 	}
@@ -300,17 +315,23 @@ func (s *Store) persistLocked() error {
 		if s.omitBodies || windowMailbox(key) != key {
 			for i := range win.Entries {
 				win.Entries[i].Body = ""
+				win.Entries[i].BodyLarge, win.Entries[i].Preview = false, ""
 				win.Entries[i].PGPProtectedSubject = ""
 			}
 		}
 	}
-	return vol.PersistJSON(s.document, mailCacheFile{ReferencePrefix: s.referencePrefix, SourceIdentity: s.sourceIdentity, Mailboxes: s.mailboxes, OmitBodies: s.omitBodies, Sealed: s.sealed})
+	s.limitTexts()
+	b, err := s.encodeLocked()
+	if err != nil {
+		return err
+	}
+	return s.document.Write(b)
 }
 
 // Snapshot returns up to limit cached entries for mailboxKey (the limit
 // most recent by UID) and whether it's safe to serve a request from this
 // snapshot alone with zero IMAP calls: the window must hold at least limit
-// entries and every one of the returned entries must have a non-empty Body.
+// entries and every one of the returned entries must be warm (Entry.Warm).
 // Read-only; never mutates the store.
 //
 // A failed disk re-read is an error, not an empty window. Entries carry warm
@@ -340,16 +361,14 @@ func (s *Store) Snapshot(mailboxKey string, limit int) ([]Entry, bool, error) {
 	for _, e := range out {
 		// An encrypted message the server does not decrypt has no body to
 		// warm and never will; its classification is what the client needs.
-		if e.Body == "" && !e.PGPBodyOmitted {
-			return out, false, nil
-		}
+		//
 		// A body is not enough. The daemon poller writes a body but never looks
 		// for PGP content, so serving its entry as warm reported "not signed"
 		// for a message nobody had examined — and since PGPSigned is the sole
 		// trigger for the browser's signature verification, that silently
 		// turned the check off rather than merely dropping a badge. Report the
 		// window cold so the caller does a live fetch and classifies.
-		if !e.PGPClassified {
+		if !e.Warm() {
 			return out, false, nil
 		}
 	}
@@ -432,9 +451,8 @@ func (s *Store) attemptSync(mailboxKey string, limit int, live []Overview, since
 	windowExisted := s.mailboxes[mailboxKey] != nil
 	win := s.windowLocked(mailboxKey)
 	limitWindow := windowMailbox(mailboxKey) != mailboxKey
-	dirty := !windowExisted || s.raw == nil
+	dirty := !windowExisted || !s.loaded
 	if limitWindow {
-		win.LastUsed = time.Now().UnixNano()
 		dirty = true
 	}
 	reset := since > win.Seq || (since > 0 && since <= win.Base)
@@ -497,7 +515,7 @@ func (s *Store) attemptSync(mailboxKey string, limit int, live []Overview, since
 				next = append(next, e)
 				continue
 			}
-			e.Body = prev.Body
+			e.Body, e.BodyLarge, e.Preview = prev.Body, prev.BodyLarge, prev.Preview
 			// Overviews carry no attachment info, so preserve the warmed
 			// flag across a metadata-only change (same rule as Body) — else
 			// the paperclip badge would flicker off on every flag change.
@@ -568,7 +586,7 @@ func (s *Store) attemptSync(mailboxKey string, limit int, live []Overview, since
 		}
 		if !dirty {
 			for _, e := range next {
-				if p, ok := s.sealed[e.UID]; ok && (e.Subject != p.Subject || e.Body != "" || e.PGPProtectedSubject != "") {
+				if p, ok := s.sealed[e.UID]; ok && (e.Subject != p.Subject || e.Body != "" || e.BodyLarge || e.PGPProtectedSubject != "") {
 					dirty = true
 					break
 				}
@@ -626,6 +644,7 @@ func withBaseWarmth(mailboxes map[string]*mailboxWindow, key string, e Entry) En
 		return e
 	}
 	b := base.Entries[i]
+	e.BodyLarge, e.Preview = b.BodyLarge, b.Preview
 	e.Body, e.BodyMode, e.HasAttachments, e.PGPProtectedSubject = b.Body, b.BodyMode, b.HasAttachments, b.PGPProtectedSubject
 	e.PGPEncrypted, e.PGPSigned, e.PGPVerified, e.PGPSignerFingerprint = b.PGPEncrypted, b.PGPSigned, b.PGPVerified, b.PGPSignerFingerprint
 	e.PGPClassified, e.PGPBodyOmitted, e.PGPVerdictSchemaVersion, e.ContactKeyGen = b.PGPClassified, b.PGPBodyOmitted, b.PGPVerdictSchemaVersion, b.ContactKeyGen
@@ -635,10 +654,12 @@ func withBaseWarmth(mailboxes map[string]*mailboxWindow, key string, e Entry) En
 // windowLocked returns mailboxKey's window, creating it at a fresh windowEpoch
 // (evicting an old limit window if needed) so no prior cursor looks current.
 func (s *Store) windowLocked(mailboxKey string) *mailboxWindow {
+	now := time.Now().UnixNano()
 	if win := s.mailboxes[mailboxKey]; win != nil {
+		win.LastUsed = now
 		return win
 	}
-	win := &mailboxWindow{Seq: windowEpoch()}
+	win := &mailboxWindow{Seq: windowEpoch(), LastUsed: now}
 	win.Base = win.Seq
 	if mailbox := windowMailbox(mailboxKey); mailbox != mailboxKey {
 		s.evictLimitWindowLocked(mailbox)
@@ -701,6 +722,15 @@ func warmBody(mailboxKey string, in Entry) string {
 		return ""
 	}
 	return redactPickupLinkFragments(in.Body)
+}
+
+// setText gives e the text of in, or its mark and preview, by the same rule.
+func (e *Entry) setText(mailboxKey string, in Entry) {
+	e.Body, e.BodyMode = warmBody(mailboxKey, in), in.BodyMode
+	e.BodyLarge, e.Preview = false, ""
+	if in.BodyLarge && in.Body == "" && !in.PGPEncrypted && !isSentMailbox(windowMailbox(mailboxKey)) {
+		e.BodyLarge, e.Preview = true, in.Preview
+	}
 }
 
 // bodyOmitted says whether in is an encrypted message the server holds no
@@ -807,7 +837,7 @@ func (s *Store) attemptUpsert(mailboxKey string, entries []Entry) error {
 		if !ok {
 			win.Seq++
 			e := in
-			e.Body = warmBody(mailboxKey, in)
+			e.setText(mailboxKey, in)
 			e.PGPBodyOmitted = bodyOmitted(in)
 			e.Rev = win.Seq
 			e.FirstRev = win.Seq
@@ -847,13 +877,12 @@ func (s *Store) attemptUpsert(mailboxKey string, entries []Entry) error {
 		// original reasoning still holds: it may be transient, so it stays
 		// uncached and retryable. Hence the error must be empty too.
 		classified := in.PGPEncrypted && in.PGPDecryptError == ""
-		if in.Body != "" || classified {
-			if in.Body != "" {
-				// warmBody, not in.Body: a decrypted OpenPGP body is never
+		if in.Body != "" || in.BodyLarge || classified {
+			if in.Body != "" || in.BodyLarge {
+				// setText, not in.Body: a decrypted OpenPGP body is never
 				// persisted. Assigning it here also clears any plaintext an
 				// older build already wrote for this UID.
-				updated.Body = warmBody(mailboxKey, in)
-				updated.BodyMode = in.BodyMode
+				updated.setText(mailboxKey, in)
 			}
 			// Only a writer that actually classified may overwrite the PGP
 			// fields. The poller has a body for every signed-only message but

@@ -79,7 +79,7 @@ func (s *Server) decryptPGPMessageContent(userID, senderAddress string, c imapad
 	r := s.decryptPGPPayload(userID, c.PGPEncryptedPayload, senderAddress)
 	if r.KeepPayload {
 		// ponytail: KeepPayload means Body == "" intentionally — not a missing body.
-		// The cache warm at server_inbox.go:513 must treat this as healthy.
+		// The cache warm at serveInbox must treat this as healthy.
 		return c
 	}
 	c.PGPEncryptedPayload = ""

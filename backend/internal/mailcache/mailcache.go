@@ -100,6 +100,13 @@ type Entry struct {
 	// warmed yet, fetch live if needed," never "empty message."
 	Body string `json:"body,omitempty"`
 
+	// BodyLarge says the message has a text that is too large to be kept here (limits.go):
+	// Body is empty, the message counts as warmed, and whoever needs the text reads it from
+	// the mailbox. Preview is then the text's preview, which a list could not make any more;
+	// it is empty while Body is here.
+	BodyLarge bool   `json:"bodyLarge,omitempty"`
+	Preview   string `json:"preview,omitempty"`
+
 	// BodyMode says which MIME part Body came from ("html" or "plain"), and
 	// follows the same warm-path-only rule as Body itself. Empty means not
 	// warmed yet, or written before this field existed; the client falls back to

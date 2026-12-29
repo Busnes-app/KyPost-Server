@@ -6,6 +6,7 @@ package vol
 import (
 	"context"
 	"errors"
+	"math"
 	"strings"
 	"unicode/utf8"
 )
@@ -34,7 +35,7 @@ var (
 	// ErrPath is a path the boundary refuses: absolute, empty, an empty, "." or ".."
 	// segment, a NUL or backslash, invalid UTF-8, or over MaxPath bytes.
 	ErrPath = errors.New("vol: invalid document path")
-	// ErrTooLarge is a body over MaxBody.
+	// ErrTooLarge is a body over MaxBody, or over the limit of a Document.ReadWithin.
 	ErrTooLarge = errors.New("vol: document too large")
 	// ErrStale is a write whose revision is no longer the document's.
 	ErrStale = errors.New("vol: stale revision")
@@ -69,4 +70,23 @@ func checkWrite(path string, body []byte, rev int64) error {
 		return errNegative
 	}
 	return nil
+}
+
+type readLimitKey struct{}
+
+// readLimit is the largest body the caller of a Read wants (Document.ReadWithin).
+func readLimit(ctx context.Context) int64 {
+	if limit, ok := ctx.Value(readLimitKey{}).(int64); ok {
+		return limit
+	}
+	return math.MaxInt64
+}
+
+// storedLimit is the largest stored form of a body of limit bytes: a sealed one is base64
+// inside a small envelope.
+func storedLimit(limit int64) int64 {
+	if limit > math.MaxInt64/2 {
+		return math.MaxInt64
+	}
+	return limit + limit/3 + 1<<10
 }

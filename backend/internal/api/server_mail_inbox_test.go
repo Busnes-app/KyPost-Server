@@ -1186,11 +1186,11 @@ func TestFakeMailClient_RemoveLabelRecordsCall(t *testing.T) {
 // PGP flags. Whitespace body must be treated as empty (TrimSpace), and a
 // missing payload or a decrypt error must not be warmed.
 func TestServeInbox_BodylessPGPWarmPreservesFlags(t *testing.T) {
-	// Direct unit check of the warm guard introduced in server_inbox.go:513:
+	// Direct unit check of the warm guard introduced in serveInbox:
 	// strings.TrimSpace(Body)=="" && (TrimSpace(Payload)=="" || DecryptError!="") → not warm
 	// strings.TrimSpace(Body)=="" && TrimSpace(Payload)!="" && DecryptError=="" → warm
 	shouldWarm := func(body, payload, decryptErr string) bool {
-		// ponytail: exact condition from server_inbox.go:513
+		// ponytail: exact condition from serveInbox
 		if strings.TrimSpace(body) == "" && (strings.TrimSpace(payload) == "" || decryptErr != "") {
 			return false
 		}

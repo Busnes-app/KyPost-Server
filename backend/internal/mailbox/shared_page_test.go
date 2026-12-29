@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
@@ -85,6 +86,37 @@ func TestSharedPageOfLargeRows(t *testing.T) {
 	for i, uid := range uids {
 		if !strings.HasPrefix(got[uid].Body, fmt.Sprintf("needle%d.", i)) {
 			t.Errorf("message %d: body %.20q", i, got[uid].Body)
+		}
+	}
+}
+
+// A caller that takes the messages one by one gets each once, in its order, and ends the
+// read when it has enough.
+func TestEachMessageBodyEndsWhenAsked(t *testing.T) {
+	sharedv2test.Setup(t)
+	s := sharedStore(t, "mbxA")
+	var uids []int
+	for i := range 6 {
+		uids = append(uids, int(importMsg(t, s, fmt.Sprint("d", i), "s", fmt.Sprintf("needle%d.", i))))
+	}
+	slices.Reverse(uids)
+	c, err := mailbox.NewClient(s, "b@example.org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stop := range []int{1, 5, 99} {
+		var got []int
+		if err := c.EachMessageBody(t.Context(), "INBOX", slices.Concat(uids, uids[:2]), func(uid int, m imapadapter.MessageContent) bool {
+			if !strings.HasPrefix(m.Body, "needle") {
+				t.Errorf("message %d: %q", uid, m.Body)
+			}
+			got = append(got, uid)
+			return len(got) < stop
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if want := uids[:min(stop, len(uids))]; !slices.Equal(got, want) {
+			t.Fatalf("stopping after %d: got %v, want %v", stop, got, want)
 		}
 	}
 }

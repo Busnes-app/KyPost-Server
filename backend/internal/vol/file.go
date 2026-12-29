@@ -3,7 +3,9 @@ package vol
 import (
 	"context"
 	"errors"
+	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,12 +18,33 @@ import (
 // present file reads as revision 1.
 type File struct{ Dir string }
 
-func (f File) Read(_ context.Context, path string) ([]byte, int64, error) {
+func (f File) Read(ctx context.Context, path string) ([]byte, int64, error) {
 	if err := CheckPath(path); err != nil {
 		return nil, 0, err
 	}
-	b, err := os.ReadFile(filepath.Join(f.Dir, filepath.FromSlash(path)))
+	name := filepath.Join(f.Dir, filepath.FromSlash(path))
+	limit := readLimit(ctx)
+	if limit == math.MaxInt64 {
+		b, err := os.ReadFile(name)
+		if err != nil {
+			return nil, 0, err
+		}
+		return b, 1, nil
+	}
+	file, err := os.Open(name)
 	if err != nil {
+		return nil, 0, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, 0, err
+	}
+	if info.Size() > limit {
+		return nil, 1, ErrTooLarge
+	}
+	b := make([]byte, info.Size())
+	if _, err := io.ReadFull(file, b); err != nil {
 		return nil, 0, err
 	}
 	return b, 1, nil

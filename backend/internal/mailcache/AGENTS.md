@@ -36,13 +36,26 @@ All code under `backend/internal/mailcache/`. Consumed by both `api/`
   here it's not hypothetical: both actually call into this package. Every
   writer holds `fsutil.LockFile(s.path())` across that cycle; `s.mu` only
   covers this process.
-- The re-read skips the JSON decode when the file's bytes equal `Store.raw`, the
-  bytes memory was decoded from (and in table mode skips reading/decrypting the
-  body when `Document.TableRevision` matches the last loaded revision).
-  `persistLocked` clears `raw` and `docRev` before writing, so a mutation whose
+- The re-read skips the JSON decode when the document's hash equals `Store.sum`, that of the
+  document memory was decoded from (and in table mode skips reading/decrypting the
+  body when `Document.TableRevision` matches the last loaded revision). The bytes
+  themselves are not kept.
+  `persistLocked` clears `loaded` and `docRev` before writing, so a mutation whose
   write fails is decoded away on the next read. A new mutation path must end in
   `persistLocked`; `Sync` skips `persistLocked` when nothing in a base window
   changed.
+- **The document has a limit (`limits.go`), because every use loads, opens and decodes it
+  whole.** `persistLocked` is the one place that keeps it: a text over `MaxText`, then the
+  largest texts of all folders until they are within `MaxTexts` (counted as JSON,
+  `EncodedSize`), become `Entry.BodyLarge` with their `Preview`; the message stays.
+  Should the document still be over `maxDocument`, whole windows go (`encodeLocked`).
+  `readDiskLocked` reads with the same limit (`Document.ReadWithin`): a larger document, from
+  before the limits or from an older server beside this one, is never loaded but treated as
+  lost, and the next write replaces it. A marked entry is warm (`Entry.Warm`), so lists don't
+  read it again; whoever needs the text reads the mailbox. A preview is a piece of the text:
+  wherever no text may be kept (encrypted, Sent, sealed, `OmitBodies`, limit windows) there
+  is no mark and no preview either (`TestNoPreviewWhereNoTextIsKept`). `mailcache.Preview`
+  makes every list preview.
 - **`Snapshot` returns that re-read's error.** Entries carry warm bodies and
   cached signature verdicts, so a window served after a failed re-read is a
   stale body and a badge this process cannot check, presented as current.
@@ -79,7 +92,7 @@ All code under `backend/internal/mailcache/`. Consumed by both `api/`
 - `Entry.Body` is **only** ever written by `Store.Upsert` (the poller's warm
   path). `Store.Sync` never sets or clears it — `imapadapter.ListOverviews`
   deliberately never fetches bodies, so `Sync` has nothing to write there;
-  it only carries forward whatever `Body` an entry already had.
+  it only carries forward whatever `Body` (or `BodyLarge` and `Preview`) an entry already had.
 - **`PGPBodyOmitted` is the one empty `Body` that is warm** (a classified,
   encrypted message with no decrypt error: the server holds no plaintext by
   design). `Snapshot` counts it warm, and the API's cursor path

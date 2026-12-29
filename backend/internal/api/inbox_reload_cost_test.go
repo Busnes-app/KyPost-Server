@@ -268,7 +268,7 @@ func TestServeInbox_UnavailableBodyKeepsThePage(t *testing.T) {
 	if got := load(); len(got) != 3 || got["1"] != "one" || got["2"] != "two" {
 		t.Fatalf("page once the body can be read: %v", got)
 	}
-	if want := []int{1, 2}; !slices.Equal(fake.lastBodyUIDs, want) {
+	if want := []int{2, 1}; !slices.Equal(fake.lastBodyUIDs, want) {
 		t.Fatalf("the next load fetched %v, want %v", fake.lastBodyUIDs, want)
 	}
 }

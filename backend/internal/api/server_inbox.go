@@ -17,10 +17,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
-
-	"github.com/inbucket/html2text"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
@@ -71,8 +67,9 @@ type inboxEmail struct {
 	PGPVerified          bool   `json:"pgpVerified,omitempty"`
 	PGPSignerFingerprint string `json:"pgpSignerFingerprint,omitempty"`
 	PGPDecryptError      string `json:"pgpDecryptError,omitempty"`
-	// BodyUnavailable is set when the server holds the body but could not read it now:
-	// the row's body and PGP fields are unknown, and GET /api/mail/body asks again.
+	// BodyUnavailable is set when the server holds the body but could not read it now, and
+	// the row's PGP fields are unknown too, or when the text is too large for this answer.
+	// GET /api/mail/body has it either way.
 	// BodyLost is set beside it when the body is gone for good.
 	BodyUnavailable bool `json:"bodyUnavailable,omitempty"`
 	BodyLost        bool `json:"bodyLost,omitempty"`
@@ -316,57 +313,6 @@ func inboxSubject(envelopeSubject, protectedSubject string) string {
 	return envelopeSubject
 }
 
-// maxPreviewRunes bounds a list preview; previewInputBytes bounds the work of
-// producing one from a large body.
-const (
-	maxPreviewRunes   = 200
-	previewInputBytes = 32 << 10
-)
-
-// inboxPreview flattens a body to one line of plain text. HTML goes through
-// html2text, which drops style/script/head; a plain body is never parsed as
-// markup, so an address in angle brackets survives. Control characters,
-// including line breaks, become spaces.
-func inboxPreview(body, mode string) string {
-	if len(body) > previewInputBytes {
-		body = body[:previewInputBytes]
-	}
-	if strings.EqualFold(strings.TrimSpace(mode), "html") {
-		text, err := html2text.FromString(body, html2text.Options{TextOnly: true, OmitLinks: true})
-		if err != nil {
-			return ""
-		}
-		body = text
-	}
-	// Stops at the last rune shown: most bodies are far longer than their preview.
-	var out strings.Builder
-	n, gap := 0, false
-	for i, r := range body {
-		if r == utf8.RuneError {
-			if _, size := utf8.DecodeRuneInString(body[i:]); size == 1 {
-				continue // invalid UTF-8
-			}
-		}
-		if unicode.IsControl(r) || unicode.IsSpace(r) {
-			gap = n > 0
-			continue
-		}
-		if gap {
-			gap = false
-			out.WriteByte(' ')
-			n++
-		}
-		if n >= maxPreviewRunes {
-			break
-		}
-		out.WriteRune(r)
-		if n++; n >= maxPreviewRunes {
-			break
-		}
-	}
-	return out.String()
-}
-
 // inboxUncategorizedTab is the fallback tab for messages matching none of
 // the configured label keywords.
 const inboxUncategorizedTab = "Uncategorized"
@@ -608,6 +554,41 @@ func (s *Server) serveInboxBefore(w http.ResponseWriter, ctx context.Context, us
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// maxInboxTexts bounds the texts of one inbox answer, counted as JSON. Our apps read at
+// most 16 MiB of an answer; the rest is for everything else in 500 rows.
+const maxInboxTexts = 12 << 20
+
+// fillLarge reads the texts the cache is too small for (mailcache.Entry.BodyLarge) into rows,
+// the newest first, until one doesn't fit into room; one that fits into no answer is passed
+// over. Only for an app that asks for texts and
+// previews: it shows a message from the list, others ask for a text that is missing. It
+// reports whether every text it asked for could be read.
+func fillLarge(ctx context.Context, mailClient imapadapter.Client, mailbox string, rows []mailcache.Entry, room int) (bool, error) {
+	at := map[int]int{}
+	var uids []int
+	for i, e := range slices.Backward(rows) {
+		if e.Body == "" && e.BodyLarge && !e.PGPEncrypted {
+			at[e.UID] = i
+			uids = append(uids, e.UID)
+		}
+	}
+	if len(uids) == 0 || room <= 0 {
+		return true, nil
+	}
+	complete := true
+	err := imapadapter.EachBody(ctx, mailClient, mailbox, uids, func(uid int, c imapadapter.MessageContent) bool {
+		size := mailcache.EncodedSize(c.Body)
+		if size > room {
+			return size > maxInboxTexts
+		}
+		room -= size
+		rows[at[uid]].Body, rows[at[uid]].BodyMode = c.Body, c.BodyMode
+		complete = complete && !c.Unavailable
+		return true
+	})
+	return complete, err
+}
+
 // serveInbox contains handleInbox's core logic once a mail client and cache
 // store are resolved — split out from handleInbox (which only does
 // param/auth/store resolution) so it can be exercised directly in tests
@@ -636,9 +617,12 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 		// bodies=0 is one guard rather than four, and cannot drift out of sync
 		// with a path added later. The cache warms are built from their own
 		// source data, not from this entry, so they still store bodies.
-		// Never for encrypted mail, whatever decrypted the body.
-		if withPreview && entry.Body != "" && !entry.PGPEncrypted && entry.PGPDecryptError == "" {
-			entry.Preview = inboxPreview(entry.Body, entry.BodyMode)
+		// Never for encrypted mail, whatever decrypted the body. A text the cache was too
+		// small for comes with the preview made from it.
+		if !withPreview || entry.PGPEncrypted || entry.PGPDecryptError != "" {
+			entry.Preview = ""
+		} else if entry.Body != "" {
+			entry.Preview = mailcache.Preview(entry.Body, entry.BodyMode)
 		}
 		if !withBodies {
 			entry.Body, entry.BodyMode = "", ""
@@ -728,6 +712,16 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 			}
 		}
 		if warmed {
+			if withBodies && withPreview {
+				room := maxInboxTexts
+				for _, e := range entries {
+					room -= mailcache.EncodedSize(e.Body)
+				}
+				if _, err := fillLarge(ctx, mailClient, mailbox, entries, room); err != nil {
+					http.Error(w, "failed to fetch inbox", http.StatusBadGateway)
+					return
+				}
+			}
 			for _, e := range entries {
 				bucket(e.Keywords, inboxEmail{
 					MessageID:            imapadapter.MessageReference(mailClient, e.MessageID),
@@ -737,6 +731,8 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 					BCC:                  e.BCC,
 					Subject:              inboxSubject(e.Subject, e.PGPProtectedSubject),
 					Body:                 e.Body,
+					Preview:              e.Preview,
+					BodyUnavailable:      withBodies && e.Body == "" && e.BodyLarge,
 					BodyMode:             e.BodyMode,
 					Status:               e.Status,
 					AtUTC:                e.AtUTC,
@@ -850,30 +846,24 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 		s.learnFromSyncedKeywords(ctx, userID, cacheKey, append(slices.Clone(result.New), result.Updated...))
 	}
 
+	// room is what the texts of this answer may still take (maxInboxTexts).
+	room := maxInboxTexts
+	cold := map[int]int{}
 	needBodies := make([]int, 0, len(result.New))
-	for _, e := range result.New {
-		// !PGPClassified as well as an empty body: the daemon poller writes a
-		// body but never looks for PGP content, so filtering on the body alone
-		// left its entries permanently unclassified on this path — the delta
-		// response then reported "not signed" for a message nobody examined,
-		// and the client's signature verification never ran. See
-		// mailcache.Entry.PGPClassified.
-		//
-		// PGPBodyOmitted is the one empty body that is warm: a client-protected
-		// message the server classified and can never read, so fetching it
-		// again finds nothing new. Without it every since=0 load (every load
-		// for a native mailbox) re-fetched each encrypted message in the window.
-		if (e.Body == "" && !e.PGPBodyOmitted) || !e.PGPClassified {
+	for i, e := range slices.Backward(result.New) { // the newest first, their texts are kept
+		if withBodies {
+			room -= mailcache.EncodedSize(e.Body)
+		}
+		// Entry.Warm, not an empty body: the daemon poller writes a body but never looks
+		// for PGP content, and its entries must be classified before they are served.
+		if !e.Warm() {
+			cold[e.UID] = i
 			needBodies = append(needBodies, e.UID)
 		}
 	}
+	// contents is what was read, without the texts.
 	contents := map[int]imapadapter.MessageContent{}
 	if len(needBodies) > 0 {
-		contents, err = mailClient.GetMessageBodies(ctx, mailbox, needBodies)
-		if err != nil {
-			http.Error(w, "failed to fetch inbox", http.StatusBadGateway)
-			return
-		}
 		// The signature verdict is bound to the claimed sender, so the body fetched
 		// by UID has to be paired back up with the deterministic binding address
 		// the same UID's overview carries — see signerKeysForSender.
@@ -887,30 +877,30 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 		for _, ov := range overviews {
 			senderByUID[ov.UID] = ov.SenderBindingAddress
 		}
-		for uid, c := range contents {
-			if c.PGPEncryptedPayload != "" {
-				contents[uid] = s.decryptPGPMessageContent(userID, senderByUID[uid], c)
-			} else if c.PGPSignaturePayload != "" {
-				contents[uid] = s.markSignedOnlyMessageContent(c)
-			}
-		}
 		// Attach the freshly fetched bodies back onto the cache (metadata
 		// is unchanged from what Sync just stored, so this only warms
 		// Body/HasAttachments without bumping Rev) so a subsequent
 		// classic-path load doesn't re-fetch them live.
 		warmEntries := make([]mailcache.Entry, 0, len(needBodies))
-		for i, e := range result.New {
+		kept := 0
+		err := imapadapter.EachBody(ctx, mailClient, mailbox, needBodies, func(uid int, c imapadapter.MessageContent) bool {
+			if c.PGPEncryptedPayload != "" {
+				c = s.decryptPGPMessageContent(userID, senderByUID[uid], c)
+			} else if c.PGPSignaturePayload != "" {
+				c = s.markSignedOnlyMessageContent(c)
+			}
+			e := &result.New[cold[uid]]
 			// Same rule as mailcache.Upsert: a client-protected message is
 			// classified correctly AND bodyless, so the body cannot be the
 			// only sentinel. A failed decrypt stays uncached.
 			// Check payload directly — the IMAP layer already decided bodyless
 			// means PGPEncrypted, so re-deriving from flags duplicates that
 			// decision. TrimSpace mirrors pgp_client_read.go:88.
-			c, ok := contents[e.UID]
-			if ok && strings.TrimSpace(c.Body) == "" && (strings.TrimSpace(c.PGPEncryptedPayload) == "" || c.PGPDecryptError != "") {
-				ok = false
-			}
+			ok := strings.TrimSpace(c.Body) != "" || (strings.TrimSpace(c.PGPEncryptedPayload) != "" && c.PGPDecryptError == "")
 			if ok {
+				if withBodies {
+					room += mailcache.EncodedSize(e.Body) // replaced now
+				}
 				e.Body = c.Body
 				e.BodyMode = c.BodyMode
 				e.HasAttachments = c.HasAttachments
@@ -920,12 +910,34 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 				e.PGPSignerFingerprint = c.PGPSignerFingerprint
 				e.PGPProtectedSubject = c.PGPProtectedSubject
 				e.PGPDecryptError = c.PGPDecryptError
-				// GetMessageBodies classified this UID, so the flags above are
+				// The read classified this UID, so the flags above are
 				// authoritative. See mailcache.Entry.PGPClassified.
 				e.PGPClassified = true
-				result.New[i] = e
-				warmEntries = append(warmEntries, e)
+				// The cache would only drop a text over its limits, so it isn't held until
+				// then; the row of the answer keeps it as long as there is room.
+				warm, size := *e, mailcache.EncodedSize(c.Body)
+				if size > mailcache.MaxText || kept+size > mailcache.MaxTexts {
+					warm.MarkLarge()
+				} else {
+					kept += size
+				}
+				warmEntries = append(warmEntries, warm)
+				switch {
+				case !withBodies:
+					*e = warm
+				case size > room:
+					e.MarkLarge()
+				default:
+					room -= size
+				}
 			}
+			c.Body, c.PGPEncryptedPayload, c.PGPSignaturePayload = "", "", ""
+			contents[uid] = c
+			return true
+		})
+		if err != nil {
+			http.Error(w, "failed to fetch inbox", http.StatusBadGateway)
+			return
 		}
 		if len(warmEntries) > 0 {
 			// Bodies are kept once per mailbox, in the base window.
@@ -934,6 +946,14 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 				settled = false // the next request tries again
 			}
 		}
+	}
+	if withBodies && withPreview {
+		complete, err := fillLarge(ctx, mailClient, mailbox, result.New, room)
+		if err != nil {
+			http.Error(w, "failed to fetch inbox", http.StatusBadGateway)
+			return
+		}
+		settled = settled && complete
 	}
 
 	for _, e := range result.New {
@@ -944,9 +964,8 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 		pgpSignerFingerprint := e.PGPSignerFingerprint
 		pgpProtectedSubject := e.PGPProtectedSubject
 		var pgpDecryptError string
-		if body == "" {
+		if body == "" && !e.Warm() {
 			if c, ok := contents[e.UID]; ok {
-				body = c.Body
 				bodyMode = c.BodyMode
 				hasAttachments = c.HasAttachments
 				pgpEncrypted = c.PGPEncrypted
@@ -969,6 +988,7 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 			BCC:                  e.BCC,
 			Subject:              inboxSubject(e.Subject, pgpProtectedSubject),
 			Body:                 body,
+			Preview:              e.Preview,
 			BodyMode:             bodyMode,
 			Status:               e.Status,
 			AtUTC:                e.AtUTC,
@@ -979,7 +999,7 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 			PGPVerified:          pgpVerified,
 			PGPSignerFingerprint: pgpSignerFingerprint,
 			PGPDecryptError:      pgpDecryptError,
-			BodyUnavailable:      contents[e.UID].Unavailable,
+			BodyUnavailable:      contents[e.UID].Unavailable || (withBodies && body == "" && e.BodyLarge),
 			BodyLost:             contents[e.UID].Lost,
 			ChangeType:           "new",
 		})
