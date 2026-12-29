@@ -86,6 +86,9 @@ func TestEmptyPoolDuringRecoveryKeepsTheCopy(t *testing.T) {
 	fail, failed := dbbackend.FailBorrowForTest(t)
 	defer dbbackend.OweEveryForTest(20 * time.Millisecond)()
 	ctx := t.Context()
+	small := nativeLimits // one message for each borrow doesn't fit in them
+	defer func() { nativeLimits = small }()
+	nativeLimits.Records, nativeLimits.PayloadBytes = 5000, 64<<20
 	fx := newLocalPairFixture(t, nativeLimits)
 	scanOutbound(t, &fx.sender)
 	db, err := dbbackend.Open(filepath.Join(fx.aliceBox.Dir(fx.stateRoot), "mailbox", "mailbox.db"), dbbackend.Options{})
