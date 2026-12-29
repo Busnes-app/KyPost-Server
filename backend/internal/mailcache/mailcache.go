@@ -102,7 +102,8 @@ type Entry struct {
 	// BodyLarge says the message has a text that is too large to be kept here (limits.go):
 	// Body is empty, the message counts as warmed, and whoever needs the text reads it from
 	// the mailbox. Preview is then the text's preview, which a list could not make any more;
-	// it is empty while Body is here.
+	// it is empty while Body is here. A message that can't be parsed has the mark too, without
+	// a preview.
 	BodyLarge bool   `json:"bodyLarge,omitempty"`
 	Preview   string `json:"preview,omitempty"`
 

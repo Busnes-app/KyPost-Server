@@ -155,21 +155,22 @@ func TestFetchedMessageNestsLimitedMultiparts(t *testing.T) {
 // Every enmime parse goes through readParts, and every other reader of parts has its own limit.
 func TestEveryParseIsLimited(t *testing.T) {
 	const enmime = "github.com/jhillyerd/enmime/v2"
-	// The files that may read parts themselves. An entry needs a limit on how deep it goes.
+	// The declarations that may read parts themselves. An entry needs a limit on how deep it goes.
 	limited := map[string][]string{
 		enmime: {
-			"internal/adapters/imap/raw_content.go", // readParts
-			"third_party/go-imap/message.go",        // the default of ReadEnvelope, which client.go replaces
+			"internal/adapters/imap/raw_content.go readParts",
+			"third_party/go-imap/message.go ReadEnvelope", // a default, client.go replaces it
 		},
 		"mime/multipart": {
-			"internal/calpart/find.go",
-			"internal/directfeedback/report.go",
-			"internal/mailbox/owncopy.go",
-			"internal/mailmsg/forward_feedback.go",
-			"internal/outboundscan/ciphertext.go",
-			"internal/outboundscan/scan.go",
-			"internal/pgpmail/pgpmailtest/pgpmailtest.go",
-			"internal/pgpmail/reencrypt.go",
+			"internal/calpart/find.go part",
+			"internal/directfeedback/report.go Parse",
+			"internal/mailbox/owncopy.go blockText",
+			"internal/mailbox/owncopy.go parsePart",
+			"internal/mailmsg/forward_feedback.go ForwardFeedback",
+			"internal/outboundscan/ciphertext.go OnlyCiphertext",
+			"internal/outboundscan/scan.go walk",
+			"internal/pgpmail/pgpmailtest/pgpmailtest.go parseMultipart",
+			"internal/pgpmail/reencrypt.go PGPMIMEParts",
 		},
 	}
 	reads := map[string][]string{
@@ -206,29 +207,46 @@ func TestEveryParseIsLimited(t *testing.T) {
 			}
 			packages[local] = imported
 		}
-		ast.Inspect(file, func(n ast.Node) bool {
-			use, ok := n.(*ast.SelectorExpr)
-			if !ok {
+		check := func(declared string, node ast.Node) {
+			place := name + " " + declared
+			ast.Inspect(node, func(n ast.Node) bool {
+				use, ok := n.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				if from, ok := use.X.(*ast.Ident); ok && slices.Contains(reads[packages[from.Name]], use.Sel.Name) {
+					imported := packages[from.Name]
+					found[imported+" "+place] = true
+					if !slices.Contains(limited[imported], place) {
+						t.Errorf("%s uses %s.%s: parse mail with ParseRawContent or ReadParts", place, from.Name, use.Sel.Name)
+					}
+				}
 				return true
-			}
-			if from, ok := use.X.(*ast.Ident); ok && slices.Contains(reads[packages[from.Name]], use.Sel.Name) {
-				imported := packages[from.Name]
-				found[imported+" "+name] = true
-				if !slices.Contains(limited[imported], name) {
-					t.Errorf("%s uses %s.%s: parse mail with ParseRawContent or ReadParts", name, from.Name, use.Sel.Name)
+			})
+		}
+		for _, decl := range file.Decls {
+			switch decl := decl.(type) {
+			case *ast.FuncDecl:
+				check(decl.Name.Name, decl)
+			case *ast.GenDecl:
+				for _, spec := range decl.Specs {
+					declared := ""
+					if value, ok := spec.(*ast.ValueSpec); ok {
+						declared = value.Names[0].Name
+					}
+					check(declared, spec)
 				}
 			}
-			return true
-		})
+		}
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	for imported, names := range limited {
-		for _, name := range names {
-			if !found[imported+" "+name] {
-				t.Errorf("%s no longer reads parts with %s: remove it from the list", name, imported)
+		for _, place := range names {
+			if !found[imported+" "+place] {
+				t.Errorf("%s no longer reads parts with %s: remove it from the list", place, imported)
 			}
 		}
 	}

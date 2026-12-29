@@ -20,7 +20,7 @@ const (
 )
 
 // Warm reports whether e says everything a list needs: it was classified, and its text is
-// here, too large to be here, or never readable for the server.
+// here, too large to be here, not to be had (it can't be parsed), or never readable for the server.
 func (e *Entry) Warm() bool {
 	return e.PGPClassified && (e.Body != "" || e.BodyLarge || e.PGPBodyOmitted)
 }

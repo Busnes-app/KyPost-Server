@@ -126,7 +126,7 @@ func (f *fakeMailClient) GetMessageBodies(_ context.Context, _ string, uids []in
 	out := map[int]imapadapter.MessageContent{}
 	for _, uid := range uids {
 		if f.bodyTooLarge[uid] || f.bodyParseError[uid] {
-			out[uid] = imapadapter.MessageContent{TooLarge: f.bodyTooLarge[uid], ParseError: f.bodyParseError[uid]}
+			out[uid] = imapadapter.MessageContent{TooLarge: f.bodyTooLarge[uid], ParseError: f.bodyParseError[uid], Lost: f.bodyLost[uid]}
 		} else if f.bodyUnavailable[uid] {
 			out[uid] = imapadapter.MessageContent{Unavailable: true, Lost: f.bodyLost[uid]}
 		} else if b, ok := f.bodies[uid]; ok {

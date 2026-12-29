@@ -354,6 +354,56 @@ func TestListSaysWhichMessagesHaveNoReadableText(t *testing.T) {
 	}
 }
 
+// A message that can't be parsed is read for one list, not for every full one, and says each time
+// that it can't be shown. Once it can be parsed, a list with texts has its text.
+func TestUnparsableMessageIsReadOnce(t *testing.T) {
+	srv := newTestServer(t)
+	userID := testUserID(t, srv)
+	for _, cursorSync := range []bool{true, false} {
+		fake := &fakeMailClient{overviews: inboxTestOverviews(3), bodies: map[int]string{1: "a", 3: "c"}, bodyParseError: map[int]bool{2: true}}
+		cache := testInboxCache(t)
+		list := func(withBodies, withPreview bool) inboxEmail {
+			t.Helper()
+			rec := httptest.NewRecorder()
+			srv.serveInbox(rec, context.Background(), userID, fake, cache, config.Default(), "", 3, 0, cursorSync, withBodies, withPreview)
+			rows := allEmails(decodeInboxResponse(t, rec))
+			i := slices.IndexFunc(rows, func(e inboxEmail) bool { return e.MessageID == "2" })
+			if len(rows) != 3 || i < 0 {
+				t.Fatalf("cursor %v: %d messages", cursorSync, len(rows))
+			}
+			return rows[i]
+		}
+		for range 3 {
+			for _, withBodies := range []bool{false, true} {
+				if e := list(withBodies, !withBodies); !e.BodyUnavailable || e.Body != "" || e.Preview != "" {
+					t.Errorf("cursor %v, texts %v: %+v", cursorSync, withBodies, e)
+				}
+			}
+		}
+		if fake.bodiesCalls != 1 {
+			t.Errorf("cursor %v: %d reads for six lists, want 1", cursorSync, fake.bodiesCalls)
+		}
+		for range 2 {
+			if e := list(true, true); !e.BodyUnavailable || e.Body != "" {
+				t.Errorf("cursor %v, texts and previews: %+v", cursorSync, e)
+			}
+		}
+		fake.bodyParseError, fake.bodies[2] = nil, "readable"
+		if e := list(true, true); e.BodyUnavailable || e.Body != "readable" {
+			t.Errorf("cursor %v, once readable: %+v", cursorSync, e)
+		}
+
+		// Lost content may come back with a restore, so it is asked for again.
+		fake.bodyParseError, fake.bodyLost = map[int]bool{2: true}, map[int]bool{2: true}
+		cache = testInboxCache(t)
+		for range 2 {
+			if e := list(true, false); !e.BodyUnavailable || !e.BodyLost {
+				t.Errorf("cursor %v, lost: %+v", cursorSync, e)
+			}
+		}
+	}
+}
+
 // Keywords alone larger than the cache may be: the folder is still read only once, and a
 // label at their end still decides the tab.
 func TestFolderWithLongKeywordsIsReadOnce(t *testing.T) {
