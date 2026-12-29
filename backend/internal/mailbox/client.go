@@ -9,16 +9,23 @@ import (
 	"net/mail"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/receipt"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 	"github.com/jhillyerd/enmime/v2"
+	"golang.org/x/net/html"
+	"golang.org/x/net/html/atom"
+	"golang.org/x/sync/semaphore"
 )
 
 // Client implements the existing mail interface over a permanent store.
@@ -235,7 +242,7 @@ func parseStored(raw []byte, err error) (imapadapter.ParsedContent, int64, error
 	if err != nil {
 		return imapadapter.ParsedContent{}, 0, err
 	}
-	parsed, err := imapadapter.ParseRawContent(raw)
+	parsed, err := imapadapter.ParseStoredContent(raw)
 	if err == nil && parsed.Content.PGPEncryptedPayload == "" && bytes.HasPrefix(raw, []byte(receipt.HeaderName+": ")) {
 		if line, _, ok := bytes.Cut(raw, []byte("\r\n")); ok && len(line) <= receipt.MaxHeader {
 			if _, e := receipt.Inspect(string(line)); e == nil {
@@ -261,7 +268,11 @@ func (c *Client) GetMessageBodies(ctx context.Context, folder string, uids []int
 	if err != nil {
 		return nil, err
 	}
-	read := c.store.readAhead(ctx, folder, int64s(uids), mailmsg.MaxInboundMessageBytes)
+	delivered, err := c.store.deliveredTo(ctx, int64s(uids))
+	if err != nil {
+		return nil, err
+	}
+	read := c.store.readAhead(ctx, folder, int64s(uids), mailmsg.MaxInboundMessageBytes, nil)
 	out := map[int]imapadapter.MessageContent{}
 	var used int64
 	for i, uid := range uids {
@@ -297,7 +308,7 @@ func (c *Client) GetMessageBodies(ctx context.Context, folder string, uids []int
 			continue
 		}
 		content := p.Content
-		if content.DeliveredTo, err = c.store.DeliveredTo(ctx, int64(uid)); err != nil {
+		if content.DeliveredTo, err = delivered[int64(uid)].recipients(); err != nil {
 			return nil, err
 		}
 		out[uid] = content
@@ -381,7 +392,11 @@ func (c *Client) ListUnreadInbox(ctx context.Context, checkpoint string) ([]imap
 	for i, m := range messages {
 		ids[i] = m.ID
 	}
-	read := c.store.readAhead(ctx, "INBOX", ids, mailmsg.MaxInboundMessageBytes)
+	delivered, err := c.store.deliveredTo(ctx, ids)
+	if err != nil {
+		return nil, checkpoint, err
+	}
+	read := c.store.readAhead(ctx, "INBOX", ids, mailmsg.MaxInboundMessageBytes, nil)
 	out := []imapadapter.Message{}
 	var used int64
 	next := after
@@ -405,11 +420,11 @@ func (c *Client) ListUnreadInbox(ctx context.Context, checkpoint string) ([]imap
 			break
 		}
 		used += size
-		delivered, err := c.store.DeliveredTo(ctx, m.ID)
+		to, err := delivered[m.ID].recipients()
 		if err != nil {
 			return nil, checkpoint, err
 		}
-		out = append(out, imapadapter.Message{DeliveredTo: delivered, ID: o.MessageID, Subject: o.Subject, Sender: o.Sender, SentTo: o.SentTo, CC: o.CC, BCC: o.BCC, Keywords: o.Keywords, AtUTC: o.AtUTC, Body: p.Text, BodyHTML: p.HTML, HasAttachments: p.Content.HasAttachments, PGPEncrypted: p.Content.PGPEncrypted, TooLarge: tooLarge, ParseError: malformed, Lost: lost})
+		out = append(out, imapadapter.Message{DeliveredTo: to, ID: o.MessageID, Subject: o.Subject, Sender: o.Sender, SentTo: o.SentTo, CC: o.CC, BCC: o.BCC, Keywords: o.Keywords, AtUTC: o.AtUTC, Body: p.Text, BodyHTML: p.HTML, HasAttachments: p.Content.HasAttachments, PGPEncrypted: p.Content.PGPEncrypted, TooLarge: tooLarge, ParseError: malformed, Lost: lost})
 		next = m.ID
 	}
 	return out, strconv.FormatInt(next, 10), nil
@@ -460,7 +475,7 @@ func (c *Client) FetchHeaderFields(ctx context.Context, folder string, uids []in
 	if err != nil {
 		return nil, err
 	}
-	read := c.store.readAhead(ctx, folder, int64s(uids), mailmsg.MaxInboundMessageBytes)
+	read := c.store.readAhead(ctx, folder, int64s(uids), mailmsg.MaxInboundMessageBytes, nil)
 	out := map[int][]string{}
 	var used int64
 	for i, uid := range uids {
@@ -519,17 +534,9 @@ func (c *Client) SearchCountingLost(ctx context.Context, folder, field, query st
 	return found, lost, err
 }
 
-func (c *Client) search(ctx context.Context, folder, field, query string, limit, before int, lost *int) ([]imapadapter.Overview, error) {
+func (c *Client) search(ctx context.Context, folder, field, query string, limit, before int, lost *int) (result []imapadapter.Overview, err error) {
 	defer runtime.KeepAlive(c)
-	if err := c.checkAccess(ctx); err != nil {
-		return nil, err
-	}
-	if limit <= 0 {
-		limit = 50
-	}
-	if limit > 200 {
-		limit = 200
-	}
+	caller := ctx
 	field = strings.ToLower(strings.TrimSpace(field))
 	if field == "from" {
 		field = "sender"
@@ -538,10 +545,40 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit,
 		field = "all"
 	}
 	query = strings.TrimSpace(query)
+	access := ctx
+	if query != "" && (field == "body" || field == "all") {
+		// Texts can be waited for in several places, so access is asked live once more for all
+		// that was found, also by an incomplete search.
+		defer func() {
+			if err == nil || errors.Is(err, imapadapter.ErrIncomplete) {
+				if ended := c.checkAccess(WithLiveAccess(caller)); ended != nil {
+					result, err = nil, ended
+				}
+			}
+		}()
+		done, waited, err := c.store.bodySearch(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer done()
+		if waited {
+			access = WithLiveAccess(ctx)
+		}
+	}
+	// After the wait, so that it answers for the reads that follow.
+	if err := c.checkAccess(access); err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
 	if query == "" {
 		return []imapadapter.Overview{}, nil
 	}
-	folder, err := normalizeFolder(folder)
+	folder, err = normalizeFolder(folder)
 	if err != nil {
 		return nil, err
 	}
@@ -557,16 +594,42 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit,
 	cursor := int64(before)
 	var incomplete error // the reason, once a body was left out
 	unanswered := 0
-	caller := ctx
 	ctx, cancel := context.WithTimeout(ctx, searchTime)
+	var denied error // access that ended while the search waited
 	// stop ends the scan at err: with what was found if it is this search's own time or budget.
 	stop := func(err error) ([]imapadapter.Overview, error) {
-		if caller.Err() == nil && (ctx.Err() != nil || errors.Is(err, errSearchBudget)) {
+		if denied == nil && caller.Err() == nil && (ctx.Err() != nil || errors.Is(err, errSearchBudget)) {
 			return out, fmt.Errorf("%w: %w", imapadapter.ErrIncomplete, err)
 		}
 		return nil, err
 	}
 	defer cancel()
+	var held int64 // this search's part of searchBytes
+	free := func() {
+		if held > searchBatchBytes {
+			runtime.GC() // a large message leaves several times its size behind
+		}
+		searchBytes.Release(held)
+		held = 0
+	}
+	defer free()
+	take := func(n int64) error {
+		free()
+		n = min(n, searchBytesMax)
+		if searchBytes.TryAcquire(n) {
+			held = n
+			return nil
+		}
+		err := searchBytes.Acquire(ctx, n)
+		if err == nil {
+			held = n
+		}
+		// After a wait access is asked live, also for what was found before it.
+		if denied = c.checkAccess(WithLiveAccess(caller)); denied != nil {
+			return denied
+		}
+		return err
+	}
 	// ponytail: bounded full scan, no plaintext search index. Add an index only
 	// after representative storage tests; encrypted bodies are never decrypted.
 	for {
@@ -604,8 +667,11 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit,
 			need = append(need, m.ID)
 			sizes[m.ID] = m.Size
 		}
-		body := c.store.searchBodies(ctx, folder, need, sizes)
+		body := c.store.searchBodies(ctx, folder, need, sizes, take)
 		for i, m := range messages {
+			if held > searchBatchBytes {
+				free() // others wait for it; nothing of it is left to read
+			}
 			if err := ctx.Err(); err != nil {
 				return stop(err)
 			}
@@ -654,6 +720,72 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit,
 	return out, incomplete
 }
 
+// Searching a message text needs several times its size in memory. So one process runs four such
+// searches at once, two of them in the mailboxes of one account, and together they hold at most
+// searchBytesMax of mail: a batch each, or one larger message and nothing beside it.
+// ponytail: fixed numbers, for a server with 512 MiB.
+var (
+	bodySearches = make(chan struct{}, 4)
+	searchBytes  = semaphore.NewWeighted(searchBytesMax)
+	searchWait   = 2 * time.Second // a variable for the tests
+
+	accountSearchesMu sync.Mutex
+	accountSearches   = map[Owner]*accountSearch{} // by Owner without Mailbox
+)
+
+type accountSearch struct {
+	places chan struct{}
+	users  int // searches that hold or wait for a place
+}
+
+// bodySearch waits up to searchWait for a place to search message texts, and returns what gives
+// it back and whether it waited, or imapadapter.ErrSearchBusy. A search that waits for a place
+// of its account holds none of the server's.
+func (s *Store) bodySearch(ctx context.Context) (done func(), waited bool, err error) {
+	key := Owner{Issuer: s.owner.Issuer, Subject: s.owner.Subject}
+	accountSearchesMu.Lock()
+	a := accountSearches[key]
+	if a == nil {
+		a = &accountSearch{places: make(chan struct{}, 2)}
+		accountSearches[key] = a
+	}
+	a.users++
+	accountSearchesMu.Unlock()
+	held := []chan struct{}{}
+	done = func() {
+		for _, places := range held {
+			<-places
+		}
+		accountSearchesMu.Lock()
+		defer accountSearchesMu.Unlock()
+		if a.users--; a.users == 0 {
+			delete(accountSearches, key)
+		}
+	}
+	timer := time.NewTimer(searchWait)
+	defer timer.Stop()
+	for _, places := range []chan struct{}{a.places, bodySearches} {
+		select {
+		case places <- struct{}{}:
+			held = append(held, places)
+			continue
+		default:
+			waited = true
+		}
+		select {
+		case places <- struct{}{}:
+			held = append(held, places)
+		case <-ctx.Done():
+			done()
+			return nil, true, ctx.Err()
+		case <-timer.C:
+			done()
+			return nil, true, imapadapter.ErrSearchBusy
+		}
+	}
+	return done, waited, nil
+}
+
 // searchTime is how long one search may read; a variable for the tests of what it reads.
 var searchTime = 5 * time.Second
 
@@ -675,7 +807,11 @@ func bodyMatches(raw []byte, field, query string, used *int64) (bool, error) {
 			}
 		}
 	}
-	p, err := imapadapter.ParseRawContent(raw)
+	parse := imapadapter.ParseStoredContent
+	if len(raw) > searchBatchBytes {
+		parse = imapadapter.ParseLargeStoredContent
+	}
+	p, err := parse(raw)
 	if errors.Is(err, imapadapter.ErrMalformedMIME) {
 		return false, nil
 	}
@@ -686,12 +822,134 @@ func bodyMatches(raw []byte, field, query string, used *int64) (bool, error) {
 	if *used > batchBytes {
 		return false, errSearchBudget
 	}
-	return !p.Content.PGPEncrypted && strings.Contains(strings.ToLower(p.Text+"\n"+p.HTML), query), nil
+	if p.Content.PGPEncrypted {
+		return false, nil
+	}
+	if p.Text == p.HTML { // the message has no text of its own, and none was made
+		return strings.Contains(strings.ToLower(p.HTML), query) || pageShows(p.HTML, query), nil
+	}
+	return strings.Contains(strings.ToLower(p.Text), query) || strings.Contains(strings.ToLower(p.HTML), query), nil
+}
+
+// pageShows reports whether what page says to a reader contains query, which is lower case: its
+// text without tags and entities, each run of white space as one space, or the address of a link
+// or the description of a picture. It keeps only a small part at a time, for a page whose whole
+// text version would take too much memory. A text version writes the address of a link behind
+// it, "text ( address )", so a query with a bracket is looked for in that form as well.
+func pageShows(page, query string) bool {
+	return pageSays(page, query, false) || strings.ContainsAny(query, "()") && pageSays(page, query, true)
+}
+
+func pageSays(page, query string, addresses bool) bool {
+	space := func(r rune) rune {
+		if unicode.IsSpace(r) {
+			return ' '
+		}
+		return unicode.ToLower(r)
+	}
+	query = strings.Map(space, query)
+	var seen []byte // the end of the text so far
+	add := func(text []byte) bool {
+		for len(text) > 0 {
+			r, n := utf8.DecodeRune(text)
+			text = text[n:]
+			if r = space(r); r == ' ' && len(seen) > 0 && seen[len(seen)-1] == ' ' {
+				continue
+			}
+			seen = utf8.AppendRune(seen, r)
+			if len(seen) >= 2*len(query)+pageShowsBatch {
+				if bytes.Contains(seen, []byte(query)) {
+					return true
+				}
+				seen = append(seen[:0], seen[len(seen)-len(query):]...)
+			}
+		}
+		return false
+	}
+	// The open link: its address, its picture's description, and whether its text is only the address.
+	var address, picture string
+	var bare, empty, after bool
+	closeLink := func() bool {
+		link, alt := address, picture
+		address, picture = "", ""
+		if empty && add([]byte(alt)) {
+			return true
+		}
+		if link == "" || bare {
+			return false
+		}
+		after = true
+		return add([]byte(" ( " + link + " )"))
+	}
+	hidden := false
+	for tokens := html.NewTokenizer(strings.NewReader(page)); ; {
+		switch kind := tokens.Next(); kind {
+		case html.ErrorToken:
+			return closeLink() || bytes.Contains(seen, []byte(query))
+		case html.TextToken:
+			if hidden {
+				continue
+			}
+			text := tokens.Text()
+			bare = empty && string(text) == address
+			empty = empty && len(bytes.TrimSpace(text)) == 0
+			if after && !bytes.HasPrefix(text, []byte(".")) && add([]byte(" ")) {
+				return true
+			}
+			after = false
+			if add(text) {
+				return true
+			}
+		case html.StartTagToken, html.SelfClosingTagToken, html.EndTagToken:
+			name, more := tokens.TagName()
+			tag := atom.Lookup(name)
+			hidden = kind == html.StartTagToken && (tag == atom.Style || tag == atom.Script)
+			if addresses && tag == atom.A {
+				if closeLink() {
+					return true
+				}
+				bare, empty = false, kind == html.StartTagToken
+			}
+			if !inlineTags[tag] && add([]byte(" ")) {
+				return true
+			}
+			for more {
+				var key, value []byte
+				key, value, more = tokens.TagAttr()
+				k := string(key)
+				if k != "href" && k != "alt" {
+					continue
+				}
+				if strings.Contains(strings.Map(space, string(value)), query) {
+					return true
+				}
+				switch {
+				case !addresses:
+				case k == "href" && tag == atom.A && kind == html.StartTagToken:
+					address = strings.TrimPrefix(strings.TrimSpace(string(value)), "mailto:")
+				case k == "alt" && tag == atom.Img && empty:
+					picture = string(value)
+				}
+			}
+		}
+	}
+}
+
+// pageShowsBatch is how much text pageShows gathers before it looks for a match.
+const pageShowsBatch = 32 << 10
+
+// inlineTags don't end a word; any other tag, known or not, does.
+var inlineTags = map[atom.Atom]bool{
+	atom.A: true, atom.Abbr: true, atom.B: true, atom.Big: true, atom.Code: true, atom.Em: true, atom.Font: true, atom.I: true, atom.Mark: true,
+	atom.S: true, atom.Small: true, atom.Span: true, atom.Strike: true, atom.Strong: true, atom.Sub: true, atom.Sup: true, atom.U: true, atom.Wbr: true,
 }
 
 // searchBatchBytes bounds one batched search fetch (a larger message
 // comes alone).
-const searchBatchBytes = 8 << 20
+const searchBatchBytes = 2 << 20
+
+// searchBytesMax bounds what all searches of the process hold; a larger message takes all of it.
+const searchBytesMax = 4 * searchBatchBytes
 
 // searchFetched, when set by a test, sees every search body fetch.
 var searchFetched func(ids []int64)
@@ -700,14 +958,22 @@ var searchFetched func(ids []int64)
 // any other ID reads as absent. With object storage or shared_v2 it reads the
 // next messages up to searchBatchBytes together (rawMany), so a search does not
 // wait for one object after another; otherwise one message per call. A page
-// never holds more than that. A body that cannot be read is an error only when its message
-// is reached: a page may be full before.
-func (s *Store) searchBodies(ctx context.Context, folder string, ids []int64, sizes map[int64]int64) func(id int64) ([]byte, bool, error) {
+// never holds more than that, and take grants their size before they are read:
+// one replaced by a larger one since is granted and read alone. A body that
+// cannot be read is an error only when its message is reached: a page may be
+// full before.
+func (s *Store) searchBodies(ctx context.Context, folder string, ids []int64, sizes map[int64]int64, take func(int64) error) (body func(id int64) ([]byte, bool, error)) {
 	var batch map[int64]bodyResult
-	return func(id int64) ([]byte, bool, error) {
+	all := ids
+	body = func(id int64) ([]byte, bool, error) {
 		if r, ok := batch[id]; ok {
 			delete(batch, id)
-			return r.raw, true, r.err
+			if !errors.Is(r.err, errGrown) {
+				return r.raw, true, r.err
+			}
+			// Replaced by a larger one since it was listed: it is read alone, and the rest
+			// of its batch again after it.
+			batch, sizes[id], ids = nil, aloneSize, all[slices.Index(all, id):]
 		}
 		if len(ids) == 0 || ids[0] != id {
 			return nil, false, nil
@@ -717,32 +983,40 @@ func (s *Store) searchBodies(ctx context.Context, folder string, ids []int64, si
 			total += sizes[ids[n]]
 			n++
 		}
+		if err := take(total); err != nil {
+			return nil, false, err
+		}
 		if searchFetched != nil {
 			searchFetched(ids[:n])
 		}
 		var err error
-		if batch, err = s.rawMany(ctx, folder, ids[:n], mailmsg.MaxInboundMessageBytes); err != nil {
+		if batch, err = s.rawMany(ctx, folder, ids[:n], mailmsg.MaxInboundMessageBytes, sizes); err != nil {
 			return nil, false, err
 		}
 		ids = ids[n:]
 		r, ok := batch[id]
+		if errors.Is(r.err, errGrown) {
+			return body(id)
+		}
 		delete(batch, id)
 		return r.raw, ok, r.err
 	}
+	return body
 }
 
-// rawMany reads the live messages among ids in folder, each within limit,
-// omitting missing ones, each other failure under its own ID; the shared_v2 layout reads them in one query, and
-// today's layout up to four at once when bodies may be objects.
-func (s *Store) rawMany(ctx context.Context, folder string, ids []int64, limit int64) (map[int64]bodyResult, error) {
+// rawMany reads the live messages among ids in folder, each within limit and its size
+// (errGrown), omitting missing ones, each other failure under its own ID; the shared_v2
+// layout reads them in one query, and today's layout up to four at once when bodies may be
+// objects.
+func (s *Store) rawMany(ctx context.Context, folder string, ids []int64, limit int64, sizes map[int64]int64) (map[int64]bodyResult, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
 	if s.shared != nil {
-		return s.rawManyShared(ctx, folder, ids, limit)
+		return s.rawManyShared(ctx, folder, ids, limit, sizes)
 	}
 	out := make(map[int64]bodyResult, len(ids))
-	read := s.readAhead(ctx, folder, ids, limit)
+	read := s.readAhead(ctx, folder, ids, limit, sizes)
 	for i, id := range ids {
 		raw, err := read(i, searchBatchBytes)
 		if errors.Is(err, ErrNotFound) {

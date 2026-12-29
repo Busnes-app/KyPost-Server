@@ -150,7 +150,7 @@ func (s *Server) handlePGPRecipientsCheck(w http.ResponseWriter, r *http.Request
 
 	contactsStore, err := s.userContactsStore(ac.UserID)
 	if err != nil {
-		http.Error(w, "failed to open contacts store", http.StatusInternalServerError)
+		writeOpenError(w, "contacts store", err)
 		return
 	}
 

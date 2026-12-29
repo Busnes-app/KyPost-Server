@@ -26,6 +26,10 @@ var ErrNativeProvisioning = errors.New("native provisioning refused; preserve st
 // ErrNativeProvisioning, so every existing refusal path still applies.
 var ErrNativeAdministrator = fmt.Errorf("%w: administrator identities have no mailbox; use your everyday identity", ErrNativeProvisioning)
 
+// ErrNativeMailboxPending refuses an account whose mailbox is reserved and not published yet. It
+// wraps ErrNativeProvisioning and is the only refusal that ends by itself.
+var ErrNativeMailboxPending = fmt.Errorf("%w: the mailbox is still being set up", ErrNativeProvisioning)
+
 // NativeAssignment is preparation evidence, never an access or receiving grant.
 // Owner, address, root and limits stay reserved even after failure/offboarding.
 type NativeAssignment struct {

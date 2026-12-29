@@ -81,7 +81,7 @@ func ruleFromPayload(p rulePayload) rules.Rule {
 func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
 	store, err := s.rulesFor(r)
 	if err != nil {
-		http.Error(w, "failed to open rules store", documentStatus(w, err, http.StatusInternalServerError))
+		writeOpenError(w, "rules store", err)
 		return
 	}
 	switch r.Method {
@@ -139,7 +139,7 @@ func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRuleByID(w http.ResponseWriter, r *http.Request) {
 	store, err := s.rulesFor(r)
 	if err != nil {
-		http.Error(w, "failed to open rules store", documentStatus(w, err, http.StatusInternalServerError))
+		writeOpenError(w, "rules store", err)
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
@@ -217,7 +217,7 @@ func (s *Server) handleRulesReorder(w http.ResponseWriter, r *http.Request) {
 	}
 	store, err := s.rulesFor(r)
 	if err != nil {
-		http.Error(w, "failed to open rules store", documentStatus(w, err, http.StatusInternalServerError))
+		writeOpenError(w, "rules store", err)
 		return
 	}
 	var req struct {
@@ -248,7 +248,7 @@ func (s *Server) handleRulesReorder(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRuleSieve(w http.ResponseWriter, r *http.Request) {
 	store, err := s.rulesFor(r)
 	if err != nil {
-		http.Error(w, "failed to open rules store", documentStatus(w, err, http.StatusInternalServerError))
+		writeOpenError(w, "rules store", err)
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
@@ -356,7 +356,7 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 	}
 	store, err := s.rulesFor(r)
 	if err != nil {
-		http.Error(w, "failed to open rules store", documentStatus(w, err, http.StatusInternalServerError))
+		writeOpenError(w, "rules store", err)
 		return
 	}
 

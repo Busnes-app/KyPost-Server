@@ -178,16 +178,6 @@ func (a storeAuthority) View(ctx context.Context, fn func(authorityReader) error
 // meta: on Postgres that is one statement, so its own snapshot, and one round trip. fn may
 // read nothing else.
 func (a storeAuthority) viewOne(ctx context.Context, issuer, subject string, fn func(authorityReader) error) error {
-	return a.viewStatement(ctx, sqliteTx{pre: &subjectRows{issuer: issuer, subject: subject}}, fn)
-}
-
-// viewFloor is viewOne for one subject's release floor and meta.
-func (a storeAuthority) viewFloor(ctx context.Context, issuer, subject string, fn func(authorityReader) error) error {
-	return a.viewStatement(ctx, sqliteTx{floor: &floorRow{key: directoryKey(issuer, subject)}}, fn)
-}
-
-// viewStatement is View with what readMeta reads for t, and nothing else, on Postgres.
-func (a storeAuthority) viewStatement(ctx context.Context, t sqliteTx, fn func(authorityReader) error) error {
 	b, err := a.backend(ctx, false)
 	if err != nil {
 		return err
@@ -206,12 +196,12 @@ func (a storeAuthority) viewStatement(ctx context.Context, t sqliteTx, fn func(a
 	if err != nil {
 		return err
 	}
-	t.ctx, t.c, t.postgres = ctx, pool, true
+	t := &sqliteTx{ctx: ctx, c: pool, pre: &subjectRows{issuer: issuer, subject: subject}, postgres: true}
 	if err := t.readMeta(); err != nil {
 		return err
 	}
 	t.c = nil // no later statement would share the snapshot
-	return fn(&t)
+	return fn(t)
 }
 
 // viewSubject is View for one admission: on the database, its meta,
@@ -693,7 +683,6 @@ type sqliteTx struct {
 	postgres bool
 	meta     authorityRows
 	pre      *subjectRows
-	floor    *floorRow
 
 	life   *lifecycleFile
 	ledger *nativeLedger
@@ -722,10 +711,6 @@ func (t *sqliteTx) readMeta() error {
 	t.meta = authorityRows{}
 	if t.pre != nil {
 		if err := t.readSubject(); err != nil {
-			return err
-		}
-	} else if t.floor != nil {
-		if err := t.readFloor(); err != nil {
 			return err
 		}
 	} else if err := queryRows(t.ctx, t.c, "meta", "SELECT key, value FROM meta", t.meta); err != nil {
@@ -796,14 +781,7 @@ func (t *sqliteTx) ReleaseFloor(issuer, subject string) (NativeReleaseFloor, boo
 		floor, ok := t.lifePut.ReleaseFloors[key]
 		return floor, ok, nil
 	}
-	var row []any
-	var ok bool
-	var err error
-	if t.floor != nil && t.floor.key == key {
-		row, ok = []any{t.floor.value}, t.floor.value != nil
-	} else {
-		row, ok, err = t.row("SELECT value FROM release_floors WHERE key = ?", pgRow(t.postgres, "release_floors", []any{key})...)
-	}
+	row, ok, err := t.row("SELECT value FROM release_floors WHERE key = ?", pgRow(t.postgres, "release_floors", []any{key})...)
 	if err != nil || !ok {
 		return NativeReleaseFloor{}, false, err
 	}
@@ -843,38 +821,6 @@ func (p *subjectRows) has(issuer, subject string) bool {
 	return p != nil && p.issuer == issuer && p.subject == subject
 }
 
-// floorQueryPG is readMeta and ReleaseFloor for one subject, always one row.
-const floorQueryPG = `SELECT (SELECT COALESCE(json_agg(json_build_array(key, value)), '[]')::text FROM meta),
-  (SELECT value FROM release_floors WHERE key = ?1)`
-
-// floorRow holds floorQueryPG's floor; a nil value is absent.
-type floorRow struct {
-	key   string
-	value any
-}
-
-func (t *sqliteTx) readFloor() error {
-	row, ok, err := t.row(floorQueryPG, pgRow(true, "release_floors", []any{t.floor.key})...)
-	if err != nil || !ok || len(row) != 2 {
-		return cmp.Or(err, ErrNativeProvisioning)
-	}
-	t.floor.value = row[1]
-	return t.addMeta(row[0])
-}
-
-// addMeta takes the meta rows a statement returned as JSON.
-func (t *sqliteTx) addMeta(column any) error {
-	text, _ := column.(string)
-	var meta [][2]string
-	if err := json.Unmarshal([]byte(text), &meta); err != nil {
-		return ErrNativeProvisioning
-	}
-	for _, kv := range meta {
-		t.meta.add("meta", kv[0], kv[1])
-	}
-	return nil
-}
-
 func (t *sqliteTx) readSubject() error {
 	query := subjectQuery
 	if t.postgres {
@@ -884,8 +830,13 @@ func (t *sqliteTx) readSubject() error {
 	if err != nil || !ok || len(row) != 25 {
 		return cmp.Or(err, ErrNativeProvisioning)
 	}
-	if err := t.addMeta(row[0]); err != nil {
-		return err
+	text, _ := row[0].(string)
+	var meta [][2]string
+	if err := json.Unmarshal([]byte(text), &meta); err != nil {
+		return ErrNativeProvisioning
+	}
+	for _, kv := range meta {
+		t.meta.add("meta", kv[0], kv[1])
 	}
 	if row[1] != nil {
 		t.pre.dir = row[1:9]

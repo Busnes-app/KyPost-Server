@@ -780,34 +780,11 @@ func TestAuthoritySubjectView(t *testing.T) {
 			}
 		}
 	}
-	pg, err := onPostgres(ssotest.AuthorityPath(f.config))
-	if err != nil {
-		t.Fatal(err)
-	}
-	floorRow := pgRow(pg, "release_floors", []any{directoryKey(nativeIssuer, "one"), `{"revision":5,"active":false}`})
-	if err := ssotest.DamageAuthority(f.config, "INSERT INTO release_floors (key, value) VALUES (?, ?)", floorRow...); err != nil {
-		t.Fatal(err)
-	}
 	for range 2 { // on Postgres the second read of a connection takes one round trip
 		for _, subject := range []string{"one", "absent"} {
 			want := read(plain, subject)
 			if got := read(func(fn func(authorityReader) error) error { return a.viewOne(ctx, nativeIssuer, subject, fn) }, subject); !reflect.DeepEqual(got, want) {
 				t.Errorf("one-subject view of %q:\n got %+v\nwant %+v", subject, got, want)
-			}
-			floor := func(view func(func(authorityReader) error) error) (out []any) {
-				err := view(func(r authorityReader) error {
-					f, ok, err := r.ReleaseFloor(nativeIssuer, subject)
-					out = []any{f, ok}
-					return err
-				})
-				return append(out, err)
-			}
-			wantFloor := floor(plain)
-			if stored := wantFloor[1] == true; stored != (subject == "one") {
-				t.Fatalf("fixture: release floor of %q: %+v", subject, wantFloor)
-			}
-			if got := floor(func(fn func(authorityReader) error) error { return a.viewFloor(ctx, nativeIssuer, subject, fn) }); !reflect.DeepEqual(got, wantFloor) {
-				t.Errorf("release floor of %q: got %+v, want %+v", subject, got, wantFloor)
 			}
 		}
 	}
@@ -818,9 +795,6 @@ func TestAuthoritySubjectView(t *testing.T) {
 		t.Fatal("damaged format read", err)
 	}
 	if err := a.viewOne(ctx, nativeIssuer, "one", func(authorityReader) error { return nil }); !errors.Is(err, ErrNativeMigration) {
-		t.Fatal("damaged format read", err)
-	}
-	if err := a.viewFloor(ctx, nativeIssuer, "one", func(authorityReader) error { return nil }); !errors.Is(err, ErrNativeMigration) {
 		t.Fatal("damaged format read", err)
 	}
 }

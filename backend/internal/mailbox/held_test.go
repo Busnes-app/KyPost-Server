@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
@@ -355,6 +356,26 @@ func TestHeldBoundScalesWithMemory(t *testing.T) {
 	}
 	if memoryLimit() <= 0 {
 		t.Fatal("no memory limit or total read on Linux")
+	}
+}
+
+// The collector's limit follows the container's, and an operator's GOMEMLIMIT wins.
+func TestMemoryLimitFollowsTheContainer(t *testing.T) {
+	was := debug.SetMemoryLimit(-1)
+	t.Cleanup(func() { debug.SetMemoryLimit(was) })
+	t.Setenv("GOMEMLIMIT", "1GiB")
+	LimitMemory()
+	if got := debug.SetMemoryLimit(-1); got != was {
+		t.Errorf("a set GOMEMLIMIT was replaced by %d", got)
+	}
+	t.Setenv("GOMEMLIMIT", "")
+	want := was
+	if n := cgroupLimit(); n > 0 {
+		want = int64(n) / 4 * 3
+	}
+	LimitMemory()
+	if got := debug.SetMemoryLimit(-1); got != want {
+		t.Errorf("limit %d, want %d", got, want)
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -640,9 +641,17 @@ func MaxHeldAdmissions() int { return heldBound(memoryLimit()) }
 // 200,000 descriptors (Go raises the soft descriptor limit to the hard one).
 func heldBound(limit int) int { return min(max(limit/4/(512<<10), 1024), 32768) }
 
-// memoryLimit is this process's cgroup v2 memory.max, else the machine's
-// memory, in bytes; 0 if neither can be read.
-func memoryLimit() int {
+// LimitMemory makes the garbage collector work harder once this process uses three quarters of
+// its container's memory limit. Without it the heap may grow to twice what is in use, and a few
+// large messages read at once end a busy server that has 512 MiB. GOMEMLIMIT overrides it.
+func LimitMemory() {
+	if n := cgroupLimit(); n > 0 && os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(int64(n) / 4 * 3)
+	}
+}
+
+// cgroupLimit is this process's cgroup v2 memory.max in bytes, 0 without one.
+func cgroupLimit() int {
 	raw, _ := os.ReadFile("/proc/self/cgroup")
 	for line := range strings.Lines(string(raw)) {
 		if path, ok := strings.CutPrefix(strings.TrimSpace(line), "0::"); ok {
@@ -652,7 +661,15 @@ func memoryLimit() int {
 			}
 		}
 	}
-	raw, _ = os.ReadFile("/proc/meminfo")
+	return 0
+}
+
+// memoryLimit is cgroupLimit, else the machine's memory, in bytes; 0 if neither can be read.
+func memoryLimit() int {
+	if n := cgroupLimit(); n > 0 {
+		return n
+	}
+	raw, _ := os.ReadFile("/proc/meminfo")
 	var kib int
 	_, _ = fmt.Sscanf(string(raw), "MemTotal: %d kB", &kib)
 	return kib << 10

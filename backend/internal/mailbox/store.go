@@ -840,30 +840,68 @@ func (s *Store) Raw(ctx context.Context, folder string, id int64) ([]byte, error
 // addresses receiving bound it to, never header text. Mail without a gateway
 // receipt (drafts, Sent, file imports) has none.
 func (s *Store) DeliveredTo(ctx context.Context, id int64) ([]string, error) {
-	var envelope string
-	var err error
-	if s.shared != nil {
-		if envelope, err = s.envelopeShared(ctx, id); envelope == "" && err == nil {
-			return nil, nil
-		}
-	} else {
-		err = s.db.QueryRowContext(ctx, "SELECT envelope FROM receipts WHERE message_id=? LIMIT 1", id).Scan(&envelope)
-	}
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
+	all, err := s.deliveredTo(ctx, []int64{id})
 	if err != nil {
 		return nil, err
 	}
-	var r Receipt
-	if err := json.Unmarshal([]byte(envelope), &r); err != nil {
+	return all[id].recipients()
+}
+
+// deliveredTo is DeliveredTo for several messages in one query.
+func (s *Store) deliveredTo(ctx context.Context, ids []int64) (map[int64]envelope, error) {
+	out := make(map[int64]envelope, len(ids))
+	add := func(id int64, stored string) error {
+		if _, seen := out[id]; !seen {
+			out[id] = envelope(stored)
+		}
+		return nil
+	}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	if s.shared != nil {
+		return out, s.envelopesShared(ctx, ids, add)
+	}
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	rows, err := s.db.QueryContext(ctx, "SELECT message_id,envelope FROM receipts WHERE message_id IN (?"+strings.Repeat(",?", len(ids)-1)+")", args...)
+	if err != nil {
 		return nil, err
 	}
-	out := make([]string, 0, len(r.Recipients))
-	for _, p := range r.Recipients {
-		out = append(out, p.Address)
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var stored string
+		if err := rows.Scan(&id, &stored); err != nil {
+			return nil, err
+		}
+		if err := add(id, stored); err != nil {
+			return nil, err
+		}
 	}
-	return out, nil
+	return out, rows.Err()
+}
+
+// envelope is a stored receipt, empty for a message without one. It is decoded when its
+// message is reached, so that a damaged one costs only that message.
+type envelope string
+
+// recipients returns the addresses the message was delivered to.
+func (e envelope) recipients() ([]string, error) {
+	if e == "" {
+		return nil, nil
+	}
+	var r Receipt
+	if err := json.Unmarshal([]byte(e), &r); err != nil {
+		return nil, err
+	}
+	to := make([]string, 0, len(r.Recipients))
+	for _, p := range r.Recipients {
+		to = append(to, p.Address)
+	}
+	return to, nil
 }
 
 // List is keyset pagination of live metadata, never the bounded/rebuildable mail cache.

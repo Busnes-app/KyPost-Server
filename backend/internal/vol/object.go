@@ -248,7 +248,7 @@ func (o *Object) Read(ctx context.Context, path string) ([]byte, int64, error) {
 	if len(sealed) < 1 || sealed[0] != objectVersion {
 		return nil, 0, ErrDamaged
 	}
-	body, err := aead.Open(nil, nil, sealed[1:], binding(path))
+	body, err := aead.Open(sealed[1:1], nil, sealed[1:], binding(path)) // in place: one copy of a large body
 	if err != nil || len(body) > MaxObject {
 		return nil, 0, ErrDamaged
 	}

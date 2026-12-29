@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
@@ -1071,6 +1073,14 @@ func TestHandleMailSearch_PopulatesKeywords(t *testing.T) {
 		t.Fatalf("incomplete search: status %d, body=%s", rec.Code, rec.Body.String())
 	}
 
+	// A server with too many searches says so, and when to come back.
+	fake.searchErr = imapadapter.ErrSearchBusy
+	rec = httptest.NewRecorder()
+	srv.routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "2" || !strings.Contains(rec.Body.String(), "try again shortly") {
+		t.Fatalf("busy search: status %d, Retry-After %q, body=%s", rec.Code, rec.Header().Get("Retry-After"), rec.Body.String())
+	}
+
 	// Lost text is told with its number: the search is complete, and stays without it.
 	fake.searchErr = nil
 	srv.userMu.Lock()
@@ -1088,6 +1098,75 @@ type lostSearchClient struct{ *fakeMailClient }
 func (c lostSearchClient) SearchCountingLost(ctx context.Context, folder, field, query string, limit, before int) ([]imapadapter.Overview, int, error) {
 	found, err := c.SearchMessages(ctx, folder, field, query, limit, before)
 	return found, 2, err
+}
+
+// stuckSearchClient's search ends only with its request.
+type stuckSearchClient struct {
+	*fakeMailClient
+	began chan struct{}
+	ended chan error
+}
+
+func (c stuckSearchClient) SearchMessages(ctx context.Context, _, _, _ string, _, _ int) ([]imapadapter.Overview, error) {
+	c.began <- struct{}{}
+	<-ctx.Done()
+	c.ended <- ctx.Err()
+	return nil, ctx.Err()
+}
+
+// A search ends, and so frees its place, when its browser goes away. The general request
+// deadline doesn't cover /api/mail/: TestEndedSearchGivesItsPlacesBack in internal/mailbox
+// proves the search's own time limit.
+func TestMailSearchEndsWithItsConnection(t *testing.T) {
+	srv := newTestServer(t)
+	srv.imapConfigKeyPath = filepath.Join(t.TempDir(), "imap-config.key")
+	all, err := srv.users.List()
+	if err != nil || len(all) == 0 {
+		t.Fatalf("no test user available: %v", err)
+	}
+	if err := writeIMAPConfigPayload(srv.userIMAPConfigPath(all[0].ID), srv.imapConfigKeyPath, imapConfigPayload{
+		Host: "imap.example.com", Port: 993, Username: "alice@example.com", Password: "pw",
+		Mailbox: "INBOX", UpdatedAt: "test",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	client := stuckSearchClient{&fakeMailClient{}, make(chan struct{}, 1), make(chan error, 1)}
+	srv.userMu.Lock()
+	srv.userMail[all[0].ID] = &serverMailEntry{client: client, updatedAt: "test"}
+	srv.userMu.Unlock()
+	web := httptest.NewServer(srv.routes())
+	defer web.Close()
+	ctx, leave := context.WithCancel(t.Context())
+	defer leave()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, web.URL+"/api/mail/search?q=hello", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authRequest(srv, req)
+	answered := make(chan int, 1)
+	go func() {
+		res, err := web.Client().Do(req)
+		if err != nil {
+			answered <- 0
+			return
+		}
+		_ = res.Body.Close()
+		answered <- res.StatusCode
+	}()
+	select {
+	case <-client.began:
+	case got := <-answered:
+		t.Fatalf("answered %d before the search", got)
+	}
+	leave()
+	select {
+	case err := <-client.ended:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("the search ended with %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the search goes on without its browser")
+	}
 }
 
 func TestFakeMailClient_RemoveLabelRecordsCall(t *testing.T) {

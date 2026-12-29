@@ -472,7 +472,7 @@ func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
 
 	cache, err := s.mailCacheFor(r)
 	if err != nil {
-		http.Error(w, "failed to open mail cache", http.StatusInternalServerError)
+		writeOpenError(w, "mail cache", err)
 		return
 	}
 
@@ -1340,7 +1340,7 @@ func (s *Server) handleInboxActions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if snoozeStore, err = s.mailStateFor(r); err != nil {
-			http.Error(w, "failed to open user state", http.StatusInternalServerError)
+			writeOpenError(w, "user state", err)
 			return
 		}
 	}
@@ -1571,6 +1571,11 @@ func (s *Server) handleMailSearch(w http.ResponseWriter, r *http.Request) {
 		results, lost, err = native.SearchCountingLost(r.Context(), mailbox, field, q, limit, 0)
 	} else {
 		results, err = mailClient.SearchMessages(r.Context(), mailbox, field, q, limit, 0)
+	}
+	if errors.Is(err, imapadapter.ErrSearchBusy) {
+		w.Header().Set("Retry-After", "2")
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
 	}
 	incomplete := errors.Is(err, imapadapter.ErrIncomplete)
 	if err != nil && !incomplete {

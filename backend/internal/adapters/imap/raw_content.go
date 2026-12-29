@@ -6,6 +6,7 @@ import (
 	"net/mail"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	goimap "github.com/BrianLeishman/go-imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
@@ -20,6 +21,9 @@ var ErrBodyLost = errors.New("the content of this message was lost in storage; o
 // ErrIncomplete marks a search that could not look at every message: what it returns
 // beside it matches, but there may be more.
 var ErrIncomplete = errors.New("some messages could not be searched")
+
+// ErrSearchBusy means that no search ran, because the server runs too many already.
+var ErrSearchBusy = errors.New("too many searches are running; try again shortly")
 
 // ErrInlineParseLimit reports that a message exceeded the raw-size, header-size,
 // or MIME-part budget for synchronous inline parsing.
@@ -150,7 +154,76 @@ func ParseRawContent(raw []byte) (ParsedContent, error) {
 	return parseRawContent(raw, 0)
 }
 
+// ParseStoredContent is ParseRawContent for a page or a search: a text whose own character
+// set is plainly right is read as it says, not guessed. MIMEWarnings leaves the guess's
+// warnings out; what admits, encrypts and sorts arriving mail uses ParseRawContent.
+func ParseStoredContent(raw []byte) (ParsedContent, error) {
+	return parseContent(raw, func(raw []byte) (*enmime.Envelope, error) { return readDeclared(raw) })
+}
+
+// ParseLargeStoredContent is ParseStoredContent for searching a large message: one that has only
+// HTML gets no text version, so the caller looks through the HTML itself. Making the text takes
+// ten times the size of the HTML, and both together may be over the size limit.
+func ParseLargeStoredContent(raw []byte) (ParsedContent, error) {
+	return parseContent(raw, func(raw []byte) (*enmime.Envelope, error) {
+		return readDeclared(raw, enmime.DisableTextConversion(true))
+	})
+}
+
+// readDeclared parses raw without guessing the character set of the texts that name one, as
+// long as each name is certain to be right; else it guesses all. The guess compares each text
+// with every known character set, which was nearly all the work of a search.
+func readDeclared(raw []byte, options ...enmime.Option) (*enmime.Envelope, error) {
+	env, err := enmime.NewParser(append(options, enmime.DisableCharacterDetection(true))...).ReadEnvelope(bytes.NewReader(raw))
+	if err != nil || env.Root == nil || env.Root.BreadthMatchFirst(charsetInDoubt) == nil {
+		return env, err
+	}
+	return enmime.NewParser(options...).ReadEnvelope(bytes.NewReader(raw))
+}
+
+// charsetInDoubt reports whether p is a text that names a character set, and is neither valid
+// UTF-8 that says so nor plain ASCII under a set that contains it. A mail without a type
+// counts as US-ASCII; a text whose type names no set was guessed already.
+func charsetInDoubt(p *enmime.Part) bool {
+	declared := strings.ToLower(p.Header.Get("Content-Type"))
+	if !strings.HasPrefix(p.ContentType, "text/") || declared != "" && !strings.Contains(declared, "charset") {
+		return false
+	}
+	switch strings.ToLower(p.Charset) {
+	case "utf-8", "utf8":
+		return !utf8.Valid(p.Content)
+	case "us-ascii", "ascii", "iso-8859-1", "iso-8859-15", "windows-1252":
+		return !plainASCII(p.Content)
+	}
+	return true
+}
+
+// plainASCII reports whether b holds ASCII only and no escape byte, with which other
+// character sets switch.
+func plainASCII(b []byte) bool {
+	for _, c := range b {
+		if c >= utf8.RuneSelf || c == 0x1b || c == 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func parseRawContent(raw []byte, maxMIMEParts int) (ParsedContent, error) {
+	return parseContent(raw, func(raw []byte) (*enmime.Envelope, error) {
+		if maxMIMEParts <= 0 {
+			return enmime.ReadEnvelope(bytes.NewReader(raw))
+		}
+		env, err := enmime.NewParser(enmime.MaxMIMEParts(maxMIMEParts)).ReadEnvelope(bytes.NewReader(raw))
+		var tooMany *enmime.TooManyPartsError
+		if errors.As(err, &tooMany) {
+			return nil, ErrInlineParseLimit
+		}
+		return env, err
+	})
+}
+
+func parseContent(raw []byte, read func([]byte) (*enmime.Envelope, error)) (ParsedContent, error) {
 	if int64(len(raw)) > mailmsg.MaxInboundMessageBytes {
 		return ParsedContent{}, mailmsg.ErrMessageTooLarge
 	}
@@ -158,21 +231,12 @@ func parseRawContent(raw []byte, maxMIMEParts int) (ParsedContent, error) {
 	if err != nil {
 		return ParsedContent{}, ErrMalformedMIME
 	}
-	var env *enmime.Envelope
-	if maxMIMEParts > 0 {
-		env, err = enmime.NewParser(enmime.MaxMIMEParts(maxMIMEParts)).ReadEnvelope(bytes.NewReader(raw))
-		if err != nil {
-			var tooMany *enmime.TooManyPartsError
-			if errors.As(err, &tooMany) {
-				return ParsedContent{}, ErrInlineParseLimit
-			}
-			return ParsedContent{}, ErrMalformedMIME
-		}
-	} else {
-		env, err = enmime.ReadEnvelope(bytes.NewReader(raw))
-		if err != nil {
-			return ParsedContent{}, ErrMalformedMIME
-		}
+	env, err := read(raw)
+	if errors.Is(err, ErrInlineParseLimit) {
+		return ParsedContent{}, err
+	}
+	if err != nil {
+		return ParsedContent{}, ErrMalformedMIME
 	}
 	e := emailFromHeaders(m.Header)
 	e.Text, e.HTML = env.Text, env.HTML

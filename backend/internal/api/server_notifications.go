@@ -99,7 +99,7 @@ func (s *Server) handleNotificationVAPIDPublicKey(w http.ResponseWriter, r *http
 func (s *Server) handleNotificationSubscriptions(w http.ResponseWriter, r *http.Request) {
 	store, err := s.storeFor(r)
 	if err != nil {
-		http.Error(w, "failed to open user state", http.StatusInternalServerError)
+		writeOpenError(w, "user state", err)
 		return
 	}
 	switch r.Method {
@@ -281,7 +281,7 @@ func (s *Server) handleNotificationTest(w http.ResponseWriter, r *http.Request) 
 	}
 	store, err := s.storeFor(r)
 	if err != nil {
-		http.Error(w, "failed to open user state", http.StatusInternalServerError)
+		writeOpenError(w, "user state", err)
 		return
 	}
 	title := strings.TrimSpace(payload.Title)
@@ -491,7 +491,7 @@ func (s *Server) provenPairingSubscriber(ctx context.Context, w http.ResponseWri
 func (s *Server) pairingSubscriber(w http.ResponseWriter, userID string) (*state.Store, string, bool) {
 	store, err := s.userStore(userID)
 	if err != nil {
-		http.Error(w, "failed to open user state", http.StatusInternalServerError)
+		writeOpenError(w, "user state", err)
 		return nil, "", false
 	}
 	subscriberID, err := store.GetOrCreateSubscriberID()
@@ -1023,7 +1023,7 @@ func (s *Server) persistNativeDevice(w http.ResponseWriter, r *http.Request, sto
 func (s *Server) handleNotificationNativeDevices(w http.ResponseWriter, r *http.Request) {
 	store, err := s.storeFor(r)
 	if err != nil {
-		http.Error(w, "failed to open user state", http.StatusInternalServerError)
+		writeOpenError(w, "user state", err)
 		return
 	}
 	switch r.Method {
@@ -1161,7 +1161,7 @@ func normalizeNativeTransport(transport, platform string) (string, error) {
 func (s *Server) handleNotificationNativeUnpair(w http.ResponseWriter, r *http.Request) {
 	store, err := s.storeFor(r)
 	if err != nil {
-		http.Error(w, "failed to open user state", http.StatusInternalServerError)
+		writeOpenError(w, "user state", err)
 		return
 	}
 	devices, err := store.ListNativeDevicesStrict()
@@ -1242,7 +1242,7 @@ func (s *Server) handleNotificationNativeDeregister(w http.ResponseWriter, r *ht
 	}
 	store, err := s.userStore(userID)
 	if err != nil {
-		http.Error(w, "failed to open user state", http.StatusInternalServerError)
+		writeOpenError(w, "user state", err)
 		return
 	}
 	if device.UserID == "" {
@@ -1313,7 +1313,7 @@ func (s *Server) handleNotificationNativeRefresh(w http.ResponseWriter, r *http.
 	}
 	store, err := s.userStore(userID)
 	if err != nil {
-		http.Error(w, "failed to open user state", http.StatusInternalServerError)
+		writeOpenError(w, "user state", err)
 		return
 	}
 	// Under the lock revocation holds while it removes devices, so a refresh
@@ -1338,7 +1338,7 @@ func (s *Server) handleNotificationNativeRefresh(w http.ResponseWriter, r *http.
 func (s *Server) handleNotificationNativeMode(w http.ResponseWriter, r *http.Request) {
 	store, err := s.storeFor(r)
 	if err != nil {
-		http.Error(w, "failed to open user state", http.StatusInternalServerError)
+		writeOpenError(w, "user state", err)
 		return
 	}
 	var req struct {
@@ -1376,7 +1376,7 @@ func (s *Server) handleNotificationNativePull(w http.ResponseWriter, r *http.Req
 	}
 	store, err := s.userStore(userID)
 	if err != nil {
-		http.Error(w, "failed to open user state", http.StatusInternalServerError)
+		writeOpenError(w, "user state", err)
 		return
 	}
 
