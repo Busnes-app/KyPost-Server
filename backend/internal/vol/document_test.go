@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -219,6 +220,60 @@ func TestDirectoryBytesManyMatchesDirectoryBytes(t *testing.T) {
 	}
 	if many[dir("a")] != 6 || many[dir("u-other")] != 0 {
 		t.Fatalf("%v", many)
+	}
+}
+
+// Several revisions come from one query: each document's own, in the order asked, 0 for a
+// missing one, and no answer when one of them is not in the table.
+func TestTableRevisions(t *testing.T) {
+	a, _, _ := twoTables(t, "state")
+	root := filepath.Join(t.TempDir(), "state")
+	release, err := vol.Mount(root, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	path := func(u string) string { return filepath.Join(root, "users", u, "contacts.json") }
+	for _, u := range []string{"a", "ab"} {
+		if err := vol.OpenDocument(path(u)).Write([]byte(`{}`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func() []int64 {
+		t.Helper()
+		got, table, err := vol.TableRevisions(t.Context(), path("ab"), path("u-b"), path("a"), path("ab"))
+		if err != nil || !table {
+			t.Fatal(table, err)
+		}
+		return got
+	}
+	one := func(u string) int64 {
+		t.Helper()
+		n, table, err := vol.OpenDocument(path(u)).TableRevision(t.Context())
+		if err != nil || !table {
+			t.Fatal(table, err)
+		}
+		return n
+	}
+	first := read()
+	if want := []int64{one("ab"), 0, one("a"), one("ab")}; !slices.Equal(first, want) || want[0] == 0 {
+		t.Fatalf("revisions %v, want %v", first, want)
+	}
+	again := vol.OpenDocument(path("a"))
+	if _, err := again.Read(); err != nil {
+		t.Fatal(err)
+	}
+	if err := again.Write([]byte(`{"x":1}`)); err != nil {
+		t.Fatal(err)
+	}
+	if second := read(); second[2] == first[2] || second[0] != first[0] {
+		t.Fatalf("after a write: %v, before %v", second, first)
+	}
+	if _, table, err := vol.TableRevisions(t.Context(), path("a"), filepath.Join(t.TempDir(), "contacts.json")); table || err != nil {
+		t.Fatalf("a document outside the table: %v, %v", table, err)
+	}
+	if _, _, err := vol.TableRevisions(t.Context(), filepath.Join(root, "users", "a", "..", "..", "..", "x")); err != nil {
+		t.Fatalf("a path outside the mount is no table document: %v", err)
 	}
 }
 

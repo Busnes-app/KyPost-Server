@@ -443,6 +443,21 @@ func QueueReset(b *pgx.Batch, c *pgx.Conn) bool {
 	return true
 }
 
+// RollbackAndReset ends c's transaction and resets the session in one round trip, so that the
+// release sends no reset of its own. It is the last thing a borrow does with c.
+func RollbackAndReset(ctx context.Context, c *pgx.Conn) error {
+	var b pgx.Batch
+	b.Queue(`ROLLBACK`)
+	reset := QueueReset(&b, c)
+	if err := c.SendBatch(ctx, &b).Close(); err != nil {
+		return err
+	}
+	if v, ok := connStates.Load(c); ok && reset {
+		v.(*connState).clean.Store(true)
+	}
+	return nil
+}
+
 // WithCleanReadOnlyPGX borrows one raw *pgx.Conn from pool under its txSlots
 // budget for a caller that runs a self-contained READ ONLY transaction using
 // only transaction-local settings/locks (SET LOCAL, pg_advisory_xact_lock*) and

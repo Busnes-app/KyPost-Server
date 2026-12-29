@@ -172,6 +172,9 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   // some earlier render's byTab. Reading the state variable there merges the
   // delta into a stale window and resurrects deleted mail.
   const byTabRef = useRef<Record<string, InboxEmail[]>>({});
+  // The server's version of the list held here, "" once anything here changed it: an answer
+  // of "unchanged" is about the list the server sent, not about one edited since.
+  const versionRef = useRef("");
   function setByTab(
     next:
       | Record<string, InboxEmail[]>
@@ -179,6 +182,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   ) {
     const value = typeof next === "function" ? next(byTabRef.current) : next;
     byTabRef.current = value;
+    versionRef.current = "";
     setByTabState(value);
   }
   const [activeTab, setActiveTab] = useState<string>("");
@@ -560,11 +564,45 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   }
 
   const loadIdRef = useRef(0);
+  const loadingRef = useRef(false);
   // The cursor from the last inbox response, per mailbox — reset alongside the
   // rest of the window when the mailbox changes.
   const cursorRef = useRef(0);
+  function showList(data: InboxDeltaResponse) {
+    const nextTabs = data.tabs ?? [];
+    setTabs(nextTabs);
+    setActiveTab((current) => {
+      if (current && nextTabs.includes(current)) return current;
+      return nextTabs[0] ?? "";
+    });
+
+    // A delta describes changes; a snapshot IS the window. Only the snapshot
+    // may clear swipe state, because a delta can land mid-dismiss and
+    // un-hide a row whose action is still in flight.
+    const nextByTab = data.delta ? applyInboxDelta(byTabRef.current, data) : data.byTab ?? {};
+    // A number that now names another message: every action sends only the number,
+    // so nothing chosen or opened under it before may stay.
+    const before = new Map(Object.values(byTabRef.current).flat().map((row) => [row.messageId, decryptedKey(row)]));
+    const now = new Map(Object.values(nextByTab).flat().map((row) => [row.messageId, decryptedKey(row)]));
+    setSelected((current) => current && (now.get(current.messageId) ?? decryptedKey(current)) !== decryptedKey(current) ? null : current);
+    setByTab(nextByTab);
+    versionRef.current = data.version ?? "";
+    const surviving = messageIDsIn(nextByTab);
+    before.forEach((key, id) => { if (now.get(id) !== key) surviving.delete(id); });
+    if (!data.delta) {
+      setSwipeRows({});
+      setSwipeRemovedIds([]);
+    } else {
+      setSwipeRemovedIds((current) => current.filter((id) => surviving.has(id)));
+    }
+    setSelectedMessageIds((current) => {
+      if (current.length === 0) return current;
+      return current.filter((id) => surviving.has(id));
+    });
+  }
   async function loadInbox() {
     const loadId = ++loadIdRef.current;
+    loadingRef.current = true;
     setLoading(true);
     setError("");
     try {
@@ -582,6 +620,8 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
       // messages missed the cache on every single load, including the one this
       // page fires after each delete and every 15 seconds besides.
       //
+      // version= names the list already held; an unchanged mailbox answers just that.
+      //
       // preview=1: a short plain-text snippet per row, only for bodies the
       // server already holds and never for encrypted mail (server_inbox.go).
       // Alongside the list; failing costs only the "until" labels.
@@ -589,41 +629,16 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
         ? getJSON<{ snoozes: Array<{ messageId: string; wakeAt: string }> }>("/api/snoozes").catch(() => null)
         : null;
       const data = await getJSON<InboxDeltaResponse>(
-        `/api/inbox?limit=500&bodies=0&preview=1&since=${cursorRef.current}${mailboxQuery}`
+        `/api/inbox?limit=500&bodies=0&preview=1&since=${cursorRef.current}&version=${encodeURIComponent(versionRef.current)}${mailboxQuery}`
       );
       if (loadId !== loadIdRef.current) return;
       setLastLoadedAt(new Date());
       setLoadedFolder(mailbox);
       cursorRef.current = data.cursor ?? cursorRef.current;
-      const nextTabs = data.tabs ?? [];
-      setTabs(nextTabs);
-      setActiveTab((current) => {
-        if (current && nextTabs.includes(current)) return current;
-        return nextTabs[0] ?? "";
-      });
-
-      // A delta describes changes; a snapshot IS the window. Only the snapshot
-      // may clear swipe state, because a delta can land mid-dismiss and
-      // un-hide a row whose action is still in flight.
-      const nextByTab = data.delta ? applyInboxDelta(byTabRef.current, data) : data.byTab ?? {};
-      // A number that now names another message: every action sends only the number,
-      // so nothing chosen or opened under it before may stay.
-      const before = new Map(Object.values(byTabRef.current).flat().map((row) => [row.messageId, decryptedKey(row)]));
-      const now = new Map(Object.values(nextByTab).flat().map((row) => [row.messageId, decryptedKey(row)]));
-      setSelected((current) => current && (now.get(current.messageId) ?? decryptedKey(current)) !== decryptedKey(current) ? null : current);
-      setByTab(nextByTab);
-      const surviving = messageIDsIn(nextByTab);
-      before.forEach((key, id) => { if (now.get(id) !== key) surviving.delete(id); });
-      if (!data.delta) {
+      if (data.unchanged) {
         setSwipeRows({});
         setSwipeRemovedIds([]);
-      } else {
-        setSwipeRemovedIds((current) => current.filter((id) => surviving.has(id)));
-      }
-      setSelectedMessageIds((current) => {
-        if (current.length === 0) return current;
-        return current.filter((id) => surviving.has(id));
-      });
+      } else showList(data);
       if (snoozes) {
         const listed = await snoozes;
         if (loadId !== loadIdRef.current) return;
@@ -642,7 +657,10 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
       // state this client no longer holds.
       cursorRef.current = 0;
     } finally {
-      if (loadId === loadIdRef.current) setLoading(false);
+      if (loadId === loadIdRef.current) {
+        loadingRef.current = false;
+        setLoading(false);
+      }
     }
   }
   // Timers and listeners load with the current render's state, not the one they were set up in.
@@ -1168,6 +1186,8 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
           if (!current || !updated.has(current.messageId)) return current;
           return { ...current, status: action };
         });
+        // A list already on its way may predate the change and would undo it here.
+        if (loadingRef.current) void loadInbox();
       }
       if (options?.closeModal && !removes) {
         setSelected(null);

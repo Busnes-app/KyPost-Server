@@ -28,6 +28,13 @@ func TestInboxPreview(t *testing.T) {
 	if utf8.RuneCountInString(long) != maxPreviewRunes || !utf8.ValidString(long) {
 		t.Fatalf("long preview: %d runes, valid=%v", utf8.RuneCountInString(long), utf8.ValidString(long))
 	}
+	for _, n := range []int{198, 199, 200, 201} {
+		body := strings.Repeat("a", n) + "  b"
+		want := strings.Repeat("a", n) + " b"
+		if got := inboxPreview(body, "plain"); got != want[:maxPreviewRunes] {
+			t.Errorf("a gap after %d runes: %d bytes, %q", n, len(got), got[190:])
+		}
+	}
 	// Work is bounded by the input cap, not by the body.
 	huge := strings.Repeat(" ", previewInputBytes) + "tail"
 	if got := inboxPreview(huge, "plain"); got != "" {

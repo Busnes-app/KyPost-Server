@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 )
 
 var mbxB = dbbackend.Scope{Kind: dbbackend.ScopeMailbox, OrgID: "orgB", EntityID: "mbxB"}
@@ -111,6 +112,14 @@ func TestOrganisationsTakeTurnsOnOneConnection(t *testing.T) {
 			return dbbackend.ScopedTx(ctx, s, dbbackend.TxOptions{ReadOnly: true}, func(ctx context.Context, tx pgx.Tx) error {
 				_, err := tx.Exec(ctx, `SELECT 1`)
 				return err
+			})
+		},
+		"a transaction ended with its reset": func(dbbackend.Scope) error {
+			return dbbackend.BootstrapConn(ctx, func(ctx context.Context, c *pgx.Conn) error {
+				if _, err := c.Exec(ctx, dbbackend.BootstrapBegin+`; SET LOCAL kypost.org_id = 'orgA'; SELECT set_config('kypost.entity_id', 'x', false)`); err != nil {
+					return err
+				}
+				return pgdialect.RollbackAndReset(ctx, c)
 			})
 		},
 		"a sign-in left open": func(dbbackend.Scope) error {
