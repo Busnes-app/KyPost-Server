@@ -56,6 +56,8 @@ func TestAMessageNestsLimitedMultiparts(t *testing.T) {
 	padding := strings.Repeat("a line of text\r\n", 100_000) // over 1 MiB
 	refused["padded"] = inner + padding
 	refused["padded first"] = strings.Replace(inner, "--b1\r\n", padding+"--b1\r\n", 1)
+	// Over the limit only in a header whose errors enmime ignores.
+	refused["disposition"] = strings.Replace(string(multiparts(nestedMultiparts)), "Content-Type: text/plain", "Content-Type: text/plain\r\nContent-Disposition: attachment; boundary=x", 1)
 	// The root decides whether there are parts at all.
 	refused["other type"] = strings.Replace(refused["other type"], "application/x", "multipart/mixed", 1)
 

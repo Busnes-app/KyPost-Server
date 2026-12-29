@@ -227,7 +227,7 @@ func ReadParts(raw io.Reader, options ...enmime.Option) (*enmime.Part, error) {
 }
 
 func readParts(raw io.Reader, options []enmime.Option) (*enmime.Parser, *enmime.Part, error) {
-	reading, first, nesting := true, 0, 0
+	reading, refused, first, nesting := true, false, 0, 0
 	limit := enmime.SetCustomParseMediaType(func(value string) (string, map[string]string, []string, error) {
 		kind, params, invalid, err := mediatype.Parse(value)
 		if !reading {
@@ -245,6 +245,7 @@ func readParts(raw io.Reader, options []enmime.Option) (*enmime.Parser, *enmime.
 			nesting += 1 << min(max(frames-first, 0), 30)
 		}
 		if nesting > maxNesting || frames == len(stack) {
+			refused = true
 			return "", nil, nil, errNesting
 		}
 		return kind, params, invalid, err
@@ -252,6 +253,9 @@ func readParts(raw io.Reader, options []enmime.Option) (*enmime.Parser, *enmime.
 	parser := enmime.NewParser(append([]enmime.Option{limit}, options...)...)
 	root, err := parser.ReadParts(raw)
 	reading = false // the envelope asks for every header again
+	if err == nil && refused {
+		err = errNesting // enmime ignores an error about a Content-Disposition
+	}
 	return parser, root, err
 }
 
