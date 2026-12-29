@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/inbucket/html2text"
 	"github.com/jhillyerd/enmime/v2"
@@ -544,7 +545,7 @@ func encryptedMessages(ctx context.Context, client imapadapter.Client, folder st
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		out[ov.MessageID] = err != nil || len(raw) > maxListedWalk || rawEncrypted(raw)
+		out[ov.MessageID] = err != nil || len(raw) > maxListedWalk || rawEncrypted(reading, raw)
 	}
 	return out, nil
 }
@@ -754,7 +755,7 @@ func readForAgent(ctx context.Context, client imapadapter.Client, folder string,
 	if err != nil {
 		return mcpMessage{}, errors.New(msgMailUnavailable)
 	}
-	if rawEncrypted(raw) {
+	if rawEncrypted(ctx, raw) {
 		return messageOf(client, folder, ov, true), nil
 	}
 	contents, err := client.GetMessageBodies(ctx, folder, []int{uid})
@@ -810,27 +811,33 @@ const pgpArmor = "-----BEGIN PGP MESSAGE-----"
 // limits. Each message is decoded twice, once as the reader does (charset
 // detection on) and once by declared charsets alone, so neither decoding can
 // hide armor the other shows.
-func rawEncrypted(raw []byte) bool { return rawEncryptedAt(raw, 0) }
+func rawEncrypted(ctx context.Context, raw []byte) bool {
+	defer mailbox.ParseTurn(ctx, len(raw))()
+	return rawEncryptedAt(raw, 0, 0)
+}
+
+// maxEmbedded is how much of messages within messages is held at once: each is a copy.
+const maxEmbedded = 32 << 20
 
 var agentParsers = []*enmime.Parser{
 	enmime.NewParser(enmime.MaxMIMEParts(256)),
 	enmime.NewParser(enmime.MaxMIMEParts(256), enmime.DisableCharacterDetection(true)),
 }
 
-func rawEncryptedAt(raw []byte, depth int) bool {
-	if depth > 8 {
+func rawEncryptedAt(raw []byte, depth, embedded int) bool {
+	if depth > 8 || embedded > maxEmbedded {
 		return true
 	}
 	for _, parser := range agentParsers {
 		root, err := parser.ReadParts(bytes.NewReader(raw))
-		if err != nil || partEncrypted(root, depth) {
+		if err != nil || partEncrypted(root, depth, embedded) {
 			return true
 		}
 	}
 	return false
 }
 
-func partEncrypted(p *enmime.Part, depth int) bool {
+func partEncrypted(p *enmime.Part, depth, embedded int) bool {
 	ct := p.Header.Get("Content-Type")
 	if _, _, err := mime.ParseMediaType(ct); ct != "" && err != nil {
 		return true
@@ -851,26 +858,95 @@ func partEncrypted(p *enmime.Part, depth int) bool {
 			return true
 		}
 		for c := p.FirstChild; c != nil; c = c.NextSibling {
-			if partEncrypted(c, depth) {
+			if partEncrypted(c, depth, embedded) {
 				return true
 			}
 		}
 		return false
 	case p.ContentType == "message/rfc822":
-		return rawEncryptedAt(p.Content, depth+1)
+		return rawEncryptedAt(p.Content, depth+1, embedded+len(p.Content))
 	}
 	// Armor also counts as the agent would see it: HTML flattened, hidden characters dropped.
-	content, mode := string(p.Content), ""
-	if p.ContentType == "text/html" {
-		if len(content) > maxFlatPage {
-			armor := strings.ToLower(pgpArmor)
-			return strings.Contains(content, pgpArmor) || mailbox.PageShows(content, armor) ||
-				mailbox.PageShows(cleanText(html.UnescapeString(content), true), armor)
-		}
-		mode = "html"
+	if bytes.Contains(p.Content, []byte(pgpArmor)) {
+		return true
 	}
-	text, _ := agentText(content, mode, len(content)+1)
-	return strings.Contains(content, pgpArmor) || strings.Contains(text, pgpArmor)
+	if p.ContentType != "text/html" {
+		return containsText(&cleanReader{rest: p.Content}, pgpArmor)
+	}
+	if len(p.Content) > maxFlatPage {
+		armor := strings.ToLower(pgpArmor)
+		return longEntity.Match(p.Content) || mailbox.PageReads(bytes.NewReader(p.Content), armor) ||
+			mailbox.PageReads(&cleanReader{rest: p.Content, page: true}, armor)
+	}
+	text, _ := agentText(string(p.Content), "html", len(p.Content)+1)
+	return strings.Contains(text, pgpArmor)
+}
+
+// longEntity is a character written with more digits than any has. cleanReader could cut it in
+// two, so a page with one counts as encrypted.
+var longEntity = regexp.MustCompile(`&#[xX]?[0-9a-fA-F]{40}`)
+
+// cleanBatch is how much of a content cleanReader makes at a time.
+const cleanBatch = 32 << 10
+
+// cleanReader reads content as cleanText leaves it, a page with its entities resolved first. It
+// makes a small part at a time: a copy of the whole would double what a large message takes.
+type cleanReader struct {
+	rest []byte
+	page bool
+	made string
+}
+
+func (c *cleanReader) Read(p []byte) (int, error) {
+	for c.made == "" {
+		if len(c.rest) == 0 {
+			return 0, io.EOF
+		}
+		n := c.next()
+		c.made = string(c.rest[:n])
+		c.rest = c.rest[n:]
+		if c.page {
+			c.made = html.UnescapeString(c.made)
+		}
+		c.made = cleanText(c.made, true)
+	}
+	n := copy(p, c.made)
+	c.made = c.made[n:]
+	return n, nil
+}
+
+// next is the length of the next part, which ends between two characters and not in an entity.
+func (c *cleanReader) next() int {
+	n := cleanBatch
+	if len(c.rest) <= n {
+		return len(c.rest)
+	}
+	for back := 1; back < utf8.UTFMax && !utf8.RuneStart(c.rest[n]); back++ {
+		n--
+	}
+	const longest = 64 // more than any entity has, longEntity aside
+	if at := bytes.LastIndexByte(c.rest[n-longest:n], '&'); c.page && at >= 0 {
+		n += at - longest
+	}
+	return n
+}
+
+// containsText reports whether what r reads contains text, keeping only a small part of it.
+func containsText(r io.Reader, text string) bool {
+	seen := make([]byte, 0, cleanBatch+len(text))
+	for {
+		n, err := r.Read(seen[len(seen):cap(seen)])
+		seen = seen[:len(seen)+n]
+		if bytes.Contains(seen, []byte(text)) {
+			return true
+		}
+		if err != nil {
+			return false
+		}
+		if keep := len(text) - 1; len(seen) > keep {
+			seen = append(seen[:0], seen[len(seen)-keep:]...)
+		}
+	}
 }
 
 func encryptedFileName(name string) bool {
@@ -960,25 +1036,6 @@ func threadIDs(h map[string][]string) map[string]bool {
 	return out
 }
 
-// maxThreadHeader is how much of each header field an agent's thread looks at.
-const maxThreadHeader = 64 << 10
-
-// threadHeader is HeaderMap with at most maxThreadHeader of each field: its start, but the end
-// of References, where the nearest ancestors are. Nothing of it keeps lines in memory.
-func threadHeader(lines []string) map[string][]string {
-	h := imapadapter.HeaderMap(lines)
-	for key, values := range h {
-		value := strings.Join(values, " ")
-		if over := len(value) - maxThreadHeader; over > 0 && key == "References" {
-			value = value[over:]
-		} else if over > 0 {
-			value = value[:maxThreadHeader]
-		}
-		h[key] = []string{strings.Clone(value)}
-	}
-	return h
-}
-
 // sentFoldersBesides is where your own replies to mail in folder live: the
 // folders with the RFC 6154 \Sent role other than folder, else "Sent".
 func sentFoldersBesides(ctx context.Context, client imapadapter.Client, folder string) []string {
@@ -1024,7 +1081,7 @@ func (t mcpTools) readThread(ctx context.Context, _ *mcp.CallToolRequest, in rea
 	reading, done := openingMail(ctx)
 	defer done()
 	var root map[string][]string
-	err = imapadapter.EachHeader(reading, client, folder, []int{uid}, func(_ int, lines []string) { root = threadHeader(lines) }, fields...)
+	err = imapadapter.EachHeader(reading, client, folder, []int{uid}, func(_ int, lines []string) { root = imapadapter.HeaderMap(lines) }, fields...)
 	mailOpened(reading, 0)
 	if errors.Is(err, imapadapter.ErrOpenBusy) {
 		return nil, threadOut{}, err
@@ -1079,7 +1136,7 @@ func (t mcpTools) readThread(ctx context.Context, _ *mcp.CallToolRequest, in rea
 				continue
 			}
 			err = imapadapter.EachHeader(reading, client, f, uids, func(n int, lines []string) {
-				h := threadHeader(lines)
+				h := imapadapter.HeaderMap(lines)
 				linked := false
 				for id := range threadIDs(h) {
 					if ids[id] {

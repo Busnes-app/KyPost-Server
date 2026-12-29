@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"html"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -906,9 +907,12 @@ func TestRawEncryptedFailsClosed(t *testing.T) {
 		"boundary missing": {"Content-Type: multipart/mixed; boundary=b\n\nno parts here\n", true},
 		"bad content type": {"Content-Type: text/plain; charset=\"\n\nhello\n", true},
 		"not a message":    {"\x00\x01", true},
+		"large nesting":    {strings.Repeat("Content-Type: message/rfc822\n\n", 3) + "\n" + strings.Repeat("hello hello\n", maxEmbedded/24), true},
+		"one within":       {"Content-Type: message/rfc822\n\n\n" + strings.Repeat("hello hello\n", maxEmbedded/24), false},
+		"hidden in a text": {"Content-Type: text/plain; charset=utf-8\n\n" + strings.Repeat("x", cleanBatch-10) + "-----BEGIN P\u200bGP MESSAGE-----\n", true},
 		"deep nesting":     {strings.Repeat("Content-Type: message/rfc822\n\n", 12) + "hi\n", true},
 	} {
-		if got := rawEncrypted([]byte(c.raw)); got != c.want {
+		if got := rawEncrypted(t.Context(), []byte(c.raw)); got != c.want {
 			t.Errorf("%s: rawEncrypted = %t, want %t", name, got, c.want)
 		}
 	}
@@ -925,10 +929,44 @@ func TestRawEncryptedFailsClosed(t *testing.T) {
 	} {
 		for _, padding := range []int{0, maxFlatPage} {
 			raw := "Content-Type: text/html; charset=utf-8\n\n" + strings.Repeat("<i>x</i>\n", padding/9) + c.page + strings.Repeat("\n<i>y</i>", padding/9) + "\n"
-			if got := rawEncrypted([]byte(raw)); got != c.want {
+			if got := rawEncrypted(t.Context(), []byte(raw)); got != c.want {
 				t.Errorf("page %s, padding %d: rawEncrypted = %t, want %t", name, padding, got, c.want)
 			}
 		}
+	}
+}
+
+// cleanReader makes what cleanText makes of the whole, wherever its parts end, and only a small
+// part at a time.
+func TestCleanReader(t *testing.T) {
+	const what = "&#45;&lt;\u00e9\u200b\U0001F600&CounterClockwiseContourIntegral;&notit;&amp;#45;\xff\xc3&#x2D;\r\n&#0000000000045;"
+	for at := cleanBatch - len(what) - 1; at <= cleanBatch+1; at++ {
+		content := strings.Repeat("x", at) + what + strings.Repeat("y", 2*cleanBatch) + what
+		for _, page := range []bool{true, false} {
+			want := cleanText(content, true)
+			if page {
+				want = cleanText(html.UnescapeString(content), true)
+			}
+			r := &cleanReader{rest: []byte(content), page: page}
+			var got []byte
+			for buf := make([]byte, 4096); ; {
+				n, err := r.Read(buf)
+				got = append(got, buf[:n]...)
+				if len(r.made) > cleanBatch {
+					t.Fatalf("%d bytes at once", len(r.made))
+				}
+				if err != nil {
+					break
+				}
+			}
+			if string(got) != want {
+				t.Fatalf("page %v, at %d: %d bytes, want %d", page, at, len(got), len(want))
+			}
+		}
+	}
+	long := "Content-Type: text/html\n\n" + strings.Repeat("<i>x</i>\n", maxFlatPage/9+1) + "&#" + strings.Repeat("0", 100) + "45;"
+	if !rawEncrypted(t.Context(), []byte(long)) {
+		t.Error("an entity no part can hold")
 	}
 }
 

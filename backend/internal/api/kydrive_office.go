@@ -119,17 +119,26 @@ func (s *Server) officeAttachment(w http.ResponseWriter, r *http.Request, u user
 	if limit := min(st.MaxFileBytes, mailmsg.MaxInboundMessageBytes); int64(len(content)) > limit || st.MaxFileBytes <= 0 {
 		return refuse(http.StatusRequestEntityTooLarge, "too_large", "the file is larger than KyDrive accepts")
 	}
-	if s.messageProtected(r.Context(), req.mail, req.Mailbox, req.uid) {
+	protected, err := messageProtected(r.Context(), req.mail, req.Mailbox, req.uid)
+	if err != nil {
+		w.Header().Set("Retry-After", openRetryAfter)
+		return refuse(http.StatusServiceUnavailable, "mailbox_unavailable", err.Error())
+	}
+	if protected {
 		return refuse(http.StatusConflict, "encrypted", "attachments of encrypted mail cannot be opened in KyDrive")
 	}
-	return true
+	return s.stillServed(w, r) // the check can take a second, and wait for its turn
 }
 
 // messageProtected is the agent tools' encryption verdict (rawEncrypted) on
 // the whole raw message; a message that cannot be read counts as protected.
-func (s *Server) messageProtected(ctx context.Context, client imapadapter.Client, mailbox string, uid int) bool {
+// The only error is imapadapter.ErrOpenBusy.
+func messageProtected(ctx context.Context, client imapadapter.Client, mailbox string, uid int) (bool, error) {
 	raw, err := client.FetchRawMessage(ctx, mailbox, uid)
-	return err != nil || rawEncrypted(raw)
+	if errors.Is(err, imapadapter.ErrOpenBusy) {
+		return false, err
+	}
+	return err != nil || rawEncrypted(ctx, raw), nil
 }
 
 // handleKyDriveViewAttachment sends one attachment to KyDrive as a viewing

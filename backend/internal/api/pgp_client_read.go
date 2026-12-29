@@ -164,7 +164,10 @@ func (s *Server) handlePGPPayload(w http.ResponseWriter, r *http.Request) {
 
 	var signedPartBase64, signaturePayload string
 	if encrypted == "" && hasSignature {
-		signedPart, armoredSignature := s.signedOnlyParts(r.Context(), mailClient, mailbox, uid)
+		signedPart, armoredSignature, err := s.signedOnlyParts(r.Context(), mailClient, mailbox, uid)
+		if writeOpenBusy(w, err) {
+			return
+		}
 		if len(signedPart) > 0 && armoredSignature != "" {
 			signedPartBase64 = base64.StdEncoding.EncodeToString(signedPart)
 			signaturePayload = armoredSignature
@@ -225,16 +228,20 @@ func (s *Server) handlePGPPayload(w http.ResponseWriter, r *http.Request) {
 //
 // Both values empty with no error means "nothing here to verify": the caller
 // ships an empty signedPartBase64 and the client shows its could-not-check
-// state rather than a failure.
-func (s *Server) signedOnlyParts(ctx context.Context, mailClient imapadapter.Client, mailbox string, uid int) (signedPart []byte, armoredSignature string) {
+// state rather than a failure. The only error is imapadapter.ErrOpenBusy: that message can be
+// checked, a little later.
+func (s *Server) signedOnlyParts(ctx context.Context, mailClient imapadapter.Client, mailbox string, uid int) (signedPart []byte, armoredSignature string, err error) {
 	raw, err := mailClient.FetchRawMessage(ctx, mailbox, uid)
+	if errors.Is(err, imapadapter.ErrOpenBusy) {
+		return nil, "", err
+	}
 	if err != nil || len(raw) == 0 {
 		s.logger.Info("signed-only raw fetch failed", "uid", strconv.Itoa(uid))
-		return nil, ""
+		return nil, "", nil
 	}
 	part, sig, err := pgpmail.ExtractSignedParts(raw)
 	if err != nil {
-		return nil, ""
+		return nil, "", nil
 	}
-	return part, sig
+	return part, sig, nil
 }

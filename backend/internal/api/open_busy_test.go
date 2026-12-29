@@ -409,18 +409,54 @@ func TestRulesRunKeepsBoundedHeaders(t *testing.T) {
 	}
 }
 
-// An agent's thread looks at so much of each field: the start, but the end of References.
-func TestThreadHeaderIsBounded(t *testing.T) {
-	pad := strings.Repeat(" <pad@example.com>", maxThreadHeader/10)
-	h := threadHeader([]string{"Message-ID: <own@example.com>" + pad, "References: <root@example.com>" + pad + " <parent@example.com>", "Subject: Plan", "Subject: B"})
-	ids := threadIDs(h)
-	if !ids["<own@example.com>"] || !ids["<parent@example.com>"] || ids["<root@example.com>"] || len(h["Subject"]) != 1 || h["Subject"][0] != "Plan B" {
-		t.Errorf("%d ids, subject %q", len(ids), h["Subject"])
+// An agent's thread finds a reply by every message it names, also the first of very many.
+func TestMCPThreadReadsAllReferences(t *testing.T) {
+	w := newMCPWorld(t)
+	original := w.deliver(t, plainMail)
+	w.deliver(t, "From: friend@outside.test\nTo: one@example.test\nSubject: Re: Plan for Friday\nMessage-ID: <late@outside.test>\nReferences: <plan-1@outside.test>\n"+
+		strings.Repeat(" <another.message.of.a.long.conversation@outside.test>\n", 1500)+"Content-Type: text/plain\n\nStill on.\n")
+	_, tok := seedAgentToken(t, w.srv, w.user.ID, state.AgentScopeRead, time.Now())
+	var thread threadOut
+	if msg := callTool(t, agent(t, w.srv, tok, nil), "read_thread", map[string]any{"message_id": original}, &thread); msg != "" {
+		t.Fatal(msg)
 	}
-	for name, values := range h {
-		if len(values[0]) > maxThreadHeader {
-			t.Errorf("%s: %d bytes", name, len(values[0]))
+	if len(thread.Messages) != 2 || !strings.Contains(thread.Messages[1].SenderControlled.Body, "Still on.") {
+		t.Errorf("%d messages, want the original and its reply", len(thread.Messages))
+	}
+}
+
+// busyRaw has memory for a message's parsed content, but not for its stored bytes right after.
+type busyRaw struct{ *fakeMailClient }
+
+func (busyRaw) FetchRawMessage(context.Context, string, int) ([]byte, error) {
+	return nil, imapadapter.ErrOpenBusy
+}
+
+// A second read that finds no memory is "try again shortly" too: not a message without a
+// signed part, and not an encrypted one.
+func TestRoutesAnswerABusySecondRead(t *testing.T) {
+	signed, userID, _ := signedOnlyFixture(t)
+	drive, _ := officeFixture(t)
+	for _, c := range []struct {
+		srv                        *Server
+		userID, method, path, body string
+	}{
+		{signed, userID, "GET", "/api/mail/pgp-payload?mailbox=INBOX&messageId=5", ""},
+		{drive.srv, drive.ann.ID, "POST", "/api/kydrive/view-attachment", `{"messageId":"5","index":0}`},
+		{drive.srv, drive.ann.ID, "POST", "/api/kydrive/save-attachment", `{"messageId":"5","index":0,"edit":true}`},
+	} {
+		c.srv.userMu.Lock()
+		entry := c.srv.userMail[c.userID]
+		fake := entry.client.(*fakeMailClient)
+		entry.client = busyRaw{fake}
+		c.srv.userMu.Unlock()
+		rec := requestBodyAs(c.srv, c.userID, c.method, c.path, c.body)
+		if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != openRetryAfter || !strings.Contains(rec.Body.String(), "try again shortly") {
+			t.Errorf("%s: %d, Retry-After %q, %s", c.path, rec.Code, rec.Header().Get("Retry-After"), rec.Body)
 		}
+		c.srv.userMu.Lock()
+		entry.client = fake
+		c.srv.userMu.Unlock()
 	}
 }
 

@@ -27,6 +27,23 @@ const (
 	accountOpenMax = 120 << 20 // one of them
 )
 
+// parsing lets one message over largeOpen be parsed at a time for a page, an agent or a search.
+var parsing sync.Mutex
+
+// ParseTurn waits until no other marked request or search parses a message over largeOpen; done ends the turn. A
+// text in another character set than UTF-8 can take nine times its size for the moment it is
+// decoded, which the openings of two such messages have room for only one after the other.
+func ParseTurn(ctx context.Context, size int) (done func()) {
+	if size <= largeOpen || OpeningKind(ctx) == "" {
+		return func() {}
+	}
+	if !parsing.TryLock() {
+		parsing.Lock()
+		waitEnded(ctx)
+	}
+	return parsing.Unlock
+}
+
 // openWait is how long an opening waits for its memory; a variable for the tests.
 var openWait = 5 * time.Second
 
@@ -85,8 +102,8 @@ func Opened(ctx context.Context, n int) {
 	}
 }
 
-// WaitedToOpen reports whether a wait of ctx's request, for memory or for its turn to read a
-// large body, has ended since this was asked last: whoever asked may have lost access by then.
+// WaitedToOpen reports whether a wait of ctx's request, for memory or for its turn to read or
+// parse a large body, has ended since this was asked last: whoever asked may have lost access by then.
 func WaitedToOpen(ctx context.Context) bool {
 	o, ok := ctx.Value(openingKey{}).(*opening)
 	return ok && o.waited.Swap(false)

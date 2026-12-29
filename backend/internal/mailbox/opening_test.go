@@ -3,10 +3,13 @@ package mailbox
 import (
 	"context"
 	"errors"
+	"io"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
@@ -369,5 +372,126 @@ func TestHeadersAreReadInTurn(t *testing.T) {
 	}
 	if content, err := c.GetMessageBodies(ctx, "INBOX", []int{long}); err != nil || !content[long].ParseError || content[long].Body != "" {
 		t.Errorf("opened: %+v, %v", content[long], err)
+	}
+	if content, err := c.GetMessageBodies(t.Context(), "INBOX", []int{long}); err != nil || content[long].ParseError || content[long].Body == "" {
+		t.Errorf("read in the background: %+v, %v", content[long], err)
+	}
+}
+
+// The largest header a page reads takes a few MiB, however short its lines are.
+func TestShownHeaderIsBounded(t *testing.T) {
+	for _, line := range []string{"a:\n", "a:b\r\n", "\tab\r\n"} {
+		start := "X: y\r\n"
+		raw := []byte(start + strings.Repeat(line, (maxShownHeader-len(start)-2)/len(line)) + "\r\ntext")
+		ctx, done := Opening(t.Context())
+		if unshownHeader(ctx, raw) {
+			t.Fatalf("%q: a header under the limit is left out", line)
+		}
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		_, _, err := parseShown(ctx, raw, nil)
+		runtime.ReadMemStats(&after)
+		done()
+		if took := after.TotalAlloc - before.TotalAlloc; err != nil || took > 24<<20 {
+			t.Errorf("%q: %d KiB allocated, %v", line, took>>10, err)
+		}
+	}
+}
+
+// A page that is one long text is held about once while it is looked through, also when it
+// comes in parts.
+func TestLongTextIsHeldOnce(t *testing.T) {
+	page := strings.Repeat("some words ", 5<<19/11) // 2.5 MiB, so a buffer of 4 MiB holds it
+	for name, r := range map[string]io.Reader{"whole": strings.NewReader(page), "in parts": iotest.HalfReader(strings.NewReader(page))} {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		if PageReads(r, "not in there") {
+			t.Errorf("%s: found", name)
+		}
+		runtime.ReadMemStats(&after)
+		if took := after.TotalAlloc - before.TotalAlloc; took > 10<<20 { // the buffers of 4, 2, 1 … MiB
+			t.Errorf("%s: %d KiB allocated", name, took>>10)
+		}
+	}
+}
+
+// Large messages are parsed one after the other; small ones and background work don't wait.
+func TestLargeMessagesAreParsedInTurn(t *testing.T) {
+	small := []byte("Subject: s\r\n\r\ntext\r\n")
+	large := append(small[:len(small):len(small)], strings.Repeat("some words\r\n", largeOpen/12+1)...)
+	ctx, done := Opening(t.Context())
+	defer done()
+	parse := func(ctx context.Context, raw []byte) <-chan error {
+		parsed := make(chan error, 1)
+		go func() {
+			_, _, err := parseShown(ctx, raw, nil)
+			parsed <- err
+		}()
+		return parsed
+	}
+	turn := ParseTurn(ctx, len(large))
+	waiting, searching := parse(ctx, large), make(chan error, 1)
+	go func() {
+		var used int64
+		found, err := bodyMatches(large, "body", "some words", &used)
+		if err == nil && !found {
+			err = errors.New("not found")
+		}
+		searching <- err
+	}()
+	must(t, <-parse(ctx, small))
+	must(t, <-parse(t.Context(), large))
+	select {
+	case <-waiting:
+		t.Error("two large messages are parsed at once")
+	case <-searching:
+		t.Error("a search parses a large message beside another")
+	case <-time.After(50 * time.Millisecond):
+	}
+	turn()
+	must(t, <-waiting)
+	must(t, <-searching)
+	if !WaitedToOpen(ctx) {
+		t.Error("the wait is not noted, so access isn't asked again")
+	}
+}
+
+// Access that ends while a message waits to be parsed counts, as after the other waits.
+func TestOpeningAsksForAccessAfterItsParseTurn(t *testing.T) {
+	limits := Limits{MessageBytes: 12 << 20, PayloadBytes: 40 << 20, Records: 100}
+	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, limits)
+	id := importClient(t, s, "large", []byte("From: a@outside.test\r\nTo: alice@example.test\r\nSubject: large\r\n\r\n"+strings.Repeat("some words\r\n", largeOpen/12+1)))
+	c, err := NewClient(s, "alice@example.test")
+	must(t, err)
+	var ended atomic.Bool
+	c.admit = func(ctx context.Context, _ *Prepared) error {
+		if ended.Load() && LiveAccess(ctx) {
+			return ErrOwner
+		}
+		return nil
+	}
+	for name, open := range map[string]func(context.Context) error{
+		"page": func(ctx context.Context) error {
+			_, err := c.GetMessageBodies(ctx, "INBOX", []int{id})
+			return err
+		},
+		"attachments": func(ctx context.Context) error {
+			_, err := c.ListAttachments(ctx, "INBOX", id)
+			return err
+		},
+	} {
+		ended.Store(false)
+		ctx, done := Opening(t.Context())
+		must(t, open(ctx))
+		turn := ParseTurn(ctx, 2*largeOpen)
+		opened := make(chan error, 1)
+		go func() { opened <- open(ctx) }()
+		time.Sleep(50 * time.Millisecond)
+		ended.Store(true)
+		turn()
+		if err := <-opened; !errors.Is(err, ErrOwner) {
+			t.Errorf("%s: %v", name, err)
+		}
+		done()
 	}
 }
