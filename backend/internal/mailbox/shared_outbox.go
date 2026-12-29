@@ -3,6 +3,7 @@ package mailbox
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -172,9 +173,12 @@ func (s *Store) completeOutboundShared(ctx context.Context, master []byte, id st
 	return s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
 		var state, token string
 		var attempts int
-		if err := tx.QueryRow(ctx, `SELECT state, claim, attempts FROM kypost_mail.outbox_deliveries
- WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND sequence = $4`, s.org(), s.mbx(), id, sequence).Scan(&state, &token, &attempts); err != nil ||
-			state != "submitting" || token != claim || attempts < 1 || attempts > 6 {
+		err := tx.QueryRow(ctx, `SELECT state, claim, attempts FROM kypost_mail.outbox_deliveries
+ WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND sequence = $4`, s.org(), s.mbx(), id, sequence).Scan(&state, &token, &attempts)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if err != nil || state != "submitting" || token != claim || attempts < 1 || attempts > 6 {
 			return ErrOutbound
 		}
 		outcome, delay := outboundOutcome(submission, attempts)

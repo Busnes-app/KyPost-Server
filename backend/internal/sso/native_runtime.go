@@ -7,8 +7,11 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
 // ErrNativeMailDisabled refuses a native account while KYPOST_NATIVE_MAIL is off.
@@ -27,6 +30,17 @@ func undecided(err error) error {
 		return err
 	}
 	return fmt.Errorf("%w: %w", ErrNativeUnavailable, err)
+}
+
+// Temporary reports an error that says nothing about the account or the message: the database,
+// its pool or a lock didn't answer in time. The same work can succeed later.
+func Temporary(err error) bool {
+	for _, target := range []error{ErrNativeUnavailable, dbbackend.ErrPoolWait, state.ErrFenceWait, vol.ErrLockWait, context.DeadlineExceeded, context.Canceled} {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
 }
 
 // AdmitUserMailbox is the native-mail admission the api and daemon share;

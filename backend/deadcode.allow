@@ -85,6 +85,11 @@ github.com/Busnes-app/kypost-server/backend/internal/dbbackend.IsolateForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.KindsForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.KnowFixedDDLForTest
 
+# Fails one borrow from the pool for other packages' tests; panics outside a test
+# binary.
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.FailBorrowForTest
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect.BorrowFaultForTest
+
 # Gives app's load driver the servers' own connection ages; panics outside a
 # test binary.
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.ServerPoolAgesForTest

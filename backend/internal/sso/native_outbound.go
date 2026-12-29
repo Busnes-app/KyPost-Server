@@ -236,7 +236,9 @@ func (s NativeOutbound) withAuthority(ctx context.Context, mailboxID, from strin
 						return ErrNativeOutboundStale
 					}
 					var known bool
-					if d, known, err = r.Directory(current.Issuer, u.SSOSub); err != nil || !known {
+					if d, known, err = r.Directory(current.Issuer, u.SSOSub); err != nil {
+						return err
+					} else if !known {
 						return ErrNativeProvisioning
 					}
 					for _, rcpt := range localCheck {
@@ -701,6 +703,46 @@ func (s NativeOutbound) giveBack(c nativeOutboundClaim) {
 	})
 }
 
+// recordLater records the outcome of an attempt that couldn't be recorded at once. Left alone the
+// delivery would stay submitting: never tried again after a 4xx, unconfirmed though accepted. What
+// follows an acceptance (Sent, accounting) is Recover's.
+func (s NativeOutbound) recordLater(c nativeOutboundClaim, submission error, directID string) {
+	path, owner, limits, source, id, sequence, token, keyPath := filepath.Join(c.dir, "mailbox"), c.owner, c.limits, c.source, c.id, c.sequence, c.token, s.keyPath()
+	submission = bareOutcome(submission)
+	dbbackend.Owe(func(ctx context.Context) error { // as in giveBack
+		box, err := mailbox.OpenExisting(path, owner, limits, source)
+		if err != nil {
+			return err
+		}
+		defer box.Close()
+		if err := completeOutbound(ctx, box, keyPath, id, sequence, token, submission, directID); !errors.Is(err, mailbox.ErrOutbound) {
+			return err
+		}
+		return nil // recorded by a commit whose answer was lost, or ended since
+	})
+}
+
+// completeOutbound records an outcome even without the key: only compaction then waits.
+func completeOutbound(ctx context.Context, box *mailbox.Store, keyPath, id string, sequence int, token string, submission error, directID string) error {
+	key, _ := cryptutil.LoadKey(keyPath)
+	if directID != "" {
+		return box.CompleteTrackedOutbound(ctx, key, id, sequence, token, submission, directID)
+	}
+	return box.CompleteOutbound(ctx, key, id, sequence, token, submission)
+}
+
+// bareOutcome is what CompleteOutbound needs of a submission's result, without the server's words.
+func bareOutcome(submission error) error {
+	var reply *textproto.Error
+	switch {
+	case submission == nil, errors.Is(submission, mailmsg.ErrSMTPAcceptedThenFailed):
+		return nil
+	case !errors.Is(submission, mailmsg.ErrSMTPAcceptanceUncertain) && errors.As(submission, &reply):
+		return &textproto.Error{Code: reply.Code}
+	}
+	return mailmsg.ErrSMTPAcceptanceUncertain
+}
+
 // Submit rechecks current authority for a stored attempt, never a cached grant.
 func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequence int) (NativeOutboundResult, error) {
 	// The stored From selects the domain to prove; the job is reread under the fence.
@@ -904,19 +946,17 @@ func (s NativeOutbound) deliver(ctx context.Context, c nativeOutboundClaim) (Nat
 	defer cancel()
 	box, err := mailbox.OpenExisting(filepath.Join(c.dir, "mailbox"), c.owner, c.limits, c.source)
 	if err != nil {
+		s.recordLater(c, submission, directID)
 		return result, mailbox.ErrOutbound
 	}
 	defer box.Close()
-	// Without the key the outcome is still recorded; only compaction and Sent wait.
-	key, keyErr := cryptutil.LoadKey(s.keyPath())
-	if directID != "" {
-		err = box.CompleteTrackedOutbound(finish, key, c.id, c.sequence, c.token, submission, directID)
-	} else {
-		err = box.CompleteOutbound(finish, key, c.id, c.sequence, c.token, submission)
-	}
-	if err != nil {
+	if err := completeOutbound(finish, box, s.keyPath(), c.id, c.sequence, c.token, submission, directID); err != nil {
+		if !errors.Is(err, mailbox.ErrOutbound) {
+			s.recordLater(c, submission, directID)
+		}
 		return result, mailbox.ErrOutbound
 	}
+	key, keyErr := cryptutil.LoadKey(s.keyPath()) // without it Sent waits
 	if directID != "" && result.Accepted {
 		if err := s.reconcileOutboundFeedback(finish, box, key, c.id); err != nil && s.Logger != nil {
 			s.Logger.Error("direct acceptance accounting deferred", "correlation_id", c.id, "result", "ledger_unavailable")
@@ -1058,24 +1098,28 @@ func (s NativeOutbound) recordSESMessage(ctx context.Context, c nativeOutboundCl
 
 // openStorage proves immutable historical storage only. It deliberately allows
 // inactive users' and disabled mailboxes' accepted Sent obligations to finish,
-// without network authority.
+// without network authority. What it can't read now is Temporary, never a refusal: the caller
+// may end a delivery for one.
 func (s NativeOutbound) openStorage(mailboxID string) (*mailbox.Store, []byte, error) {
 	if !fsutil.SafePathComponent(mailboxID) || s.Accounts == nil {
 		return nil, nil, ErrNativeProvisioning
 	}
 	life := NewLifecycleStore(s.ConfigDir)
-	a, known, err := life.NativeMailboxAssignment(mailboxID)
-	if err != nil || !known || a.Source == "" {
-		return nil, nil, ErrNativeProvisioning
+	a, u, err := s.sender(life, mailboxID)
+	if err != nil {
+		return nil, nil, err
 	}
-	u, err := s.Accounts.Get(a.UserID())
-	if err != nil || u.NativeMailboxIssuer != a.Owner.Issuer || !a.extra && u.SSOSub != a.Owner.Subject || u.NativeMailboxSource == "" {
+	if a.Source == "" || u.NativeMailboxIssuer != a.Owner.Issuer || !a.extra && u.SSOSub != a.Owner.Subject || u.NativeMailboxSource == "" {
 		return nil, nil, ErrNativeProvisioning
 	}
 	if err := life.ValidateNativeUserStorage(s.StateRoot, u); err != nil {
 		return nil, nil, err
 	}
-	if source, err := mailbox.ValidatePreparedMailbox(filepath.Dir(a.Dir(s.StateRoot)), a.Owner, a.Address, a.Limits); err != nil || source != a.Source {
+	source, err := mailbox.ValidatePreparedMailbox(filepath.Dir(a.Dir(s.StateRoot)), a.Owner, a.Address, a.Limits)
+	if err != nil {
+		return nil, nil, undecided(err)
+	}
+	if source != a.Source {
 		return nil, nil, ErrNativeProvisioning
 	}
 	key, err := cryptutil.LoadKey(s.keyPath())
@@ -1084,6 +1128,23 @@ func (s NativeOutbound) openStorage(mailboxID string) (*mailbox.Store, []byte, e
 	}
 	box, err := mailbox.OpenExisting(filepath.Join(a.Dir(s.StateRoot), "mailbox"), a.Owner, a.Limits, a.Source)
 	return box, key, err
+}
+
+// sender is the mailbox and the account it belongs to. ErrNativeProvisioning says that one of
+// them is gone; what can't be read is Temporary.
+func (s NativeOutbound) sender(life *LifecycleStore, mailboxID string) (NativeAssignment, users.User, error) {
+	a, known, err := life.NativeMailboxAssignment(mailboxID)
+	if err != nil {
+		return NativeAssignment{}, users.User{}, undecided(err)
+	}
+	if !known {
+		return NativeAssignment{}, users.User{}, ErrNativeProvisioning
+	}
+	u, err := s.Accounts.Get(a.UserID())
+	if errors.Is(err, users.ErrNotFound) {
+		return NativeAssignment{}, users.User{}, ErrNativeProvisioning
+	}
+	return a, u, undecided(err)
 }
 
 // Stored reports whether the outbox has job id, finished or not.
@@ -1165,9 +1226,41 @@ func tooLarge(err error) bool {
 	return errors.Is(err, state.ErrExternalCellTooLarge) || errors.Is(err, state.ErrSendTooLarge)
 }
 
-// endsDelivery reports an error after which the worker gives an unsent delivery up.
+// endsDelivery reports an error after which the worker gives an unsent delivery up. A Temporary
+// one never is, whatever else it says: authorityErr marks a failed read as both.
 func endsDelivery(err error) bool {
+	if Temporary(err) {
+		return false
+	}
 	return errors.Is(err, ErrNativeOutboundStale) || errors.Is(err, ErrNativeProvisioning) || errors.Is(err, state.ErrNativeSendDevice) || errors.Is(err, ErrNativeOutboundSuppressed) || errors.Is(err, ErrNativeOutboundUnsealed) || tooLarge(err) || Refused(err)
+}
+
+// endReason names what ended a delivery, for logs. It never holds a name, address or path.
+func endReason(err error) string {
+	for _, r := range []struct {
+		err  error
+		name string
+	}{
+		{ErrNativeOutboundStale, "stale_authority"},
+		{state.ErrNativeSendDevice, "device"},
+		{ErrNativeOutboundSuppressed, "suppressed"},
+		{ErrNativeOutboundUnsealed, "unsealed"},
+		{ErrNativeMailDisabled, "mail_disabled"},
+		{ErrNativeAdministrator, "administrator"},
+		{ErrNativeMailboxUnknown, "mailbox_unknown"},
+		{ErrNativeProvisioning, "provisioning"},
+	} {
+		if errors.Is(err, r.err) {
+			return r.name
+		}
+	}
+	switch {
+	case tooLarge(err):
+		return "too_large"
+	case Refused(err):
+		return "send_safety"
+	}
+	return "other"
 }
 
 // CalendarEnd is the code KyCalendar gets for a message of class that ends because of err.
@@ -1323,6 +1416,9 @@ func (s NativeOutbound) recoverDeliveries(ctx context.Context, mailboxID, id str
 			if endsDelivery(submitErr) {
 				if quarantineErr := s.Quarantine(ctx, mailboxID, id, status.Sequence); quarantineErr != nil {
 					return refused, quarantineErr
+				}
+				if s.Logger != nil {
+					s.Logger.Error("native outbox delivery ended unsent", "correlation_id", id, "slot", strconv.Itoa(status.Sequence), "reason", endReason(submitErr))
 				}
 			}
 			failed = errors.Join(failed, submitErr)

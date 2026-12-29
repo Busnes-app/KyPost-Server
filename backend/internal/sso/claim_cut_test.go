@@ -3,7 +3,9 @@
 package sso
 
 import (
+	"net/textproto"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -149,6 +151,71 @@ CREATE TRIGGER away BEFORE UPDATE ON outbox_deliveries FOR EACH ROW WHEN (OLD.st
 	}
 	if st := status(); st.State != "queued" || st.Attempts != 0 {
 		t.Fatalf("%+v", st)
+	}
+}
+
+// The mail has left and the database then takes no write. The outcome is recorded once it does,
+// and nothing is sent twice.
+func TestOutcomeIsRecordedAfterALongOutage(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	defer dbbackend.OweEveryForTest(50 * time.Millisecond)()
+	for want, answer := range map[string]error{
+		"accepted":  nil,
+		"retryable": &textproto.Error{Code: 451, Msg: "later"},
+		"failed":    &textproto.Error{Code: 550, Msg: "no"},
+		"uncertain": mailmsg.ErrSMTPAcceptanceUncertain,
+	} {
+		t.Run(want, func(t *testing.T) {
+			sender, u, job := outboundFixture(t)
+			var sends atomic.Int32
+			mailmsg.SetRelayTransportForTest(func(string, []string, []byte) (string, error) { sends.Add(1); return "", answer })
+			t.Cleanup(func() { mailmsg.SetRelayTransportForTest(nil) })
+			id, err := fsutil.NewUUIDv4()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := sender.Queue(t.Context(), u.ID, id, job); err != nil {
+				t.Fatal(err)
+			}
+			a, _, err := NewLifecycleStore(sender.ConfigDir).NativeMailboxAssignment(u.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			db, err := dbbackend.Open(filepath.Join(a.Dir(sender.StateRoot), "mailbox", "mailbox.db"), dbbackend.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if _, err := db.Exec(`CREATE FUNCTION away() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'read-only' USING ERRCODE = '25006'; END $$;
+CREATE TRIGGER away BEFORE UPDATE ON outbox_deliveries FOR EACH ROW WHEN (OLD.state = 'submitting') EXECUTE FUNCTION away()`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := sender.Submit(t.Context(), u.ID, id, 0); err == nil {
+				t.Fatal("the test's outage didn't hold")
+			}
+			status := func() mailbox.OutboundStatus {
+				t.Helper()
+				statuses, _, err := sender.Status(t.Context(), u.ID, id)
+				if err != nil || len(statuses) != 1 {
+					t.Fatal(statuses, err)
+				}
+				return statuses[0]
+			}
+			if st := status(); st.State != "submitting" {
+				t.Fatalf("before the database is back: %+v", st)
+			}
+			if _, err := db.Exec(`DROP FUNCTION away() CASCADE`); err != nil {
+				t.Fatal(err)
+			}
+			for end := time.Now().Add(5 * time.Second); status().State == "submitting"; time.Sleep(20 * time.Millisecond) {
+				if time.Now().After(end) {
+					t.Fatal("never recorded")
+				}
+			}
+			if st := status(); st.State != want || st.Attempts != 1 || sends.Load() != 1 {
+				t.Fatalf("%+v, sent %d times", st, sends.Load())
+			}
+		})
 	}
 }
 
