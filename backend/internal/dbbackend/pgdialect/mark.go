@@ -150,11 +150,12 @@ func permanent(err error) bool {
 // mark is stored, and an insert that succeeds that it is not and never will be. Anything else is
 // no answer: a standby not promoted yet refuses the READ WRITE transaction itself.
 func markStored(ctx context.Context, pool *pgxpool.Pool, mark string) (stored bool, err error) {
-	c, err := pool.Acquire(ctx)
+	// First: whoever asks may hold a fence, and its context is not this one (Settle).
+	c, release, err := acquire(First(ctx), pool)
 	if err != nil {
 		return false, err
 	}
-	defer c.Release()
+	defer release()
 	tx, err := c.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadWrite})
 	if err != nil {
 		return false, err
@@ -171,8 +172,13 @@ func markStored(ctx context.Context, pool *pgxpool.Pool, mark string) (stored bo
 func PruneMarks(ctx context.Context, pool *pgxpool.Pool) error {
 	const batch = 5000
 	for {
-		tag, err := pool.Exec(ctx, `DELETE FROM kypost_catalog.commit_marks WHERE id IN (
+		c, release, err := acquire(ctx, pool)
+		if err != nil {
+			return err
+		}
+		tag, err := c.Exec(ctx, `DELETE FROM kypost_catalog.commit_marks WHERE id IN (
  SELECT id FROM kypost_catalog.commit_marks WHERE created < now() - $2 * interval '1 second' ORDER BY created LIMIT $1)`, batch, int64(MarksKept/time.Second))
+		release()
 		if err != nil || tag.RowsAffected() < batch {
 			return err
 		}
@@ -186,8 +192,7 @@ func (c *conn) settle(err error, mark string) error {
 	}
 	c.freeSlot()
 	if c.inner != nil {
-		_ = c.inner.Close()
-		c.inner = nil
+		_ = c.giveBack()
 	}
 	return Settle(c.c.pool, err, mark)
 }

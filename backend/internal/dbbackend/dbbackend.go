@@ -601,16 +601,21 @@ type Options struct {
 	Create    bool   // create a missing schema; otherwise a missing one is ErrNotFound
 	ReadOnly  bool   // a read-only pool: REPEATABLE READ snapshots, no writer lock
 	RowWrites bool   // volumes accounts only: explicit row locks and SERIALIZABLE invariants
+
+	Context context.Context // for Open's own reads of the catalog; nil is Background
 }
 
 // Open returns a handle on the schema for path. Each schema has its own writer lock, which
 // keeps SQLite's one writer per file; reads take no lock. The handle holds no connection:
 // each statement or transaction borrows one from the process's shared pool (shared.go).
 func Open(path string, o Options) (*sql.DB, error) {
+	ctx := o.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if inspecting.Load() {
 		o.Create, o.ReadOnly, o.RowWrites = false, true, false
 	}
-	ctx := context.Background()
 	cat, err := root(ctx)
 	if err != nil {
 		return nil, err

@@ -558,13 +558,16 @@ processes when enabled) holds up to `KYPOST_DATABASE_POOL_SIZE` server connectio
 (default 16, from 4 to 1000; native-mail server/daemon startup requires at least 6). At start
 it pre-warms `KYPOST_DATABASE_MIN_CONNS` connections (default `min(KYPOST_DATABASE_POOL_SIZE, 4)`,
 from 0 to `KYPOST_DATABASE_POOL_SIZE`), bursts up to `KYPOST_DATABASE_POOL_SIZE` under load,
-and closes idle burst connections above the warm floor after 5 minutes while leaving PgBouncer
+and closes idle burst connections above the warm floor after 1 minute while leaving PgBouncer
 session-pool headroom for other pods and rolling upgrades. Every store borrows
 one per statement or transaction. Role, backup and pairing locks and fence sessions borrow
-from the same pool, with fence sessions capped at a quarter of it; transactions take at most half, so single
-statements retain headroom in a suitably sized pool. Native admission can hold three
-runtime sessions, a directory fence and an authority transaction while reading a
-document, so six connections are its startup floor, not a concurrent-load guarantee.
+from the same pool, with fence sessions capped at a quarter of it; transactions take at most half. A fence
+holder's next connection comes before those of callers that hold no fence, up to three times in a row
+while others wait. A fence held for more
+than a second is logged as `fences held for long`, with its kind (`target`), `duration_ms` and the operation (`action`). A send or a delivery needs
+one connection at a time beside its fence. A mailbox set-up can hold a transaction beside its
+fence while it reads on one more connection; with the three runtime sessions that makes six, the
+startup floor, not a concurrent-load guarantee.
 Keep the default 16 and qualify the configured workload; include rollout overlap.
 A statement that finds no free
 connection within 10 s fails (`database: no connection free in the pool`), as a full

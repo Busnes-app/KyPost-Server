@@ -434,6 +434,8 @@ type Slots = pgdialect.Slots
 var (
 	NewSlots  = pgdialect.NewSlots
 	WithOrg   = pgdialect.WithOrg
+	First     = pgdialect.First
+	SameTurn  = pgdialect.SameTurn
 	TrackBusy = pgdialect.TrackBusy
 	MarkBusy  = pgdialect.MarkBusy
 )
