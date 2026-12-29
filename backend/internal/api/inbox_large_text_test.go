@@ -354,51 +354,64 @@ func TestListSaysWhichMessagesHaveNoReadableText(t *testing.T) {
 	}
 }
 
-// A message that can't be parsed is read for one list, not for every full one, and says each time
-// that it can't be shown. Once it can be parsed, a list with texts has its text.
+// A message that can't be parsed is read once for all lists, also where no texts are kept and
+// after its flags changed. Every list says that it has no text.
 func TestUnparsableMessageIsReadOnce(t *testing.T) {
 	srv := newTestServer(t)
 	userID := testUserID(t, srv)
-	for _, cursorSync := range []bool{true, false} {
-		fake := &fakeMailClient{overviews: inboxTestOverviews(3), bodies: map[int]string{1: "a", 3: "c"}, bodyParseError: map[int]bool{2: true}}
-		cache := testInboxCache(t)
-		list := func(withBodies, withPreview bool) inboxEmail {
-			t.Helper()
-			rec := httptest.NewRecorder()
-			srv.serveInbox(rec, context.Background(), userID, fake, cache, config.Default(), "", 3, 0, cursorSync, withBodies, withPreview)
-			rows := allEmails(decodeInboxResponse(t, rec))
-			i := slices.IndexFunc(rows, func(e inboxEmail) bool { return e.MessageID == "2" })
-			if len(rows) != 3 || i < 0 {
-				t.Fatalf("cursor %v: %d messages", cursorSync, len(rows))
-			}
-			return rows[i]
-		}
-		for range 3 {
-			for _, withBodies := range []bool{false, true} {
-				if e := list(withBodies, !withBodies); !e.BodyUnavailable || e.Body != "" || e.Preview != "" {
-					t.Errorf("cursor %v, texts %v: %+v", cursorSync, withBodies, e)
+	for _, c := range []struct {
+		mailbox string
+		omit    bool
+	}{{"", false}, {"Sent", false}, {"", true}} {
+		for _, cursorSync := range []bool{true, false} {
+			fake := &fakeMailClient{overviews: inboxTestOverviews(3), bodies: map[int]string{1: "a", 3: "c"}, bodyParseError: map[int]bool{2: true}}
+			cache := testInboxCache(t)
+			if c.omit {
+				if err := cache.OmitBodies(); err != nil {
+					t.Fatal(err)
 				}
 			}
-		}
-		if fake.bodiesCalls != 1 {
-			t.Errorf("cursor %v: %d reads for six lists, want 1", cursorSync, fake.bodiesCalls)
-		}
-		for range 2 {
-			if e := list(true, true); !e.BodyUnavailable || e.Body != "" {
-				t.Errorf("cursor %v, texts and previews: %+v", cursorSync, e)
+			reads := 0
+			list := func(withBodies, withPreview bool) inboxEmail {
+				t.Helper()
+				fake.lastBodyUIDs = nil
+				rec := httptest.NewRecorder()
+				srv.serveInbox(rec, context.Background(), userID, fake, cache, config.Default(), c.mailbox, 3, 0, cursorSync, withBodies, withPreview)
+				if slices.Contains(fake.lastBodyUIDs, 2) {
+					reads++
+				}
+				rows := allEmails(decodeInboxResponse(t, rec))
+				i := slices.IndexFunc(rows, func(e inboxEmail) bool { return e.MessageID == "2" })
+				if len(rows) != 3 || i < 0 {
+					t.Fatalf("%+v, cursor %v: %d messages", c, cursorSync, len(rows))
+				}
+				return rows[i]
 			}
-		}
-		fake.bodyParseError, fake.bodies[2] = nil, "readable"
-		if e := list(true, true); e.BodyUnavailable || e.Body != "readable" {
-			t.Errorf("cursor %v, once readable: %+v", cursorSync, e)
-		}
+			for round := range 4 {
+				if round == 2 {
+					fake.overviews[1].Status = "read"
+				}
+				for _, ask := range [][2]bool{{false, true}, {true, false}, {true, true}} {
+					if e := list(ask[0], ask[1]); !e.BodyUnavailable || e.Body != "" || e.Preview != "" {
+						t.Errorf("%+v, cursor %v, round %d, texts and previews %v: %+v", c, cursorSync, round, ask, e)
+					}
+				}
+			}
+			if reads != 1 {
+				t.Errorf("%+v, cursor %v: read %d times, want 1", c, cursorSync, reads)
+			}
 
-		// Lost content may come back with a restore, so it is asked for again.
-		fake.bodyParseError, fake.bodyLost = map[int]bool{2: true}, map[int]bool{2: true}
-		cache = testInboxCache(t)
-		for range 2 {
-			if e := list(true, false); !e.BodyUnavailable || !e.BodyLost {
-				t.Errorf("cursor %v, lost: %+v", cursorSync, e)
+			// Lost content may come back with a restore, so it is asked for again.
+			fake.bodyLost = map[int]bool{2: true}
+			cache = testInboxCache(t)
+			reads = 0
+			for range 2 {
+				if e := list(true, false); !e.BodyUnavailable || !e.BodyLost {
+					t.Errorf("%+v, cursor %v, lost: %+v", c, cursorSync, e)
+				}
+			}
+			if reads != 2 {
+				t.Errorf("%+v, cursor %v: lost content read %d times, want 2", c, cursorSync, reads)
 			}
 		}
 	}

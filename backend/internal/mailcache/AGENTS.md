@@ -60,8 +60,10 @@ All code under `backend/internal/mailcache/`. Consumed by both `api/`
   lost, and the next write replaces it. Only `omitBodies` outlives it: a file says it in its
   first bytes, so it must stay before `mailboxes` in `mailCacheFile`; a sealed document can't,
   so its replacement keeps no texts (`TestReplacedDocumentKeepsTextsOff`). A marked entry is warm (`Entry.Warm`), so lists don't
-  read it again; whoever needs the text reads the mailbox. The API marks a message that can't be
-  parsed the same way, without a preview (`TestUnparsableMessageIsReadOnce`). A preview is a piece of the text:
+  read it again; whoever needs the text reads the mailbox. A message that can't be
+  parsed has a mark of its own, `Entry.Unparsed`, set by the API: it is warm too, and as it says
+  nothing of the text it is also kept in Sent, with `OmitBodies` and across a flag change
+  (`TestUnparsedMarkIsKept`). A preview is a piece of the text:
   wherever no text may be kept (encrypted, Sent, sealed, `OmitBodies`, limit windows) there
   is no mark and no preview either (`TestNoPreviewWhereNoTextIsKept`). `mailcache.Preview`
   makes every list preview and leaves the key of a one-time link out. All this is about

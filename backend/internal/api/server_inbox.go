@@ -584,9 +584,6 @@ func (s *Server) fillLarge(ctx context.Context, userID string, mailClient imapad
 			complete = false
 			return true // the row stays marked
 		}
-		if e := rows[at[uid]]; c.ParseError && !c.Lost && e.Preview == "" && !e.PGPSigned {
-			return true // known already
-		}
 		c = s.classifyContent(userID, c.Sender, c)
 		e, size := &rows[at[uid]], mailcache.EncodedSize(c.Body)
 		e.HasAttachments = c.HasAttachments
@@ -612,10 +609,9 @@ func (s *Server) fillLarge(ctx context.Context, userID string, mailClient imapad
 	return others, complete, err
 }
 
-// noText says whether a list has to say that the text of e isn't in it. A list without texts
-// says it only of a message it has no preview of either.
+// noText says whether a list has to say that the text of e isn't in it.
 func noText(e mailcache.Entry, withBodies bool) bool {
-	return e.BodyLarge && e.Body == "" && (withBodies || e.Preview == "")
+	return e.Unparsed || withBodies && e.Body == "" && e.BodyLarge
 }
 
 // classifyContent says what c is besides its text: encrypted, signed, or neither.
@@ -632,6 +628,7 @@ func (s *Server) classifyContent(userID, sender string, c imapadapter.MessageCon
 // fillRow gives e all that reading and classifying its message told.
 func fillRow(e *mailcache.Entry, c imapadapter.MessageContent) {
 	e.Body, e.BodyMode, e.BodyLarge, e.Preview = c.Body, c.BodyMode, false, ""
+	e.Unparsed = c.ParseError && !c.Lost // lost content may come back with a restore
 	e.HasAttachments = c.HasAttachments
 	e.PGPEncrypted = c.PGPEncrypted
 	e.PGPSigned = c.PGPSigned
@@ -941,10 +938,8 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 			// Check payload directly — the IMAP layer already decided bodyless
 			// means PGPEncrypted, so re-deriving from flags duplicates that
 			// decision. TrimSpace mirrors pgp_client_read.go:88.
-			// One that can't be parsed is marked, so lists don't read it again. Lost content may
-			// come back with a restore.
-			refused := c.ParseError && !c.Lost
-			ok := refused || strings.TrimSpace(c.Body) != "" || (strings.TrimSpace(c.PGPEncryptedPayload) != "" && c.PGPDecryptError == "")
+			// One that can't be parsed is marked (fillRow), so lists don't read it again.
+			ok := (c.ParseError && !c.Lost) || strings.TrimSpace(c.Body) != "" || (strings.TrimSpace(c.PGPEncryptedPayload) != "" && c.PGPDecryptError == "")
 			if ok {
 				if withBodies {
 					room += mailcache.EncodedSize(e.Body) // replaced now
@@ -953,7 +948,7 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 				// The cache would only drop a text over its limits, so it isn't held until
 				// then; the row of the answer keeps it as long as there is room.
 				warm, size := *e, mailcache.EncodedSize(c.Body)
-				if refused || size > mailcache.MaxText || kept+size > mailcache.MaxTexts {
+				if size > mailcache.MaxText || kept+size > mailcache.MaxTexts {
 					warm.MarkLarge()
 				} else {
 					kept += size

@@ -102,10 +102,14 @@ type Entry struct {
 	// BodyLarge says the message has a text that is too large to be kept here (limits.go):
 	// Body is empty, the message counts as warmed, and whoever needs the text reads it from
 	// the mailbox. Preview is then the text's preview, which a list could not make any more;
-	// it is empty while Body is here. A message that can't be parsed has the mark too, without
-	// a preview.
+	// it is empty while Body is here.
 	BodyLarge bool   `json:"bodyLarge,omitempty"`
 	Preview   string `json:"preview,omitempty"`
+
+	// Unparsed says the message was read and can't be parsed, so there is no text to be had:
+	// it counts as warmed and no list reads it again. It is no part of the text, so it is kept
+	// where no text may be.
+	Unparsed bool `json:"unparsed,omitempty"`
 
 	// BodyMode says which MIME part Body came from ("html" or "plain"), and
 	// follows the same warm-path-only rule as Body itself. Empty means not

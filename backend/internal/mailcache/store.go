@@ -178,7 +178,7 @@ func clearPGPVerdict(e *Entry) {
 	e.PGPBodyOmitted = false
 	e.Body = ""
 	e.BodyMode = ""
-	e.BodyLarge, e.Preview = false, ""
+	e.BodyLarge, e.Preview, e.Unparsed = false, "", false
 }
 
 // InvalidatePGPVerdicts drops every cached signature verdict for this user, in
@@ -369,7 +369,7 @@ func (s *Store) persistLocked() error {
 		for i, e := range win.Entries {
 			if p, ok := s.sealed[e.UID]; ok {
 				win.Entries[i].Subject, win.Entries[i].Body, win.Entries[i].PGPProtectedSubject = p.Subject, "", ""
-				win.Entries[i].BodyLarge, win.Entries[i].Preview = false, ""
+				win.Entries[i].BodyLarge, win.Entries[i].Preview, win.Entries[i].Unparsed = false, "", false
 			}
 		}
 	}
@@ -383,8 +383,11 @@ func (s *Store) persistLocked() error {
 			}
 		}
 	}
-	for _, win := range s.mailboxes {
+	for key, win := range s.mailboxes {
 		for i := range win.Entries {
+			if windowMailbox(key) != key {
+				win.Entries[i].Unparsed = false // borrowed as well
+			}
 			win.Entries[i].shorten()
 		}
 	}
@@ -587,7 +590,7 @@ func (s *Store) attemptSync(mailboxKey string, limit int, live []Overview, since
 				next = append(next, e)
 				continue
 			}
-			e.Body, e.BodyLarge, e.Preview = prev.Body, prev.BodyLarge, prev.Preview
+			e.Body, e.BodyLarge, e.Preview, e.Unparsed = prev.Body, prev.BodyLarge, prev.Preview, prev.Unparsed
 			// Overviews carry no attachment info, so preserve the warmed
 			// flag across a metadata-only change (same rule as Body) — else
 			// the paperclip badge would flicker off on every flag change.
@@ -658,7 +661,7 @@ func (s *Store) attemptSync(mailboxKey string, limit int, live []Overview, since
 		}
 		if !dirty {
 			for _, e := range next {
-				if p, ok := s.sealed[e.UID]; ok && (!same(e.Subject, p.Subject) || e.Body != "" || e.BodyLarge || e.PGPProtectedSubject != "") {
+				if p, ok := s.sealed[e.UID]; ok && (!same(e.Subject, p.Subject) || e.Body != "" || e.BodyLarge || e.Unparsed || e.PGPProtectedSubject != "") {
 					dirty = true
 					break
 				}
@@ -719,7 +722,7 @@ func withBaseWarmth(mailboxes map[string]*mailboxWindow, key string, e Entry) En
 		return e
 	}
 	b := base.Entries[i]
-	e.BodyLarge, e.Preview = b.BodyLarge, b.Preview
+	e.BodyLarge, e.Preview, e.Unparsed = b.BodyLarge, b.Preview, b.Unparsed
 	e.Body, e.BodyMode, e.HasAttachments, e.PGPProtectedSubject = b.Body, b.BodyMode, b.HasAttachments, b.PGPProtectedSubject
 	e.PGPEncrypted, e.PGPSigned, e.PGPVerified, e.PGPSignerFingerprint = b.PGPEncrypted, b.PGPSigned, b.PGPVerified, b.PGPSignerFingerprint
 	e.PGPClassified, e.PGPBodyOmitted, e.PGPVerdictSchemaVersion, e.ContactKeyGen = b.PGPClassified, b.PGPBodyOmitted, b.PGPVerdictSchemaVersion, b.ContactKeyGen
@@ -800,10 +803,11 @@ func warmBody(mailboxKey string, in Entry) string {
 	return redactPickupLinkFragments(in.Body)
 }
 
-// setText gives e the text of in, or its mark and preview, by the same rule.
+// setText gives e the text of in, or its mark and preview, by the same rule. That in can't be
+// parsed is no text, so it is always taken over.
 func (e *Entry) setText(mailboxKey string, in Entry) {
 	e.Body, e.BodyMode = warmBody(mailboxKey, in), in.BodyMode
-	e.BodyLarge, e.Preview = false, ""
+	e.BodyLarge, e.Preview, e.Unparsed = false, "", in.Unparsed
 	if in.BodyLarge && in.Body == "" && !in.PGPEncrypted && !isSentMailbox(windowMailbox(mailboxKey)) {
 		e.BodyLarge, e.Preview = true, in.Preview
 	}
@@ -953,10 +957,10 @@ func (s *Store) attemptUpsert(mailboxKey string, entries []Entry) error {
 		// original reasoning still holds: it may be transient, so it stays
 		// uncached and retryable. Hence the error must be empty too.
 		classified := in.PGPEncrypted && in.PGPDecryptError == ""
-		if in.Body != "" || in.BodyLarge || classified {
+		if in.Body != "" || in.BodyLarge || in.Unparsed || classified {
 			// A message classified as encrypted has no text here; one that is still stored under
 			// its number, or its mark and preview, was another message's.
-			if in.Body != "" || in.BodyLarge || bodyOmitted(in) {
+			if in.Body != "" || in.BodyLarge || in.Unparsed || bodyOmitted(in) {
 				// setText, not in.Body: a decrypted OpenPGP body is never
 				// persisted. Assigning it here also clears any plaintext an
 				// older build already wrote for this UID.

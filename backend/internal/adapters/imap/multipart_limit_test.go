@@ -155,22 +155,23 @@ func TestFetchedMessageNestsLimitedMultiparts(t *testing.T) {
 // Every enmime parse goes through readParts, and every other reader of parts has its own limit.
 func TestEveryParseIsLimited(t *testing.T) {
 	const enmime = "github.com/jhillyerd/enmime/v2"
-	// The declarations that may read parts themselves. An entry needs a limit on how deep it goes.
-	limited := map[string][]string{
+	// The declarations that may read parts themselves, and how often each does. Every one of
+	// these reads needs a limit on how deep it goes.
+	limited := map[string]map[string]int{
 		enmime: {
-			"internal/adapters/imap/raw_content.go readParts",
-			"third_party/go-imap/message.go ReadEnvelope", // a default, client.go replaces it
+			"internal/adapters/imap/raw_content.go readParts": 2,
+			"third_party/go-imap/message.go ReadEnvelope":     1, // a default, client.go replaces it
 		},
 		"mime/multipart": {
-			"internal/calpart/find.go part",
-			"internal/directfeedback/report.go Parse",
-			"internal/mailbox/owncopy.go blockText",
-			"internal/mailbox/owncopy.go parsePart",
-			"internal/mailmsg/forward_feedback.go ForwardFeedback",
-			"internal/outboundscan/ciphertext.go OnlyCiphertext",
-			"internal/outboundscan/scan.go walk",
-			"internal/pgpmail/pgpmailtest/pgpmailtest.go parseMultipart",
-			"internal/pgpmail/reencrypt.go PGPMIMEParts",
+			"internal/calpart/find.go part":                              1,
+			"internal/directfeedback/report.go Parse":                    1,
+			"internal/mailbox/owncopy.go blockText":                      1,
+			"internal/mailbox/owncopy.go parsePart":                      1,
+			"internal/mailmsg/forward_feedback.go ForwardFeedback":       1,
+			"internal/outboundscan/ciphertext.go OnlyCiphertext":         1,
+			"internal/outboundscan/scan.go walk":                         1,
+			"internal/pgpmail/pgpmailtest/pgpmailtest.go parseMultipart": 1,
+			"internal/pgpmail/reencrypt.go PGPMIMEParts":                 1,
 		},
 	}
 	reads := map[string][]string{
@@ -178,7 +179,7 @@ func TestEveryParseIsLimited(t *testing.T) {
 		"mime/multipart": {"NewReader"},
 	}
 	root := filepath.Join("..", "..", "..")
-	found := map[string]bool{}
+	found := map[string]map[string]int{enmime: {}, "mime/multipart": {}}
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 			return err
@@ -216,8 +217,8 @@ func TestEveryParseIsLimited(t *testing.T) {
 				}
 				if from, ok := use.X.(*ast.Ident); ok && slices.Contains(reads[packages[from.Name]], use.Sel.Name) {
 					imported := packages[from.Name]
-					found[imported+" "+place] = true
-					if !slices.Contains(limited[imported], place) {
+					found[imported][place]++
+					if limited[imported][place] == 0 {
 						t.Errorf("%s uses %s.%s: parse mail with ParseRawContent or ReadParts", place, from.Name, use.Sel.Name)
 					}
 				}
@@ -243,10 +244,10 @@ func TestEveryParseIsLimited(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for imported, names := range limited {
-		for _, place := range names {
-			if !found[imported+" "+place] {
-				t.Errorf("%s no longer reads parts with %s: remove it from the list", place, imported)
+	for imported, places := range limited {
+		for place, want := range places {
+			if got := found[imported][place]; got != want {
+				t.Errorf("%s reads parts with %s %d times, the list says %d: a new read needs its own limit", place, imported, got, want)
 			}
 		}
 	}
