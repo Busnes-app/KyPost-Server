@@ -73,7 +73,7 @@ func (s *Server) handleSnoozes(w http.ResponseWriter, r *http.Request) {
 	}
 	store, err := s.mailStateFor(r)
 	if err != nil {
-		http.Error(w, "failed to open user state", http.StatusInternalServerError)
+		writeOpenError(w, "user state", err)
 		return
 	}
 	rows, err := store.ListSnoozes()

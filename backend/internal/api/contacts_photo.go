@@ -66,7 +66,7 @@ func (s *Server) handleContactPhoto(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		http.Error(w, "failed to open contacts store", documentStatus(w, err, http.StatusInternalServerError))
+		writeOpenError(w, "contacts store", err)
 		return
 	}
 	ac, ok := authFromContext(r)

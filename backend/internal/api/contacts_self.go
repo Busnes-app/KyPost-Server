@@ -23,7 +23,7 @@ func (s *Server) handleContactSelf(w http.ResponseWriter, r *http.Request) {
 	}
 	store, err := s.contactsFor(r)
 	if err != nil {
-		http.Error(w, "failed to open contacts store", http.StatusInternalServerError)
+		writeOpenError(w, "contacts store", err)
 		return
 	}
 	uid := strings.TrimSpace(r.PathValue("id"))

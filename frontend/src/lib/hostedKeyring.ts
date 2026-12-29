@@ -45,6 +45,12 @@ const PENDING = "kypost-keyring-pending";
 const RESTARTED = "kypost-keyring-restarted";
 const ADDRESS_WAITS = 10;
 const ADDRESS_WAIT_MS = 2000;
+// A mailbox still being set up is asked for as long as that takes, less often after a minute.
+const MAILBOX_SLOW_AFTER_MS = 60_000;
+const MAILBOX_SLOW_WAIT_MS = 10_000;
+// The first write needs a sign-in at most 60 seconds old (the server's allowance), or a confirmation.
+const FRESH_WAIT_LIMIT_MS = 40_000;
+const SETUP_OWED = "Finish email encryption setup.";
 const WRAPPED = "mail-keyring";
 const RECOVERY = "mail-recovery";
 
@@ -52,7 +58,8 @@ const RECOVERY = "mail-recovery";
 export type KeyringScope = { issuer: string; orgId: string; userId: string; clientId: string };
 
 export type KeyringStatus =
-  | { status: "checking" }
+  // waiting: the server is still setting up this member's mailbox, and the page asks again by itself.
+  | { status: "checking"; waiting?: true }
   | { status: "ready" }
   // No key in this browser: the hosted member sees the locked screen and nothing is written.
   | { status: "locked"; code: KeyringErrorCode | "no_key" }
@@ -190,14 +197,17 @@ export async function bringUpHostedKeyring(scope: KeyringScope): Promise<void> {
       }
     }
     if (!record) return set({ status: "locked", code: "no_key" });
-    const boot = (await loadPGPSession()).bootstrap;
+    let boot = (await loadPGPSession()).bootstrap;
     if (!boot) throw new Error("bootstrap unavailable");
+    // A reload while the mailbox is being set up waits first: one restart is all there is.
+    if (!boot.hasIdentity && !fresh && boot.mailbox === "pending") boot = await waitForAddress(boot);
+    if (!boot) return;
     // No key yet: only the sign-in that just proved delivery may write one (the server's
     // 60-second allowance). A cached key without that restarts the handoff once.
-    if (!boot.hasIdentity && !fresh) return await restartOnce(scope, "Finish email encryption setup.");
+    if (!boot.hasIdentity && !fresh) return await restartOnce(scope, SETUP_OWED);
     // A key without v6 needs the normal step-up, which the retry button runs; never auto-run it on a reload.
-    if (boot.hasIdentity && !boot.publicKeyV6 && !fresh) return set({ status: "retry", message: "Finish email encryption setup." });
-    await ensureMailKey(scope, record);
+    if (boot.hasIdentity && !boot.publicKeyV6 && !fresh) return set({ status: "retry", message: SETUP_OWED });
+    await ensureMailKey(scope, record, fresh);
   } catch (e) {
     if (e instanceof KeyringError) return set({ status: "locked", code: e.code });
     // A failing first write restarts the sign-in once, then stops on the retry screen. Once an
@@ -290,11 +300,31 @@ let identityExists = false;
 type Snapshot = Pick<PGPBootstrap, "fingerprint" | "publicKey" | "pgpRevision" | "suggestedUserIDs" | "displayName">;
 
 /**
+ * Asks until the account has an address: as long as its mailbox is being set up, a short while
+ * for any other reason. Null: signed out meanwhile.
+ */
+async function waitForAddress(boot: PGPBootstrap): Promise<PGPBootstrap | null> {
+  const session = keyringDrops;
+  const began = Date.now();
+  for (let others = 0; !boot.hasIdentity && !boot.suggestedUserIDs[0]; ) {
+    if (boot.mailbox === "pending") set({ status: "checking", waiting: true });
+    else if (others++ >= ADDRESS_WAITS) break;
+    const slow = Date.now() - began > MAILBOX_SLOW_AFTER_MS;
+    await new Promise((r) => setTimeout(r, slow ? MAILBOX_SLOW_WAIT_MS : ADDRESS_WAIT_MS));
+    const next = session === keyringDrops ? (await loadPGPSession()).bootstrap : null;
+    if (session !== keyringDrops) return null;
+    boot = next ?? boot;
+  }
+  return boot;
+}
+
+/**
  * Both writes, in order, each only if still owed: the v4 identity under a keyring/1 `wrapped`,
  * then the v6 certificate and the address secret with a new keyring/1 envelope over the whole
  * ring as `wrapped` and `recoveryEnvelope`. Safe to run again after a failure; sets "ready" only after the pair.
+ * fresh: this page load's sign-in may write without a confirmation, for a short while.
  */
-export async function ensureMailKey(scope: KeyringScope, record: CachedKek): Promise<void> {
+export async function ensureMailKey(scope: KeyringScope, record: CachedKek, fresh = false): Promise<void> {
   let boot = (await loadPGPSession()).bootstrap;
   if (!boot) throw new Error("bootstrap unavailable");
   identityExists = boot.hasIdentity;
@@ -308,10 +338,12 @@ export async function ensureMailKey(scope: KeyringScope, record: CachedKek): Pro
     return addV6(scope, record, plaintext, boot);
   }
   // A mailbox still being set up has no address: wait before the write spends the allowance.
-  for (let i = 0; !boot.suggestedUserIDs[0] && i < ADDRESS_WAITS; i++) {
-    await new Promise((r) => setTimeout(r, ADDRESS_WAIT_MS));
-    boot = (await loadPGPSession()).bootstrap ?? boot;
-  }
+  const began = Date.now();
+  const pending = boot.mailbox === "pending";
+  boot = await waitForAddress(boot);
+  if (!boot) return;
+  if (boot.hasIdentity) return ensureMailKey(scope, record, fresh); // another tab or device was first
+  if (pending && (!fresh || Date.now() - began > FRESH_WAIT_LIMIT_MS)) return restartOnce(scope, SETUP_OWED);
   const [address, ...aliases] = boot.suggestedUserIDs;
   if (!address) throw new Error("Your mailbox address is not ready yet.");
   const v4 = await generateIdentity(boot.displayName, address, aliases);
@@ -396,7 +428,10 @@ export async function forgetHostedKeyring(): Promise<void> {
   await dropHostedKeyring().catch(() => {});
 }
 
+let keyringDrops = 0;
+
 async function dropHostedKeyring(): Promise<void> {
+  keyringDrops++;
   dropExportKey();
   setContactSession();
   dropAddressKeys();

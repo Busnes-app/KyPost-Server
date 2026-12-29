@@ -243,7 +243,8 @@ var (
 
 // mailAdmissionError keeps the administrator refusal distinct (403, see
 // refuseNativeAdministrator) and a fault apart (503): a phone told 401 would pair again and a
-// page would reload. Every other admission failure stays 401.
+// page would reload. Every other admission failure stays 401, except that a browser session whose
+// mailbox is not ready is told to ask again (resolveMailAuthContext).
 func mailAdmissionError(err error) error {
 	if errors.Is(err, sso.ErrNativeAdministrator) {
 		return err
@@ -776,6 +777,9 @@ func (s *Server) resolveMailAuthContext(r *http.Request) (AuthContext, error) {
 	}
 	if ok {
 		if _, _, err := s.nativeMailAssignment(r.Context(), ac.UserID); err != nil {
+			if errors.Is(err, sso.ErrNativeProvisioning) && !errors.Is(err, sso.ErrNativeUnavailable) {
+				return ac, err // the session is good: a 401 would only reload the page, again and again
+			}
 			return ac, mailAdmissionError(err)
 		}
 		return ac, nil

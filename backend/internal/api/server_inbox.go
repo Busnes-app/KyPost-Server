@@ -472,7 +472,7 @@ func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
 
 	cache, err := s.mailCacheFor(r)
 	if err != nil {
-		http.Error(w, "failed to open mail cache", http.StatusInternalServerError)
+		writeOpenError(w, "mail cache", err)
 		return
 	}
 
@@ -1340,7 +1340,7 @@ func (s *Server) handleInboxActions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if snoozeStore, err = s.mailStateFor(r); err != nil {
-			http.Error(w, "failed to open user state", http.StatusInternalServerError)
+			writeOpenError(w, "user state", err)
 			return
 		}
 	}

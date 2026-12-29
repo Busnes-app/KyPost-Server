@@ -142,7 +142,7 @@ func (s *Server) handlePGPDiscoverySuppressContact(w http.ResponseWriter, r *htt
 	}
 	store, err := s.userContactsStore(ac.UserID)
 	if err != nil {
-		http.Error(w, "failed to open contacts store", documentStatus(w, err, http.StatusInternalServerError))
+		writeOpenError(w, "contacts store", err)
 		return
 	}
 	c, found, err := store.Get(uid)

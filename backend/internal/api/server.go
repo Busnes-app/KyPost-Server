@@ -1721,7 +1721,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	s.cfgMu.RUnlock()
 	store, err := s.storeFor(r)
 	if err != nil {
-		http.Error(w, "failed to open user state", http.StatusInternalServerError)
+		writeOpenError(w, "user state", err)
 		return
 	}
 	processedSince := time.Now().UTC().Add(-1 * time.Hour)

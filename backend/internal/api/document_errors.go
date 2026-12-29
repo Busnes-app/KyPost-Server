@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
@@ -19,4 +20,20 @@ func documentStatus(w http.ResponseWriter, err error, fallback int) int {
 		return http.StatusRequestEntityTooLarge
 	}
 	return fallback
+}
+
+const mailboxRetryAfter = "2"
+
+// writeOpenError answers a person's store that could not be opened. While their mailbox is still
+// being set up, or cannot be checked right now, that is a 503 to ask again after.
+func writeOpenError(w http.ResponseWriter, store string, err error) {
+	switch {
+	case errors.Is(err, sso.ErrNativeUnavailable):
+		writeTryLater(w)
+	case errors.Is(err, sso.ErrNativeProvisioning):
+		w.Header().Set("Retry-After", mailboxRetryAfter)
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"code": "mailbox_pending", "error": "Your mailbox is not ready yet. Try again shortly."})
+	default:
+		http.Error(w, "failed to open "+store, documentStatus(w, err, http.StatusInternalServerError))
+	}
 }

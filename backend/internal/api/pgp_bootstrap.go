@@ -235,6 +235,9 @@ func (s *Server) accountAddresses(userID string) []string {
 	out := []string{}
 	if s.users != nil {
 		a, native, err := s.nativeMailAssignment(context.Background(), userID)
+		if errors.Is(err, sso.ErrNativeProvisioning) && !errors.Is(err, sso.ErrNativeUnavailable) {
+			return out // still being set up: the page asks again until it is ready
+		}
 		if err != nil {
 			s.logger.Error("failed to resolve native mailbox for account addresses", "user_id", userID, "error", err.Error())
 			return out

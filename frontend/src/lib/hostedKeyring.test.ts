@@ -319,6 +319,100 @@ describe("hosted keyring", () => {
     expect(calls.filter((c) => c.path === "/api/pgp/identity/client")).toHaveLength(1);
   });
 
+  // A mailbox still being set up, and the server's answers from then on.
+  function pendingMailbox() { user = { ...user, suggestedUserIDs: [], mailbox: "pending" }; }
+  function readyMailbox() { user = { ...user, suggestedUserIDs: ["member@example.test"], mailbox: "ready" }; }
+  const waiting = { status: "checking", waiting: true };
+  const settle = () => new Promise((r) => setImmediate(r));
+  const timers = () => vi.useFakeTimers({ toFake: ["setTimeout", "Date"] });
+  // The clock moves in the page's own steps, so that every answer is taken.
+  async function pass(ms: number) {
+    for (let t = 0; t < ms; t += 1000) { await vi.advanceTimersByTimeAsync(1000); await settle(); }
+  }
+
+  it("waits for a mailbox still being set up and goes on by itself", async () => {
+    const { mod } = await handoff();
+    pendingMailbox();
+    timers();
+    try {
+      const run = mod.bringUpHostedKeyring(SCOPE);
+      await vi.waitFor(() => expect(mod.keyringStatus()).toEqual(waiting));
+      await pass(30_000); // longer than for any other missing address
+      expect(mod.keyringStatus()).toEqual(waiting);
+      readyMailbox();
+      await pass(3000);
+      vi.useRealTimers();
+      await run;
+      expect(mod.keyringStatus()).toEqual({ status: "ready" });
+      expect(loc.replace).toHaveBeenCalledTimes(1); // the sign-in only
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("signs in again after a long wait instead of asking for a confirmation", async () => {
+    const { mod } = await handoff();
+    pendingMailbox();
+    timers();
+    try {
+      const run = mod.bringUpHostedKeyring(SCOPE);
+      await vi.waitFor(() => expect(mod.keyringStatus()).toEqual(waiting));
+      await pass(200_000);
+      expect(mod.keyringStatus()).toEqual(waiting);
+      expect(loc.replace).toHaveBeenCalledTimes(1);
+      readyMailbox();
+      await pass(11_000);
+      vi.useRealTimers();
+      await run;
+      expect(loc.replace).toHaveBeenCalledTimes(2);
+      expect(calls.some((c) => c.path === "/api/pgp/identity/client")).toBe(false);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("waits again after a reload, any number of times, and only then restarts the sign-in", async () => {
+    const first = await handoff();
+    await first.mod.bringUpHostedKeyring(SCOPE);
+    user = { ...user, hasIdentity: false, publicKeyV6: undefined, wrappedPrivateKey: "" };
+    loc.replace.mockClear();
+    pendingMailbox();
+    timers();
+    try {
+      for (let reload = 0; reload < 3; reload++) {
+        vi.resetModules();
+        const mod = await import("./hostedKeyring");
+        void mod.bringUpHostedKeyring(SCOPE);
+        await vi.waitFor(() => expect(mod.keyringStatus()).toEqual(waiting));
+        await pass(5000);
+        expect(loc.replace).not.toHaveBeenCalled();
+        if (reload === 2) break;
+        // The page that was left asks no more, and the browser keeps its key.
+        const kept = kekRecord;
+        await mod.forgetHostedKeyring();
+        kekRecord = kept;
+      }
+      readyMailbox();
+      await pass(3000);
+      vi.useRealTimers();
+      await vi.waitFor(() => expect(loc.replace).toHaveBeenCalledTimes(1));
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("stops waiting at a sign-out", async () => {
+    const { mod } = await handoff();
+    pendingMailbox();
+    timers();
+    try {
+      const run = mod.bringUpHostedKeyring(SCOPE);
+      await vi.waitFor(() => expect(mod.keyringStatus()).toEqual(waiting));
+      await mod.forgetHostedKeyring();
+      readyMailbox();
+      await pass(3000);
+      vi.useRealTimers();
+      await run;
+      expect(mod.keyringStatus()).toEqual({ status: "checking" });
+      expect(calls.some((c) => c.path === "/api/pgp/identity/client")).toBe(false);
+      expect(loc.replace).toHaveBeenCalledTimes(1);
+    } finally { vi.useRealTimers(); }
+  });
+
   it("restarts sign-in once when the first write itself fails, then stops on the retry screen", async () => {
     const { mod } = await handoff();
     failClient = true;

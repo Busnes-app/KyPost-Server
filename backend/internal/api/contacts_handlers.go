@@ -151,7 +151,7 @@ func (s *Server) suppressDiscoveryOnDelete(userID string, emails []string) {
 func (s *Server) handleContacts(w http.ResponseWriter, r *http.Request) {
 	store, err := s.contactsFor(r)
 	if err != nil {
-		http.Error(w, "failed to open contacts store", documentStatus(w, err, http.StatusInternalServerError))
+		writeOpenError(w, "contacts store", err)
 		return
 	}
 	switch r.Method {
@@ -206,7 +206,7 @@ func (s *Server) handleContacts(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleContactsDedupe(w http.ResponseWriter, r *http.Request) {
 	store, err := s.contactsFor(r)
 	if err != nil {
-		http.Error(w, "failed to open contacts store", documentStatus(w, err, http.StatusInternalServerError))
+		writeOpenError(w, "contacts store", err)
 		return
 	}
 	report, err := store.Dedupe()
@@ -222,7 +222,7 @@ func (s *Server) handleContactsDedupe(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleContactByID(w http.ResponseWriter, r *http.Request) {
 	store, err := s.contactsFor(r)
 	if err != nil {
-		http.Error(w, "failed to open contacts store", documentStatus(w, err, http.StatusInternalServerError))
+		writeOpenError(w, "contacts store", err)
 		return
 	}
 	uid := strings.TrimSpace(r.PathValue("id"))
@@ -338,7 +338,7 @@ func (s *Server) handleContactPGPKeyConfirm(w http.ResponseWriter, r *http.Reque
 	}
 	store, err := s.contactsFor(r)
 	if err != nil {
-		http.Error(w, "failed to open contacts store", documentStatus(w, err, http.StatusInternalServerError))
+		writeOpenError(w, "contacts store", err)
 		return
 	}
 	c, found, err := store.ConfirmPGPKey(r.PathValue("id"), req.Fingerprint)
@@ -359,7 +359,7 @@ func (s *Server) handleContactPGPKeyConfirm(w http.ResponseWriter, r *http.Reque
 func (s *Server) handleContactsBulkDelete(w http.ResponseWriter, r *http.Request) {
 	store, err := s.contactsFor(r)
 	if err != nil {
-		http.Error(w, "failed to open contacts store", documentStatus(w, err, http.StatusInternalServerError))
+		writeOpenError(w, "contacts store", err)
 		return
 	}
 
@@ -494,7 +494,7 @@ func (s *Server) handleContactsSync(w http.ResponseWriter, r *http.Request) {
 	}
 	store, err := s.userContactsStore(userID)
 	if err != nil {
-		http.Error(w, "failed to open contacts store", documentStatus(w, err, http.StatusInternalServerError))
+		writeOpenError(w, "contacts store", err)
 		return
 	}
 
