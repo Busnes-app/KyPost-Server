@@ -30,6 +30,7 @@ func Preview(body, mode string) string {
 		}
 		body = text
 	}
+	body = redactPickupLinkFragments(body)
 	// Stops at the last rune shown: most bodies are far longer than their preview.
 	var out strings.Builder
 	n, gap := 0, false

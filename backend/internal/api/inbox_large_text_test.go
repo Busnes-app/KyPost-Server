@@ -298,6 +298,9 @@ func TestLargeTextWhoseNumberNamesAnotherMessage(t *testing.T) {
 		"signed":    func(f *fakeMailClient) { f.bodies[2] = "after"; f.bodyPGPSignaturePayload = map[int]string{2: "armor"} },
 		"no text":   func(f *fakeMailClient) { f.bodies[2] = "" },
 		"too large": func(f *fakeMailClient) { f.bodyTooLarge = map[int]bool{2: true} },
+		"also large": func(f *fakeMailClient) {
+			f.bodies[2] = "after " + strings.Repeat("x", maxInboxTexts) // for no list
+		},
 	} {
 		for _, cursorSync := range []bool{true, false} {
 			fake := &fakeMailClient{overviews: inboxTestOverviews(3), bodies: map[int]string{1: "b", 2: large, 3: "b"}}
@@ -318,11 +321,13 @@ func TestLargeTextWhoseNumberNamesAnotherMessage(t *testing.T) {
 				if strings.Contains(e.Body+e.Preview, "before") {
 					t.Errorf("%s, cursor %v, round %d: shows the message before", name, cursorSync, round)
 				}
-				if e.PGPEncrypted != (name == "encrypted") || e.PGPSigned != (name == "signed") || (e.Body == "after") != (name == "signed") || e.BodyUnavailable != (name == "too large") {
+				if e.PGPEncrypted != (name == "encrypted") || e.PGPSigned != (name == "signed") || (e.Body == "after") != (name == "signed") || e.BodyUnavailable != (name == "too large" || name == "also large") {
+					e.Body = e.Body[:min(len(e.Body), 20)]
 					t.Errorf("%s, cursor %v, round %d: %+v", name, cursorSync, round, e)
 				}
 			}
-			if e := list(false); strings.Contains(e.Preview, "before") || e.PGPEncrypted != (name == "encrypted") {
+			if e := list(false); strings.Contains(e.Preview, "before") || e.PGPEncrypted != (name == "encrypted") ||
+				strings.HasPrefix(e.Preview, "after") != (name == "signed" || name == "also large") {
 				t.Errorf("%s, cursor %v, without texts: %+v", name, cursorSync, e)
 			}
 		}
@@ -349,14 +354,16 @@ func TestListSaysWhichMessagesHaveNoReadableText(t *testing.T) {
 	}
 }
 
-// Keywords alone larger than the cache may be: the folder is still read only once.
+// Keywords alone larger than the cache may be: the folder is still read only once, and a
+// label at their end still decides the tab.
 func TestFolderWithLongKeywordsIsReadOnce(t *testing.T) {
 	srv := newTestServer(t)
 	userID := testUserID(t, srv)
 	const messages = 250
+	label := collectAllowedKeywords(srv.userLabels(userID))[0]
 	fake := &fakeMailClient{overviews: inboxTestOverviews(messages), bodies: map[int]string{}}
 	for i := range fake.overviews {
-		fake.overviews[i].Keywords = []string{strings.Repeat("k", 70<<10)}
+		fake.overviews[i].Keywords = []string{strings.Repeat("k", 70<<10), label}
 		fake.bodies[fake.overviews[i].UID] = "text"
 	}
 	cache := testInboxCache(t)
@@ -364,8 +371,8 @@ func TestFolderWithLongKeywordsIsReadOnce(t *testing.T) {
 		rec := httptest.NewRecorder()
 		srv.serveInbox(rec, context.Background(), userID, fake, cache, config.Default(), "", messages, 0, true, false, true)
 		for _, e := range allEmails(decodeInboxResponse(t, rec)) {
-			if len(e.Keywords) != 1 || len(e.Keywords[0]) != 70<<10 {
-				t.Fatalf("message %s: keywords cut", e.MessageID)
+			if len(e.Keywords) != 2 || len(e.Keywords[0]) != 70<<10 || e.Label != label {
+				t.Fatalf("message %s: keywords cut, tab %q", e.MessageID, e.Label)
 			}
 		}
 	}

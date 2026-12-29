@@ -27,7 +27,7 @@ func (e *Entry) Warm() bool {
 
 // MarkLarge replaces the text by the mark and the preview a list shows.
 func (e *Entry) MarkLarge() {
-	e.Preview = redactPickupLinkFragments(Preview(e.Body, e.BodyMode))
+	e.Preview = Preview(e.Body, e.BodyMode)
 	e.Body, e.BodyLarge = "", true
 }
 

@@ -11,6 +11,8 @@ func TestPreview(t *testing.T) {
 		{"html drops style and tags", `<html><head><style>p{color:red}</style></head><body><p>Hello <span>there</span></p><script>evil()</script></body></html>`, "html", "Hello there"},
 		{"plain keeps angle-bracket address", "Mail <user@example.com>\r\nnext\tline", "plain", "Mail <user@example.com> next line"},
 		{"control characters become spaces", "a\x00b\x1bc", "plain", "a b c"},
+		{"one-time link keeps no key", "see https://mail.example.org/pickup/a?t=1#KEY now", "plain", "see https://mail.example.org/pickup/a?t=1#[redacted] now"},
+		{"nor in html, however it is written", `<p>https://mail.example.org/pickup/a&#35;KEY</p>`, "html", "https://mail.example.org/pickup/a#[redacted]"},
 		{"invalid UTF-8 dropped", "ok\xff\xfeok", "plain", "okok"},
 	}
 	for _, c := range cases {

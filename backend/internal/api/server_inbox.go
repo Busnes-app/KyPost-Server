@@ -68,9 +68,10 @@ type inboxEmail struct {
 	PGPSignerFingerprint string `json:"pgpSignerFingerprint,omitempty"`
 	PGPDecryptError      string `json:"pgpDecryptError,omitempty"`
 	// BodyUnavailable is set when the server holds the body but could not read it now or
-	// didn't get to it, and the row's PGP fields are unknown too, or when the text is too
-	// large for this answer. GET /api/mail/body has it in each of these cases. It is also set
-	// for a message that is too large to read or can't be read as mail; that route then says so.
+	// didn't get to it or the row is older than the list (woken from snooze), and the row's PGP
+	// fields are unknown too, or when the text is too large for this answer. GET /api/mail/body
+	// has it in each of these cases. It is also set for a message that is too large to read or
+	// can't be read as mail; that route then says so.
 	// BodyLost is set beside it when the body is gone for good.
 	BodyUnavailable bool `json:"bodyUnavailable,omitempty"`
 	BodyLost        bool `json:"bodyLost,omitempty"`
@@ -586,7 +587,8 @@ func (s *Server) fillLarge(ctx context.Context, userID string, mailClient imapad
 		c = s.classifyContent(userID, c.Sender, c)
 		e, size := &rows[at[uid]], mailcache.EncodedSize(c.Body)
 		e.HasAttachments = c.HasAttachments
-		other := c.PGPEncrypted || c.PGPSigned != e.PGPSigned || strings.TrimSpace(c.Body) == ""
+		other := c.PGPEncrypted || c.PGPSigned != e.PGPSigned || strings.TrimSpace(c.Body) == "" ||
+			mailcache.Preview(c.Body, c.BodyMode) != e.Preview
 		if other {
 			others = append(others, uid)
 			fillRow(e, c)
@@ -1066,6 +1068,8 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 			AtUTC:      e.AtUTC,
 			WokenAt:    e.WokenAt,
 			ChangeType: "new",
+			// Outside the window only the row was read.
+			BodyUnavailable: withBodies,
 		})
 	}
 	if !cursorSync {
