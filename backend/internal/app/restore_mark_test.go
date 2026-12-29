@@ -501,6 +501,15 @@ func TestNewConnectionsFindARestore(t *testing.T) {
 	if _, ended := starting.watch(ctx, st); !errors.As(ended(nil), new(restoredError)) {
 		t.Fatal("the start went on")
 	}
+	// A stop during the last look is no failure, but it hides no refusal.
+	stopped, stop := context.WithCancel(ctx)
+	stop()
+	if _, ended := starting.watch(stopped, st); !errors.As(ended(nil), new(restoredError)) {
+		t.Fatal("a stop hid the refusal")
+	}
+	if watched, ended := newRestoreGuard(g.objects).watch(stopped, st); watched.Err() == nil || ended(nil) != nil {
+		t.Fatal("a stop during the last look:", ended(nil))
+	}
 	// And without a connection that ended: the last look comes before anything is served.
 	dbbackend.CheckConnections(nil)
 	ck(newRestoreGuard(g.objects).accept(ctx, st))
