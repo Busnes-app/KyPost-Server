@@ -3,6 +3,7 @@ package imap
 import (
 	"bytes"
 	"errors"
+	"io"
 	"net/mail"
 	"regexp"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	goimap "github.com/BrianLeishman/go-imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/jhillyerd/enmime/v2"
+	"github.com/jhillyerd/enmime/v2/mediatype"
 )
 
 var ErrMalformedMIME = errors.New("mail MIME cannot be parsed; original mail retained")
@@ -174,11 +176,11 @@ func ParseLargeStoredContent(raw []byte) (ParsedContent, error) {
 // long as each name is certain to be right; else it guesses all. The guess compares each text
 // with every known character set, which was nearly all the work of a search.
 func readDeclared(raw []byte, options ...enmime.Option) (*enmime.Envelope, error) {
-	env, err := enmime.NewParser(append(options, enmime.DisableCharacterDetection(true))...).ReadEnvelope(bytes.NewReader(raw))
+	env, err := readEnvelope(bytes.NewReader(raw), append(options, enmime.DisableCharacterDetection(true))...)
 	if err != nil || env.Root == nil || env.Root.BreadthMatchFirst(charsetInDoubt) == nil {
 		return env, err
 	}
-	return enmime.NewParser(options...).ReadEnvelope(bytes.NewReader(raw))
+	return readEnvelope(bytes.NewReader(raw), options...)
 }
 
 // charsetInDoubt reports whether p is a text that names a character set, and is neither valid
@@ -209,12 +211,58 @@ func plainASCII(b []byte) bool {
 	return true
 }
 
+// maxMultiparts is how many multiparts one message may hold, nested or side by side. Mail has a
+// handful; a forwarded message counts as one part, whatever it holds.
+const maxMultiparts = 16
+
+var errMultiparts = errors.New("message has too many multiparts")
+
+// ReadParts is enmime's, and fails at more than maxMultiparts multiparts, which keeps a parse
+// bounded: enmime has no limit of its own before v2.6.0 (MaxMIMEDepth). Every parse of a
+// message goes through here.
+func ReadParts(raw io.Reader, options ...enmime.Option) (*enmime.Part, error) {
+	_, root, err := readParts(raw, options)
+	return root, err
+}
+
+func readParts(raw io.Reader, options []enmime.Option) (*enmime.Parser, *enmime.Part, error) {
+	reading, opened, last := true, 0, ""
+	limit := enmime.SetCustomParseMediaType(func(value string) (string, map[string]string, []string, error) {
+		kind, params, invalid, err := mediatype.Parse(value)
+		// enmime opens every part that names a boundary, whatever its type, and asks for the
+		// same header more than once in a row. A part with its parent's boundary holds nothing.
+		if boundary := params["boundary"]; reading && boundary != "" && boundary != last {
+			if last, opened = boundary, opened+1; opened > maxMultiparts {
+				return "", nil, nil, errMultiparts
+			}
+		}
+		return kind, params, invalid, err
+	})
+	parser := enmime.NewParser(append([]enmime.Option{limit}, options...)...)
+	root, err := parser.ReadParts(raw)
+	reading = false // the envelope asks for every header again
+	return parser, root, err
+}
+
+// readEnvelope is enmime.ReadEnvelope through readParts.
+func readEnvelope(raw io.Reader, options ...enmime.Option) (*enmime.Envelope, error) {
+	parser, root, err := readParts(raw, options)
+	if err != nil {
+		return nil, err
+	}
+	env, err := parser.EnvelopeFromPart(root)
+	if err != nil {
+		return nil, err
+	}
+	return env, env.GatherNestedErrors()
+}
+
 func parseRawContent(raw []byte, maxMIMEParts int) (ParsedContent, error) {
 	return parseContent(raw, func(raw []byte) (*enmime.Envelope, error) {
 		if maxMIMEParts <= 0 {
-			return enmime.ReadEnvelope(bytes.NewReader(raw))
+			return readEnvelope(bytes.NewReader(raw))
 		}
-		env, err := enmime.NewParser(enmime.MaxMIMEParts(maxMIMEParts)).ReadEnvelope(bytes.NewReader(raw))
+		env, err := readEnvelope(bytes.NewReader(raw), enmime.MaxMIMEParts(maxMIMEParts))
 		var tooMany *enmime.TooManyPartsError
 		if errors.As(err, &tooMany) {
 			return nil, ErrInlineParseLimit

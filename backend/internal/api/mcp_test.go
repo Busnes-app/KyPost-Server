@@ -888,25 +888,34 @@ func TestAgentSkillMatchesTheTools(t *testing.T) {
 
 func TestRawEncryptedFailsClosed(t *testing.T) {
 	armor := "-----BEGIN PGP MESSAGE-----\n\nwcBMA\n-----END PGP MESSAGE-----\n"
+	forwarded := func(n int, last string) string {
+		return "Content-Type: multipart/digest; boundary=b\n\n" + strings.Repeat("--b\nContent-Type: message/rfc822\n\nContent-Type: text/plain\n\nhi\n", n) +
+			"--b\nContent-Type: message/rfc822\n\nContent-Type: text/plain\n\n" + last + "\n--b--\n"
+	}
 	for name, c := range map[string]struct {
 		raw  string
 		want bool
 	}{
-		"plain":            {"Content-Type: text/plain\n\nhello\n", false},
-		"no content type":  {"Subject: x\n\nhello\n", false},
-		"html alternative": {"Content-Type: multipart/alternative; boundary=b\n\n--b\nContent-Type: text/plain\n\nhi\n--b\nContent-Type: text/html\n\n<p>hi</p>\n--b--\n", false},
-		"pgp/mime":         {"Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=b\n\n--b--\n", true},
-		"other encrypted":  {"Content-Type: multipart/encrypted; boundary=b\n\n--b--\n", true},
-		"s/mime":           {"Content-Type: application/x-pkcs7-mime; smime-type=enveloped-data\n\nAAAA\n", true},
-		"inline armor":     {"Content-Type: text/plain\n\n" + armor, true},
-		"base64 armor":     {"Content-Type: text/plain\nContent-Transfer-Encoding: base64\n\n" + base64.StdEncoding.EncodeToString([]byte(armor)) + "\n", true},
-		"qp armor":         {"Content-Type: text/plain\nContent-Transfer-Encoding: quoted-printable\n\n-----BEGIN PGP MESSAGE=\n-----\n", true},
-		"forwarded pgp":    {"Content-Type: multipart/mixed; boundary=b\n\n--b\nContent-Type: text/plain\n\nfwd\n--b\nContent-Type: message/rfc822\n\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=c\n\n--c--\n--b--\n", true},
-		"no boundary":      {"Content-Type: multipart/mixed\n\nhello\n", true},
-		"boundary missing": {"Content-Type: multipart/mixed; boundary=b\n\nno parts here\n", true},
-		"bad content type": {"Content-Type: text/plain; charset=\"\n\nhello\n", true},
-		"not a message":    {"\x00\x01", true},
-		"deep nesting":     {strings.Repeat("Content-Type: message/rfc822\n\n", 12) + "hi\n", true},
+		"plain":                     {"Content-Type: text/plain\n\nhello\n", false},
+		"no content type":           {"Subject: x\n\nhello\n", false},
+		"html alternative":          {"Content-Type: multipart/alternative; boundary=b\n\n--b\nContent-Type: text/plain\n\nhi\n--b\nContent-Type: text/html\n\n<p>hi</p>\n--b--\n", false},
+		"pgp/mime":                  {"Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=b\n\n--b--\n", true},
+		"other encrypted":           {"Content-Type: multipart/encrypted; boundary=b\n\n--b--\n", true},
+		"s/mime":                    {"Content-Type: application/x-pkcs7-mime; smime-type=enveloped-data\n\nAAAA\n", true},
+		"inline armor":              {"Content-Type: text/plain\n\n" + armor, true},
+		"base64 armor":              {"Content-Type: text/plain\nContent-Transfer-Encoding: base64\n\n" + base64.StdEncoding.EncodeToString([]byte(armor)) + "\n", true},
+		"qp armor":                  {"Content-Type: text/plain\nContent-Transfer-Encoding: quoted-printable\n\n-----BEGIN PGP MESSAGE=\n-----\n", true},
+		"forwarded pgp":             {"Content-Type: multipart/mixed; boundary=b\n\n--b\nContent-Type: text/plain\n\nfwd\n--b\nContent-Type: message/rfc822\n\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=c\n\n--c--\n--b--\n", true},
+		"no boundary":               {"Content-Type: multipart/mixed\n\nhello\n", true},
+		"boundary missing":          {"Content-Type: multipart/mixed; boundary=b\n\nno parts here\n", true},
+		"bad content type":          {"Content-Type: text/plain; charset=\"\n\nhello\n", true},
+		"not a message":             {"\x00\x01", true},
+		"forwards":                  {forwarded(100, "hi"), false},
+		"armor in the last forward": {forwarded(100, armor), true},
+		"nested forwards":           {strings.Repeat("Content-Type: message/rfc822\n\n", 8) + "Content-Type: text/plain\n\nhi\n", false},
+		"many forwards":             {"Content-Type: multipart/mixed; boundary=c\n\n" + strings.Repeat("--c\nContent-Type: message/rfc822\n\n"+forwarded(50, "hi")+"\n", 6) + "--c--\n", true},
+		"many multiparts":           {strings.Repeat("Content-Type: multipart/mixed; boundary=b\n\n--b\nContent-Type: multipart/mixed; boundary=c\n\n--c\n", 20), true},
+		"deep nesting":              {strings.Repeat("Content-Type: message/rfc822\n\n", 12) + "hi\n", true},
 	} {
 		if got := rawEncrypted([]byte(c.raw)); got != c.want {
 			t.Errorf("%s: rawEncrypted = %t, want %t", name, got, c.want)

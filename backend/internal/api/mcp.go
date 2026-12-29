@@ -792,28 +792,32 @@ const pgpArmor = "-----BEGIN PGP MESSAGE-----"
 // cannot parse or decode, an unknown charset included, and nesting past its
 // limits. Each message is decoded twice, once as the reader does (charset
 // detection on) and once by declared charsets alone, so neither decoding can
-// hide armor the other shows.
-func rawEncrypted(raw []byte) bool { return rawEncryptedAt(raw, 0) }
-
-var agentParsers = []*enmime.Parser{
-	enmime.NewParser(enmime.MaxMIMEParts(256)),
-	enmime.NewParser(enmime.MaxMIMEParts(256), enmime.DisableCharacterDetection(true)),
+// hide armor the other shows. An embedded message is the same bytes in both, so
+// only the first of them goes into it.
+func rawEncrypted(raw []byte) bool {
+	messages := maxAgentMessages
+	return rawEncryptedAt(raw, 0, &messages)
 }
 
-func rawEncryptedAt(raw []byte, depth int) bool {
-	if depth > 8 {
+// maxAgentMessages is how many messages, embedded ones included, one verdict decodes.
+const maxAgentMessages = 256
+
+func rawEncryptedAt(raw []byte, depth int, left *int) bool {
+	if *left--; *left < 0 || depth > 8 {
 		return true
 	}
-	for _, parser := range agentParsers {
-		root, err := parser.ReadParts(bytes.NewReader(raw))
-		if err != nil || partEncrypted(root, depth) {
+	for _, declared := range []bool{false, true} {
+		root, err := imapadapter.ReadParts(bytes.NewReader(raw), enmime.MaxMIMEParts(256), enmime.DisableCharacterDetection(declared))
+		embedded := func(raw []byte) bool { return !declared && rawEncryptedAt(raw, depth+1, left) }
+		if err != nil || partEncrypted(root, embedded) {
 			return true
 		}
 	}
 	return false
 }
 
-func partEncrypted(p *enmime.Part, depth int) bool {
+// partEncrypted asks embedded about each message/rfc822 part.
+func partEncrypted(p *enmime.Part, embedded func([]byte) bool) bool {
 	ct := p.Header.Get("Content-Type")
 	if _, _, err := mime.ParseMediaType(ct); ct != "" && err != nil {
 		return true
@@ -834,13 +838,13 @@ func partEncrypted(p *enmime.Part, depth int) bool {
 			return true
 		}
 		for c := p.FirstChild; c != nil; c = c.NextSibling {
-			if partEncrypted(c, depth) {
+			if partEncrypted(c, embedded) {
 				return true
 			}
 		}
 		return false
 	case p.ContentType == "message/rfc822":
-		return rawEncryptedAt(p.Content, depth+1)
+		return embedded(p.Content)
 	}
 	// Armor also counts as the agent would see it: HTML flattened, hidden characters dropped.
 	content, mode := string(p.Content), ""

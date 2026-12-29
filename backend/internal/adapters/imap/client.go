@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"os"
 	"slices"
@@ -20,6 +21,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/netguard"
 
 	goimap "github.com/BrianLeishman/go-imap"
+	"github.com/jhillyerd/enmime/v2"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 )
@@ -1479,6 +1481,7 @@ func init() {
 	goimap.MaxLiteralSize = maxIMAPLiteral
 	goimap.MaxLineSize = maxIMAPLine
 	goimap.MaxResponseSize = maxIMAPResponse
+	goimap.ReadEnvelope = func(r io.Reader) (*enmime.Envelope, error) { return readEnvelope(r) }
 }
 
 // Close tears down this client's IMAP connection, if it has opened one.
