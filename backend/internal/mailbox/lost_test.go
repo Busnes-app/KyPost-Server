@@ -166,14 +166,18 @@ func TestLossIsCountedWithLiveAccess(t *testing.T) {
 		return n
 	}
 	for name, step := range read {
+		checks := 1
+		if name == "search" {
+			checks = 2 // it asks once more before it answers
+		}
 		refuse, live = true, 0
 		_ = step() // the missing body is an error for some
-		if n := tries(); live != 1 || n != 0 {
+		if n := tries(); live != checks || n != 0 {
 			t.Errorf("%s: %d live checks, %d tries counted without access", name, live, n)
 		}
 		refuse = false
 		_ = step()
-		if n := tries(); live != 2 || n != 1 {
+		if n := tries(); live != 2*checks || n != 1 {
 			t.Errorf("%s: %d live checks, %d tries counted with access", name, live, n)
 		}
 		_, err := s.db.Exec("UPDATE bodies SET missing_since=0,missing_tries=0")
