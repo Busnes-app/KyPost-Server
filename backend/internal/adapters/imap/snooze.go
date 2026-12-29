@@ -110,7 +110,6 @@ func EachHeader(ctx context.Context, c Client, folder string, uids []int, fn fun
 	}
 	for _, uid := range uids {
 		if lines, ok := got[uid]; ok {
-			delete(got, uid)
 			fn(uid, lines)
 		}
 	}
