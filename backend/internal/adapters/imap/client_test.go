@@ -511,6 +511,36 @@ func TestAddressesKeepTheirOrder(t *testing.T) {
 	}
 }
 
+// Mail on another IMAP server takes its addresses from the ENVELOPE.
+func TestFetchedAddressesKeepTheirOrder(t *testing.T) {
+	quietRetries(t, 0)
+	server := newFakeIMAPServer(t, "/", true, []fakeFolder{{name: "INBOX"}})
+	const people = `(("Eve" NIL "e" "x.test")(NIL NIL "d" "x.test")(NIL NIL "c" "x.test")("Bob" NIL "b" "x.test")(NIL NIL "a" "x.test"))`
+	server.mu.Lock()
+	server.commandHook = func(tag, command string) (string, bool) {
+		ok := tag + " OK done\r\n"
+		switch {
+		case strings.HasPrefix(command, "UID SEARCH"):
+			return "* SEARCH 7\r\n" + ok, true
+		case strings.HasPrefix(command, "UID FETCH 7 "):
+			return `* 1 FETCH (UID 7 FLAGS () INTERNALDATE "02-Oct-2026 12:00:00 +0000" RFC822.SIZE 300 ENVELOPE ("Fri, 2 Oct 2026 12:00:00 +0000" "s" (("O" NIL "o" "x.test")) NIL NIL ` + people + " " + people + " " + people + ` NIL "<i@x.test>"))` + "\r\n" + ok, true
+		}
+		return "", false
+	}
+	server.mu.Unlock()
+	client := server.client("INBOX")
+	const want = `a@x.test, Bob <b@x.test>, c@x.test, d@x.test, Eve <e@x.test>`
+	for range 20 {
+		list, err := client.ListOverviews(t.Context(), "INBOX", 10)
+		if err != nil || len(list) != 1 {
+			t.Fatal(list, err)
+		}
+		if o := list[0]; o.SentTo != want || o.CC != want || o.BCC != want {
+			t.Fatalf("to %q, cc %q, bcc %q; want %q", o.SentTo, o.CC, o.BCC, want)
+		}
+	}
+}
+
 // A sender chooses the name in front of an address. Whatever is in it, the rendered value is one
 // quoted name and one address. addressText.test.ts reads the same values.
 func TestANameNeverHoldsAnAddressOfItsOwn(t *testing.T) {
