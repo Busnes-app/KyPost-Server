@@ -47,8 +47,8 @@ func (c *Client) MessageReferenceGeneration() string { return c.store.MessageRef
 const batchBytes = int64(192 << 20)
 const batchCount = 1000
 
-// unreadBytes is how much text ListUnreadInbox hands over at once, or one message. What
-// follows is there for the next call.
+// unreadBytes is how much text ListUnreadInbox hands over at once, or one message. The header
+// lines count too, which the caller may ask for next. What follows is there for the next call.
 const unreadBytes = 8 << 20
 
 // NewClient borrows the store; the caller owns its lifetime and closure.
@@ -448,6 +448,13 @@ func (c *Client) ListUnreadInbox(ctx context.Context, checkpoint string) ([]imap
 	for i, m := range messages {
 		o := nativeOverview(m)
 		raw, err := read(i, batchBytes-used)
+		header := int64(0)
+		if err == nil && !imapadapter.HeaderBlockExceeds(raw, imapadapter.MaxHeader) {
+			// A small message can have a header that takes as much as a large message.
+			if header = int64(imapadapter.HeaderRoom(raw)); header > largeOpen {
+				err = c.store.admitOpening(ctx, header)
+			}
+		}
 		p, size, err := parseStored(ctx, raw, err)
 		if denied := c.accessAfterWait(ctx); denied != nil {
 			return nil, checkpoint, denied
@@ -466,7 +473,7 @@ func (c *Client) ListUnreadInbox(ctx context.Context, checkpoint string) ([]imap
 		if err != nil && !tooLarge && !malformed && !busy {
 			return nil, checkpoint, err
 		}
-		kept += int64(len(p.Text) + len(p.HTML))
+		kept += int64(len(p.Text)+len(p.HTML)) + header
 		if !tooLarge && used+size > batchBytes || kept > unreadBytes && len(out) > 0 {
 			break
 		}

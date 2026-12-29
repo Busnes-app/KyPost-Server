@@ -232,6 +232,21 @@ func plainASCII(b []byte) bool {
 // MaxHeader is the largest header a message may have.
 const MaxHeader = 1 << 20
 
+// HeaderLineRoom is about what a header line takes beside its text once it is kept on its own.
+const HeaderLineRoom = 64
+
+// HeaderRoom is about what the header lines of raw take once each is kept on its own.
+func HeaderRoom(raw []byte) (n int) {
+	for len(raw) > 0 {
+		line, rest, _ := bytes.Cut(raw, []byte("\n"))
+		if len(bytes.TrimSuffix(line, []byte("\r"))) == 0 {
+			break
+		}
+		n, raw = n+len(line)+HeaderLineRoom, rest
+	}
+	return n
+}
+
 // largeContent is the size above which a parse avoids what takes many times a message's size.
 const largeContent = 1 << 20
 

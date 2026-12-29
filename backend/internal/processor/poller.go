@@ -1179,7 +1179,7 @@ func (p *Poller) passMailbox(u users.User, mailboxID string, imapConfigModTime t
 	for {
 		mailCache := p.warmMailCache(u.ID, a, messages)
 		headersNeeded, headersErr := p.loadBatchHeaders(ctx, &uc, messages) // reads the same messages again
-		mailbox.Opened(ctx, textBytes(messages))
+		mailbox.Opened(ctx, keptBytes(messages, uc.headers))
 		res.add(p.processBatch(ctx, uc, messages, mailCache, headersNeeded, headersErr))
 		mailbox.Opened(ctx, 0)
 		fetched += len(messages)
@@ -1535,10 +1535,17 @@ func (r *tickResult) deferFrom(msgs []imapadapter.Message) {
 	}
 }
 
-// textBytes is what the texts of messages take.
-func textBytes(messages []imapadapter.Message) (n int) {
+// keptBytes is what the texts and headers of a page take while it is handled.
+func keptBytes(messages []imapadapter.Message, headers map[int]map[string][]string) (n int) {
 	for _, m := range messages {
 		n += len(m.Body) + len(m.BodyHTML)
+	}
+	for _, header := range headers {
+		for _, values := range header {
+			for _, v := range values {
+				n += len(v) + imapadapter.HeaderLineRoom
+			}
+		}
 	}
 	return n
 }
@@ -1601,7 +1608,7 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 		}
 		return true
 	}
-	kept := textBytes(messages)
+	kept := keptBytes(messages, uc.headers)
 	for i, msg := range messages {
 		mailbox.Opened(ctx, kept)
 		seen, err := uc.store.Seen(msg.ID)

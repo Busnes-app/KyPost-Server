@@ -353,3 +353,46 @@ func TestTickGoesOnBehindBusyMessages(t *testing.T) {
 		t.Fatalf("%d large messages are in the cache", n)
 	}
 }
+
+// A pass keeps the headers of its page for the rules, so a page of long ones is short, and a large
+// message gives back all but them.
+func TestPagesOfLongHeadersAreShort(t *testing.T) {
+	owner := mailbox.Owner{Issuer: "https://identity.example.test", Subject: "tick-sub", Mailbox: "tick"}
+	store, err := mailbox.Open(filepath.Join(t.TempDir(), "mailbox"), owner, mailbox.Limits{MessageBytes: 8 << 20, PayloadBytes: 40 << 20, Records: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	client, err := mailbox.NewClient(store, "alice@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, u := newTickTestPoller(t, client)
+	const count, lines = 4, imapadapter.MaxHeader / 5
+	raw := "From: bob@example.com\r\nTo: alice@example.com\r\nSubject: new\r\n" + strings.Repeat("X:\r\n", lines) + "\r\ntext\r\n"
+	for i := range count {
+		if _, err := store.Import(t.Context(), mailbox.Receipt{Gateway: "maddy", Delivery: strconv.Itoa(i), Sender: "bob@example.com", Recipients: []mailbox.Recipient{{Address: "alice@example.com", Generation: 1}}}, strings.NewReader(raw)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, done := mailbox.Passing(t.Context())
+	defer done()
+	uc := userCtx{id: u.ID, mail: client, rules: []rules.Rule{{Name: "x", Enabled: true, Match: rules.MatchGroup{Op: "anyof", Conditions: []rules.Condition{{Field: "header", Header: "X", Comparator: "is", Value: "yes"}}}, Actions: []rules.Action{{Type: "spam"}}}}}
+	checkpoint := ""
+	for i := range count {
+		messages, next, err := client.ListUnreadInbox(ctx, checkpoint)
+		if err != nil || len(messages) != 1 || messages[0].ParseError {
+			t.Fatalf("page %d: %d messages, %v", i, len(messages), err)
+		}
+		if _, err := p.loadBatchHeaders(ctx, &uc, messages); err != nil {
+			t.Fatal(err)
+		}
+		if kept := keptBytes(messages, uc.headers); kept < lines*imapadapter.HeaderLineRoom || kept > imapadapter.HeaderRoom([]byte(raw)) {
+			t.Fatalf("page %d keeps %d bytes", i, kept)
+		}
+		checkpoint = next
+	}
+	if messages, _, err := client.ListUnreadInbox(ctx, checkpoint); err != nil || len(messages) != 0 {
+		t.Fatalf("after the last page: %d messages, %v", len(messages), err)
+	}
+}

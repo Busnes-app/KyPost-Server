@@ -585,6 +585,14 @@ func TestUnreadMailComesInParts(t *testing.T) {
 	unread(t.Context(), 0, ids[0]) // alone, although it is over the limit
 	unread(t.Context(), ids[0], ids[1], ids[2])
 	unread(t.Context(), ids[2], ids[3])
+	// A pass keeps the headers of its page, and many short lines take many times their size.
+	lines := func(n int) string { return "Subject: lines\r\n" + strings.Repeat("X:\n", n) + "\r\ntext" }
+	fits := unreadBytes / (2 + imapadapter.HeaderLineRoom)
+	for i, n := range []int{fits / 2, fits / 3, fits / 2, 0} {
+		ids = append(ids, importClient(t, s, "lines"+strconv.Itoa(i), []byte("From: bob@example.test\r\nTo: alice@example.test\r\n"+lines(n))))
+	}
+	unread(t.Context(), ids[3], ids[4], ids[5])
+	unread(t.Context(), ids[5], ids[6], ids[7])
 
 	small := importClient(t, s, "small", testRaw)
 	large := importClient(t, s, "large", textMail(3<<20))
@@ -593,7 +601,7 @@ func TestUnreadMailComesInParts(t *testing.T) {
 	must(t, openBytes.Acquire(t.Context(), openBytesMax))
 	busy := func(ctx context.Context) {
 		t.Helper()
-		got, next, err := c.ListUnreadInbox(ctx, strconv.Itoa(ids[3]))
+		got, next, err := c.ListUnreadInbox(ctx, strconv.Itoa(ids[7]))
 		if err != nil || len(got) != 3 || next != strconv.Itoa(last) {
 			t.Fatalf("beside a message without memory: %d messages up to %s, %v", len(got), next, err)
 		}
@@ -620,6 +628,12 @@ func TestUnreadMailComesInParts(t *testing.T) {
 	ctx, done = Opening(t.Context())
 	if fields, err := c.FetchHeaderFields(ctx, "", []int{small, large, last}, "Subject"); !errors.Is(err, imapadapter.ErrOpenBusy) || fields != nil {
 		t.Fatalf("headers for a request: %v, %v", fields, err)
+	}
+	done()
+	ctx, done = Passing(t.Context())
+	got, next, err := c.ListUnreadInbox(ctx, strconv.Itoa(ids[5]))
+	if err != nil || len(got) < 2 || !got[0].Busy || got[1].Busy || next != strconv.Itoa(last) {
+		t.Fatalf("a header there is no memory for: %d messages up to %s, %v", len(got), next, err)
 	}
 	done()
 	openBytes.Release(openBytesMax)
