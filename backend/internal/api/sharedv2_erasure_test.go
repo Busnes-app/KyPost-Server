@@ -102,6 +102,13 @@ func TestSharedMemberErasure(t *testing.T) {
 	p := passing(t, x.purgeFixture)
 	p.pass(t, "moved@example.test", x.other.ID, x.a.ID)
 	p.pass(t, "held@example.test", x.a.ID, x.other.ID)
+	masked, colleagues := seedMasked(x.orgFixture, x.other), seedMasked(x.orgFixture, x.a)
+	maskedRows := func(m orgMember) int64 {
+		return x.e.Int(t, `SELECT count(*) FROM kypost_user_state.masked_addresses WHERE scope_id = $1`, m.ID)
+	}
+	if maskedRows(x.other) != 1 {
+		t.Fatal("the member's masked address is not in the table")
+	}
 	// Provisioning cut short: a primary mailbox and its scope, whose account was never made.
 	const early = "early"
 	if _, err := x.e.Super.Exec(t.Context(), `INSERT INTO kypost_mail.mailboxes (org_id, mailbox_id, issuer, subject, status, message_bytes_limit, payload_bytes_limit, records_limit, namespace_token, ref_gen_token, created_at)
@@ -134,6 +141,15 @@ func TestSharedMemberErasure(t *testing.T) {
 	}
 	if a, ok := after["held@example.test"]; ok || !p.tombstoned(t, "held@example.test") {
 		t.Errorf("the member's address: %+v", a)
+	}
+	if a, ok := after[masked]; ok || !p.tombstoned(t, masked) || maskedRows(x.other) != 0 {
+		t.Errorf("the member's masked address: %+v, %d rows", a, maskedRows(x.other))
+	}
+	if _, err := x.srv.ssoLifecycle.AddNativeAlias(t.Context(), x.srv.stateDir, x.a.ID, masked); err == nil {
+		t.Error("the member's masked address was given out again")
+	}
+	if a := after[colleagues]; a.State != "active" || maskedRows(x.a) != 1 {
+		t.Errorf("the colleague's masked address: %+v, %d rows", a, maskedRows(x.a))
 	}
 }
 

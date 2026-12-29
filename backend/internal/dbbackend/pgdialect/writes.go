@@ -31,6 +31,8 @@ const (
 	KeyLookupOrg
 	// After SendOrg: a send locks its organisation, then the new domain it comes from.
 	NewDomainSends
+	// After MaskedOrg: the count of masked addresses made by all organisations.
+	MaskedPlatform
 )
 
 // WriteKey uses PostgreSQL's two-int key space, disjoint from LockKeys.

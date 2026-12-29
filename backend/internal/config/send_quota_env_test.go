@@ -124,3 +124,21 @@ func TestExternalCellReserve(t *testing.T) {
 		t.Fatal(a, b)
 	}
 }
+
+func TestMaskedCreationsPerHourSetting(t *testing.T) {
+	v := MaskedCreationsPerHour
+	t.Setenv(v.Key, "")
+	if n, err := v.Get(); err != nil || n != 500 {
+		t.Fatal(n, err)
+	}
+	for _, bad := range []string{"0", "-1", "1000001", "many"} {
+		t.Setenv(v.Key, bad)
+		if err := CheckEnv(); err == nil || !strings.Contains(err.Error(), v.Key) {
+			t.Fatal(bad, err)
+		}
+	}
+	t.Setenv(v.Key, "25")
+	if n, err := v.Get(); err != nil || n != 25 {
+		t.Fatal(n, err)
+	}
+}

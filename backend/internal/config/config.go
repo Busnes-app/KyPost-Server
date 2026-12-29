@@ -106,6 +106,9 @@ var (
 	SendRecipientsPerDay = IntEnv{"KYPOST_SEND_RECIPIENTS_PER_DAY", 0, 1, 10_000_000}
 	// Operator-only cell aggregate, never an org/user or HTTP setting.
 	ExternalCellRecipientsPerDay = IntEnv{"KYPOST_EXTERNAL_CELL_RECIPIENTS_PER_DAY", 500, 1, 10_000_000}
+	// Operator-only: masked addresses all organisations together may make in any hour
+	// (tenancy.Gate.AdmitMaskedCreation), a fifth of it by one of them.
+	MaskedCreationsPerHour = IntEnv{"KYPOST_MASKED_CREATIONS_PER_HOUR", 500, 1, 1_000_000}
 )
 
 const HostedRecipientLimit = 100
@@ -299,7 +302,7 @@ func SendingGatewayPins() ([]string, error) {
 // processes refuse the same bad value at startup instead of defaulting.
 func CheckEnv() error {
 	var bad []string
-	for _, e := range []IntEnv{WebPort, SMTPPort, PoWMaxNumber, UnhealthyRestartSeconds, ClassifyConcurrency, ClassifyPaceMS, ReceivingConcurrency, ReceivingIPConcurrency, ReceivingRatePerMinute, ReceivingIPRatePerMinute, SendMessagesPerHour, SendRecipientsPerDay, ExternalCellRecipientsPerDay} {
+	for _, e := range []IntEnv{WebPort, SMTPPort, PoWMaxNumber, UnhealthyRestartSeconds, ClassifyConcurrency, ClassifyPaceMS, ReceivingConcurrency, ReceivingIPConcurrency, ReceivingRatePerMinute, ReceivingIPRatePerMinute, SendMessagesPerHour, SendRecipientsPerDay, ExternalCellRecipientsPerDay, MaskedCreationsPerHour} {
 		if _, err := e.Get(); err != nil {
 			bad = append(bad, err.Error())
 		}
@@ -436,7 +439,16 @@ type UserSettings struct {
 	RefusedNames    []string `yaml:"refusedNames,omitempty" json:"-"`
 	// MaskedAddresses are the user's own masked and disposable addresses,
 	// never removed: a deleted one stays here and reserved in the ledger.
+	//
+	// On the shared_v2 layout they live in a table (state.MaskedAddresses). MaskedInTable says
+	// "look there", and maskedKept is this document's own list as it was at the move, which
+	// every write keeps (EncodeUserSettings) and nobody reads once the table counts.
+	// Loading fills MaskedAddresses from the table, without the notes: only the pages that
+	// show or change addresses need those. maskedUnread marks settings read without the table.
 	MaskedAddresses []MaskedAddress `yaml:"maskedAddresses,omitempty" json:"-"`
+	MaskedInTable   bool            `yaml:"maskedInTable,omitempty" json:"-"`
+	maskedKept      []MaskedAddress
+	maskedUnread    bool
 	// PendingNotices are change notices written with the change and not yet
 	// in the user's inbox; coalesced to one per setting kind (newest change
 	// time). The poller delivers and removes them, retrying for up to 7 days.
@@ -497,6 +509,9 @@ func (m MaskedAddress) Live(now time.Time) bool {
 // recipient: a refused plus tag, or a masked address that is not Live.
 func (s UserSettings) RefusesAddress(address string, tagged bool, now time.Time) bool {
 	if tagged && s.RefusePlusAddresses {
+		return true
+	}
+	if s.maskedUnread { // a caller's mistake: which addresses are paused isn't known
 		return true
 	}
 	for _, m := range s.MaskedAddresses {
@@ -701,8 +716,11 @@ func UserSettingsPath(configDir, userID string) string {
 // Callers that only read labels should use this rather than LoadUserSettings,
 // so a pre-existing account gets its list the first time anything asks —
 // there is no separate migration step to run or to forget.
+//
+// It never asks the masked address table, which would cost each inbox list and each poll a
+// round trip: the result's masked addresses are not to be used.
 func LoadUserLabelSettings(path string, house Config) (UserSettings, error) {
-	s, err := LoadUserSettings(path)
+	s, err := readUserSettings(context.Background(), vol.OpenDocument(path))
 	if err != nil {
 		return UserSettings{}, err
 	}
@@ -723,7 +741,7 @@ func LoadUserLabelSettings(path string, house Config) (UserSettings, error) {
 		SeedDefaultLabels(&s)
 		return s, err
 	}
-	return LoadUserSettings(path)
+	return readUserSettings(context.Background(), vol.OpenDocument(path))
 }
 
 // LoadUserSettings reads a per-user settings file, returning defaults if it
@@ -733,14 +751,54 @@ func LoadUserSettings(path string) (UserSettings, error) {
 }
 
 func LoadUserSettingsContext(ctx context.Context, path string) (UserSettings, error) {
-	return loadUserSettingsContext(ctx, vol.OpenDocument(path))
+	s, err := readUserSettings(ctx, vol.OpenDocument(path))
+	if err != nil || !s.MaskedInTable {
+		return s, err
+	}
+	if maskedTable == nil {
+		return UserSettings{}, errors.New("masked addresses are in a table this process can't read")
+	}
+	list, moved, err := maskedTable(ctx, filepath.Base(filepath.Dir(path)))
+	if err != nil {
+		return UserSettings{}, fmt.Errorf("masked addresses: %w", err)
+	}
+	if !moved { // stopped between the document's mark and the rows: the document still counts
+		list = s.maskedKept
+	}
+	s.MaskedAddresses, s.maskedUnread = slices.Clone(list), false
+	return s, nil
 }
 
-func loadUserSettings(doc *vol.Document) (UserSettings, error) {
-	return loadUserSettingsContext(context.Background(), doc)
+// maskedTable reads a user's masked addresses from their table, without notes; moved is false
+// while the user's settings document still holds them. Package state sets it (this package
+// can't import it).
+var maskedTable func(ctx context.Context, userID string) (list []MaskedAddress, moved bool, err error)
+
+// SetMaskedTable installs the reader of the masked address table. Only for package state's init.
+func SetMaskedTable(read func(ctx context.Context, userID string) ([]MaskedAddress, bool, error)) {
+	maskedTable = read
 }
 
-func loadUserSettingsContext(ctx context.Context, doc *vol.Document) (UserSettings, error) {
+// KeptMasked is the settings document's own list of masked addresses.
+func (s UserSettings) KeptMasked() []MaskedAddress {
+	if s.MaskedInTable {
+		return slices.Clone(s.maskedKept)
+	}
+	return slices.Clone(s.MaskedAddresses)
+}
+
+// MarkMaskedInTable makes the document say that the table holds the masked addresses, and
+// reports whether that is new, so must be saved.
+func (s *UserSettings) MarkMaskedInTable() bool {
+	if s.MaskedInTable {
+		return false
+	}
+	s.maskedKept, s.MaskedInTable = slices.Clone(s.MaskedAddresses), true
+	return true
+}
+
+// readUserSettings reads the document alone (UserSettings.MaskedAddresses).
+func readUserSettings(ctx context.Context, doc *vol.Document) (UserSettings, error) {
 	b, err := doc.ReadContext(ctx)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -751,12 +809,25 @@ func loadUserSettingsContext(ctx context.Context, doc *vol.Document) (UserSettin
 	return DecodeUserSettings(b)
 }
 
+// EncodeUserSettings is the one way user settings become a document: the list of an account
+// whose masked addresses are in the table stays as it was at the move.
+func EncodeUserSettings(s UserSettings) ([]byte, error) {
+	if s.MaskedInTable {
+		s.MaskedAddresses = s.maskedKept
+	}
+	return yaml.Marshal(s)
+}
+
 // DecodeUserSettings parses raw YAML user settings bytes into a normalized
-// UserSettings value, applying the same defaults as LoadUserSettings.
+// UserSettings value, applying the same defaults as LoadUserSettings. It doesn't ask the masked
+// address table: a caller that needs those addresses uses LoadUserSettings.
 func DecodeUserSettings(b []byte) (UserSettings, error) {
 	s := DefaultUserSettings()
 	if err := yaml.Unmarshal(b, &s); err != nil {
 		return UserSettings{}, err
+	}
+	if s.MaskedInTable {
+		s.maskedKept, s.MaskedAddresses, s.maskedUnread = s.MaskedAddresses, nil, true
 	}
 	if s.Notifications.Keywords == nil {
 		s.Notifications.Keywords = []string{}
@@ -780,12 +851,13 @@ func DecodeUserSettings(b []byte) (UserSettings, error) {
 }
 
 // LoadUserSettingsForSave is LoadUserSettings with a save that, in table mode, refuses
-// (vol.ErrStale) settings changed since this load. File mode writes as SaveUserSettings.
+// (vol.ErrStale) settings changed since this load. File mode writes as SaveUserSettings. It
+// reads the document alone: masked addresses in the table are the caller's to load.
 func LoadUserSettingsForSave(path string) (UserSettings, func(UserSettings) error, error) {
 	doc := vol.OpenDocument(path)
-	settings, err := loadUserSettings(doc)
+	settings, err := readUserSettings(context.Background(), doc)
 	return settings, func(s UserSettings) error {
-		b, err := yaml.Marshal(s)
+		b, err := EncodeUserSettings(s)
 		if err != nil {
 			return err
 		}
@@ -802,7 +874,7 @@ func LockUserSettings(ctx context.Context, path string) (context.Context, func()
 }
 
 func SaveUserSettings(path string, s UserSettings) error {
-	b, err := yaml.Marshal(s)
+	b, err := EncodeUserSettings(s)
 	if err != nil {
 		return err
 	}
@@ -888,7 +960,7 @@ func updateUserSettings(ctx context.Context, doc *vol.Document, path string, mod
 		if err := mutate(&settings); err != nil {
 			return err
 		}
-		body, err = yaml.Marshal(settings)
+		body, err = EncodeUserSettings(settings)
 		if err != nil {
 			return err
 		}

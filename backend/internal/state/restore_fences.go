@@ -87,6 +87,8 @@ var RestoredMeta = map[string]string{
 	"ai_credits_exhausted": "kept", "ai_credits_exhausted_at": "kept", "checkpoint": "kept", "checkpoint_held_since": "kept", "daemon_health": "kept",
 	"external_cell_budget_alert": "kept", "external_cell_budget_seeded": "kept", "last_cleanup_at": "kept", "last_poll_tick": "kept", "recipient_keys_unread_at": "kept", "lost_bodies": "kept",
 	"ollama_update_notified_version": "kept", "server_update_notified_version": "kept", "pull_seq": "kept", "sorter_generation": "kept",
+	// Goes with the account's rows, which the same dump holds.
+	"masked_addresses_moved": "kept",
 	// The browser push keys' scope stays with the push keys; every target is removed.
 	"push_auth_scope": "kept", "push_auth_scrub_pending": "kept", "push_auth_swept_at": "kept", "push_auth_checked_at": "kept", "push_auth_rewritten_at": "kept",
 }

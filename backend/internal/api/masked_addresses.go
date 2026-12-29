@@ -217,6 +217,11 @@ func (s *Server) maskedGate(w http.ResponseWriter, r *http.Request) (userID, mai
 // fn may change the ledger, with the context it is given). save persists st. Mail flows only while both the
 // record is live and the ledger address active, so fn closes the record before
 // the ledger and opens it after: a crash between the two leaves mail refused.
+//
+// On the shared_v2 layout st's masked addresses come from their table and save writes only
+// them, back into it. An account's own list moves there on the first call that finds one or
+// saves: first the settings say so, then the rows and their mark follow in one transaction,
+// so at any stop between the two exactly one of them counts.
 func (s *Server) withMaskedSettings(ctx context.Context, userID string, fn func(ctx context.Context, st *config.UserSettings, save func() error) error) error {
 	s.maskedIdle.Delete(userID)
 	path := s.userSettingsPath(userID)
@@ -232,7 +237,57 @@ func (s *Server) withMaskedSettings(ctx context.Context, userID string, fn func(
 	if err != nil {
 		return err
 	}
-	return fn(ctx, &st, func() error { return save(st) })
+	store, err := s.userStore(userID)
+	if err != nil {
+		return err
+	}
+	if !store.Shared() {
+		return fn(ctx, &st, func() error { return save(st) })
+	}
+	move := func(ctx context.Context) error {
+		if st.MarkMaskedInTable() {
+			if err := save(st); err != nil {
+				return err
+			}
+		}
+		return store.MoveMaskedAddresses(ctx, st.KeptMasked())
+	}
+	// Read even when the settings don't name the table: an older release may have rewritten them.
+	list, moved, err := store.MaskedAddresses(ctx)
+	if err != nil {
+		return err
+	}
+	counts := st.MaskedInTable && moved // whether the table counts for this account
+	if !counts && (moved || len(st.KeptMasked()) > 0) {
+		if err := move(ctx); err != nil {
+			return err
+		}
+		if list, counts, err = store.MaskedAddresses(ctx); err != nil {
+			return err
+		}
+	}
+	if counts {
+		st.MaskedAddresses = list
+	}
+	before := slices.Clone(st.MaskedAddresses)
+	return fn(ctx, &st, func() error {
+		ctx := context.WithoutCancel(ctx) // as a save of the settings: fn has begun to act
+		if !counts {
+			// An account without any until now: its settings keep an empty list.
+			next := st.MaskedAddresses
+			st.MaskedAddresses = nil
+			err := move(ctx)
+			if st.MaskedAddresses = next; err != nil {
+				return err
+			}
+			counts = true
+		}
+		if err := store.SaveMaskedAddresses(ctx, before, st.MaskedAddresses); err != nil {
+			return err
+		}
+		before = slices.Clone(st.MaskedAddresses)
+		return nil
+	})
 }
 
 // maskedClose reserves address in the ledger unless it already is, the
@@ -341,6 +396,17 @@ func (s *Server) writeAddresses(w http.ResponseWriter, r *http.Request, userID s
 		http.Error(w, "address settings unreadable", http.StatusServiceUnavailable)
 		return
 	}
+	if st.MaskedInTable { // again, with the notes
+		list, moved, err := store.MaskedAddresses(r.Context())
+		if err != nil {
+			http.Error(w, "address settings unreadable", http.StatusServiceUnavailable)
+			return
+		}
+		if !moved {
+			list = st.KeptMasked()
+		}
+		st.MaskedAddresses = list
+	}
 	now := time.Now()
 	view := addressesView{PlusAddressing: !st.RefusePlusAddresses, MaskedDomains: domains, Masked: []config.MaskedAddress{}, MaskedLimit: caps.live, MaskedPerDay: caps.perDay, MaskedOrgPerDay: caps.orgPerDay, AddressKeys: store.Shared(), MembersCantMail: s.multiTenant() && !store.Shared()}
 	for _, m := range st.MaskedAddresses {
@@ -396,6 +462,14 @@ func (s *Server) answerMasked(w http.ResponseWriter, userID, action string, err 
 		return false
 	}
 	result = "refused"
+	// Without the person or organization: how often the hourly limits refuse, for operators.
+	if platform := errors.Is(err, tenancy.ErrMaskedPlatform); platform || errors.Is(err, tenancy.ErrMaskedOrgHour) {
+		scope := "organization"
+		if platform {
+			scope = "platform"
+		}
+		s.logger.Warn("masked address hourly limit reached", "detail", scope)
+	}
 	if writeNameRefusal(w, err) {
 		return true
 	}
@@ -404,7 +478,7 @@ func (s *Server) answerMasked(w http.ResponseWriter, userID, action string, err 
 		http.Error(w, err.Error(), http.StatusBadRequest)
 	case errors.Is(err, errMaskedUnknown):
 		http.Error(w, err.Error(), http.StatusNotFound)
-	case errors.Is(err, errMaskedLimit), errors.Is(err, errMaskedRate), errors.Is(err, tenancy.ErrMaskedOrgQuota):
+	case errors.Is(err, errMaskedLimit), errors.Is(err, errMaskedRate), errors.Is(err, tenancy.ErrMaskedOrgQuota), errors.Is(err, tenancy.ErrMaskedOrgHour), errors.Is(err, tenancy.ErrMaskedPlatform):
 		http.Error(w, err.Error(), http.StatusTooManyRequests)
 	case errors.Is(err, state.ErrAddressKeyRate), errors.Is(err, state.ErrAddressKeyLimit):
 		http.Error(w, "too many new address keys; try again tomorrow", http.StatusTooManyRequests)

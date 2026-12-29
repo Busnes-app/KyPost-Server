@@ -50,7 +50,7 @@ func TestRequestRoundTrips(t *testing.T) {
 	count := func(byte) { trips.Add(1) }
 	dbbackend.SetURLsForTest(t, relayDatabase(t, e.RoleURL("kypost_system"), count), relayDatabase(t, e.RoleURL("kypost"), count))
 	runSharedCell(t, e, func(d runDeps, deliver func(users.User, string), members []users.User) {
-		paid := suitedir.Org{ID: "1a2b3c4d-0000-4000-8000-000000000001", Status: suitedir.OrgActive, Revision: 2, Enabled: true, Quotas: json.RawMessage(`{}`), HomeRegion: "test-1"}
+		paid := suitedir.Org{ID: "1a2b3c4d-0000-4000-8000-000000000001", Status: suitedir.OrgActive, Revision: 2, Enabled: true, Quotas: json.RawMessage(`{}`), HomeRegion: "test-1", MemberSendPerHour: 60, MemberRecipientsPerDay: 1000}
 		if err := tenancy.ApplyOrg(t.Context(), d.tenancy, paid, time.Now(), tenancy.ExternalSend{State: "plan", PerHour: 30, Since: time.Now().Add(-30 * 24 * time.Hour).Unix()}); err != nil {
 			t.Fatal(err)
 		}
@@ -143,41 +143,54 @@ func TestRequestRoundTrips(t *testing.T) {
 			}
 		}
 		const page = "/api/inbox?limit=500&bodies=0&preview=1&since=0&version="
-		for _, c := range []struct {
-			name, method, path, body string
-			budget                   int64
-		}{
-			{"the inbox list", http.MethodGet, "/api/inbox", "", 18},
-			{"the unchanged inbox", http.MethodGet, page, "", 15},
-			{"opening a message", http.MethodGet, "/api/mail/body?messageId=" + url.QueryEscape(id), "", 14},
-			{"sending", http.MethodPost, "/api/mail/send", `{"to":"friend@example.org","subject":"hi","body":"hi","mode":"plain"}`, 245}, // with the delivery behind it: 226 to 241
-		} {
-			for range 12 { // every connection of the pools prepares the request's statements
-				do(c.method, c.path, c.body)
-			}
-			if c.name == "the unchanged inbox" {
-				var list struct{ Version string }
-				if err := json.Unmarshal([]byte(do(c.method, c.path, "")), &list); err != nil || list.Version == "" {
-					t.Fatalf("the list names no version: %v", err)
+		// measure runs each request and holds it to its budget and extra.
+		measure := func(suffix string, extra int64) {
+			t.Helper()
+			for _, c := range []struct {
+				name, method, path, body string
+				budget                   int64
+			}{
+				{"the inbox list", http.MethodGet, "/api/inbox", "", 18},
+				{"the unchanged inbox", http.MethodGet, page, "", 15},
+				{"opening a message", http.MethodGet, "/api/mail/body?messageId=" + url.QueryEscape(id), "", 14},
+				{"sending", http.MethodPost, "/api/mail/send", `{"to":"friend@example.org","subject":"hi","body":"hi","mode":"plain"}`, 245}, // with the delivery behind it: 226 to 241
+			} {
+				c.name, c.budget = c.name+suffix, c.budget+extra
+				warm := 12 // every connection of the pools prepares the request's statements
+				if suffix != "" && c.method == http.MethodPost {
+					warm = 6 // which they have by now; an account sends 30 messages an hour
 				}
-				c.path += list.Version
-				if answer := strings.TrimSpace(do(c.method, c.path, "")); answer != `{"unchanged":true,"version":"`+list.Version+`"}` {
-					t.Fatalf("nothing changed: %s", answer)
+				for range warm {
+					do(c.method, c.path, c.body)
 				}
-			}
-			var took []int64
-			for range 5 {
-				before := quiet()
-				do(c.method, c.path, c.body)
-				took = append(took, quiet()-before)
-			}
-			t.Logf("%s: %d round trips", c.name, took)
-			// The median: some of the five may meet a connection that has yet to prepare a statement.
-			slices.Sort(took)
-			if took[2] > c.budget {
-				t.Errorf("%s takes %d round trips, more than %d", c.name, took[2], c.budget)
+				if c.path == page {
+					var list struct{ Version string }
+					if err := json.Unmarshal([]byte(do(c.method, c.path, "")), &list); err != nil || list.Version == "" {
+						t.Fatalf("the list names no version: %v", err)
+					}
+					c.path += list.Version
+					if answer := strings.TrimSpace(do(c.method, c.path, "")); answer != `{"unchanged":true,"version":"`+list.Version+`"}` {
+						t.Fatalf("nothing changed: %s", answer)
+					}
+				}
+				var took []int64
+				for range 5 {
+					before := quiet()
+					do(c.method, c.path, c.body)
+					took = append(took, quiet()-before)
+				}
+				t.Logf("%s: %d round trips", c.name, took)
+				// The median: some of the five may meet a connection that has yet to prepare a statement.
+				slices.Sort(took)
+				if took[2] > c.budget {
+					t.Errorf("%s takes %d round trips, more than %d", c.name, took[2], c.budget)
+				}
 			}
 		}
+		measure("", 0)
+		// A member with masked addresses: their table is one more read wherever the settings are.
+		moveMasked(t, members[0], config.MaskedAddress{Address: "calm.otter.qabcdef@example.test", State: "active", CreatedAt: 1})
+		measure(" with masked addresses", 0)
 		// The version of a list stands for all of it: whatever the page shows, a change to it
 		// answers with the whole list, once, and a request that never sent one is told of none.
 		if answer := do(http.MethodGet, "/api/inbox?limit=500&bodies=0&preview=1&since=0", ""); strings.Contains(answer, `"version"`) || strings.Contains(answer, `"unchanged"`) {
@@ -445,4 +458,24 @@ func acceptingRelay(t *testing.T) int {
 		}
 	}()
 	return listener.Addr().(*net.TCPAddr).Port
+}
+
+// moveMasked gives m masked addresses in their table, as a first creation does.
+func moveMasked(t *testing.T, m users.User, list ...config.MaskedAddress) {
+	t.Helper()
+	st, save, err := config.LoadUserSettingsForSave(filepath.Join(config.UserDir(config.ConfigDir(), m.ID), "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	box, err := state.OpenShared(t.Context(), m.OrgID, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer box.Close()
+	if st.MarkMaskedInTable() {
+		err = save(st)
+	}
+	if err = errors.Join(err, box.MoveMaskedAddresses(t.Context(), list)); err != nil {
+		t.Fatal(err)
+	}
 }

@@ -161,6 +161,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON
 TO kypost;
 -- A record of an address key never changes, only whether it is published.
 GRANT SELECT, INSERT, DELETE, UPDATE (published) ON kypost_user_state.address_keys TO kypost;
+-- Only a masked address's note and state change. DELETE is for one the ledger refused.
+GRANT SELECT, INSERT, DELETE, UPDATE (note, state, changed_at) ON kypost_user_state.masked_addresses TO kypost;
 GRANT SELECT, INSERT, UPDATE ON
     kypost_mail.mailbox_dirty, kypost_mail.incoming_replacements, kypost_mail.imported, kypost_mail.receipts,
     kypost_mail.message_junk_links, kypost_mail.message_junk_fences

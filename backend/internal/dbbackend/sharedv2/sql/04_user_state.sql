@@ -274,3 +274,20 @@ CREATE TABLE IF NOT EXISTS kypost_user_state.address_keys (
     FOREIGN KEY (org_id, scope_id) REFERENCES kypost_user_state.scopes (org_id, scope_id) ON DELETE RESTRICT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS address_keys_published ON kypost_user_state.address_keys (org_id, scope_id, address) WHERE published;
+
+-- An account's own masked and disposable addresses. The sealed settings held them before; the
+-- account's scope_meta row 'masked_addresses_moved' says that these rows count now. A row stays
+-- when its address is deleted. note is sealed under the organization's key. changed_at is 0 for
+-- a row as it was moved, else when it was made or last changed (docs/OPERATIONS.md counts them).
+CREATE TABLE IF NOT EXISTS kypost_user_state.masked_addresses (
+    org_id     TEXT   NOT NULL,
+    scope_id   TEXT   NOT NULL,
+    address    TEXT   NOT NULL,
+    note       BYTEA  NOT NULL DEFAULT ''::BYTEA,
+    state      TEXT   NOT NULL CHECK (state IN ('active', 'paused', 'deleted')),
+    created_at BIGINT NOT NULL,
+    expires_at BIGINT NOT NULL DEFAULT 0,
+    changed_at BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (org_id, scope_id, address),
+    FOREIGN KEY (org_id, scope_id) REFERENCES kypost_user_state.scopes (org_id, scope_id) ON DELETE RESTRICT
+);
