@@ -780,7 +780,12 @@ func TestAuthoritySubjectView(t *testing.T) {
 			}
 		}
 	}
-	if err := ssotest.DamageAuthority(f.config, "INSERT INTO release_floors (key, value) VALUES (?, ?)", directoryKey(nativeIssuer, "one"), `{"revision":5,"active":false}`); err != nil {
+	pg, err := onPostgres(ssotest.AuthorityPath(f.config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	floorRow := pgRow(pg, "release_floors", []any{directoryKey(nativeIssuer, "one"), `{"revision":5,"active":false}`})
+	if err := ssotest.DamageAuthority(f.config, "INSERT INTO release_floors (key, value) VALUES (?, ?)", floorRow...); err != nil {
 		t.Fatal(err)
 	}
 	for range 2 { // on Postgres the second read of a connection takes one round trip
