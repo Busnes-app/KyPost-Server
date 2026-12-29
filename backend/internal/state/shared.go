@@ -167,14 +167,18 @@ type pgMeta struct {
 	s   *Store
 }
 
-func (m pgMeta) get(key string) (string, error) {
+func (m pgMeta) get(key string) (string, error) { return m.s.sharedMeta(m.ctx, m.tx, key) }
+
+// sharedMeta reads one meta key with r's one query.
+func (s *Store) sharedMeta(ctx context.Context, r dbbackend.Reader, key string) (string, error) {
 	var v string
 	if col, ok := scopeColumns[key]; ok {
-		return v, m.tx.QueryRow(m.ctx, `SELECT COALESCE(`+col+`, '') FROM kypost_user_state.scopes WHERE org_id = $1 AND scope_id = $2`,
-			m.s.org(), m.s.sid()).Scan(&v)
+		err := r.QueryRow(ctx, `SELECT COALESCE(`+col+`, '') FROM kypost_user_state.scopes WHERE org_id = $1 AND scope_id = $2`,
+			s.org(), s.sid()).Scan(&v)
+		return v, err
 	}
-	err := m.tx.QueryRow(m.ctx, `SELECT value FROM kypost_user_state.scope_meta WHERE org_id = $1 AND scope_id = $2 AND key = $3`,
-		m.s.org(), m.s.sid(), key).Scan(&v)
+	err := r.QueryRow(ctx, `SELECT value FROM kypost_user_state.scope_meta WHERE org_id = $1 AND scope_id = $2 AND key = $3`,
+		s.org(), s.sid(), key).Scan(&v)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", nil
 	}
@@ -214,6 +218,13 @@ func (s *Store) metaTx(write bool, fn func(metaRW) error) error {
 
 // metaGet reads one meta key on either layout.
 func (s *Store) metaGet(key string) (v string, err error) {
+	if s.shared != nil {
+		err = s.readOne(context.Background(), func(ctx context.Context, r dbbackend.Reader) error {
+			v, err = s.sharedMeta(ctx, r, key)
+			return err
+		})
+		return v, err
+	}
 	err = s.metaTx(false, func(m metaRW) error { v, err = m.get(key); return err })
 	return v, err
 }

@@ -27,10 +27,12 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
@@ -130,16 +132,28 @@ func TestRequestRoundTrips(t *testing.T) {
 				id = m.MessageID
 			}
 		}
+		const page = "/api/inbox?limit=500&bodies=0&preview=1&since=0&version="
 		for _, c := range []struct {
 			name, method, path, body string
 			budget                   int64
 		}{
-			{"the inbox list", http.MethodGet, "/api/inbox", "", 22},
-			{"opening a message", http.MethodGet, "/api/mail/body?messageId=" + url.QueryEscape(id), "", 18},
+			{"the inbox list", http.MethodGet, "/api/inbox", "", 18},
+			{"the unchanged inbox", http.MethodGet, page, "", 13},
+			{"opening a message", http.MethodGet, "/api/mail/body?messageId=" + url.QueryEscape(id), "", 14},
 			{"sending", http.MethodPost, "/api/mail/send", `{"to":"friend@example.org","subject":"hi","body":"hi","mode":"plain"}`, 245}, // with the delivery behind it: 226 to 241
 		} {
 			for range 12 { // every connection of the pools prepares the request's statements
 				do(c.method, c.path, c.body)
+			}
+			if c.name == "the unchanged inbox" {
+				var list struct{ Version string }
+				if err := json.Unmarshal([]byte(do(c.method, c.path, "")), &list); err != nil || list.Version == "" {
+					t.Fatalf("the list names no version: %v", err)
+				}
+				c.path += list.Version
+				if answer := strings.TrimSpace(do(c.method, c.path, "")); answer != `{"unchanged":true,"version":"`+list.Version+`"}` {
+					t.Fatalf("nothing changed: %s", answer)
+				}
 			}
 			var took []int64
 			for range 5 {
@@ -154,11 +168,111 @@ func TestRequestRoundTrips(t *testing.T) {
 				t.Errorf("%s takes %d round trips, more than %d", c.name, took[3], c.budget)
 			}
 		}
+		// The version of a list stands for all of it: whatever the page shows, a change to it
+		// answers with the whole list, once, and a request that never sent one is told of none.
+		if answer := do(http.MethodGet, "/api/inbox?limit=500&bodies=0&preview=1&since=0", ""); strings.Contains(answer, `"version"`) || strings.Contains(answer, `"unchanged"`) {
+			t.Errorf("an older client is answered %.200s", answer)
+		}
+		type list struct {
+			Version   string
+			Unchanged bool
+			Tabs      []string
+			ByTab     map[string][]struct{ MessageID, Subject, Status, WokenAt string }
+		}
+		version := ""
+		poll := func() (l list, raw string) {
+			t.Helper()
+			raw = do(http.MethodGet, page+version, "")
+			if err := json.Unmarshal([]byte(raw), &l); err != nil {
+				t.Fatal(err)
+			}
+			return l, raw
+		}
+		settle := func(what string) {
+			t.Helper()
+			for range 5 {
+				l, raw := poll()
+				if l.Unchanged {
+					return
+				}
+				if l.Version == "" {
+					t.Fatalf("%s: a list without a version: %.300s", what, raw)
+				}
+				version = l.Version
+			}
+			t.Fatalf("%s: the list never settles", what)
+		}
+		settle("at first")
+		changed := func(what, shows string, change func()) {
+			t.Helper()
+			change()
+			if l, raw := poll(); l.Unchanged || len(l.Tabs) == 0 || !strings.Contains(raw, shows) {
+				t.Errorf("%s is not shown: %.600s", what, raw)
+			}
+			settle(what)
+		}
+		act := func(body string) func() {
+			return func() {
+				t.Helper()
+				if answer := do(http.MethodPost, "/api/inbox/actions", body); !strings.Contains(answer, `"failed":[]`) {
+					t.Fatal(answer)
+				}
+			}
+		}
+		of := func(id string) string { return `"messageIds":["` + id + `"]` }
+		changed("new mail", "a late message", func() { deliver(members[0], "a late message") })
+		changed("a read message", `"status":"read"`, act(`{"action":"read",`+of(id)+`}`))
+		changed("a flag", `"tabs"`, act(`{"action":"flag",`+of(id)+`}`))
+		changed("a label", `Holidays`, act(`{"action":"label","keyword":"Holidays",`+of(id)+`}`))
+		changed("a new list of labels", `"Suppliers"`, func() {
+			do(http.MethodPut, "/api/labels/preferences", `{"allowlist":["Suppliers"]}`)
+		})
+		changed("a contact", `"tabs"`, func() {
+			book, err := contacts.New(config.UserDir(config.StateDir(), members[0].ID))
+			if err == nil {
+				_, err = book.Upsert(contacts.Contact{FormattedName: "A Friend"})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+		box, err := state.OpenShared(t.Context(), members[0].OrgID, members[0].ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer box.Close()
+		numeric := id[strings.LastIndex(id, ":")+1:]
+		changed("a snooze that woke", `"wokenAt":"2026-06-01T10:00:00Z"`, func() {
+			if err := errors.Join(box.Snooze("snoozed-1", 1), box.MarkWoken("snoozed-1", numeric, time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC).Unix())); err != nil {
+				t.Fatal(err)
+			}
+		})
+		version = ""
+		full, _ := poll()
+		late := ""
+		for _, mails := range full.ByTab {
+			for _, m := range mails {
+				if m.Subject == "a late message" {
+					late = m.MessageID
+				}
+			}
+		}
+		settle("before the last change")
+		changed("a message gone", `"tabs"`, act(`{"action":"archive",`+of(late)+`}`))
+		// Another request, another list: a version belongs to the one it was given for.
+		for _, other := range []string{"/api/inbox?limit=100&bodies=0&preview=1&since=0&version=", "/api/inbox?limit=500&preview=1&since=0&version=", "/api/inbox?limit=500&bodies=0&since=0&version=", page + version + "x&unused="} {
+			if answer := do(http.MethodGet, other+version, ""); strings.Contains(answer, `"unchanged"`) {
+				t.Errorf("%s: %s", other, answer)
+			}
+		}
+		if answer := do(http.MethodGet, page+version+"&mailbox=Archive", ""); strings.Contains(answer, `"unchanged"`) {
+			t.Errorf("another folder: %s", answer)
+		}
 		// What a request keeps ends with it: with every store and client warm, the very next
 		// request sees a changed role, a disabled account and a sign-out.
 		next := func(what string, want ...int) {
 			t.Helper()
-			for _, path := range []string{"/api/inbox", "/api/mail/body?messageId=" + url.QueryEscape(id)} {
+			for _, path := range []string{"/api/inbox", page + version, "/api/mail/body?messageId=" + url.QueryEscape(id)} {
 				if code, answer := ask(http.MethodGet, path, ""); !slices.Contains(want, code) {
 					t.Errorf("%s: %s answers %d %s, want %v", what, path, code, answer, want)
 				}

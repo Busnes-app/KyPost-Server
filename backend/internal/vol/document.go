@@ -1,6 +1,7 @@
 package vol
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -339,17 +340,78 @@ func (d *Document) Version() (revision int64, table bool, err error) {
 }
 
 // TableRevision checks for changes without reading the body or granting access to it.
-// Callers must still use Read to load and validate changed content.
-func (d *Document) TableRevision(ctx context.Context) (revision int64, table bool, err error) {
+// Callers must still use Read to load and validate changed content. The same query fills in
+// the revisions of also, documents of the same table (TableRevisions).
+func (d *Document) TableRevision(ctx context.Context, also ...*tableRevision) (revision int64, table bool, err error) {
 	t, ok := d.volume.(*Table)
 	if !ok {
 		return d.Version()
 	}
-	if err := CheckPath(d.path); err != nil {
+	all := append([]*tableRevision{{root: t.root, path: d.path}}, also...)
+	where, args := make([]string, len(all)), make([]any, 0, 2*len(all))
+	for i, r := range all {
+		if err := CheckPath(r.path); err != nil {
+			return 0, true, err
+		}
+		where[i] = `(root = ? AND path = ?)`
+		args = append(args, r.root, r.path)
+	}
+	rows, err := t.db.QueryContext(ctx, `SELECT root, path, revision FROM documents WHERE `+strings.Join(where, " OR "), args...)
+	if err != nil {
 		return 0, true, err
 	}
-	err = t.db.QueryRowContext(ctx, `SELECT revision FROM documents WHERE root = ? AND path = ?`, t.root, d.path).Scan(&revision)
-	return revision, true, err
+	defer rows.Close()
+	for rows.Next() {
+		var got tableRevision
+		if err := rows.Scan(&got.root, &got.path, &got.revision); err != nil {
+			return 0, true, err
+		}
+		for _, r := range all {
+			if r.root == got.root && r.path == got.path {
+				r.revision = got.revision
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, true, err
+	}
+	if all[0].revision == 0 { // revisions start at 1
+		return 0, true, sql.ErrNoRows
+	}
+	return all[0].revision, true, nil
+}
+
+// tableRevision is one document of a table and, once read, its revision.
+type tableRevision struct {
+	root, path string
+	revision   int64
+}
+
+// TableRevisions is TableRevision for several documents in one query, 0 for one that does not
+// exist. table is false unless every path lies in one documents table.
+func TableRevisions(ctx context.Context, paths ...string) (revisions []int64, table bool, err error) {
+	var first *Document
+	revisions = make([]int64, len(paths))
+	also := make([]*tableRevision, len(paths))
+	for i, path := range paths {
+		d := OpenDocument(path)
+		t, ok := d.volume.(*Table)
+		if !ok || (first != nil && t.db != first.volume.(*Table).db) {
+			return nil, false, nil
+		}
+		first = cmp.Or(first, d)
+		also[i] = &tableRevision{root: t.root, path: d.path}
+	}
+	if first == nil {
+		return revisions, false, nil
+	}
+	if _, _, err := first.TableRevision(ctx, also...); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, true, err
+	}
+	for i, r := range also {
+		revisions[i] = r.revision
+	}
+	return revisions, true, nil
 }
 
 // Update runs a store's complete read-modify-write callback, retrying a stale CAS.

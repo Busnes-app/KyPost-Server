@@ -30,10 +30,12 @@ const resolveLoginQ = `SELECT org_id, scope_id FROM kypost_volumes.sys_resolve_l
 //
 // hint is the account as the caller last read it: its sign-in identity
 // selects the subject fence and is resolved (sys_resolve_login) to the scope
-// to bind, which must be (hint.OrgID, userID). Under the lifecycle and
-// subject fences the live account, authority and mailbox rows are then
-// validated as the legacy path does before ROLLBACK; a hint that no longer
-// matches them fails closed. AdmitOpenMailbox calls it, serving shared_v2.
+// to bind, which must be (hint.OrgID, userID). The live account, authority and
+// mailbox rows are read under the lifecycle and subject fences, which the
+// ROLLBACK behind them ends in the same round trip, and then validated as the
+// legacy path does; a hint that no longer matches them fails closed. The
+// admission is used after the fences are gone on either path. AdmitOpenMailbox
+// calls it, serving shared_v2.
 func (s *LifecycleStore) admitOpenMailboxShared(ctx context.Context, stateRoot, issuer string, hint users.User, mailboxID string) (NativeAssignment, error) {
 	userID := hint.ID
 	if s.offline || mailboxID != userID || issuer == "" || !fsutil.SafePathComponent(userID) || hint.SSOSub == "" || state.HasHeldFence(ctx) {
@@ -132,6 +134,7 @@ func (s *LifecycleStore) admitOpenMailboxShared(ctx context.Context, stateRoot, 
 		b2.Queue(resolveLoginQ, hint.SSOIssuer, hint.SSOSub, string(dbbackend.ScopeState), scopeExp, scopeProof)
 		b2.Queue(rootMeta.volAuthQ, NativeRestoreHoldFile, NativeDomainsFile, prepRelPath, issuer, userID)
 		b2.Queue(`SELECT status, mail_source FROM kypost_user_state.scopes WHERE org_id = $1 AND scope_id = $2`, org, userID)
+		b2.Queue(`ROLLBACK`)
 		br2 := c.SendBatch(ctx, &b2)
 		defer br2.Close()
 
@@ -181,8 +184,9 @@ func (s *LifecycleStore) admitOpenMailboxShared(ctx context.Context, stateRoot, 
 		if err := br2.Close(); err != nil {
 			return err
 		}
+		open = false
 
-		// 3. Validate under the fences, as the legacy path does.
+		// 3. Validate what was read under the fences.
 		if vals == nil {
 			return users.ErrNotFound
 		}
@@ -255,10 +259,6 @@ func (s *LifecycleStore) admitOpenMailboxShared(ctx context.Context, stateRoot, 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if _, err := c.Exec(ctx, `ROLLBACK`); err != nil {
-			return err
-		}
-		open = false
 		admitted = a
 		return nil
 	})

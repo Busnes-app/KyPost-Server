@@ -300,6 +300,12 @@ func (s *Server) userSettingsPath(userID string) string {
 // answer than "this account still has the defaults" for a read that only feeds
 // the inbox tab scaffold.
 func (s *Server) userLabels(userID string) config.UserLabelSettings {
+	labels, _ := s.readUserLabels(userID)
+	return labels
+}
+
+// readUserLabels is userLabels that also says whether they could be read.
+func (s *Server) readUserLabels(userID string) (labels config.UserLabelSettings, ok bool) {
 	s.cfgMu.RLock()
 	house := s.cfg
 	s.cfgMu.RUnlock()
@@ -308,9 +314,8 @@ func (s *Server) userLabels(userID string) config.UserLabelSettings {
 	if err != nil {
 		s.logger.Error("failed to read label settings; falling back to the house list",
 			"user_id", userID, "error", err.Error())
-		return settings.Labels
 	}
-	return settings.Labels
+	return settings.Labels, err == nil
 }
 
 // userCardDAVAuthPath is where the user's app-specific CardDAV password hash

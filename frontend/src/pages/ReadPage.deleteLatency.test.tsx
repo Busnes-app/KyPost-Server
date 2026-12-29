@@ -133,6 +133,43 @@ describe("the inbox list syncs by cursor instead of refetching the window", () =
     expect(inboxUrls()[inboxUrls().length - 1]).toContain("since=100");
   });
 
+  it("keeps the list on an unchanged answer, and asks for all of it after a change made here", async () => {
+    getJSON.mockImplementation((url: string) => {
+      if (url.startsWith("/api/inbox?")) {
+        if (url.includes("version=v1")) return Promise.resolve({ unchanged: true, version: "v1" });
+        return Promise.resolve({ tabs: ["Primary"], byTab: { Primary: [keeper, doomed] }, delta: false, cursor: 0, version: "v1" });
+      }
+      if (url.startsWith("/api/labels")) return Promise.resolve({ configured: [], imap: [] });
+      return Promise.resolve({});
+    });
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter>
+        <ReadPage />
+      </MemoryRouter>
+    );
+    await screen.findByText("Delete This");
+    expect(inboxUrls()[0]).toMatch(/&version=$/);
+    await user.click(screen.getByLabelText("Select email Keep This"));
+
+    document.dispatchEvent(new Event("visibilitychange"));
+    await waitFor(() => expect(inboxUrls().length).toBe(2));
+    expect(inboxUrls()[1]).toContain("version=v1");
+    expect(await screen.findByText("Delete This")).toBeDefined();
+    expect(screen.getByText("Keep This")).toBeDefined();
+    expect((screen.getByLabelText("Select email Keep This") as HTMLInputElement).checked).toBe(true);
+    await user.click(screen.getByLabelText("Select email Keep This"));
+
+    // The unchanged answer leaves the version in place: the next poll is as small.
+    document.dispatchEvent(new Event("visibilitychange"));
+    await waitFor(() => expect(inboxUrls().length).toBe(3));
+    expect(inboxUrls()[2]).toContain("version=v1");
+
+    await selectAndDelete(user);
+    await waitFor(() => expect(inboxUrls().length).toBe(4));
+    expect(inboxUrls()[3]).toMatch(/&version=$/);
+  });
+
   it("prunes rows the delta reports as removed and keeps the ones it does not mention", async () => {
     let loads = 0;
     getJSON.mockImplementation((url: string) => {

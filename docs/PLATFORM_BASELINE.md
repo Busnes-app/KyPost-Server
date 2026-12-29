@@ -453,6 +453,20 @@ has for that row. It works with `bodies=0`. It is absent on rows the server has
 no body for: `changeType:"updated"` delta rows (keep your stored preview),
 `before=` pages, search results, and any encrypted message (including one the server decrypted). Render it as text, never markup.
 
+**Nothing changed (`version=`).** Send `version=` (empty the first time) with
+the list request. An answer that can be compared later carries an opaque
+`version`; send it back with the next request for the same list. While nothing
+the list shows has changed, the answer is only
+`{"unchanged": true, "version": "..."}`: keep the list you have. Any other answer
+is the usual full one, and replaces the list and the version. An answer without
+`version` can't be compared: send `version=` empty again. That is every answer
+of external IMAP and of a server without the shared tables, and one with content
+that couldn't be read just then. A version is valid only for the account,
+mailbox, folder, `limit`, `bodies` and `preview` it was given for; forget it when
+you change the list yourself. Without the parameter nothing is different: no
+`version` and no `unchanged`. `before=` and `present=` ignore it. A server
+without this answers with its full list and no `version`.
+
 **Older mail.** `GET /api/inbox?mailbox=<path>&limit=N&before=<messageId>`
 returns the next `limit` messages older than `messageId` (exactly as a list row
 gave it), newest first, as `{tabs, byTab, hasMore, nextBefore}`. Rows are

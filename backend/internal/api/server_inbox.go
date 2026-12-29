@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/inbucket/html2text"
 
@@ -337,17 +338,33 @@ func inboxPreview(body, mode string) string {
 		}
 		body = text
 	}
-	body = strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
-			return ' '
+	// Stops at the last rune shown: most bodies are far longer than their preview.
+	var out strings.Builder
+	n, gap := 0, false
+	for i, r := range body {
+		if r == utf8.RuneError {
+			if _, size := utf8.DecodeRuneInString(body[i:]); size == 1 {
+				continue // invalid UTF-8
+			}
 		}
-		return r
-	}, strings.ToValidUTF8(body, ""))
-	runes := []rune(strings.Join(strings.Fields(body), " "))
-	if len(runes) > maxPreviewRunes {
-		runes = runes[:maxPreviewRunes]
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			gap = n > 0
+			continue
+		}
+		if gap {
+			gap = false
+			out.WriteByte(' ')
+			n++
+		}
+		if n >= maxPreviewRunes {
+			break
+		}
+		out.WriteRune(r)
+		if n++; n >= maxPreviewRunes {
+			break
+		}
 	}
-	return string(runes)
+	return out.String()
 }
 
 // inboxUncategorizedTab is the fallback tab for messages matching none of
@@ -468,7 +485,16 @@ func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.serveInbox(w, r.Context(), ac.UserID, mailClient, cache, cfg, mailbox, limit, since, cursorSync, withBodies, withPreview)
+	ctx := r.Context()
+	if r.URL.Query().Has("version") {
+		at := s.inboxVersionAt(ctx, ac, mailClient, mailbox, limit, withBodies, withPreview)
+		if at.version != "" && at.version == r.URL.Query().Get("version") {
+			writeJSON(w, http.StatusOK, map[string]any{"unchanged": true, "version": at.version})
+			return
+		}
+		ctx = context.WithValue(ctx, inboxVersionKey{}, at)
+	}
+	s.serveInbox(w, ctx, ac.UserID, mailClient, cache, cfg, mailbox, limit, since, cursorSync, withBodies, withPreview)
 }
 
 // serveInboxPresent answers `present=<messageId>,...`: which of those messages
@@ -593,7 +619,10 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 	if native {
 		since, cursorSync = 0, true
 	}
-	allowedKeywords := collectAllowedKeywords(s.userLabels(userID))
+	// settled stays true while everything the list is made of could be read: only then
+	// may the answer carry the version a later request compares (inboxVersionAt).
+	labels, settled := s.readUserLabels(userID)
+	allowedKeywords := collectAllowedKeywords(labels)
 	tabs, byTab := buildInboxTabScaffold(allowedKeywords)
 
 	// bucket appends entry into the tab its keywords match (or
@@ -665,7 +694,7 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 			http.Error(w, "failed to reconcile cached signature verdicts", http.StatusInternalServerError)
 			return
 		}
-		contactKeyGen = 0
+		contactKeyGen, settled = 0, false
 	}
 	// stampKeyGen records the address-book generation a verdict was computed
 	// under, so a later change to any contact's key or addresses invalidates it
@@ -677,7 +706,11 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 		return entries
 	}
 
-	pins, pinStore := s.wokenPins(ctx, userID, mailbox)
+	at, versioned := ctx.Value(inboxVersionKey{}).(inboxVersion)
+	pins, pinStore := at.pins, at.pinStore
+	if !versioned {
+		pins, pinStore = s.wokenPins(ctx, userID, mailbox)
+	}
 	if !cursorSync {
 		// Cache-first: if the background poller (or an earlier request)
 		// has already warmed a full window of `limit` messages with
@@ -923,6 +956,10 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 				pgpDecryptError = c.PGPDecryptError
 			}
 		}
+		// A body or subject that could not be read or opened just now may be there next time.
+		if c, asked := contents[e.UID]; readableLater(c, e.Subject) || (!asked && slices.Contains(needBodies, e.UID)) {
+			settled = false
+		}
 		bucket(e.Keywords, inboxEmail{
 			MessageID:            imapadapter.MessageReference(mailClient, e.MessageID),
 			Sender:               e.Sender,
@@ -974,12 +1011,16 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 				continue // IMAP renumbers on wake; an older pin is just old now
 			}
 			if ov, found, err = imapadapter.OverviewByID(ctx, mailClient, mailbox, uid); err != nil {
+				settled = false
 				continue
 			}
 		}
 		if !found {
 			_ = pinStore.DropSnooze(z.MessageID) // left INBOX
 			continue
+		}
+		if readableLater(imapadapter.MessageContent{}, ov.Subject) {
+			settled = false
 		}
 		// Native answers full snapshots, so this is listed afresh every time. Without
 		// attachment and PGP flags: /api/mail/body says them when it is opened.
@@ -1037,6 +1078,9 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 			}
 		}
 		resp["nextBefore"] = imapadapter.MessageReference(mailClient, oldest.MessageID)
+	}
+	if settled && at.version != "" {
+		resp["version"] = at.version
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
