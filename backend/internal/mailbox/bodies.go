@@ -407,6 +407,14 @@ func (s *Store) readAhead(ctx context.Context, folder string, ids []int64, limit
 					first, n = 0, 0
 					return nil, err
 				}
+				// A body may have been replaced since its size was read: those that no longer
+				// fit are read on their own, when they are asked for.
+				total = rows[ids[i]].length()
+				for k := 1; k < n; k++ {
+					if total += rows[ids[i+k]].length(); total > min(room, pageBatchBytes) {
+						n = k
+					}
+				}
 			}
 			var wg sync.WaitGroup
 			for k := range n {

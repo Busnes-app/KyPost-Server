@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/inbucket/html2text"
+
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 )
 
@@ -267,6 +269,14 @@ func TestPageShows(t *testing.T) {
 		{"<!-- needle -->", "needle", false},
 		{`<a href="https://example.test/?a=1&amp;b=2">x</a>`, "?a=1&b=2", true},
 		{`<img src="needle" alt="A &quot;red&quot; car">`, `a "red" car`, true},
+		{`see <a href="http://example.test/">Link</a> now`, "see link ( http://example.test/ ) now", true},
+		{`see <a href="http://example.test/">Link</a> now`, "see link now", true},
+		{`<a href="http://example.test/">Link</a>.`, "link ( http://example.test/ ).", true},
+		{`<a href="mailto:a@example.test">Write</a>`, "write ( a@example.test )", true},
+		{`(<a href="http://example.test/">http://example.test/</a>)`, "(http://example.test/)", true},
+		{`<a href="http://example.test/"><img src="x" alt="Logo"></a>`, "logo ( http://example.test/ )", true},
+		{`<a href="http://one.test/">One</a> <a href="http://two.test/">Two</a>`, "one ( http://two.test/ )", false},
+		{`<a name="top">Top</a> <a href="http://one.test/">One`, "top one ( http://one.test/ )", true},
 		{far + "need<i>le</i>" + far, "needle", true},
 		{far + "need<i>le</i>", "needle", true},
 		{far, "needle", false},
@@ -274,6 +284,15 @@ func TestPageShows(t *testing.T) {
 	} {
 		if got := pageShows(c.page, c.query); got != c.want {
 			t.Errorf("%.60q shows %q: %v", c.page, c.query, got)
+		}
+	}
+	// The same phrase in a text version of the page.
+	page := `<p>Read <a href="http://example.test/a">the <b>terms</b></a> and <a href="http://example.test/b"><img src="x" alt="Our logo"></a> first</p>`
+	text, err := html2text.FromString(page)
+	must(t, err)
+	for _, query := range []string{"terms", "( http://example.test/a ) and our logo ( http://example.test/b ) first"} {
+		if !strings.Contains(strings.ToLower(text), query) || !pageShows(page, query) {
+			t.Errorf("%q: not found in the page, or not in its text version %q", query, text)
 		}
 	}
 	// Every place a match can have around the end of a part.

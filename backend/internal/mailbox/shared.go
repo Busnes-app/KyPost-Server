@@ -598,6 +598,9 @@ type storedBody struct {
 	copyID string
 }
 
+// length is how many bytes resolve returns.
+func (b storedBody) length() int64 { return int64(len(b.raw)) + b.size }
+
 const sharedBodySelect = `SELECT m.id, m.copy_id, m.size_bytes, b.raw, o.object, o.size, o.sha256
  FROM kypost_mail.messages AS m
  LEFT JOIN kypost_mail.message_bodies AS b ON b.org_id = m.org_id AND b.mailbox_id = m.mailbox_id AND b.message_id = m.id AND b.mailbox_id = $2

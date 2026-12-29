@@ -841,25 +841,19 @@ func (s *Store) Raw(ctx context.Context, folder string, id int64) ([]byte, error
 // receipt (drafts, Sent, file imports) has none.
 func (s *Store) DeliveredTo(ctx context.Context, id int64) ([]string, error) {
 	all, err := s.deliveredTo(ctx, []int64{id})
-	return all[id], err
+	if err != nil {
+		return nil, err
+	}
+	return all[id].recipients()
 }
 
 // deliveredTo is DeliveredTo for several messages in one query.
-func (s *Store) deliveredTo(ctx context.Context, ids []int64) (map[int64][]string, error) {
-	out := make(map[int64][]string, len(ids))
-	add := func(id int64, envelope string) error {
-		if _, seen := out[id]; seen || envelope == "" {
-			return nil
+func (s *Store) deliveredTo(ctx context.Context, ids []int64) (map[int64]envelope, error) {
+	out := make(map[int64]envelope, len(ids))
+	add := func(id int64, stored string) error {
+		if _, seen := out[id]; !seen {
+			out[id] = envelope(stored)
 		}
-		var r Receipt
-		if err := json.Unmarshal([]byte(envelope), &r); err != nil {
-			return err
-		}
-		to := make([]string, 0, len(r.Recipients))
-		for _, p := range r.Recipients {
-			to = append(to, p.Address)
-		}
-		out[id] = to
 		return nil
 	}
 	if len(ids) == 0 {
@@ -879,15 +873,35 @@ func (s *Store) deliveredTo(ctx context.Context, ids []int64) (map[int64][]strin
 	defer rows.Close()
 	for rows.Next() {
 		var id int64
-		var envelope string
-		if err := rows.Scan(&id, &envelope); err != nil {
+		var stored string
+		if err := rows.Scan(&id, &stored); err != nil {
 			return nil, err
 		}
-		if err := add(id, envelope); err != nil {
+		if err := add(id, stored); err != nil {
 			return nil, err
 		}
 	}
 	return out, rows.Err()
+}
+
+// envelope is a stored receipt, empty for a message without one. It is decoded when its
+// message is reached, so that a damaged one costs only that message.
+type envelope string
+
+// recipients returns the addresses the message was delivered to.
+func (e envelope) recipients() ([]string, error) {
+	if e == "" {
+		return nil, nil
+	}
+	var r Receipt
+	if err := json.Unmarshal([]byte(e), &r); err != nil {
+		return nil, err
+	}
+	to := make([]string, 0, len(r.Recipients))
+	for _, p := range r.Recipients {
+		to = append(to, p.Address)
+	}
+	return to, nil
 }
 
 // List is keyset pagination of live metadata, never the bounded/rebuildable mail cache.
