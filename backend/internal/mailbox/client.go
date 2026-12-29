@@ -14,12 +14,16 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/receipt"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 	"github.com/jhillyerd/enmime/v2"
+	"golang.org/x/net/html"
+	"golang.org/x/net/html/atom"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -782,7 +786,79 @@ func bodyMatches(raw []byte, field, query string, used *int64) (bool, error) {
 	if *used > batchBytes {
 		return false, errSearchBudget
 	}
-	return !p.Content.PGPEncrypted && (strings.Contains(strings.ToLower(p.Text), query) || strings.Contains(strings.ToLower(p.HTML), query)), nil
+	if p.Content.PGPEncrypted {
+		return false, nil
+	}
+	if p.Text == p.HTML { // the message has no text of its own, and none was made
+		return strings.Contains(strings.ToLower(p.HTML), query) || pageShows(p.HTML, query), nil
+	}
+	return strings.Contains(strings.ToLower(p.Text), query) || strings.Contains(strings.ToLower(p.HTML), query), nil
+}
+
+// pageShows reports whether what page says to a reader contains query, which is lower case: its
+// text without tags and entities, each run of white space as one space, or the address of a link
+// or the description of a picture. It keeps only a small part at a time, for a page whose whole
+// text version would take too much memory.
+func pageShows(page, query string) bool {
+	space := func(r rune) rune {
+		if unicode.IsSpace(r) {
+			return ' '
+		}
+		return unicode.ToLower(r)
+	}
+	query = strings.Map(space, query)
+	var seen []byte // the end of the text so far
+	add := func(text []byte) bool {
+		for len(text) > 0 {
+			r, n := utf8.DecodeRune(text)
+			text = text[n:]
+			if r = space(r); r == ' ' && len(seen) > 0 && seen[len(seen)-1] == ' ' {
+				continue
+			}
+			seen = utf8.AppendRune(seen, r)
+			if len(seen) >= 2*len(query)+pageShowsBatch {
+				if bytes.Contains(seen, []byte(query)) {
+					return true
+				}
+				seen = append(seen[:0], seen[len(seen)-len(query):]...)
+			}
+		}
+		return false
+	}
+	hidden := false
+	for tokens := html.NewTokenizer(strings.NewReader(page)); ; {
+		switch kind := tokens.Next(); kind {
+		case html.ErrorToken:
+			return bytes.Contains(seen, []byte(query))
+		case html.TextToken:
+			if !hidden && add(tokens.Text()) {
+				return true
+			}
+		case html.StartTagToken, html.SelfClosingTagToken, html.EndTagToken:
+			name, more := tokens.TagName()
+			tag := atom.Lookup(name)
+			hidden = kind == html.StartTagToken && (tag == atom.Style || tag == atom.Script)
+			if !inlineTags[tag] && add([]byte(" ")) {
+				return true
+			}
+			for more {
+				var key, value []byte
+				key, value, more = tokens.TagAttr()
+				if k := string(key); (k == "href" || k == "alt") && strings.Contains(strings.Map(space, string(value)), query) {
+					return true
+				}
+			}
+		}
+	}
+}
+
+// pageShowsBatch is how much text pageShows gathers before it looks for a match.
+const pageShowsBatch = 32 << 10
+
+// inlineTags don't end a word; any other tag, known or not, does.
+var inlineTags = map[atom.Atom]bool{
+	atom.A: true, atom.Abbr: true, atom.B: true, atom.Big: true, atom.Code: true, atom.Em: true, atom.Font: true, atom.I: true, atom.Mark: true,
+	atom.S: true, atom.Small: true, atom.Span: true, atom.Strike: true, atom.Strong: true, atom.Sub: true, atom.Sup: true, atom.U: true, atom.Wbr: true,
 }
 
 // searchBatchBytes bounds one batched search fetch (a larger message

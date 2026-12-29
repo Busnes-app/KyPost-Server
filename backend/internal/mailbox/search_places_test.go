@@ -231,3 +231,55 @@ func TestSearchReadsLargeHTML(t *testing.T) {
 		t.Fatalf("found %d of 3", len(got))
 	}
 }
+
+// What a reader sees of a large HTML message is found although no text version is made of it.
+func TestSearchReadsWhatALargePageShows(t *testing.T) {
+	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, Limits{MessageBytes: 24 << 20, PayloadBytes: 60 << 20, Records: 100})
+	line := "<p>" + strings.Repeat("some text ", 6) + "</p>\r\n"
+	importClient(t, s, "large", []byte("From: a@example.test\r\nTo: alice@example.test\r\nSubject: large\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n"+
+		strings.Repeat(line, 3<<20/len(line))+"<p>Research &amp; Development</p>\r\n"))
+	c, err := NewClient(s, "alice@example.test")
+	must(t, err)
+	for query, want := range map[string]int{"research & development": 1, "research and development": 0} {
+		got, err := c.SearchMessages(t.Context(), "", "body", query, 10, 0)
+		must(t, err)
+		if len(got) != want {
+			t.Errorf("%q: found %d, want %d", query, len(got), want)
+		}
+	}
+}
+
+func TestPageShows(t *testing.T) {
+	far := strings.Repeat("filler ", 3*pageShowsBatch/7)
+	for _, c := range []struct {
+		page, query string
+		want        bool
+	}{
+		{"<p>research &amp; development</p>", "research & development", true},
+		{"<p>Gr\u00fc&szlig;e</p>", "gr\u00fc\u00dfe", true},
+		{"<p>one\r\n   two</p>", "one two", true},
+		{"<p>one&nbsp;two</p>", "one two", true},
+		{"in<b>voi</b>ce", "invoice", true},
+		{"<td>one</td><td>two</td>", "onetwo", false},
+		{"<td>one</td><td>two</td>", "one two", true},
+		{"<style>needle</style><script>needle</script>text", "needle", false},
+		{"<style>x</style>needle", "needle", true},
+		{"<!-- needle -->", "needle", false},
+		{`<a href="https://example.test/?a=1&amp;b=2">x</a>`, "?a=1&b=2", true},
+		{`<img src="needle" alt="A &quot;red&quot; car">`, `a "red" car`, true},
+		{far + "need<i>le</i>" + far, "needle", true},
+		{far + "need<i>le</i>", "needle", true},
+		{far, "needle", false},
+		{"needl", "needle", false},
+	} {
+		if got := pageShows(c.page, c.query); got != c.want {
+			t.Errorf("%.60q shows %q: %v", c.page, c.query, got)
+		}
+	}
+	// Every place a match can have around the end of a part.
+	for at := pageShowsBatch - 20; at < pageShowsBatch+40; at++ {
+		if !pageShows(strings.Repeat("x", at)+"needle"+strings.Repeat("y", 100), "needle") {
+			t.Errorf("not found at %d", at)
+		}
+	}
+}

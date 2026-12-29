@@ -1,6 +1,7 @@
 package mailbox_test
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -85,6 +86,33 @@ func TestSharedPageOfLargeRows(t *testing.T) {
 	for i, uid := range uids {
 		if !strings.HasPrefix(got[uid].Body, fmt.Sprintf("needle%d.", i)) {
 			t.Errorf("message %d: body %.20q", i, got[uid].Body)
+		}
+	}
+}
+
+// Reading ahead never answers with a message that left the folder well before its turn.
+func TestSharedPageReadsOnlyAFewAhead(t *testing.T) {
+	sharedv2test.Setup(t)
+	s := sharedStore(t, "mbxA")
+	var ids []int64
+	for i := range 6 {
+		ids = append(ids, importMsg(t, s, fmt.Sprint("d", i), "s", fmt.Sprintf("needle%d.", i)))
+	}
+	read := mailbox.ReadAhead(s, t.Context(), "INBOX", ids)
+	if _, err := read(0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Move(t.Context(), "INBOX", ids[4], "Trash"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i < len(ids); i++ {
+		raw, err := read(i)
+		if i == 4 {
+			if !errors.Is(err, mailbox.ErrNotFound) {
+				t.Errorf("a message moved before its turn: %d bytes, %v", len(raw), err)
+			}
+		} else if err != nil || !strings.Contains(string(raw), fmt.Sprintf("needle%d.", i)) {
+			t.Errorf("message %d: %v", i, err)
 		}
 	}
 }

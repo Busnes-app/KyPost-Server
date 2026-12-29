@@ -107,6 +107,8 @@ var PerHost = []string{
 	"KYPOST_BODY_OBJECT_THRESHOLD",
 	// How many mailboxes one poller works on at once; follows the pool size below.
 	"KYPOST_WAKE_WORKERS",
+	// The Go memory limit of one process; follows its own container.
+	"GOMEMLIMIT",
 	// Only the date a purge writes down. Not compared, so a rolling update can lower it.
 	"KYPOST_S3_VERSION_DAYS",
 	// Process-local database pool tuning (API, daemon, and receiving size pools independently;
