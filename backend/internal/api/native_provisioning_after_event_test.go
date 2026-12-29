@@ -441,8 +441,8 @@ func TestProvisioningQueue(t *testing.T) {
 	})
 }
 
-// waitingForDirectory waits until n requests wait for the directory fence. Without PostgreSQL
-// nobody can see that, so it only gives them time.
+// waitingForDirectory waits until n requests wait for the directory fence. Only PostgreSQL shows
+// that, and only with the documents in tables; a file lock just gets time.
 func waitingForDirectory(t *testing.T, srv *Server, n int) {
 	t.Helper()
 	if !dbbackend.Postgres() {
@@ -483,6 +483,9 @@ func waitingForDirectory(t *testing.T, srv *Server, n int) {
 func TestDirectoryEventBetweenTheSteps(t *testing.T) {
 	fx, _ := newOrgFixture(t)
 	srv := fx.srv
+	if dbbackend.Postgres() {
+		mountServerDocuments(t, srv) // else the fence is a file lock
+	}
 	issuer := srv.ssoStore.Load().IssuerURL
 	leaveToWorker(srv)
 	directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "ev-new", 1, orgUser("new", orgA, true)))
