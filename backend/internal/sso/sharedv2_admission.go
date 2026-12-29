@@ -233,8 +233,8 @@ func (s *LifecycleStore) admitOpenMailboxShared(ctx context.Context, stateRoot, 
 			return ErrNativeRestoreHold
 		}
 		a := snap.acct
-		if !snap.acctOK || a.Owner != (mailbox.Owner{Issuer: u.NativeMailboxIssuer, Subject: u.SSOSub, Mailbox: u.ID}) || a.Source != u.NativeMailboxSource || a.StateRoot != rootMeta.absStateRoot {
-			return ErrNativeProvisioning
+		if err := matchNativeAssignment(rootMeta.absStateRoot, u, a, snap.acctOK); err != nil {
+			return err
 		}
 		if !boxFound || box != a.Owner || boxStatus != "active" || boxLimits != a.Limits || namespace == "" || refGen == "" {
 			return mailbox.ErrPreparation

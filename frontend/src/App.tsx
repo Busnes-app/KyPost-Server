@@ -17,7 +17,7 @@ import { useDialogOpen } from "./hooks/useDialogOpen";
 import { clearPGPSession, loadPGPSession, lockPGPSession } from "./lib/pgpSession";
 import { onSignOutElsewhere } from "./lib/exportProgress";
 import { setContactSession } from "./lib/contactBook";
-import { KeyringLockedPage, KeyringRetryPage, forgetKeyring, useHostedKeyring } from "./components/HostedKeyring";
+import { KeyringLockedPage, KeyringRetryPage, MailboxWaitPage, forgetKeyring, useHostedKeyring } from "./components/HostedKeyring";
 import { dropPushSubscription, renewPushSubscription } from "./lib/browserPush";
 import { dropExportKey, EXPORT_PAGE, finishSignOutWipe, startHostedSignIn, wipeForSignOut } from "./lib/hostedKeyring";
 import { attachArchiveReencryptWatcher } from "./lib/pgpArchiveReencrypt";
@@ -339,6 +339,8 @@ export function App() {
   }
 
   const keyring = useHostedKeyring(auth);
+  // Maybe not set up yet: what is asked now would only be refused, and nothing asks again later.
+  const openingMailbox = keyring?.status === "checking";
   // The server clears KeySetupGate once the pair is written; re-read it so mail opens.
   const keyringReady = keyring?.status === "ready" && Boolean(auth?.encryptionSetup?.required);
   // Best effort: a failure leaves the subscription as it was until the next visit.
@@ -366,8 +368,8 @@ export function App() {
     }
   });
   useEffect(() => {
-    if (flagRef && auth?.authenticated) void openFlagLink(flagRef);
-  }, [flagRef, auth?.authenticated]);
+    if (flagRef && auth?.authenticated && !openingMailbox) void openFlagLink(flagRef);
+  }, [flagRef, auth?.authenticated, openingMailbox]);
 
   function chooseMailbox(id: string) {
     selectMailbox(id);
@@ -392,6 +394,7 @@ export function App() {
       setMailboxesKnown(false);
       return;
     }
+    if (openingMailbox) return;
     let live = true;
     let retry = 0;
     getJSON<unknown>("/api/mailboxes")
@@ -420,7 +423,7 @@ export function App() {
       live = false;
       window.clearTimeout(retry);
     };
-  }, [auth?.authenticated, auth?.userId, mailboxesVersion]);
+  }, [auth?.authenticated, auth?.userId, mailboxesVersion, openingMailbox]);
 
   // The app rail's list, once per sign-in; empty hides the rail.
   useEffect(() => {
@@ -470,6 +473,7 @@ export function App() {
       setAppVersion("");
       return;
     }
+    if (openingMailbox) return;
     let cancelled = false;
     getJSON<{ version: string }>("/api/status")
       .then((data) => {
@@ -479,7 +483,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [auth?.authenticated]);
+  }, [auth?.authenticated, openingMailbox]);
 
   useEffect(() => {
     const standalone = window.matchMedia("(display-mode: standalone)").matches ||
@@ -811,17 +815,17 @@ export function App() {
       setDragOverFolder("");
       return;
     }
-    void loadMailboxFolders();
+    if (!openingMailbox) void loadMailboxFolders();
   });
   useEffect(() => {
     syncMailboxFolders();
-  }, [auth?.authenticated, selectedMailbox]);
+  }, [auth?.authenticated, selectedMailbox, openingMailbox]);
 
   const reloadArchiveFolders = useEffectEvent(loadArchiveFolders);
   useEffect(() => {
-    if (!archiveOpen) return;
+    if (!archiveOpen || openingMailbox) return;
     void reloadArchiveFolders();
-  }, [archiveOpen, auth?.authenticated, selectedMailbox]);
+  }, [archiveOpen, auth?.authenticated, selectedMailbox, openingMailbox]);
 
 
   useDialogOpen(licenseDialogRef, licenseOpen);
@@ -919,11 +923,12 @@ export function App() {
   }
   // A hosted member without the mail key sees only this: no mail, no plaintext writes.
   if (auth.keyring && keyring && (keyring.status === "checking" || keyring.status === "locked")) {
-    if (profile !== "ky" && keyring.status === "checking") return <LoginLoader />;
+    const waiting = keyring.status === "checking" && keyring.waiting;
+    if (profile !== "ky" && keyring.status === "checking" && !waiting) return <LoginLoader />;
     return (
       <main className="ky-auth">
         <div className="ky-auth-theme" />
-        {keyring.status === "checking"
+        {waiting ? <MailboxWaitPage onSignOut={() => void logout()} /> : keyring.status === "checking"
           ? <p className="ky-auth-body" role="status">Opening your mailbox…</p>
           : <KeyringLockedPage code={keyring.code} scope={auth.keyring} onSignOut={() => void logout()} />}
       </main>

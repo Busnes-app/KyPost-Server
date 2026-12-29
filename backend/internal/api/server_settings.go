@@ -252,7 +252,7 @@ func (s *Server) handleDecisions(w http.ResponseWriter, r *http.Request) {
 		store, err = s.mailboxStore(r.Context(), ac.UserID, ac.Mailbox)
 	}
 	if err != nil {
-		http.Error(w, "failed to open user state", documentStatus(w, err, http.StatusInternalServerError))
+		writeOpenError(w, "user state", err)
 		return
 	}
 	limit := 50

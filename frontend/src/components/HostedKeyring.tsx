@@ -68,6 +68,19 @@ export function KeyringLockedPage({ code, scope, onSignOut }: { code: string; sc
   );
 }
 
+/** A new member whose mailbox is still being set up; the bring-up asks again and goes on by itself. */
+export function MailboxWaitPage({ onSignOut }: { onSignOut: () => void }) {
+  return (
+    <section className="panel sec-page" aria-labelledby="mailbox-wait-heading">
+      <h2 id="mailbox-wait-heading">Setting up your mailbox</h2>
+      <p role="status">This page opens your mail by itself when it is ready.</p>
+      <div className="actions">
+        <button type="button" className="btn" onClick={onSignOut}>Sign out</button>
+      </div>
+    </section>
+  );
+}
+
 /**
  * The retry-only /setup/encryption screen for a hosted member whose key setup did not finish.
  * `owed` is the server's last answer: while it still wants setup, the mail pages send the member
