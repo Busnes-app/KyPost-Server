@@ -317,6 +317,13 @@ func (s *Server) handleRuleSieve(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// A rules run keeps the headers its rules ask for until it has applied them: this much of one
+// message and of all. A message with more is left unjudged by the rules about headers.
+const (
+	maxRuleHeader  = 256 << 10
+	maxRuleHeaders = 8 << 20
+)
+
 // rulesRunResult is the wire response of POST /api/rules/run.
 type rulesRunResult struct {
 	Scanned     int `json:"scanned"`
@@ -324,9 +331,9 @@ type rulesRunResult struct {
 	Applied     int `json:"applied"`
 	Failed      int `json:"failed"`
 	ArrivalOnly int `json:"arrivalOnly,omitempty"`
-	// Unjudged counts messages a rule could not be judged on, because they are encrypted or
-	// can't be read. A message that no rule would have matched either way is not read, and is
-	// counted only when its subject shows that KyPost encrypted it.
+	// Unjudged counts messages a rule could not be judged on, because they are encrypted, can't
+	// be read or have more header than a run keeps. A message that no rule would have matched
+	// either way is not read, and is counted only when its subject shows that KyPost encrypted it.
 	Unjudged int `json:"unjudged,omitempty"`
 }
 
@@ -410,19 +417,34 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var headerLines map[int][]string
-	headersFetched := false
+	headers := map[int]map[string][]string{}
+	leftOut := map[int]bool{} // messages with more header than a run keeps
 	if names := rules.HeaderNames(activeRules); len(names) > 0 && len(overviews) > 0 {
 		uids := make([]int, 0, len(overviews))
 		for _, ov := range overviews {
 			uids = append(uids, ov.UID)
 		}
-		headerLines, err = mailClient.FetchHeaderFields(r.Context(), mailbox, uids, names...)
+		var kept int
+		err = imapadapter.EachHeader(r.Context(), mailClient, mailbox, uids, func(uid int, lines []string) {
+			size := 0
+			for _, l := range lines {
+				size += len(l) + 32
+			}
+			if size > maxRuleHeader || kept+size > maxRuleHeaders {
+				leftOut[uid] = true
+				return
+			}
+			kept += size
+			headers[uid] = imapadapter.HeaderMap(lines)
+		}, names...)
+		if writeOpenBusy(w, err) {
+			return
+		}
 		if err != nil {
 			http.Error(w, "failed to fetch message headers", http.StatusBadGateway)
 			return
 		}
-		headersFetched = true
+		mailOpened(r.Context(), 0)
 	}
 
 	input := func(ov imapadapter.Overview) rules.EvalInput {
@@ -436,25 +458,28 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 			Subject:   ov.Subject,
 			Keywords:  imapadapter.ShownKeywords(ov.Keywords),
 			Folder:    mailbox,
-		}
-		// A UID missing from the result was not fetched (oversized, or past
-		// the byte budget): nil Headers keeps its header conditions unevaluable
-		// instead of letting "NOT exists" match mail nobody read.
-		if lines, ok := headerLines[ov.UID]; headersFetched && ok {
-			in.Headers = imapadapter.HeaderMap(lines)
+			// A UID missing from headers was not fetched (oversized, or past a
+			// byte budget): nil keeps its header conditions unevaluable instead
+			// of letting "NOT exists" match mail nobody read.
+			Headers: headers[ov.UID],
 		}
 		return in
 	}
 
 	// The list doesn't say which messages are encrypted. Each is judged as a readable and as an
 	// encrypted one, and only those where that differs are read, in one call and before
-	// anything is applied. A rule about the body needs them all.
+	// anything is applied. A rule about the body needs them all. Only what the rules said of a
+	// message is kept, so its text is in memory no longer than its turn.
 	// ponytail: what doesn't fit into that call's byte limit stays unjudged; read in batches
 	// if that turns out to matter.
 	var uids []int
+	toRead := map[int]imapadapter.Overview{}
 	for _, ov := range overviews {
 		if r.Context().Err() != nil {
 			break // the reading below fails, or the run stops at its first message
+		}
+		if _, notice := imapadapter.SentMailNotice(mailClient, ov.Keywords); notice {
+			continue
 		}
 		if !needsBody {
 			in := input(ov)
@@ -466,19 +491,34 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		uids = append(uids, ov.UID)
+		toRead[ov.UID] = ov
 	}
-	var bodies map[int]imapadapter.MessageContent
+	judged := map[int]rules.Outcome{}
 	if len(uids) > 0 {
-		bodies, err = mailClient.GetMessageBodies(r.Context(), mailbox, uids)
-		if err != nil {
-			http.Error(w, "failed to fetch message bodies", http.StatusBadGateway)
+		reader := mailClient
+		if imapadapter.MailSourceIdentity(mailClient) == "imap" {
+			// Its own way of reading one after the other keeps the connection, which the
+			// poller waits for, until the last one is judged. Without that method: all at once.
+			reader = struct{ imapadapter.Client }{mailClient}
+		}
+		unread := false // a rule must not judge a body nobody read
+		err := imapadapter.EachBody(r.Context(), reader, mailbox, uids, func(uid int, content imapadapter.MessageContent) bool {
+			if unread = content.Unavailable && !content.Lost; unread || r.Context().Err() != nil {
+				return false
+			}
+			in := input(toRead[uid])
+			in.Body = content.Body
+			in.Encrypted = content.Lost || content.TooLarge || content.ParseError || content.PGPEncrypted || content.PGPEncryptedPayload != ""
+			judged[uid] = rules.Evaluate(r.Context(), in, activeRules)
+			mailOpened(r.Context(), 0)
+			return true
+		})
+		if writeOpenBusy(w, err) {
 			return
 		}
-		for _, c := range bodies {
-			if c.Unavailable && !c.Lost { // a rule must not judge a body nobody read
-				http.Error(w, "failed to fetch message bodies", http.StatusBadGateway)
-				return
-			}
+		if err != nil || unread {
+			http.Error(w, "failed to fetch message bodies", http.StatusBadGateway)
+			return
 		}
 	}
 
@@ -499,13 +539,14 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 			continue // no rule sorts it on arrival either
 		}
 		in := input(ov)
-		content, read := bodies[ov.UID]
-		in.Body = content.Body
-		// Only what was read is judged by its content. For what nobody asked to read, both
-		// answers were the same.
-		in.Encrypted = !read || content.Lost || content.TooLarge || content.ParseError || content.PGPEncrypted || content.PGPEncryptedPayload != ""
-		outcome := rules.Evaluate(r.Context(), in, activeRules)
-		if outcome.Unjudged && (slices.Contains(uids, ov.UID) || ov.Subject == pgpmail.OuterPlaceholderSubject) {
+		outcome, read := judged[ov.UID]
+		if !read {
+			// Only what was read is judged by its content. For what nobody asked to read, both
+			// answers were the same.
+			in.Encrypted = true
+			outcome = rules.Evaluate(r.Context(), in, activeRules)
+		}
+		if _, asked := toRead[ov.UID]; outcome.Unjudged && (asked || leftOut[ov.UID] || ov.Subject == pgpmail.OuterPlaceholderSubject) {
 			result.Unjudged++
 		}
 		if len(outcome.Matched) == 0 {

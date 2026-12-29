@@ -579,6 +579,8 @@ func (s *Server) fillLarge(ctx context.Context, userID string, mailClient imapad
 		return nil, true, nil
 	}
 	complete, passed := true, 0
+	ctx, done := listingMail(ctx)
+	defer done()
 	err = imapadapter.EachBody(ctx, mailClient, mailbox, uids, func(uid int, c imapadapter.MessageContent) bool {
 		if c.Unavailable {
 			complete = false
@@ -929,7 +931,9 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 		// classic-path load doesn't re-fetch them live.
 		warmEntries := make([]mailcache.Entry, 0, len(needBodies))
 		kept := 0
-		err := imapadapter.EachBody(ctx, mailClient, mailbox, needBodies, func(uid int, c imapadapter.MessageContent) bool {
+		reading, done := listingMail(ctx)
+		defer done()
+		err := imapadapter.EachBody(reading, mailClient, mailbox, needBodies, func(uid int, c imapadapter.MessageContent) bool {
 			c = s.classifyContent(userID, senderByUID[uid], c)
 			e := &result.New[cold[uid]]
 			// Same rule as mailcache.Upsert: a client-protected message is
@@ -967,6 +971,7 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 			contents[uid] = c
 			return true
 		})
+		done()
 		if err != nil {
 			http.Error(w, "failed to fetch inbox", http.StatusBadGateway)
 			return
@@ -1473,6 +1478,19 @@ func (s *Server) handleInboxActions(w http.ResponseWriter, r *http.Request) {
 	for i, messageID := range uniqueIDs {
 		internalIDs[i], errs[i] = imapadapter.ResolveMessageReference(mailClient, messageID)
 	}
+	// Before anything is snoozed: a busy server answers for the whole request, which the
+	// caller then repeats as it was.
+	snoozeIDs := make([]string, len(uniqueIDs))
+	if action == "snooze" {
+		for i, err := range errs {
+			if err != nil || r.Context().Err() != nil {
+				continue
+			}
+			if snoozeIDs[i], errs[i] = snoozeID(r.Context(), mailClient, internalIDs[i], mailbox); writeOpenBusy(w, errs[i]) {
+				return
+			}
+		}
+	}
 	// One call for the whole batch where the client can (one IMAP command per
 	// UID set, one native admission). label, unlabel and snooze stay per
 	// message.
@@ -1511,7 +1529,7 @@ func (s *Server) handleInboxActions(w http.ResponseWriter, r *http.Request) {
 			case "label", "unlabel":
 				err = setLabelIn(r.Context(), mailClient, mailbox, internalID, keyword, action == "label")
 			case "snooze":
-				err = snoozeMessage(r.Context(), mailClient, snoozeStore, internalID, mailbox, wakeAt)
+				err = snoozeMessage(r.Context(), mailClient, snoozeStore, internalID, snoozeIDs[i], mailbox, wakeAt)
 			default:
 				err = mailClient.ApplyInboxAction(r.Context(), internalID, action, mailbox, targetMailbox)
 			}

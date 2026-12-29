@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/mail"
 	"path/filepath"
 	"runtime"
@@ -221,7 +222,19 @@ func (c *Client) raw(ctx context.Context, folder string, uid int) ([]byte, error
 	if uid <= 0 {
 		return nil, ErrNotFound
 	}
-	return c.store.rawWithin(ctx, folder, int64(uid), mailmsg.MaxInboundMessageBytes)
+	raw, err := c.store.rawWithin(ctx, folder, int64(uid), mailmsg.MaxInboundMessageBytes)
+	if denied := c.accessAfterWait(ctx); denied != nil {
+		return nil, denied
+	}
+	return raw, err
+}
+
+// accessAfterWait asks for access live when the message just read had to wait, for its memory or its turn.
+func (c *Client) accessAfterWait(ctx context.Context) error {
+	if !WaitedToOpen(ctx) {
+		return nil
+	}
+	return c.checkAccess(WithLiveAccess(ctx))
 }
 
 func int64s(ids []int) []int64 {
@@ -234,15 +247,43 @@ func int64s(ids []int) []int64 {
 
 // parsed reads through raw; its callers admit first.
 func (c *Client) parsed(ctx context.Context, folder string, uid int) (imapadapter.ParsedContent, int64, error) {
-	return parseStored(c.raw(ctx, folder, uid))
+	raw, err := c.raw(ctx, folder, uid)
+	p, size, err := parseShown(ctx, raw, err)
+	if denied := c.accessAfterWait(ctx); denied != nil {
+		return imapadapter.ParsedContent{}, 0, denied
+	}
+	return p, size, err
 }
 
 // parseStored parses a stored message as read (or its read error) and prices the work.
 func parseStored(raw []byte, err error) (imapadapter.ParsedContent, int64, error) {
+	return parseWith(imapadapter.ParseStoredContent, raw, err)
+}
+
+// maxShownHeader is the largest header of a message that a marked request (Opening) reads.
+// Every line of a header is kept on its own, so one of short lines takes over twenty times its
+// size: up to 6 MiB for this much, which no opening counts.
+const maxShownHeader = 256 << 10
+
+func unshownHeader(ctx context.Context, raw []byte) bool {
+	return OpeningKind(ctx) != "" && imapadapter.HeaderBlockExceeds(raw, maxShownHeader)
+}
+
+// parseShown is parseStored for a caller that takes only what a page shows. A message that has
+// only HTML gets no text version: nobody would see it, and making it takes many times its size.
+func parseShown(ctx context.Context, raw []byte, err error) (imapadapter.ParsedContent, int64, error) {
+	if err == nil && unshownHeader(ctx, raw) {
+		return imapadapter.ParsedContent{}, int64(len(raw)), imapadapter.ErrMalformedMIME
+	}
+	defer ParseTurn(ctx, len(raw))()
+	return parseWith(imapadapter.ParseLargeStoredContent, raw, err)
+}
+
+func parseWith(parse func([]byte) (imapadapter.ParsedContent, error), raw []byte, err error) (imapadapter.ParsedContent, int64, error) {
 	if err != nil {
 		return imapadapter.ParsedContent{}, 0, err
 	}
-	parsed, err := imapadapter.ParseStoredContent(raw)
+	parsed, err := parse(raw)
 	if err == nil && parsed.Content.PGPEncryptedPayload == "" && bytes.HasPrefix(raw, []byte(receipt.HeaderName+": ")) {
 		if line, _, ok := bytes.Cut(raw, []byte("\r\n")); ok && len(line) <= receipt.MaxHeader {
 			if _, e := receipt.Inspect(string(line)); e == nil {
@@ -299,7 +340,11 @@ func (c *Client) EachMessageBody(ctx context.Context, folder string, uids []int,
 			continue
 		}
 		seen[uid] = true
-		p, size, err := parseStored(read(i, batchBytes-used))
+		raw, err := read(i, batchBytes-used)
+		p, size, err := parseShown(ctx, raw, err)
+		if denied := c.accessAfterWait(ctx); denied != nil {
+			return denied
+		}
 		if errors.Is(err, ErrNotFound) {
 			continue
 		}
@@ -447,44 +492,64 @@ func (c *Client) GetAttachment(ctx context.Context, folder string, uid, index in
 	}
 	return imapadapter.NewAttachmentInfo(index, p.Attachments[index]), p.Attachments[index].Content, nil
 }
+
+// FetchHeaderFields collects what EachHeader reads.
 func (c *Client) FetchHeaderFields(ctx context.Context, folder string, uids []int, fields ...string) (map[int][]string, error) {
-	defer runtime.KeepAlive(c)
-	if err := c.checkAccess(ctx); err != nil {
+	out := map[int][]string{}
+	if err := c.EachHeader(ctx, folder, uids, func(uid int, lines []string) { out[uid] = lines }, fields...); err != nil {
 		return nil, err
 	}
+	return out, nil
+}
+
+// EachHeader hands fn the named header lines of each message of uids in their order, once, as
+// soon as they are read, so that a caller which keeps little of them never holds the page. It
+// leaves out a message that is gone, lost or too large, and ends with the work one batch may
+// cost.
+func (c *Client) EachHeader(ctx context.Context, folder string, uids []int, fn func(uid int, lines []string), fields ...string) error {
+	defer runtime.KeepAlive(c)
+	if err := c.checkAccess(ctx); err != nil {
+		return err
+	}
 	if len(uids) > batchCount || len(fields) > 100 {
-		return nil, errors.New("mailbox header batch exceeds limit")
+		return errors.New("mailbox header batch exceeds limit")
 	}
 	for _, field := range fields {
 		if err := imapadapter.ValidateHeaderFieldName(field); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	folder, err := normalizeFolder(folder)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	read := c.store.readAhead(ctx, folder, int64s(uids), mailmsg.MaxInboundMessageBytes, nil)
-	out := map[int][]string{}
+	done := make(map[int]bool, len(uids))
 	var used int64
 	for i, uid := range uids {
-		if _, exists := out[uid]; exists {
+		if done[uid] {
 			continue
 		}
 		raw, err := read(i, batchBytes-used)
+		if denied := c.accessAfterWait(ctx); denied != nil {
+			return denied
+		}
 		if errors.Is(err, ErrNotFound) || errors.Is(err, mailmsg.ErrMessageTooLarge) || err != nil && c.bodyLost(ctx, int64(uid), err) {
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if used+int64(len(raw)) > batchBytes {
 			break
 		}
 		used += int64(len(raw))
+		if unshownHeader(ctx, raw) {
+			continue
+		}
 		m, err := mail.ReadMessage(bytes.NewReader(raw))
 		if err != nil {
-			return nil, err
+			return err
 		}
 		lines := []string{}
 		seen := map[string]bool{}
@@ -502,9 +567,10 @@ func (c *Client) FetchHeaderFields(ctx context.Context, folder string, uids []in
 				}
 			}
 		}
-		out[uid] = lines
+		done[uid] = true
+		fn(uid, lines)
 	}
-	return out, nil
+	return nil
 }
 
 // SearchMessages returns the newest matches. When it cannot look at every message (one that
@@ -796,6 +862,10 @@ func bodyMatches(raw []byte, field, query string, used *int64) (bool, error) {
 			}
 		}
 	}
+	if len(raw) > largeOpen { // one at a time with the openings, as ParseTurn says
+		parsing.Lock()
+		defer parsing.Unlock()
+	}
 	parse := imapadapter.ParseStoredContent
 	if len(raw) > searchBatchBytes {
 		parse = imapadapter.ParseLargeStoredContent
@@ -815,21 +885,24 @@ func bodyMatches(raw []byte, field, query string, used *int64) (bool, error) {
 		return false, nil
 	}
 	if p.Text == p.HTML { // the message has no text of its own, and none was made
-		return strings.Contains(strings.ToLower(p.HTML), query) || pageShows(p.HTML, query), nil
+		return strings.Contains(strings.ToLower(p.HTML), query) || PageShows(p.HTML, query), nil
 	}
 	return strings.Contains(strings.ToLower(p.Text), query) || strings.Contains(strings.ToLower(p.HTML), query), nil
 }
 
-// pageShows reports whether what page says to a reader contains query, which is lower case: its
+// PageShows reports whether what page says to a reader contains query, which is lower case: its
 // text without tags and entities, each run of white space as one space, or the address of a link
 // or the description of a picture. It keeps only a small part at a time, for a page whose whole
 // text version would take too much memory. A text version writes the address of a link behind
 // it, "text ( address )", so a query with a bracket is looked for in that form as well.
-func pageShows(page, query string) bool {
-	return pageSays(page, query, false) || strings.ContainsAny(query, "()") && pageSays(page, query, true)
+func PageShows(page, query string) bool {
+	return PageReads(strings.NewReader(page), query) || strings.ContainsAny(query, "()") && pageSays(strings.NewReader(page), query, true)
 }
 
-func pageSays(page, query string, addresses bool) bool {
+// PageReads is PageShows for a page that is made while it is read, and a query without brackets.
+func PageReads(page io.Reader, query string) bool { return pageSays(page, query, false) }
+
+func pageSays(page io.Reader, query string, addresses bool) bool {
 	space := func(r rune) rune {
 		if unicode.IsSpace(r) {
 			return ' '
@@ -871,7 +944,7 @@ func pageSays(page, query string, addresses bool) bool {
 		return add([]byte(" ( " + link + " )"))
 	}
 	hidden := false
-	for tokens := html.NewTokenizer(strings.NewReader(page)); ; {
+	for tokens := html.NewTokenizer(fullReader{page}); ; {
 		switch kind := tokens.Next(); kind {
 		case html.ErrorToken:
 			return closeLink() || bytes.Contains(seen, []byte(query))
@@ -924,7 +997,20 @@ func pageSays(page, query string, addresses bool) bool {
 	}
 }
 
-// pageShowsBatch is how much text pageShows gathers before it looks for a match.
+// fullReader fills what it is given and tells the end together with the last bytes. The tokenizer
+// doubles a buffer that is over half full before it asks for more, so a reader that answers in
+// parts, or tells the end by itself, makes it hold one long text twice over.
+type fullReader struct{ io.Reader }
+
+func (r fullReader) Read(p []byte) (int, error) {
+	n, err := io.ReadFull(r.Reader, p)
+	if err == io.ErrUnexpectedEOF {
+		err = io.EOF
+	}
+	return n, err
+}
+
+// pageShowsBatch is how much text PageShows gathers before it looks for a match.
 const pageShowsBatch = 32 << 10
 
 // inlineTags don't end a word; any other tag, known or not, does.

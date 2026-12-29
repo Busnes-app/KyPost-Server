@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 )
@@ -375,4 +376,67 @@ func TestSharedHandOverGrants(t *testing.T) {
 	}
 	count(s, "former", 0)
 	count(s, "another", 1)
+}
+
+// Large bodies in the rows need memory too, whoever reads them, and a grant that ends while
+// its reader waits for it is worth nothing.
+func TestSharedLayoutOpeningsHaveMemory(t *testing.T) {
+	sharedv2test.Setup(t)
+	s := sharedStore(t, "mbxA")
+	size := 2 << 20
+	id := importMsg(t, s, "d1", "large", strings.Repeat("large text\r\n", size/12))
+	grant := func() {
+		asRuntime(t, "mbxA", `INSERT INTO kypost_mail.shared_reads (org_id, mailbox_id, member, message_id) VALUES ($1, 'mbxA', 'm1', $2)`, org, id)
+	}
+	grant()
+	c := client(t, s)
+	for name, read := range map[string]func(context.Context) (int, error){
+		"one": func(ctx context.Context) (int, error) {
+			raw, err := c.FetchRawMessage(ctx, "INBOX", int(id))
+			return len(raw), err
+		},
+		"page": func(ctx context.Context) (int, error) {
+			got, err := c.GetMessageBodies(ctx, "INBOX", []int{int(id)})
+			return len(got[int(id)].Body), err
+		},
+		"granted": func(ctx context.Context) (int, error) {
+			raw, err := s.RawShared(ctx, "m1", "INBOX", id)
+			return len(raw), err
+		},
+	} {
+		ctx, done := mailbox.Opening(t.Context())
+		if n, err := read(ctx); err != nil || n < size-100 || mailbox.OpeningHolds(ctx) < int64(size) {
+			t.Errorf("%s: %d bytes with %d held, %v", name, n, mailbox.OpeningHolds(ctx), err)
+		}
+		done()
+	}
+	mailbox.WhileOpeningWaits(t, func() {
+		asRuntime(t, "mbxA", `DELETE FROM kypost_mail.shared_reads WHERE org_id = $1 AND mailbox_id = 'mbxA'`, org)
+	})
+	ctx, done := mailbox.Opening(t.Context())
+	defer done()
+	if raw, err := s.RawShared(ctx, "m1", "INBOX", id); len(raw) != 0 || !errors.Is(err, mailbox.ErrNotFound) {
+		t.Errorf("after the grant ended: %d bytes, %v", len(raw), err)
+	}
+	done()
+
+	ctx, done = mailbox.Opening(t.Context())
+	defer done()
+	old, err := c.GetRawMessage(ctx, "INBOX", int(id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(old)
+	replace := func(ctx context.Context) error {
+		_, err := c.ReplaceRawMessageCAS(ctx, "INBOX", int(id), hex.EncodeToString(sum[:]), old)
+		return err
+	}
+	small, end := mailbox.Opening(t.Context())
+	defer end()
+	if err := replace(small); !errors.Is(err, imapadapter.ErrOpenBusy) {
+		t.Errorf("a replacement without memory: %v", err)
+	}
+	if err := replace(ctx); err != nil {
+		t.Errorf("a replacement: %v", err)
+	}
 }

@@ -48,12 +48,19 @@ func (s *Server) flagTaskUser(userID string) *users.User {
 }
 
 // flagSubject reads a message's Subject for its task: decoded, one line, at most 255 bytes.
-func flagSubject(ctx context.Context, c imapadapter.Client, folder string, uid int) string {
+// Its only error is imapadapter.ErrOpenBusy: a later try finds the subject.
+func flagSubject(ctx context.Context, c imapadapter.Client, folder string, uid int) (string, error) {
+	ctx, done := openingMail(ctx)
+	defer done()
 	lines, err := c.FetchHeaderFields(ctx, folder, []int{uid}, "Subject")
-	if err != nil {
-		return ""
+	if errors.Is(err, imapadapter.ErrOpenBusy) {
+		return "", err
 	}
-	raw := strings.Join(imapadapter.HeaderMap(lines[uid])["Subject"], " ")
+	if err != nil {
+		return "", nil
+	}
+	raw := strings.TrimSpace(strings.Join(imapadapter.HeaderMap(lines[uid])["Subject"], " "))
+	raw = raw[:min(len(raw), 32*maxFlagSubject)]
 	if dec, err := new(mime.WordDecoder).DecodeHeader(raw); err == nil {
 		raw = dec
 	}
@@ -62,7 +69,7 @@ func flagSubject(ctx context.Context, c imapadapter.Client, folder string, uid i
 		_, n := utf8.DecodeLastRuneInString(raw)
 		raw = raw[:len(raw)-n]
 	}
-	return raw
+	return raw, nil
 }
 
 // flagTask records one message flagged or unflagged in KyPost and tells KyCalendar, which makes,
@@ -92,7 +99,9 @@ func (s *Server) flagTask(ctx context.Context, userID string, u *users.User, c i
 		return "failed"
 	}
 	if flagged {
-		subject = flagSubject(ctx, c, folder, uid)
+		if subject, err = flagSubject(ctx, c, folder, uid); err != nil {
+			return "failed"
+		}
 	}
 	body := withOrg(map[string]any{"sub": u.SSOSub, "issuer": u.SSOIssuer, "ref": ref, "subject": subject,
 		"url": strings.TrimRight(s.serverBaseURL, "/") + "/read?flag=" + ref, "flagged": flagged}, *u)
@@ -177,7 +186,12 @@ func (s *Server) handleFlagRef(w http.ResponseWriter, r *http.Request) {
 		gone()
 		return
 	}
-	lines, err := c.FetchHeaderFields(r.Context(), f.Folder, []int{uid}, "Subject")
+	ctx, done := openingMail(r.Context())
+	defer done()
+	lines, err := c.FetchHeaderFields(ctx, f.Folder, []int{uid}, "Subject")
+	if writeOpenBusy(w, err) {
+		return
+	}
 	if err != nil {
 		http.Error(w, "mailbox unavailable", http.StatusBadGateway)
 		return

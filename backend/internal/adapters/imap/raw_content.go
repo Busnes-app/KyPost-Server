@@ -28,6 +28,10 @@ var ErrIncomplete = errors.New("some messages could not be searched")
 // ErrSearchBusy means that no search ran, because the server runs too many already.
 var ErrSearchBusy = errors.New("too many searches are running; try again shortly")
 
+// ErrOpenBusy means that a large message was not opened, because the server opens too many
+// already.
+var ErrOpenBusy = errors.New("too many large messages are being opened; try again shortly")
+
 // ErrInlineParseLimit reports that a message exceeded the raw-size, header-size,
 // or MIME-part budget for synchronous inline parsing.
 var ErrInlineParseLimit = errors.New("message exceeds inline MIME parse limits")
@@ -126,15 +130,15 @@ func ParseRawContentBounded(raw []byte, maxRawBytes, maxHeaderBytes, maxMIMEPart
 	if maxRawBytes > 0 && len(raw) > maxRawBytes {
 		return ParsedContent{}, ErrInlineParseLimit
 	}
-	if maxHeaderBytes > 0 && headerBlockExceeds(raw, maxHeaderBytes) {
+	if maxHeaderBytes > 0 && HeaderBlockExceeds(raw, maxHeaderBytes) {
 		return ParsedContent{}, ErrInlineParseLimit
 	}
 	return parseRawContent(raw, maxMIMEParts)
 }
 
-// headerBlockExceeds reports whether the RFC 5322 header block of raw exceeds
+// HeaderBlockExceeds reports whether the RFC 5322 header block of raw exceeds
 // limit bytes without allocating or scanning beyond limit+2 bytes.
-func headerBlockExceeds(raw []byte, limit int) bool {
+func HeaderBlockExceeds(raw []byte, limit int) bool {
 	if len(raw) <= limit {
 		return false
 	}
@@ -164,7 +168,7 @@ func ParseStoredContent(raw []byte) (ParsedContent, error) {
 	return parseContent(raw, func(raw []byte) (*enmime.Envelope, error) { return readDeclared(raw) })
 }
 
-// ParseLargeStoredContent is ParseStoredContent for searching a large message: one that has only
+// ParseLargeStoredContent is ParseStoredContent for showing a message and searching a large one: one that has only
 // HTML gets no text version, so the caller looks through the HTML itself. Making the text takes
 // ten times the size of the HTML, and both together may be over the size limit.
 func ParseLargeStoredContent(raw []byte) (ParsedContent, error) {

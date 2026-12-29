@@ -86,7 +86,8 @@ func (s *Store) SharedFolders(ctx context.Context, member string) ([]string, err
 }
 
 // RawShared reads the grant, row and object reference in one snapshot. A concurrent
-// replacement must not lend the old ciphertext's grant to the newly stored bytes.
+// replacement must not lend the old ciphertext's grant to the newly stored bytes, and a large
+// message, which may have waited for its turn, needs the grant again after that.
 func (s *Store) RawShared(ctx context.Context, member, folder string, id int64) ([]byte, error) {
 	folder, err := normalizeFolder(folder)
 	if err != nil {
@@ -95,32 +96,62 @@ func (s *Store) RawShared(ctx context.Context, member, folder string, id int64) 
 	if s.shared != nil {
 		return s.rawSharedShared(ctx, member, folder, id)
 	}
+	room := openRoom(ctx)
+	row := func() (storedBody, error) { return s.sharedRow(ctx, member, folder, id, room) }
+	b, err := row()
+	for err == nil && b.object == "" && b.size > room { // read again, with its grant
+		if err := s.admitOpening(ctx, b.size); err != nil {
+			return nil, err
+		}
+		room = b.size
+		b, err = row()
+	}
+	if err != nil {
+		return nil, err
+	}
+	raw, err := s.resolve(ctx, b, copyReadLimit(s.limits.MessageBytes, b.copyID))
+	return stillGranted(raw, err, b, row)
+}
+
+// stillGranted returns a large object only while row still names it: with the same grant.
+func stillGranted(raw []byte, err error, b storedBody, row func() (storedBody, error)) ([]byte, error) {
+	if err != nil || b.object == "" || b.size <= largeOpen {
+		return raw, err
+	}
+	now, err := row()
+	if err != nil {
+		return nil, err
+	}
+	if now.object != b.object {
+		return nil, ErrNotFound
+	}
+	return raw, nil
+}
+
+// sharedRow is one read of RawShared's row, with an inline body of at most room bytes.
+func (s *Store) sharedRow(ctx context.Context, member, folder string, id, room int64) (storedBody, error) {
 	opts := sql.TxOptions{ReadOnly: true}
 	if s.postgres {
 		opts.Isolation = sql.LevelRepeatableRead
 	}
 	tx, err := s.db.BeginTx(ctx, &opts)
 	if err != nil {
-		return nil, err
+		return storedBody{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	var raw []byte
-	var copyID string
-	err = tx.QueryRowContext(ctx, `SELECT m.raw,m.copy_id FROM shared_reads r JOIN messages m ON m.id=r.message_id
-		WHERE r.member=? AND r.message_id=? AND m.folder=? AND m.raw IS NOT NULL`, member, id, folder).Scan(&raw, &copyID)
+	b := storedBody{id: id}
+	err = tx.QueryRowContext(ctx, `SELECT CASE WHEN length(m.raw)<=CAST(? AS BIGINT) THEN m.raw END,length(m.raw),m.copy_id
+		FROM shared_reads r JOIN messages m ON m.id=r.message_id
+		WHERE r.member=? AND r.message_id=? AND m.folder=? AND m.raw IS NOT NULL`, room, member, id, folder).Scan(&b.raw, &b.size, &b.copyID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
+		return storedBody{}, ErrNotFound
 	}
-	if err != nil {
-		return nil, err
+	if err != nil || s.objects == nil || b.size > 0 {
+		return b, err
 	}
-	b := storedBody{id: id, raw: raw}
-	if s.objects != nil && len(raw) == 0 {
-		// Which object in the same snapshot as the grant; its bytes after the transaction.
-		if b, err = bodyObject(ctx, tx, id); err != nil {
-			return nil, err
-		}
-	}
-	_ = tx.Rollback()
-	return s.resolve(ctx, b, copyReadLimit(s.limits.MessageBytes, copyID))
+	// Which object in the same snapshot as the grant; its bytes after the transaction.
+	copyID := b.copyID
+	b, err = bodyObject(ctx, tx, id)
+	b.copyID = copyID
+	return b, err
 }

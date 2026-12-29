@@ -220,6 +220,9 @@ func (s *Server) handlePGPReencryptCandidates(w http.ResponseWriter, r *http.Req
 						}
 						continue
 					}
+					if writeOpenBusy(w, err) {
+						return
+					}
 					s.logger.Error("pgp archive candidate raw fetch failed", "user_id", u.ID, "uid", strconv.Itoa(uid), "error_kind", imapadapter.ErrorKind(err))
 					writeJSON(w, http.StatusBadGateway, map[string]any{"error": "failed to inspect message"})
 					return
@@ -285,6 +288,9 @@ func (s *Server) handlePGPReencryptRaw(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, imapadapter.ErrMessageNotFound) {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "message not found"})
+			return
+		}
+		if writeOpenBusy(w, err) {
 			return
 		}
 		s.logger.Error("pgp archive raw fetch failed", "user_id", u.ID, "uid", strconv.Itoa(uid), "error_kind", imapadapter.ErrorKind(err))
@@ -357,6 +363,9 @@ func (s *Server) handlePGPReencryptReplace(w http.ResponseWriter, r *http.Reques
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "message not found"})
 			return
 		}
+		if writeOpenBusy(w, err) {
+			return
+		}
 		s.logger.Error("pgp archive replace pre-read failed", "user_id", u.ID, "uid", strconv.Itoa(req.MessageID), "error_kind", imapadapter.ErrorKind(err))
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "failed to fetch stored message"})
 		return
@@ -381,6 +390,9 @@ func (s *Server) handlePGPReencryptReplace(w http.ResponseWriter, r *http.Reques
 	}
 
 	newUID, err := reClient.ReplaceRawMessageCAS(r.Context(), req.Folder, req.MessageID, req.ExpectedSHA256, newRaw)
+	if writeOpenBusy(w, err) {
+		return
+	}
 	if err != nil {
 		switch {
 		case errors.Is(err, imapadapter.ErrCASMismatch):

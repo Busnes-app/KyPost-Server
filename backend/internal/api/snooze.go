@@ -36,17 +36,20 @@ func (s *Server) mailStateFor(r *http.Request) (*state.Store, error) {
 	return s.mailboxStore(r.Context(), ac.UserID, ac.Mailbox)
 }
 
-// snoozeMessage records the snooze before moving, so a crash between the two
-// leaves a row that the wake drops, never a message stranded in Snoozed.
-func snoozeMessage(ctx context.Context, c imapadapter.Client, store *state.Store, internalID, mailbox string, wakeAt int64) error {
+// snoozeID reads the Message-ID that a snooze of the message is kept under.
+func snoozeID(ctx context.Context, c imapadapter.Client, internalID, mailbox string) (string, error) {
 	uid, err := strconv.Atoi(internalID)
 	if err != nil {
-		return errors.New("invalid message id")
+		return "", errors.New("invalid message id")
 	}
-	messageID, err := imapadapter.MessageIDOf(ctx, c, mailbox, uid)
-	if err != nil {
-		return err
-	}
+	ctx, done := openingMail(ctx)
+	defer done()
+	return imapadapter.MessageIDOf(ctx, c, mailbox, uid)
+}
+
+// snoozeMessage records the snooze before moving, so a crash between the two
+// leaves a row that the wake drops, never a message stranded in Snoozed.
+func snoozeMessage(ctx context.Context, c imapadapter.Client, store *state.Store, internalID, messageID, mailbox string, wakeAt int64) error {
 	if err := store.Snooze(messageID, wakeAt); err != nil {
 		return err
 	}
@@ -88,10 +91,14 @@ func (s *Server) handleSnoozes(w http.ResponseWriter, r *http.Request) {
 	out := []snoozed{}
 	if len(rows) > 0 {
 		refs, _, err := imapadapter.MessageIDRefs(r.Context(), mailClient, imapadapter.SnoozedFolder, state.MaxSnoozes)
+		if writeOpenBusy(w, err) {
+			return
+		}
 		if err != nil {
 			http.Error(w, "failed to fetch snoozed mail", http.StatusBadGateway)
 			return
 		}
+		mailOpened(r.Context(), 0)
 		for _, z := range rows {
 			if uid, ok := refs[z.MessageID]; ok {
 				out = append(out, snoozed{

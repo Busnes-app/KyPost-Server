@@ -379,6 +379,7 @@ func (s *Server) handleKyDriveSaveAttachment(w http.ResponseWriter, r *http.Requ
 		name = "attachment"
 	}
 	size := int64(len(content))
+	mailOpened(r.Context(), len(content))
 	status, body, t, err := s.ticket(r.Context(), u, name, size)
 	if err != nil {
 		writeDrive(w, http.StatusBadGateway, "kydrive_unavailable", "KyDrive could not be reached; try again")

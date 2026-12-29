@@ -85,6 +85,11 @@ func (s *Server) driveAttachment(w http.ResponseWriter, r *http.Request) (driveA
 		writeDrive(w, http.StatusNotFound, "not_found", "attachment not found")
 		return req, info, nil, false
 	}
+	if errors.Is(err, imapadapter.ErrOpenBusy) {
+		w.Header().Set("Retry-After", openRetryAfter)
+		writeDrive(w, http.StatusServiceUnavailable, "mailbox_unavailable", err.Error())
+		return req, info, nil, false
+	}
 	if err != nil {
 		writeDrive(w, http.StatusBadGateway, "mailbox_unavailable", "could not read the attachment")
 		return req, info, nil, false
@@ -114,17 +119,26 @@ func (s *Server) officeAttachment(w http.ResponseWriter, r *http.Request, u user
 	if limit := min(st.MaxFileBytes, mailmsg.MaxInboundMessageBytes); int64(len(content)) > limit || st.MaxFileBytes <= 0 {
 		return refuse(http.StatusRequestEntityTooLarge, "too_large", "the file is larger than KyDrive accepts")
 	}
-	if s.messageProtected(r.Context(), req.mail, req.Mailbox, req.uid) {
+	protected, err := messageProtected(r.Context(), req.mail, req.Mailbox, req.uid)
+	if err != nil {
+		w.Header().Set("Retry-After", openRetryAfter)
+		return refuse(http.StatusServiceUnavailable, "mailbox_unavailable", err.Error())
+	}
+	if protected {
 		return refuse(http.StatusConflict, "encrypted", "attachments of encrypted mail cannot be opened in KyDrive")
 	}
-	return true
+	return s.stillServed(w, r) // the check can take a second, and wait for its turn
 }
 
 // messageProtected is the agent tools' encryption verdict (rawEncrypted) on
 // the whole raw message; a message that cannot be read counts as protected.
-func (s *Server) messageProtected(ctx context.Context, client imapadapter.Client, mailbox string, uid int) bool {
+// The only error is imapadapter.ErrOpenBusy.
+func messageProtected(ctx context.Context, client imapadapter.Client, mailbox string, uid int) (bool, error) {
 	raw, err := client.FetchRawMessage(ctx, mailbox, uid)
-	return err != nil || rawEncrypted(raw)
+	if errors.Is(err, imapadapter.ErrOpenBusy) {
+		return false, err
+	}
+	return err != nil || rawEncrypted(ctx, raw), nil
 }
 
 // handleKyDriveViewAttachment sends one attachment to KyDrive as a viewing
@@ -143,6 +157,7 @@ func (s *Server) handleKyDriveViewAttachment(w http.ResponseWriter, r *http.Requ
 		// Keep the extension: KyDrive and Euro-Office read the type from it.
 		name = "attachment" + strings.ToLower(filepath.Ext(name))
 	}
+	mailOpened(r.Context(), len(content))
 	status, body, err := s.drivePost(r.Context(), u, kydrive.PathView, kydrive.EventView, map[string]any{"name": name, "size": len(content)})
 	var t struct {
 		UploadURL string `json:"upload_url"`

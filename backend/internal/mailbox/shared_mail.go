@@ -207,30 +207,22 @@ func (s *Store) readGrantsShared(ctx context.Context, member string) (n int, err
 // so a concurrent replacement never lends the old bytes' grant to new ones.
 func (s *Store) rawSharedShared(ctx context.Context, member, folder string, id int64) ([]byte, error) {
 	limit := s.limits.MessageBytes
-	var b storedBody
-	err := s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
-		var size int64
-		var err error
-		b, size, err = scanBody(tx.QueryRow(ctx, `SELECT m.id, m.copy_id, m.size_bytes,
- CASE WHEN m.size_bytes <= CASE WHEN m.copy_id = '' THEN $6::bigint ELSE $7::bigint END THEN b.raw END, o.object, o.size, o.sha256
+	row := func() (storedBody, error) {
+		return s.bodyRowAdmitted(ctx, `SELECT m.id, m.copy_id, m.size_bytes,
+ CASE WHEN m.size_bytes <= CASE WHEN m.copy_id = '' THEN $6::bigint ELSE $7::bigint END AND m.size_bytes <= $8::bigint THEN b.raw END, o.object, o.size, o.sha256
  FROM kypost_mail.shared_reads AS r
  JOIN kypost_mail.messages AS m ON m.org_id = r.org_id AND m.mailbox_id = r.mailbox_id AND m.id = r.message_id
  LEFT JOIN kypost_mail.message_bodies AS b ON b.org_id = m.org_id AND b.mailbox_id = m.mailbox_id AND b.message_id = m.id AND b.mailbox_id = $2
  LEFT JOIN kypost_mail.bodies AS o ON o.org_id = m.org_id AND o.mailbox_id = m.mailbox_id AND o.message_id = m.id
  WHERE r.org_id = $1 AND r.mailbox_id = $2 AND m.mailbox_id = $2 AND r.member = $3 AND m.body_state > 0 AND r.message_id = $4 AND m.folder = $5`,
-			s.org(), s.mbx(), member, id, folder, limit, StampedCopyLimit(limit)))
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrNotFound
-		}
-		if err == nil && size > copyReadLimit(limit, b.copyID) {
-			return mailmsg.ErrMessageTooLarge
-		}
-		return err
-	})
+			limit, s.org(), s.mbx(), member, id, folder, limit, StampedCopyLimit(limit))
+	}
+	b, err := row()
 	if err != nil {
 		return nil, err
 	}
-	return s.resolve(ctx, b, copyReadLimit(limit, b.copyID))
+	raw, err := s.resolve(ctx, b, copyReadLimit(limit, b.copyID))
+	return stillGranted(raw, err, b, row)
 }
 
 // importVerdictsShared is importVerdicts on the shared layout: one message's
@@ -600,6 +592,7 @@ func (c *Client) replaceRawCASShared(ctx context.Context, folder string, uid int
 	if err != nil {
 		return 0, err
 	}
+	room := openRoom(ctx) // for what the request has read already; a transaction doesn't wait for more
 	err = s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
 		var b storedBody
 		var size int64
@@ -607,7 +600,7 @@ func (c *Client) replaceRawCASShared(ctx context.Context, folder string, uid int
 		var osize *int64
 		err := tx.QueryRow(ctx, sharedBodySelect+`
  WHERE m.org_id = $1 AND m.mailbox_id = $2 AND m.folder = $3 AND m.id = $4 AND m.body_state > 0 FOR UPDATE OF m`,
-			s.org(), s.mbx(), folder, int64(uid)).Scan(&b.id, &b.copyID, &size, &b.raw, &object, &osize, &b.sum)
+			s.org(), s.mbx(), folder, int64(uid), room).Scan(&b.id, &b.copyID, &size, &b.raw, &object, &osize, &b.sum)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return imapadapter.ErrMessageNotFound
 		}
@@ -622,6 +615,9 @@ func (c *Client) replaceRawCASShared(ctx context.Context, folder string, uid int
 		}
 		if size > limit {
 			return mailmsg.ErrMessageTooLarge
+		}
+		if b.object == "" && size > room {
+			return imapadapter.ErrOpenBusy
 		}
 		oldRaw, err := s.resolve(ctx, b, limit)
 		if err != nil {

@@ -5,7 +5,13 @@ import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 // memory only, placeholder while waiting or after a failure.
 
 const getJSON = vi.fn();
+const { HttpError } = vi.hoisted(() => ({
+  HttpError: class extends Error {
+    constructor(readonly status: number) { super(`status ${status}`); }
+  }
+}));
 vi.mock("../../api/client", () => ({
+  HttpError,
   getJSON: (url: string, headers?: Record<string, string>, signal?: AbortSignal) => getJSON(url, headers, signal),
   mailboxHeaders: (id: string) => ({ "X-KyPost-Mailbox": id })
 }));
@@ -242,6 +248,50 @@ describe("useListHeaders", () => {
     // Opening the big one in the reader fills its row.
     rememberDecrypted(keyOf(items[1]), listGeneration(), { subject: "Big report" }, "see attached", "plain");
     expect(listHeaders(keyOf(items[1]))).toEqual({ subject: "Big report", from: undefined, snippet: "see attached" });
+  });
+
+  it("asks again for a row the server was too busy for, only while it is on screen and not for ever", async () => {
+    vi.useFakeTimers();
+    let busy = true;
+    getJSON.mockImplementation((url: string) => {
+      const id = new URL(url, "http://x").searchParams.get("messageId");
+      return busy && id !== "3" ? Promise.reject(new HttpError(503)) : Promise.resolve({ encryptedPayload: `cipher:${id}` });
+    });
+    const asked = (id: string) => getJSON.mock.calls.filter((call) => call[0].includes(`messageId=${id}`)).length;
+    const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+    const items = [row("1"), row("2"), row("3")];
+    const { rerender } = renderHook(({ rows }) => useListHeaders(session.account, "", "INBOX", rows, true), { initialProps: { rows: items } });
+    await pass(100);
+    expect(listHeaders(keyOf(items[2]))?.subject).toBe("Real 3");
+    // The second row leaves; the change of the list doesn't ask for the first one sooner.
+    rerender({ rows: [items[0], items[2]] });
+    await pass(4000);
+    expect([asked("1"), asked("2")]).toEqual([1, 1]);
+    await pass(1000);
+    expect([asked("1"), asked("2")]).toEqual([2, 1]);
+    busy = false;
+    await pass(5100);
+    expect(listHeaders(keyOf(items[0]))?.subject).toBe("Real 1");
+    expect(asked("2")).toBe(1);
+
+    // A server that stays busy hears of a row seven times; the next list asks for it again.
+    busy = true;
+    rerender({ rows: [items[1]] });
+    await pass(120_000);
+    expect(asked("2")).toBe(8);
+    rerender({ rows: items });
+    busy = false;
+    await pass(5100);
+    expect(listHeaders(keyOf(items[1]))?.subject).toBe("Real 2");
+
+    // Nothing of a locked vault is asked for again.
+    busy = true;
+    act(() => vault.listener(false));
+    rerender({ rows: [row("9")] });
+    await pass(100);
+    act(() => vault.listener(false));
+    await pass(10_000);
+    expect(asked("9")).toBe(1);
   });
 
   it("does nothing while the vault is locked or for a server-protected account", () => {

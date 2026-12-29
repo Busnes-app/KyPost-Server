@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -931,10 +932,93 @@ func TestRawEncryptedFailsClosed(t *testing.T) {
 		"large forwards":            {large(1), false},
 		"many large forwards":       {large(8), true},
 		"deep nesting":              {strings.Repeat("Content-Type: message/rfc822\n\n", 12) + "hi\n", true},
+		"large nesting":             {strings.Repeat("Content-Type: message/rfc822\n\n", 3) + "\n" + strings.Repeat("hello hello\n", maxEmbedded/24), true},
+		"one within":                {"Content-Type: message/rfc822\n\n\n" + strings.Repeat("hello hello\n", maxEmbedded/24), false},
+		"hidden in a text":          {"Content-Type: text/plain; charset=utf-8\n\n" + strings.Repeat("x", cleanBatch-10) + "-----BEGIN P\u200bGP MESSAGE-----\n", true},
 	} {
-		if got := rawEncrypted([]byte(c.raw)); got != c.want {
+		if got := rawEncrypted(t.Context(), []byte(c.raw)); got != c.want {
 			t.Errorf("%s: rawEncrypted = %t, want %t", name, got, c.want)
 		}
+	}
+	// A page gets the same verdict whether it is flattened whole or looked through in pieces.
+	for name, c := range map[string]struct {
+		page string
+		want bool
+	}{
+		"plain":     {"<p>-----BEGIN PGP</p><p>nothing</p>", false},
+		"armor":     {"<pre>" + armor + "</pre>", true},
+		"in tags":   {"<p>-----BEGIN <span>PGP</span> MESSAGE-----</p>", true},
+		"entities":  {"<p>&#45;----BEGIN&#32;PGP MESSAGE-----</p>", true},
+		"invisible": {"<p>-----BEGIN P\u200bGP MES&#8203;SAGE-----</p>", true},
+	} {
+		for _, padding := range []int{0, maxFlatPage} {
+			raw := "Content-Type: text/html; charset=utf-8\n\n" + strings.Repeat("<i>x</i>\n", padding/9) + c.page + strings.Repeat("\n<i>y</i>", padding/9) + "\n"
+			if got := rawEncrypted(t.Context(), []byte(raw)); got != c.want {
+				t.Errorf("page %s, padding %d: rawEncrypted = %t, want %t", name, padding, got, c.want)
+			}
+		}
+	}
+}
+
+// The check takes its turn for a large message too, and gives it back at once for one that nests
+// too many multiparts.
+func TestRawEncryptedLargeNestedMessage(t *testing.T) {
+	ctx, done := mailbox.Opening(t.Context())
+	defer done()
+	raw := ""
+	for i := range 40 {
+		raw += fmt.Sprintf("Content-Type: multipart/mixed; boundary=b%d\n\n--b%d\n", i, i)
+	}
+	raw += "\n" + strings.Repeat("some words\n", 2<<20/11)
+	checked := make(chan bool, 1)
+	go func() {
+		checked <- rawEncrypted(ctx, []byte(raw))
+		mailbox.ParseTurn(ctx, len(raw))()
+		checked <- true
+	}()
+	for range 2 {
+		select {
+		case encrypted := <-checked:
+			if !encrypted {
+				t.Error("not refused")
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("still parsing, or the turn is still taken")
+		}
+	}
+}
+
+// cleanReader makes what cleanText makes of the whole, wherever its parts end, and only a small
+// part at a time.
+func TestCleanReader(t *testing.T) {
+	const what = "&#45;&lt;\u00e9\u200b\U0001F600&CounterClockwiseContourIntegral;&notit;&amp;#45;\xff\xc3&#x2D;\r\n&#0000000000045;"
+	for at := cleanBatch - len(what) - 1; at <= cleanBatch+1; at++ {
+		content := strings.Repeat("x", at) + what + strings.Repeat("y", 2*cleanBatch) + what
+		for _, page := range []bool{true, false} {
+			want := cleanText(content, true)
+			if page {
+				want = cleanText(html.UnescapeString(content), true)
+			}
+			r := &cleanReader{rest: []byte(content), page: page}
+			var got []byte
+			for buf := make([]byte, 4096); ; {
+				n, err := r.Read(buf)
+				got = append(got, buf[:n]...)
+				if len(r.made) > cleanBatch {
+					t.Fatalf("%d bytes at once", len(r.made))
+				}
+				if err != nil {
+					break
+				}
+			}
+			if string(got) != want {
+				t.Fatalf("page %v, at %d: %d bytes, want %d", page, at, len(got), len(want))
+			}
+		}
+	}
+	long := "Content-Type: text/html\n\n" + strings.Repeat("<i>x</i>\n", maxFlatPage/9+1) + "&#" + strings.Repeat("0", 100) + "45;"
+	if !rawEncrypted(t.Context(), []byte(long)) {
+		t.Error("an entity no part can hold")
 	}
 }
 

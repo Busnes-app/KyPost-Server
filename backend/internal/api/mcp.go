@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"math"
 	"mime"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/inbucket/html2text"
 	"github.com/jhillyerd/enmime/v2"
@@ -24,6 +26,7 @@ import (
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/agentskill"
 	"github.com/Busnes-app/kypost-server/backend/internal/appversion"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
@@ -63,7 +66,10 @@ const (
 	maxAgentActionIDs   = 100
 	maxAgentDraftBody   = 256 << 10
 	// maxListedWalk is the largest message a listing walks for encryption.
-	maxListedWalk      = 4 << 20
+	maxListedWalk = 4 << 20
+	// maxFlatPage is the largest HTML that is flattened whole to look for armor: that can
+	// take thirty times its size. A larger one is looked through piece by piece.
+	maxFlatPage        = 256 << 10
 	maxAgentRecipients = 100
 )
 
@@ -526,6 +532,8 @@ func encryptedContentType(value string) bool {
 // and a listing never pulls more than maxListedWalk per message.
 func encryptedMessages(ctx context.Context, client imapadapter.Client, folder string, overviews []imapadapter.Overview) (map[string]bool, error) {
 	out := map[string]bool{}
+	reading, done := listingMail(ctx) // a large one there is no memory for counts as encrypted too
+	defer done()
 	for _, ov := range overviews {
 		uid, err := strconv.Atoi(ov.MessageID)
 		if err != nil || ov.Size <= 0 || ov.Size > maxListedWalk {
@@ -533,11 +541,11 @@ func encryptedMessages(ctx context.Context, client imapadapter.Client, folder st
 			out[ov.MessageID] = true
 			continue
 		}
-		raw, err := client.FetchRawMessage(ctx, folder, uid)
+		raw, err := client.FetchRawMessage(reading, folder, uid)
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		out[ov.MessageID] = err != nil || len(raw) > maxListedWalk || rawEncrypted(raw)
+		out[ov.MessageID] = err != nil || len(raw) > maxListedWalk || rawEncrypted(reading, raw)
 	}
 	return out, nil
 }
@@ -731,6 +739,8 @@ func overviewOf(ctx context.Context, client imapadapter.Client, folder string, u
 // payload, comes back with addresses only: its body, subject and attachment
 // names never leave this function.
 func readForAgent(ctx context.Context, client imapadapter.Client, folder string, uid, bodyCap int) (mcpMessage, error) {
+	ctx, done := openingMail(ctx)
+	defer done()
 	ov, err := overviewOf(ctx, client, folder, uid)
 	if err != nil {
 		return mcpMessage{}, err
@@ -739,13 +749,19 @@ func readForAgent(ctx context.Context, client imapadapter.Client, folder string,
 	if errors.Is(err, mailmsg.ErrMessageTooLarge) {
 		return mcpMessage{}, errors.New("this message is too large to read here; the user can open it in KyPost")
 	}
+	if errors.Is(err, imapadapter.ErrOpenBusy) {
+		return mcpMessage{}, err
+	}
 	if err != nil {
 		return mcpMessage{}, errors.New(msgMailUnavailable)
 	}
-	if rawEncrypted(raw) {
+	if rawEncrypted(ctx, raw) {
 		return messageOf(client, folder, ov, true), nil
 	}
 	contents, err := client.GetMessageBodies(ctx, folder, []int{uid})
+	if errors.Is(err, imapadapter.ErrOpenBusy) {
+		return mcpMessage{}, err
+	}
 	if err != nil {
 		return mcpMessage{}, errors.New(msgMailUnavailable)
 	}
@@ -764,7 +780,9 @@ func readForAgent(ctx context.Context, client imapadapter.Client, folder string,
 	}
 	var attachments []imapadapter.AttachmentInfo
 	if c.HasAttachments {
-		if attachments, err = client.ListAttachments(ctx, folder, uid); err != nil {
+		if attachments, err = client.ListAttachments(ctx, folder, uid); errors.Is(err, imapadapter.ErrOpenBusy) {
+			return mcpMessage{}, err
+		} else if err != nil {
 			return mcpMessage{}, errors.New(msgMailUnavailable)
 		}
 	}
@@ -794,25 +812,29 @@ const pgpArmor = "-----BEGIN PGP MESSAGE-----"
 // detection on) and once by declared charsets alone, so neither decoding can
 // hide armor the other shows. An embedded message is the same bytes in both, so
 // only the first of them goes into it.
-func rawEncrypted(raw []byte) bool {
-	return rawEncryptedAt(raw, 0, &verdictLeft{messages: maxAgentMessages, bytes: maxAgentBytes})
+func rawEncrypted(ctx context.Context, raw []byte) bool {
+	defer mailbox.ParseTurn(ctx, len(raw))()
+	return rawEncryptedAt(raw, 0, 0, &verdictLeft{messages: maxAgentMessages, bytes: maxAgentBytes})
 }
 
 const (
 	maxAgentMessages = 256       // messages, embedded ones included, that one verdict decodes
 	maxAgentBytes    = 256 << 20 // their sizes, each times the levels of parts it is read through
+	maxEmbedded      = 32 << 20  // messages within messages that are held at once: each is a copy
 )
 
 // verdictLeft is what one verdict may still decode.
 type verdictLeft struct{ messages, bytes int }
 
-func rawEncryptedAt(raw []byte, depth int, left *verdictLeft) bool {
-	if left.messages--; left.messages < 0 || depth > 8 {
+func rawEncryptedAt(raw []byte, depth, held int, left *verdictLeft) bool {
+	if left.messages--; left.messages < 0 || depth > 8 || held > maxEmbedded {
 		return true
 	}
 	for _, declared := range []bool{false, true} {
 		root, err := imapadapter.ReadParts(bytes.NewReader(raw), enmime.MaxMIMEParts(256), enmime.DisableCharacterDetection(declared))
-		embedded := func(raw []byte) bool { return !declared && rawEncryptedAt(raw, depth+1, left) }
+		embedded := func(raw []byte) bool {
+			return !declared && rawEncryptedAt(raw, depth+1, held+len(raw), left)
+		}
 		if err != nil {
 			return true
 		}
@@ -866,12 +888,86 @@ func partEncrypted(p *enmime.Part, embedded func([]byte) bool) bool {
 		return embedded(p.Content)
 	}
 	// Armor also counts as the agent would see it: HTML flattened, hidden characters dropped.
-	content, mode := string(p.Content), ""
-	if p.ContentType == "text/html" {
-		mode = "html"
+	if bytes.Contains(p.Content, []byte(pgpArmor)) {
+		return true
 	}
-	text, _ := agentText(content, mode, len(content)+1)
-	return strings.Contains(content, pgpArmor) || strings.Contains(text, pgpArmor)
+	if p.ContentType != "text/html" {
+		return containsText(&cleanReader{rest: p.Content}, pgpArmor)
+	}
+	if len(p.Content) > maxFlatPage {
+		armor := strings.ToLower(pgpArmor)
+		return longEntity.Match(p.Content) || mailbox.PageReads(bytes.NewReader(p.Content), armor) ||
+			mailbox.PageReads(&cleanReader{rest: p.Content, page: true}, armor)
+	}
+	text, _ := agentText(string(p.Content), "html", len(p.Content)+1)
+	return strings.Contains(text, pgpArmor)
+}
+
+// longEntity is a character written with more digits than any has. cleanReader could cut it in
+// two, so a page with one counts as encrypted.
+var longEntity = regexp.MustCompile(`&#[xX]?[0-9a-fA-F]{40}`)
+
+// cleanBatch is how much of a content cleanReader makes at a time.
+const cleanBatch = 32 << 10
+
+// cleanReader reads content as cleanText leaves it, a page with its entities resolved first. It
+// makes a small part at a time: a copy of the whole would double what a large message takes.
+type cleanReader struct {
+	rest []byte
+	page bool
+	made string
+}
+
+func (c *cleanReader) Read(p []byte) (int, error) {
+	for c.made == "" {
+		if len(c.rest) == 0 {
+			return 0, io.EOF
+		}
+		n := c.next()
+		c.made = string(c.rest[:n])
+		c.rest = c.rest[n:]
+		if c.page {
+			c.made = html.UnescapeString(c.made)
+		}
+		c.made = cleanText(c.made, true)
+	}
+	n := copy(p, c.made)
+	c.made = c.made[n:]
+	return n, nil
+}
+
+// next is the length of the next part, which ends between two characters and not in an entity.
+func (c *cleanReader) next() int {
+	n := cleanBatch
+	if len(c.rest) <= n {
+		return len(c.rest)
+	}
+	for back := 1; back < utf8.UTFMax && !utf8.RuneStart(c.rest[n]); back++ {
+		n--
+	}
+	const longest = 64 // more than any entity has, longEntity aside
+	if at := bytes.LastIndexByte(c.rest[n-longest:n], '&'); c.page && at >= 0 {
+		n += at - longest
+	}
+	return n
+}
+
+// containsText reports whether what r reads contains text, keeping only a small part of it.
+func containsText(r io.Reader, text string) bool {
+	seen := make([]byte, 0, cleanBatch+len(text))
+	for {
+		n, err := r.Read(seen[len(seen):cap(seen)])
+		seen = seen[:len(seen)+n]
+		if bytes.Contains(seen, []byte(text)) {
+			return true
+		}
+		if err != nil {
+			return false
+		}
+		if keep := len(text) - 1; len(seen) > keep {
+			seen = append(seen[:0], seen[len(seen)-keep:]...)
+		}
+	}
 }
 
 func encryptedFileName(name string) bool {
@@ -1003,15 +1099,20 @@ func (t mcpTools) readThread(ctx context.Context, _ *mcp.CallToolRequest, in rea
 		return nil, threadOut{}, err
 	}
 	fields := []string{"Message-ID", "In-Reply-To", "References", "Subject"}
-	lines, err := client.FetchHeaderFields(ctx, folder, []int{uid}, fields...)
+	reading, done := openingMail(ctx)
+	defer done()
+	var root map[string][]string
+	err = imapadapter.EachHeader(reading, client, folder, []int{uid}, func(_ int, lines []string) { root = imapadapter.HeaderMap(lines) }, fields...)
+	mailOpened(reading, 0)
+	if errors.Is(err, imapadapter.ErrOpenBusy) {
+		return nil, threadOut{}, err
+	}
 	if err != nil {
 		return nil, threadOut{}, errors.New(msgMailUnavailable)
 	}
-	got, ok := lines[uid]
-	if !ok {
+	if root == nil {
 		return nil, threadOut{}, errors.New(msgNoMessage)
 	}
-	root := imapadapter.HeaderMap(got)
 	ids := threadIDs(root)
 	// Membership comes from headers senders wrote, so a stranger can claim a place
 	// in a thread, and Date is whatever they chose. Ranking uses neither: first
@@ -1055,12 +1156,8 @@ func (t mcpTools) readThread(ctx context.Context, _ *mcp.CallToolRequest, in rea
 			if len(uids) == 0 {
 				continue
 			}
-			heads, err := client.FetchHeaderFields(ctx, f, uids, fields[:3]...)
-			if err != nil {
-				return nil, threadOut{}, errors.New(msgMailUnavailable)
-			}
-			for _, n := range uids {
-				h := imapadapter.HeaderMap(heads[n])
+			err = imapadapter.EachHeader(reading, client, f, uids, func(n int, lines []string) {
+				h := imapadapter.HeaderMap(lines)
 				linked := false
 				for id := range threadIDs(h) {
 					if ids[id] {
@@ -1069,7 +1166,7 @@ func (t mcpTools) readThread(ctx context.Context, _ *mcp.CallToolRequest, in rea
 					}
 				}
 				if !linked {
-					continue
+					return
 				}
 				m := member{f, order, n, -1, dates[n], imapadapter.MessageReference(client, strconv.Itoa(n)), sizes[n]}
 				for _, id := range messageIDToken.FindAllString(strings.Join(h["Message-Id"], " "), 1) {
@@ -1078,6 +1175,13 @@ func (t mcpTools) readThread(ctx context.Context, _ *mcp.CallToolRequest, in rea
 					}
 				}
 				others = append(others, m)
+			}, fields[:3]...)
+			mailOpened(reading, 0)
+			if errors.Is(err, imapadapter.ErrOpenBusy) {
+				return nil, threadOut{}, err
+			}
+			if err != nil {
+				return nil, threadOut{}, errors.New(msgMailUnavailable)
 			}
 		}
 	}

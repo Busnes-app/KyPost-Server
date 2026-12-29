@@ -12,6 +12,7 @@ const PLACEHOLDER = "[Encrypted] Email sent by Krotri Mail";
 
 const getJSON = vi.fn();
 vi.mock("../api/client", () => ({
+  HttpError: class HttpError extends Error {},
   getJSON: (url: string) => getJSON(url),
   mailboxHeaders: (id: string) => ({ "X-KyPost-Mailbox": id }),
   selectedMailboxId: () => "",

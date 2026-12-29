@@ -245,6 +245,9 @@ func (c *Client) ThreadIDs(ctx context.Context, ver int, folder string, uids []i
 			continue
 		}
 		b, err := s.threadHeader(ctx, folder, r.id)
+		if denied := c.accessAfterWait(ctx); denied != nil {
+			return nil, denied
+		}
 		if errors.Is(err, ErrNotFound) {
 			continue
 		}
