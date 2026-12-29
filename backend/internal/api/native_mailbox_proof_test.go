@@ -56,7 +56,7 @@ func (p *nativeMailboxProof) GetMessageBodies(ctx context.Context, mailbox strin
 	return result, nil
 }
 
-func (p *nativeMailboxProof) ListUnreadMessages(ctx context.Context, mailbox string, limit int) ([]imapadapter.UnreadMessage, error) {
+func (p *nativeMailboxProof) ListOverviews(ctx context.Context, mailbox string, limit int) ([]imapadapter.Overview, error) {
 	if mailbox == "" {
 		mailbox = "INBOX"
 	}
@@ -65,7 +65,7 @@ func (p *nativeMailboxProof) ListUnreadMessages(ctx context.Context, mailbox str
 		return nil, err
 	}
 	defer rows.Close()
-	var result []imapadapter.UnreadMessage
+	var result []imapadapter.Overview
 	for rows.Next() {
 		var uid int
 		var raw []byte
@@ -76,25 +76,9 @@ func (p *nativeMailboxProof) ListUnreadMessages(ctx context.Context, mailbox str
 		if err != nil {
 			return nil, err
 		}
-		result = append(result, imapadapter.UnreadMessage{MessageID: strconv.Itoa(uid), Subject: env.GetHeader("Subject"), Sender: env.GetHeader("From"), SentTo: env.GetHeader("To"), Body: env.Text, BodyMode: "plain", Status: "unread", HasAttachments: len(env.Attachments) > 0})
+		result = append(result, imapadapter.Overview{UID: uid, MessageID: strconv.Itoa(uid), Subject: env.GetHeader("Subject"), Sender: env.GetHeader("From"), SentTo: env.GetHeader("To"), Status: "unread"})
 	}
 	return result, rows.Err()
-}
-
-func (p *nativeMailboxProof) ListOverviews(ctx context.Context, mailbox string, limit int) ([]imapadapter.Overview, error) {
-	messages, err := p.ListUnreadMessages(ctx, mailbox, limit)
-	if err != nil {
-		return nil, err
-	}
-	result := make([]imapadapter.Overview, len(messages))
-	for i, msg := range messages {
-		uid, err := strconv.Atoi(msg.MessageID)
-		if err != nil {
-			return nil, err
-		}
-		result[i] = imapadapter.Overview{UID: uid, MessageID: msg.MessageID, Subject: msg.Subject, Sender: msg.Sender, SentTo: msg.SentTo, Status: msg.Status}
-	}
-	return result, nil
 }
 
 func (p *nativeMailboxProof) ListOverviewsBefore(context.Context, string, int, int) ([]imapadapter.Overview, bool, error) {
@@ -190,7 +174,7 @@ func TestNativeMailboxProof(t *testing.T) {
 	if err != nil || !bytes.Equal(stored, raw) {
 		t.Fatalf("reopened MIME changed: %v", err)
 	}
-	listed, err := proof.ListUnreadMessages(ctx, "INBOX", 100)
+	listed, err := proof.ListOverviews(ctx, "INBOX", 100)
 	if err != nil || len(listed) != 1 || listed[0].MessageID != strconv.Itoa(uid) {
 		t.Fatalf("rollback/scope/stable ID: %+v, %v", listed, err)
 	}

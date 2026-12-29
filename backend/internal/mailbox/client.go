@@ -364,37 +364,6 @@ func (c *Client) EachMessageBody(ctx context.Context, folder string, uids []int,
 	}
 	return nil
 }
-func (c *Client) ListUnreadMessages(ctx context.Context, folder string, limit int) ([]imapadapter.UnreadMessage, error) {
-	defer runtime.KeepAlive(c)
-	if err := c.checkAccess(ctx); err != nil {
-		return nil, err
-	}
-	// Despite its historical name, IMAP lists read and unread messages here.
-	overviews, err := c.ListOverviews(ctx, folder, limit)
-	if err != nil {
-		return nil, err
-	}
-	ids := make([]int, len(overviews))
-	for i, o := range overviews {
-		ids[i] = o.UID
-	}
-	bodies, err := c.GetMessageBodies(ctx, folder, ids)
-	if err != nil {
-		return nil, err
-	}
-	out := []imapadapter.UnreadMessage{}
-	for _, o := range overviews {
-		b, ok := bodies[o.UID]
-		if !ok || b.TooLarge {
-			continue
-		}
-		if b.Unavailable { // this list has no way to say so
-			return nil, errUnavailable
-		}
-		out = append(out, imapadapter.UnreadMessage{MessageID: o.MessageID, Subject: o.Subject, Sender: o.Sender, SenderBindingAddress: o.SenderBindingAddress, SentTo: o.SentTo, CC: o.CC, BCC: o.BCC, Keywords: o.Keywords, AtUTC: o.AtUTC, Status: o.Status, Body: b.Body, BodyMode: b.BodyMode, HasAttachments: b.HasAttachments, PGPEncryptedPayload: b.PGPEncryptedPayload, PGPEncrypted: b.PGPEncrypted, PGPSignaturePayload: b.PGPSignaturePayload})
-	}
-	return out, nil
-}
 
 // NotifyMessage is what a resent new-mail notification for message id shows,
 // and whether one is still due: false once the message left INBOX, was read
@@ -586,8 +555,9 @@ func (c *Client) SearchCountingLost(ctx context.Context, folder, field, query st
 	return found, lost, err
 }
 
-func (c *Client) search(ctx context.Context, folder, field, query string, limit, before int, lost *int) ([]imapadapter.Overview, error) {
+func (c *Client) search(ctx context.Context, folder, field, query string, limit, before int, lost *int) (result []imapadapter.Overview, err error) {
 	defer runtime.KeepAlive(c)
+	caller := ctx
 	field = strings.ToLower(strings.TrimSpace(field))
 	if field == "from" {
 		field = "sender"
@@ -598,6 +568,15 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit,
 	query = strings.TrimSpace(query)
 	access := ctx
 	if query != "" && (field == "body" || field == "all") {
+		// Texts can be waited for in several places, so access is asked live once more for all
+		// that was found, also by an incomplete search.
+		defer func() {
+			if err == nil || errors.Is(err, imapadapter.ErrIncomplete) {
+				if ended := c.checkAccess(WithLiveAccess(caller)); ended != nil {
+					result, err = nil, ended
+				}
+			}
+		}()
 		done, waited, err := c.store.bodySearch(ctx)
 		if err != nil {
 			return nil, err
@@ -620,7 +599,7 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit,
 	if query == "" {
 		return []imapadapter.Overview{}, nil
 	}
-	folder, err := normalizeFolder(folder)
+	folder, err = normalizeFolder(folder)
 	if err != nil {
 		return nil, err
 	}
@@ -636,7 +615,6 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit,
 	cursor := int64(before)
 	var incomplete error // the reason, once a body was left out
 	unanswered := 0
-	caller := ctx
 	ctx, cancel := context.WithTimeout(ctx, searchTime)
 	var denied error // access that ended while the search waited
 	// stop ends the scan at err: with what was found if it is this search's own time or budget.

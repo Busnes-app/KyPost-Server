@@ -179,3 +179,43 @@ func TestOpeningAsksForAccessAfterItsWait(t *testing.T) {
 		t.Fatal("memory is left over")
 	}
 }
+
+// The same after a wait for a turn to read a large body.
+func TestOpeningAsksForAccessAfterALargeRead(t *testing.T) {
+	watchedBodies(t).watch(1)
+	limits := Limits{MessageBytes: 12 << 20, PayloadBytes: 40 << 20, Records: 100}
+	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, limits)
+	id := importClient(t, s, "large", []byte("From: a@outside.test\r\nTo: alice@example.test\r\nSubject: large\r\n\r\n"+strings.Repeat("large text\r\n", 200_000)))
+	c, err := NewClient(s, "alice@example.test")
+	must(t, err)
+	var ended atomic.Bool
+	c.admit = func(ctx context.Context, _ *Prepared) error {
+		if ended.Load() && LiveAccess(ctx) {
+			return ErrOwner
+		}
+		return nil
+	}
+	for _, still := range []bool{true, false} {
+		ended.Store(false)
+		for range cap(largeReads) {
+			largeReads <- struct{}{}
+		}
+		go func() {
+			for openBytes.TryAcquire(openBytesMax) { // until the opening has its memory
+				openBytes.Release(openBytesMax)
+				time.Sleep(time.Millisecond)
+			}
+			time.Sleep(100 * time.Millisecond) // and stands in line for its read
+			ended.Store(!still)
+			for range cap(largeReads) {
+				<-largeReads
+			}
+		}()
+		ctx, done := Opening(t.Context())
+		raw, err := c.FetchRawMessage(ctx, "INBOX", id)
+		done()
+		if still && (err != nil || len(raw) == 0) || !still && (len(raw) != 0 || !errors.Is(err, ErrOwner)) {
+			t.Fatalf("access %v: %d bytes, %v", still, len(raw), err)
+		}
+	}
+}

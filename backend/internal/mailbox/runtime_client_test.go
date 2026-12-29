@@ -33,7 +33,6 @@ func TestRuntimeClientAdmissionCoversEveryOperation(t *testing.T) {
 		"overviews":          func() error { _, err := c.ListOverviews(ctx, "INBOX", 10); return err },
 		"raw":                func() error { _, err := c.FetchRawMessage(ctx, "INBOX", 1); return err },
 		"bodies":             func() error { _, err := c.GetMessageBodies(ctx, "INBOX", []int{1}); return err },
-		"messages":           func() error { _, err := c.ListUnreadMessages(ctx, "INBOX", 10); return err },
 		"poll":               func() error { _, _, err := c.ListUnreadInbox(ctx, ""); return err },
 		"attachments":        func() error { _, err := c.ListAttachments(ctx, "INBOX", 1); return err },
 		"attachment":         func() error { _, _, err := c.GetAttachment(ctx, "INBOX", 1, 0); return err },

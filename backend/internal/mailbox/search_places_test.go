@@ -184,6 +184,49 @@ func TestSearchAsksForAccessAfterItsWait(t *testing.T) {
 	}
 }
 
+// Access that ends while the last text is being read ends the search too: with everything looked
+// at, with enough found, and with its time over.
+func TestSearchAsksForAccessBeforeItAnswers(t *testing.T) {
+	limit := searchTime
+	t.Cleanup(func() { searchTime, searchFetched = limit, nil })
+	s, c := newTestClient(t)
+	for i := range 2 {
+		importClient(t, s, fmt.Sprint(i), []byte("From: a@outside.test\r\nTo: alice@example.test\r\nSubject: needle\r\n\r\nneedle\r\n"))
+	}
+	var ended atomic.Bool
+	c.admit = func(ctx context.Context, _ *Prepared) error {
+		if ended.Load() && LiveAccess(ctx) {
+			return ErrOwner
+		}
+		return nil
+	}
+	for name, search := range map[string]struct {
+		limit int
+		late  bool
+	}{"all": {limit: 10}, "enough": {limit: 1}, "late": {limit: 10, late: true}} {
+		for _, still := range []bool{true, false} {
+			ended.Store(false)
+			searchTime = limit
+			if search.late {
+				searchTime = 100 * time.Millisecond
+			}
+			searchFetched = func([]int64) {
+				ended.Store(!still)
+				if search.late {
+					time.Sleep(2 * searchTime)
+				}
+			}
+			found, err := c.SearchMessages(t.Context(), "", "body", "needle", search.limit, 0)
+			if still && (errors.Is(err, imapadapter.ErrIncomplete) != search.late || err != nil && !search.late) {
+				t.Fatalf("%s, with access: %d found, %v", name, len(found), err)
+			}
+			if !still && (!errors.Is(err, ErrOwner) || found != nil) {
+				t.Fatalf("%s, without access: %d found, %v", name, len(found), err)
+			}
+		}
+	}
+}
+
 // A message replaced by a larger one while a search runs is read alone, with all the memory
 // searches share, and the search still answers for every message.
 func TestSearchReadsAGrownMessageAlone(t *testing.T) {

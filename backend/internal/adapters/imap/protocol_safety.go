@@ -131,11 +131,11 @@ func validateOptionalMailboxName(name string) error {
 
 // selectMailboxLocked switches the dialer to mailbox, validating it first.
 //
-// Six read paths (ListUnreadMessages, ListOverviews, SearchMessages,
-// GetMessageBodies, ApplyInboxAction, fetchAttachments) had this same
+// Five paths (ListOverviews, SearchMessages, EachMessageBody,
+// ApplyInboxAction, fetchAttachments) had this same
 // four-line "select it unless it's empty or already current" block copied out.
 // Collapsing them into one method is what makes the ValidateMailboxName call
-// a single guard rather than six that a seventh caller could forget to add.
+// a single guard rather than five that a sixth caller could forget to add.
 //
 // Callers must already hold c.opMu — every one of them does, via the
 // ensureConnectedLocked contract.

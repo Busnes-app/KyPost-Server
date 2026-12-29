@@ -152,7 +152,7 @@ func TestInboxWarmPathReachability(t *testing.T) {
 			rec := httptest.NewRecorder()
 			srv.serveInbox(rec, context.Background(), all[0].ID, fake, cache, config.Default(), "", 500, 0, false, true, false)
 			t.Logf("cached=%d classified=%v -> live IMAP body fetches: %d (0 = served from cache)",
-				tc.cached, tc.classified, fake.unreadCalls)
+				tc.cached, tc.classified, fake.bodiesCalls)
 		})
 	}
 }

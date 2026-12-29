@@ -126,8 +126,8 @@ func TestInboxConversationsReadsHeadersOnly(t *testing.T) {
 	}
 	srv, userID := mailBodyServer(t, fake)
 	got := getConversations(t, srv, userID, "")
-	if fake.bodiesCalls != 0 || fake.unreadCalls != 0 || !slices.Equal(fake.headerFields[:3], threadHeaderFields) {
-		t.Fatalf("bodies %d, unread %d, headers %v", fake.bodiesCalls, fake.unreadCalls, fake.headerFields)
+	if fake.bodiesCalls != 0 || !slices.Equal(fake.headerFields[:3], threadHeaderFields) {
+		t.Fatalf("bodies %d, headers %v", fake.bodiesCalls, fake.headerFields)
 	}
 	if len(got) != 1 || !slices.Equal(got[0].MessageIDs, []string{"1", "2"}) || got[0].ID != "1" {
 		t.Fatalf("conversations %+v", got)

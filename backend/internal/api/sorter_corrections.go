@@ -59,7 +59,9 @@ func (s *Server) learnFromLabelAction(ctx context.Context, userID, keyword strin
 	}
 	byID := make(map[string]mailcache.Entry, len(entries))
 	for _, e := range entries {
-		byID[strconv.Itoa(e.UID)] = e
+		if !e.Shortened() { // else its sender or subject isn't known here
+			byID[strconv.Itoa(e.UID)] = e
+		}
 	}
 	for _, id := range messageIDs {
 		if e, ok := byID[id]; ok {

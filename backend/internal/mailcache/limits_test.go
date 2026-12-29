@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"testing"
 
@@ -239,49 +238,152 @@ func TestNoPreviewWhereNoTextIsKept(t *testing.T) {
 	})
 }
 
-// With every text limited, a document that is still too large loses whole folders, limit
-// windows first, then the least recently used, and stays readable.
+// With texts and fields limited, a document that is still too large loses the older rows of
+// its folders, then the least recently used folder, and never the one that was just listed.
 func TestDocumentNeverOutgrowsItsReader(t *testing.T) {
 	s := newTestStore(t)
-	long := strings.Repeat("someone@example.org, ", 4000) // 84 KB
+	most := strings.Repeat("a", maxField)
 	list := func(n int) (out []Overview) {
 		for uid := 1; uid <= n; uid++ {
-			o := ov(uid, "m", "unread")
-			o.SentTo = long
+			o := ov(uid, most, "unread")
+			o.Sender, o.SentTo, o.CC, o.BCC = most, most, most, most
 			out = append(out, o)
 		}
 		return out
 	}
-	for _, key := range []string{"Old", "INBOX", WindowKey("INBOX", 60)} {
-		if _, err := s.Sync(key, 60, list(60), 0); err != nil {
-			t.Fatal(err)
+	sync := func(key string) {
+		t.Helper()
+		if result, err := s.Sync(key, keptRows, list(keptRows), 0); err != nil || len(result.New) != keptRows {
+			t.Fatalf("%d messages, %v", len(result.New), err)
 		}
 	}
-	if got := storedDocument(t, s).Mailboxes; len(got) != 3 {
-		t.Fatalf("%d windows of 5 MB each, want all three", len(got))
+	folders := func(want ...string) {
+		t.Helper()
+		got := storedDocument(t, s).Mailboxes
+		for _, key := range want {
+			if got[key] == nil || len(got[key].Entries) != keptRows {
+				t.Fatalf("%q isn't kept whole", key)
+			}
+		}
+		if len(got) != len(want) {
+			t.Fatalf("kept %d folders, want %d", len(got), len(want))
+		}
 	}
-	if _, err := s.Sync("New", 60, list(60), 0); err != nil {
+	limited := WindowKey("INBOX", keptRows-1)
+	sync("Old")
+	sync("INBOX")
+	folders("Old", "INBOX")
+	if err := s.Upsert("INBOX", textEntries(list(keptRows), MaxTexts/keptRows)); err != nil {
 		t.Fatal(err)
 	}
-	got := storedDocument(t, s).Mailboxes
-	if len(got) != 3 || got["New"] == nil || got["INBOX"] == nil || got["Old"] == nil {
-		t.Fatalf("kept %d windows, want the three folders without the limit window", len(got))
-	}
-	if _, err := s.Sync("Newer", 60, list(60), 0); err != nil {
-		t.Fatal(err)
-	}
-	if got = storedDocument(t, s).Mailboxes; len(got) != 3 || got["Old"] != nil || got["Newer"] == nil {
-		t.Fatalf("kept %d windows, want the least recently used folder gone", len(got))
-	}
+	folders("Old", "INBOX")
+	sync(limited)
+	folders("INBOX", limited)
+	sync("New")
+	folders(limited, "New")
 
-	// One folder that is too large alone isn't kept, and its list is still answered in full.
-	alone := newTestStore(t)
-	result, err := alone.Sync("INBOX", 250, list(250), 0)
-	if err != nil || len(result.New) != 250 {
-		t.Fatalf("%d messages, %v", len(result.New), err)
+	// The poller keeps more rows than any list has; those go before a folder does.
+	s = newTestStore(t)
+	sync("Old")
+	if err := s.Upsert("INBOX", textEntries(list(3*keptRows), 0)); err != nil {
+		t.Fatal(err)
 	}
-	if got := storedDocument(t, alone).Mailboxes; len(got) != 0 {
-		t.Fatalf("%d windows in the document", len(got))
+	folders("Old", "INBOX")
+	if got := storedDocument(t, s).Mailboxes["INBOX"].Entries[0].UID; got != 2*keptRows+1 {
+		t.Fatalf("the oldest row kept is %d", got)
+	}
+}
+
+func textEntries(list []Overview, size int) (out []Entry) {
+	for _, o := range list {
+		e := entryFromOverview(o)
+		e.Body, e.PGPClassified = strings.Repeat("x", size), true
+		out = append(out, e)
+	}
+	return out
+}
+
+// A folder of messages to very many people is kept with what was read of it, and every list
+// has the whole addresses.
+func TestLongFieldsAreKeptAsMarks(t *testing.T) {
+	const n = 250
+	long := strings.Repeat("someone@example.org, ", 4000) // 84 KB
+	list := func(status string) (out []Overview) {
+		for uid := 1; uid <= n; uid++ {
+			o := ov(uid, "m", status)
+			o.Subject, o.Sender = fmt.Sprint(uid, " ", long), fmt.Sprint("from ", uid, long)
+			o.SentTo, o.CC, o.BCC = fmt.Sprint("to ", uid, long), fmt.Sprint("cc ", uid, long), fmt.Sprint("bcc ", uid, long)
+			out = append(out, o)
+		}
+		return out
+	}
+	whole := func(got []Entry, live []Overview) {
+		t.Helper()
+		if len(got) != n {
+			t.Fatalf("%d rows, want %d", len(got), n)
+		}
+		for i, e := range got {
+			l := live[i]
+			if e.Subject != l.Subject || e.Sender != l.Sender || e.SentTo != l.SentTo || e.CC != l.CC || e.BCC != l.BCC {
+				t.Fatalf("message %d of the list isn't whole", e.UID)
+			}
+		}
+	}
+	s, live := newTestStore(t), list("unread")
+	first, err := s.Sync("INBOX", n, live, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	whole(first.New, live)
+	if err := s.Upsert("INBOX", textEntries(live, 10)); err != nil {
+		t.Fatal(err)
+	}
+	win := storedDocument(t, s).Mailboxes["INBOX"]
+	if win == nil || len(win.Entries) != n || !win.Entries[0].Shortened() {
+		t.Fatal("the folder isn't kept, or not with marks")
+	}
+	again, err := s.Sync("INBOX", n, live, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	whole(again.New, live)
+	if again.Cursor != first.Cursor || again.New[0].Body == "" {
+		t.Fatalf("an unchanged list moved the cursor by %d, text %q", again.Cursor-first.Cursor, again.New[0].Body)
+	}
+	if entries, warm := mustSnapshot(t, s, "INBOX", n); warm || len(entries) != n {
+		t.Fatal("a snapshot with marks was given out as complete")
+	}
+	limited, err := s.Sync(WindowKey("INBOX", n), n, live, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	whole(limited.New, live)
+	if limited.New[0].Body == "" {
+		t.Fatal("the other window doesn't find the texts")
+	}
+	live = list("read")
+	read, err := s.Sync("INBOX", n, live, first.Cursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	whole(read.Updated, live)
+	if read.Updated[0].Body == "" {
+		t.Fatal("a changed flag took the text away")
+	}
+	live[0].SentTo += "x"
+	other, err := s.Sync("INBOX", n, live, read.Cursor)
+	if err != nil || len(other.Updated) != 1 || other.Updated[0].SentTo != live[0].SentTo {
+		t.Fatalf("a changed address list: %d updates, %v", len(other.Updated), err)
+	}
+	live[0].Sender += "x"
+	if other, err = s.Sync("INBOX", n, live, other.Cursor); err != nil || len(other.Updated) != 1 || other.Updated[0].Body != "" {
+		t.Fatalf("another sender under the same number keeps the text, %v", err)
+	}
+	if err := s.PinSealed(2, long); err != nil {
+		t.Fatal(err)
+	}
+	if other, err = s.Sync("INBOX", n, live, 0); err != nil || other.New[1].Subject != long {
+		t.Fatalf("the sealed subject isn't whole, %v", err)
 	}
 }
 
@@ -443,16 +545,5 @@ func TestMarkedPollerEntryIsClassifiedOnce(t *testing.T) {
 	}
 	if _, warm = mustSnapshot(t, s, "INBOX", 1); !warm {
 		t.Fatal("still cold after its classification")
-	}
-}
-
-func TestDropBeforeOrder(t *testing.T) {
-	keys := []string{"INBOX", "Archive", WindowKey("INBOX", 50), WindowKey("INBOX", 100)}
-	used := map[string]int64{keys[0]: 1, keys[1]: 2, keys[2]: 9, keys[3]: 8}
-	slices.SortFunc(keys, func(a, b string) int {
-		return dropBefore(a, &mailboxWindow{LastUsed: used[a]}, b, &mailboxWindow{LastUsed: used[b]})
-	})
-	if got, want := fmt.Sprint(keys), fmt.Sprint([]string{WindowKey("INBOX", 100), WindowKey("INBOX", 50), "INBOX", "Archive"}); got != want {
-		t.Fatalf("order %s, want %s", got, want)
 	}
 }

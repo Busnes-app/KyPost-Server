@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/semaphore"
@@ -49,8 +50,8 @@ type opening struct {
 	key     Owner
 	account *accountOpen
 	held    int64
-	huge    int64 // what of held is taken from hugeBytes too
-	waited  bool  // for memory, since waitedToOpen was asked last
+	huge    int64       // what of held is taken from hugeBytes too
+	waited  atomic.Bool // a wait has ended since waitedToOpen was asked last
 }
 
 // Opening marks ctx as a request that opens a message, so that a large one is read only when
@@ -79,17 +80,18 @@ func Opened(ctx context.Context, n int) {
 	}
 }
 
-// waitedToOpen reports whether ctx's request waited for memory since this was asked last.
+// waitedToOpen reports whether a wait of ctx's request, for memory or for its turn to read a
+// large body, has ended since this was asked last.
 func waitedToOpen(ctx context.Context) bool {
 	o, ok := ctx.Value(openingKey{}).(*opening)
-	if !ok {
-		return false
+	return ok && o.waited.Swap(false)
+}
+
+// waitEnded notes for waitedToOpen that ctx's request has just waited.
+func waitEnded(ctx context.Context) {
+	if o, ok := ctx.Value(openingKey{}).(*opening); ok {
+		o.waited.Store(true)
 	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	waited := o.waited
-	o.waited = false
-	return waited
 }
 
 // OpeningKind names what ctx is marked as: "opening", "listing" or nothing; for api's tests.
@@ -168,9 +170,12 @@ func (s *Store) admitOpening(request context.Context, size int64) error {
 		if t.from.TryAcquire(t.n) {
 			continue
 		}
-		o.waited = !o.list
-		if !o.list && t.from.Acquire(ctx, t.n) == nil {
-			continue
+		if !o.list {
+			err := t.from.Acquire(ctx, t.n)
+			waitEnded(ctx)
+			if err == nil {
+				continue
+			}
 		}
 		for _, t := range takes[:i] {
 			t.from.Release(t.n)

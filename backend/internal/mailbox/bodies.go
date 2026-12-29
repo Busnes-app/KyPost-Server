@@ -307,10 +307,15 @@ func (s *Store) readObject(ctx context.Context, object string, size int64, sum [
 	if size >= largeBody {
 		select {
 		case largeReads <- struct{}{}:
-			defer func() { <-largeReads }()
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		default:
+			select {
+			case largeReads <- struct{}{}:
+				waitEnded(ctx)
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 		}
+		defer func() { <-largeReads }()
 	}
 	b, err := s.objects.ReadBody(ctx, s.bodyPrefix+object, size)
 	if err != nil {

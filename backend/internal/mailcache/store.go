@@ -350,6 +350,11 @@ func (s *Store) persistLocked() error {
 			}
 		}
 	}
+	for _, win := range s.mailboxes {
+		for i := range win.Entries {
+			win.Entries[i].shorten()
+		}
+	}
 	s.limitTexts()
 	b, err := s.encodeLocked()
 	if err != nil {
@@ -361,7 +366,8 @@ func (s *Store) persistLocked() error {
 // Snapshot returns up to limit cached entries for mailboxKey (the limit
 // most recent by UID) and whether it's safe to serve a request from this
 // snapshot alone with zero IMAP calls: the window must hold at least limit
-// entries and every one of the returned entries must be warm (Entry.Warm).
+// entries and every one of the returned entries must be warm (Entry.Warm) and
+// have its whole fields (Entry.Shortened).
 // Read-only; never mutates the store.
 //
 // A failed disk re-read is an error, not an empty window. Entries carry warm
@@ -398,7 +404,8 @@ func (s *Store) Snapshot(mailboxKey string, limit int) ([]Entry, bool, error) {
 		// trigger for the browser's signature verification, that silently
 		// turned the check off rather than merely dropping a badge. Report the
 		// window cold so the caller does a live fetch and classifies.
-		if !e.Warm() {
+		// Nor does a list go out with the mark of a long field.
+		if !e.Warm() || e.Shortened() {
 			return out, false, nil
 		}
 	}
@@ -505,11 +512,13 @@ func (s *Store) attemptSync(mailboxKey string, limit int, live []Overview, since
 
 	next := make([]Entry, 0, len(live))
 	liveUIDs := make(map[int]bool, len(live))
+	liveByUID := make(map[int]Overview, len(live))
 	full := len(live) >= limit
 	minLive := 0
 
 	for _, ov := range live {
 		liveUIDs[ov.UID] = true
+		liveByUID[ov.UID] = ov
 		if minLive == 0 || ov.UID < minLive {
 			minLive = ov.UID
 		}
@@ -541,7 +550,7 @@ func (s *Store) attemptSync(mailboxKey string, limit int, live []Overview, since
 			// requiring both to match separates the two cases without plumbing
 			// UIDVALIDITY through the adapter. When they differ, treat the UID
 			// as a new message: no body, no verdict, re-fetched on next read.
-			if prev.Sender != ov.Sender || prev.AtUTC != ov.AtUTC {
+			if !prev.From(ov.Sender, ov.AtUTC) {
 				next = append(next, e)
 				continue
 			}
@@ -616,7 +625,7 @@ func (s *Store) attemptSync(mailboxKey string, limit int, live []Overview, since
 		}
 		if !dirty {
 			for _, e := range next {
-				if p, ok := s.sealed[e.UID]; ok && (e.Subject != p.Subject || e.Body != "" || e.BodyLarge || e.PGPProtectedSubject != "") {
+				if p, ok := s.sealed[e.UID]; ok && (!same(e.Subject, p.Subject) || e.Body != "" || e.BodyLarge || e.PGPProtectedSubject != "") {
 					dirty = true
 					break
 				}
@@ -651,6 +660,9 @@ func (s *Store) attemptSync(mailboxKey string, limit int, live []Overview, since
 		if limitWindow {
 			e = withBaseWarmth(s.mailboxes, mailboxKey, e)
 		}
+		if e.Shortened() {
+			e.refill(liveByUID[e.UID], s.sealed[e.UID].Subject)
+		}
 		if e.FirstRev > since {
 			result.New = append(result.New, e)
 		} else {
@@ -670,7 +682,7 @@ func withBaseWarmth(mailboxes map[string]*mailboxWindow, key string, e Entry) En
 		return e
 	}
 	i, found := slices.BinarySearchFunc(base.Entries, e.UID, func(b Entry, uid int) int { return b.UID - uid })
-	if !found || base.Entries[i].Sender != e.Sender || base.Entries[i].AtUTC != e.AtUTC {
+	if !found || !base.Entries[i].From(e.Sender, e.AtUTC) {
 		return e
 	}
 	b := base.Entries[i]
