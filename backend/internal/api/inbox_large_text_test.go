@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailcache"
 )
@@ -111,9 +112,12 @@ func TestInboxAnswerIsLimited(t *testing.T) {
 	}
 	fake.bodies[messages] = strings.Repeat("x", maxInboxTexts+1) // fits into no answer
 	cache := testInboxCache(t)
-	for round := range 3 {
+	for round := range 6 {
+		if round == 3 {
+			cache = testInboxCache(t)
+		}
 		rec := httptest.NewRecorder()
-		srv.serveInbox(rec, context.Background(), users[0].ID, fake, cache, config.Default(), "", maxInboxLimit, 0, true, true, true)
+		srv.serveInbox(rec, context.Background(), users[0].ID, fake, cache, config.Default(), "", messages, 0, round < 3, true, true)
 		if rec.Body.Len() > maxInboxTexts+1<<20 {
 			t.Fatalf("round %d: an answer of %d bytes", round, rec.Body.Len())
 		}
@@ -159,6 +163,125 @@ func TestFillLargePassesOverAFew(t *testing.T) {
 		}
 		if got, want := rows[0].Body != "", large == maxPassedTexts; got != want {
 			t.Errorf("behind %d texts that fit into no answer: read %v, want %v", large, got, want)
+		}
+	}
+}
+
+// Long lists of recipients leave less room for texts: the whole answer is limited, and every
+// row still names its recipients in full, since the page answers and shows from it.
+func TestInboxAnswerWithLongRecipientsIsLimited(t *testing.T) {
+	srv := newTestServer(t)
+	users, _ := srv.users.List()
+	const messages = 100
+	recipients := func(uid int) string {
+		return strings.Repeat(fmt.Sprintf("person%d@example.com, ", uid), 100<<10/22) + "last@example.com"
+	}
+	fake := &fakeMailClient{overviews: inboxTestOverviews(messages), bodies: map[int]string{}}
+	for i := range fake.overviews {
+		uid := fake.overviews[i].UID
+		fake.overviews[i].SentTo = recipients(uid)
+		fake.bodies[uid] = strings.Repeat("x", 200<<10)
+	}
+	for _, cursorSync := range []bool{true, false} {
+		cache := testInboxCache(t)
+		for round := range 3 {
+			rec := httptest.NewRecorder()
+			srv.serveInbox(rec, context.Background(), users[0].ID, fake, cache, config.Default(), "", messages, 0, cursorSync, true, true)
+			if rec.Body.Len() > 16<<20 {
+				t.Errorf("cursor %v, round %d: an answer of %d bytes", cursorSync, round, rec.Body.Len())
+			}
+			texts := 0
+			for _, e := range allEmails(decodeInboxResponse(t, rec)) {
+				var uid int
+				fmt.Sscan(e.MessageID, &uid)
+				if e.SentTo != recipients(uid) {
+					t.Fatalf("cursor %v, round %d, message %d: recipients of %d bytes", cursorSync, round, uid, len(e.SentTo))
+				}
+				if e.Body != "" {
+					texts++
+				} else if !e.BodyUnavailable {
+					t.Errorf("cursor %v, round %d, message %d: no text and no mark", cursorSync, round, uid)
+				}
+			}
+			if texts == 0 || texts == messages {
+				t.Errorf("cursor %v, round %d: %d texts", cursorSync, round, texts)
+			}
+		}
+	}
+}
+
+// A folder whose lists of recipients alone are larger than the cache may be is still read
+// only once.
+func TestFolderWithLongRecipientsIsReadOnce(t *testing.T) {
+	srv := newTestServer(t)
+	userID := testUserID(t, srv)
+	const messages = 250
+	long := strings.Repeat("someone@example.com, ", 84<<10/21)
+	fake := &fakeMailClient{overviews: inboxTestOverviews(messages), bodies: map[int]string{}}
+	for i := range fake.overviews {
+		fake.overviews[i].SentTo = long
+		fake.bodies[fake.overviews[i].UID] = "text"
+	}
+	cache := testInboxCache(t)
+	for round := range 3 {
+		rec := httptest.NewRecorder()
+		srv.serveInbox(rec, context.Background(), userID, fake, cache, config.Default(), "", maxInboxLimit, 0, true, false, true)
+		rows := allEmails(decodeInboxResponse(t, rec))
+		if len(rows) != messages {
+			t.Fatalf("round %d: %d messages", round, len(rows))
+		}
+		for _, e := range rows {
+			if e.SentTo != long || e.Preview != "text" {
+				t.Fatalf("round %d, message %s: recipients of %d bytes, preview %q", round, e.MessageID, len(e.SentTo), e.Preview)
+			}
+		}
+	}
+	if fake.bodiesCalls != 1 {
+		t.Fatalf("%d reads of texts for three lists, want 1", fake.bodiesCalls)
+	}
+}
+
+// endingClient reads only a few texts at a time, like a mailbox whose texts pass the byte
+// budget of one read.
+type endingClient struct {
+	*fakeMailClient
+	texts int
+}
+
+func (c *endingClient) EachMessageBody(ctx context.Context, mailbox string, uids []int, fn func(int, imapadapter.MessageContent) bool) error {
+	contents, err := c.GetMessageBodies(ctx, mailbox, uids[:min(len(uids), c.texts)])
+	for _, uid := range uids {
+		if content, ok := contents[uid]; ok && !fn(uid, content) {
+			break
+		}
+	}
+	return err
+}
+
+// A row the read did not get to says so, and the next list reads on.
+func TestListSaysWhichTextsItDidNotGetTo(t *testing.T) {
+	srv := newTestServer(t)
+	userID := testUserID(t, srv)
+	for _, cursorSync := range []bool{true, false} {
+		fake := &endingClient{&fakeMailClient{overviews: inboxTestOverviews(5), bodies: map[int]string{1: "b", 2: "b", 3: "b", 4: "b", 5: "b"}}, 2}
+		cache := testInboxCache(t)
+		for round, want := range []int{2, 4, 5, 5} {
+			rec := httptest.NewRecorder()
+			srv.serveInbox(rec, context.Background(), userID, fake, cache, config.Default(), "", 5, 0, cursorSync, true, false)
+			rows := allEmails(decodeInboxResponse(t, rec))
+			if len(rows) != 5 {
+				t.Fatalf("%d messages", len(rows))
+			}
+			for _, e := range rows {
+				var uid int
+				fmt.Sscan(e.MessageID, &uid)
+				if there := uid > 5-want; (e.Body == "b") != there || e.BodyUnavailable == there {
+					t.Errorf("cursor %v, round %d, message %d: text %q, unavailable %v", cursorSync, round, uid, e.Body, e.BodyUnavailable)
+				}
+			}
+		}
+		if fake.bodiesCalls != 3 {
+			t.Errorf("cursor %v: %d reads, want 3", cursorSync, fake.bodiesCalls)
 		}
 	}
 }

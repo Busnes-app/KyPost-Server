@@ -48,7 +48,11 @@ All code under `backend/internal/mailcache/`. Consumed by both `api/`
   whole.** `persistLocked` is the one place that keeps it: a text over `MaxText`, then the
   largest texts of all folders until they are within `MaxTexts` (counted as JSON,
   `EncodedSize`), become `Entry.BodyLarge` with their `Preview`; the message stays.
-  Should the document still be over `maxDocument`, whole windows go (`encodeLocked`).
+  A subject, sender or address list over `maxField` is stored as a mark with its hash
+  (`long.go`); compare such fields only with `same` or `Entry.From`. `Sync` fills them again
+  from the live list, so its rows are whole; other readers check `Entry.Shortened` first.
+  Should the document still be over `maxDocument`, rows beyond the newest `keptRows` go, then
+  the least recently used windows (`encodeLocked`); one window with `keptRows` always fits.
   `readDiskLocked` reads with the same limit (`Document.ReadWithin`): a larger document, from
   before the limits or from an older server beside this one, is never loaded but treated as
   lost, and the next write replaces it. Only `omitBodies` outlives it: a file says it in its
@@ -125,8 +129,8 @@ All code under `backend/internal/mailcache/`. Consumed by both `api/`
 - **Asymmetric coverage by design:** the poller only ever calls `Upsert` for
   the `"INBOX"` key (it never polls other folders). Non-INBOX mailboxes are
   warmed lazily, the same way INBOX gets warmed for a brand-new user: the
-  first `Snapshot` miss in `handleInbox` falls back to a live fetch and then
-  calls `Upsert` itself. This is expected, not a bug.
+  first `Snapshot` miss in `handleInbox` goes on through `Sync`, which reads the
+  missing texts and calls `Upsert` itself. This is expected, not a bug.
 - **`Upsert` never removes, so the classic path reconciles before serving.**
   `handleInbox`'s `reconcileWarmInbox` asks the IMAP client for the newest
   `maxInboxLimit` UIDs (`ListUIDs`, an optional method only `APIClient` has;

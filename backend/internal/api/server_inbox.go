@@ -61,14 +61,15 @@ type inboxEmail struct {
 	HasAttachments bool `json:"hasAttachments,omitempty"`
 	// PGPEncrypted/PGPSigned/PGPVerified/PGPSignerFingerprint/
 	// PGPDecryptError mirror imapadapter.MessageContent's PGP fields once
-	// decryptPGPMessageContent/decryptPGPUnreadMessage has run.
+	// decryptPGPMessageContent has run.
 	PGPEncrypted         bool   `json:"pgpEncrypted,omitempty"`
 	PGPSigned            bool   `json:"pgpSigned,omitempty"`
 	PGPVerified          bool   `json:"pgpVerified,omitempty"`
 	PGPSignerFingerprint string `json:"pgpSignerFingerprint,omitempty"`
 	PGPDecryptError      string `json:"pgpDecryptError,omitempty"`
-	// BodyUnavailable is set when the server holds the body but could not read it now, and
-	// the row's PGP fields are unknown too, or when the text is too large for this answer.
+	// BodyUnavailable is set when the server holds the body but could not read it now or
+	// didn't get to it, and the row's PGP fields are unknown too, or when the text is too
+	// large for this answer.
 	// GET /api/mail/body has it either way.
 	// BodyLost is set beside it when the body is gone for good.
 	BodyUnavailable bool `json:"bodyUnavailable,omitempty"`
@@ -267,41 +268,6 @@ func mailCacheEntryFromOverview(ov imapadapter.Overview) mailcache.Overview {
 	}
 }
 
-func mailCacheEntryFromUnreadMessage(msg imapadapter.UnreadMessage, status string) mailcache.Entry {
-	uid, _ := strconv.Atoi(strings.TrimSpace(msg.MessageID))
-	return mailcache.Entry{
-		UID:                  uid,
-		MessageID:            msg.MessageID,
-		Subject:              msg.Subject,
-		Sender:               msg.Sender,
-		SentTo:               msg.SentTo,
-		CC:                   msg.CC,
-		BCC:                  msg.BCC,
-		Keywords:             msg.Keywords,
-		Status:               status,
-		AtUTC:                msg.AtUTC,
-		Body:                 msg.Body,
-		BodyMode:             msg.BodyMode,
-		HasAttachments:       msg.HasAttachments,
-		PGPEncrypted:         msg.PGPEncrypted,
-		PGPSigned:            msg.PGPSigned,
-		PGPVerified:          msg.PGPVerified,
-		PGPSignerFingerprint: msg.PGPSignerFingerprint,
-		PGPProtectedSubject:  msg.PGPProtectedSubject,
-		// This path came from ListUnreadMessages, which runs the envelope
-		// sniffer and pgpDetectSignature — so these fields are an answer, not
-		// an absence, and may overwrite what is cached. The daemon poller sets
-		// no such flag and therefore cannot erase this. See
-		// mailcache.Entry.PGPClassified.
-		PGPClassified: true,
-		// The classic (non-delta) path feeds this straight into
-		// mailcache.Upsert's guard (see mailcache.Entry.PGPDecryptError):
-		// without it, a failed decrypt would look like a clean
-		// classification here and get cached as one.
-		PGPDecryptError: msg.PGPDecryptError,
-	}
-}
-
 // inboxSubject returns the subject to display for a message: the real subject
 // recovered from an encrypted message's protected headers when present,
 // otherwise the plaintext envelope/overview subject (which for an encrypted
@@ -354,21 +320,14 @@ const maxInboxLimit = 500
 // lot" and comes back as a full window — see serveInbox's response.
 //
 // Its own function because the web client depends on since=0 selecting the
-// cursor protocol: that first request is how it obtains a cursor at all, and
-// without one it falls back to the cache-first path forever — which cannot warm
-// a mailbox holding fewer than `limit` messages, so every reload re-FETCHes
-// every body. Silent, and only visible as "the inbox is slow".
+// cursor protocol: that first request is how it obtains a cursor at all.
 func inboxCursorFromQuery(r *http.Request) (since int64, cursorSync bool) {
 	return parseNonNegativeInt64Query(r, "since"), strings.TrimSpace(r.URL.Query().Get("since")) != ""
 }
 
 func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
-	// Clamped to what the client actually asks for. The cold path fetches every
-	// message body in ONE FETCH with no size pre-filter — unlike ListUnreadInbox
-	// and GetMessageBodies, which both partition oversized UIDs out first — and
-	// go-imap buffers the whole response, retaining a copy in a package global.
-	// A hand-written limit=5000 was therefore a memory multiplier bounded only
-	// by the mailbox.
+	// Clamped to what the client actually asks for: every row costs memory here and
+	// in the answer.
 	limit := 500
 	if raw := r.URL.Query().Get("limit"); raw != "" {
 		if v, err := strconv.Atoi(raw); err == nil && v > 0 && v <= maxInboxLimit {
@@ -485,7 +444,7 @@ func (s *Server) serveInboxPresent(w http.ResponseWriter, ctx context.Context, m
 // absent means "not known", and GET /api/mail/body says it when the message is opened.
 // The sender and time guard is mailcache's own, against a reused UID.
 func withCachedFlags(known map[int]mailcache.Entry, ov imapadapter.Overview, row inboxEmail) inboxEmail {
-	if e, ok := known[ov.UID]; ok && e.Sender == ov.Sender && e.AtUTC == ov.AtUTC {
+	if e, ok := known[ov.UID]; ok && e.From(ov.Sender, ov.AtUTC) {
 		row.HasAttachments, row.PGPEncrypted, row.PGPSigned = e.HasAttachments, e.PGPEncrypted, e.PGPSigned
 	}
 	return row
@@ -554,9 +513,47 @@ func (s *Server) serveInboxBefore(w http.ResponseWriter, ctx context.Context, us
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// maxInboxTexts bounds the texts of one inbox answer, counted as JSON. Our apps read at
-// most 16 MiB of an answer; the rest is for everything else in 500 rows.
+// maxInboxTexts bounds the texts of one inbox answer, counted as JSON.
 const maxInboxTexts = 12 << 20
+
+// maxInboxAnswer is what the rows of an answer may take with their texts, counted the same
+// way: our apps read at most 16 MiB. Rows that need more without a text go without texts.
+const maxInboxAnswer = 15 << 20
+
+// textRoom is what the texts of an answer may take beside the rest of its rows.
+func textRoom(rows ...[]mailcache.Entry) int {
+	room := maxInboxAnswer
+	for _, e := range slices.Concat(rows...) {
+		room -= 2 << 10 // the names of the fields, the preview and what has a fixed size
+		for _, field := range []string{e.Subject, e.PGPProtectedSubject, e.Sender, e.SentTo, e.CC, e.BCC} {
+			room -= mailcache.EncodedSize(field)
+		}
+		for _, keyword := range e.Keywords {
+			room -= 2 * (mailcache.EncodedSize(keyword) + 3) // once more as the label
+		}
+	}
+	return min(room, maxInboxTexts)
+}
+
+// keepTexts takes the texts that don't fit into room out of rows, keeping the newest, and
+// returns what is left of it.
+func keepTexts(rows []mailcache.Entry, room int) int {
+	for i := range slices.Backward(rows) {
+		e := &rows[i]
+		if e.Body == "" {
+			continue
+		}
+		switch size := mailcache.EncodedSize(e.Body); {
+		case size <= room:
+			room -= size
+		case e.Warm():
+			e.MarkLarge()
+		default:
+			e.Body = "" // read again for this answer
+		}
+	}
+	return room
+}
 
 // maxPassedTexts is how many texts that fit into no answer fillLarge reads in vain.
 const maxPassedTexts = 4
@@ -612,13 +609,12 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 
 	// bucket appends entry into the tab its keywords match (or
 	// Uncategorized), stamping Label and registering any newly-seen tab —
-	// shared by every path below (cache-warmed classic, live-fallback
-	// classic, and delta) so bucketing stays identical regardless of where
-	// the data came from.
+	// shared by every path below (cache-warmed classic and delta) so bucketing
+	// stays identical regardless of where the data came from.
 	bucket := func(keywords []string, entry inboxEmail) {
-		// The single choke point every path below routes through — cache-warmed
-		// classic, live-fallback classic, and both halves of the delta — so
-		// bodies=0 is one guard rather than four, and cannot drift out of sync
+		// The single choke point every path below routes through — the cache-warmed
+		// classic answer and both halves of the delta — so bodies=0 is one guard
+		// rather than three, and cannot drift out of sync
 		// with a path added later. The cache warms are built from their own
 		// source data, not from this entry, so they still store bodies.
 		// Never for encrypted mail, whatever decrypted the body. A text the cache was too
@@ -630,6 +626,9 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 		}
 		if !withBodies {
 			entry.Body, entry.BodyMode = "", ""
+		}
+		if !cursorSync {
+			entry.ChangeType = ""
 		}
 		tab := inboxTab(mailClient, keywords, allowedKeywords)
 		if _, ok := byTab[tab]; !ok {
@@ -716,11 +715,11 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 			}
 		}
 		if warmed {
+			room := 0
+			if withBodies {
+				room = keepTexts(entries, textRoom(entries))
+			}
 			if withBodies && withPreview {
-				room := maxInboxTexts
-				for _, e := range entries {
-					room -= mailcache.EncodedSize(e.Body)
-				}
 				if _, err := fillLarge(ctx, mailClient, mailbox, entries, room); err != nil {
 					http.Error(w, "failed to fetch inbox", http.StatusBadGateway)
 					return
@@ -753,60 +752,10 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 			return
 		}
 
-		// Cold or partial cache (new user, non-INBOX folder the poller
-		// never touches, or fewer entries than requested) — fall back to a
-		// live fetch exactly as before, then self-warm the cache so the
-		// next load for this user+mailbox+limit can be served from it.
-		unread, err := mailClient.ListUnreadMessages(ctx, mailbox, limit)
-		if err != nil {
-			http.Error(w, "failed to fetch inbox", http.StatusBadGateway)
-			return
-		}
-
-		for i, msg := range unread {
-			if msg.PGPEncryptedPayload != "" {
-				unread[i] = s.decryptPGPUnreadMessage(userID, msg)
-			} else if msg.PGPSignaturePayload != "" {
-				unread[i] = s.markSignedOnlyUnreadMessage(msg)
-			}
-		}
-
-		warmEntries := make([]mailcache.Entry, 0, len(unread))
-		for _, msg := range unread {
-			status := strings.TrimSpace(msg.Status)
-			if status == "" {
-				status = "unread"
-			}
-			bucket(msg.Keywords, inboxEmail{
-				MessageID:            imapadapter.MessageReference(mailClient, msg.MessageID),
-				Sender:               msg.Sender,
-				SentTo:               msg.SentTo,
-				CC:                   msg.CC,
-				BCC:                  msg.BCC,
-				Subject:              inboxSubject(msg.Subject, msg.PGPProtectedSubject),
-				Body:                 msg.Body,
-				BodyMode:             msg.BodyMode,
-				Status:               status,
-				AtUTC:                msg.AtUTC,
-				WokenAt:              pinnedAt(pins, msgUID(msg.MessageID)),
-				HasAttachments:       msg.HasAttachments,
-				PGPEncrypted:         msg.PGPEncrypted,
-				PGPSigned:            msg.PGPSigned,
-				PGPVerified:          msg.PGPVerified,
-				PGPSignerFingerprint: msg.PGPSignerFingerprint,
-				PGPDecryptError:      msg.PGPDecryptError,
-			})
-			warmEntries = append(warmEntries, mailCacheEntryFromUnreadMessage(msg, status))
-		}
-		if len(warmEntries) > 0 {
-			if err := cache.Upsert(cacheKey, stampKeyGen(warmEntries)); err != nil {
-				s.logger.Error("failed to warm mail cache", "error", err.Error())
-			}
-		}
-
-		tabs = append(tabs, inboxUncategorizedTab)
-		writeJSON(w, http.StatusOK, map[string]any{"tabs": tabs, "byTab": byTab})
-		return
+		// Cold or partial cache (new user, non-INBOX folder the poller never touches, or
+		// fewer entries than requested): read it as below, which warms the cache for the
+		// next load, and answer without what only the cursor protocol knows.
+		since = 0
 	}
 
 	// Delta path: cheap overview fetch (no bodies), diff against the cache,
@@ -850,14 +799,45 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 		s.learnFromSyncedKeywords(ctx, userID, cacheKey, append(slices.Clone(result.New), result.Updated...))
 	}
 
-	// room is what the texts of this answer may still take (maxInboxTexts).
-	room := maxInboxTexts
+	// pins now holds only out-of-window messages; woken is those of them still in INBOX.
+	// Native answers full snapshots, so they are listed afresh every time. Without
+	// attachment and PGP flags: /api/mail/body says them when one is opened.
+	var woken []mailcache.Entry
+	for uid, z := range pins {
+		var ov imapadapter.Overview
+		found := false
+		if len(overviews) >= limit {
+			if !native {
+				continue // IMAP renumbers on wake; an older pin is just old now
+			}
+			if ov, found, err = imapadapter.OverviewByID(ctx, mailClient, mailbox, uid); err != nil {
+				settled = false
+				continue
+			}
+		}
+		if !found {
+			if pinStore.DropSnooze(z.MessageID) != nil { // left INBOX
+				settled = false // the next list tries again
+			}
+			continue
+		}
+		if readableLater(imapadapter.MessageContent{}, ov.Subject) {
+			settled = false
+		}
+		woken = append(woken, mailcache.Entry{
+			UID: ov.UID, MessageID: ov.MessageID, Sender: ov.Sender, SentTo: ov.SentTo, CC: ov.CC, BCC: ov.BCC,
+			Subject: ov.Subject, Keywords: ov.Keywords, Status: ov.Status, AtUTC: ov.AtUTC, WokenAt: wokenAt(z),
+		})
+	}
+
+	// room is what the texts of this answer may still take.
+	room := textRoom(result.New, result.Updated, woken)
 	cold := map[int]int{}
 	needBodies := make([]int, 0, len(result.New))
+	if withBodies {
+		room = keepTexts(result.New, room)
+	}
 	for i, e := range slices.Backward(result.New) { // the newest first, their texts are kept
-		if withBodies {
-			room -= mailcache.EncodedSize(e.Body)
-		}
 		// Entry.Warm, not an empty body: the daemon poller writes a body but never looks
 		// for PGP content, and its entries must be classified before they are served.
 		if !e.Warm() {
@@ -980,8 +960,13 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 				pgpDecryptError = c.PGPDecryptError
 			}
 		}
+		c, asked := contents[e.UID]
+		unread := !asked && slices.Contains(needBodies, e.UID) // the read ended before it
+		if unread {
+			body, bodyMode = "", "" // whether it is signed isn't known, so it isn't shown yet
+		}
 		// A body or subject that could not be read or opened just now may be there next time.
-		if c, asked := contents[e.UID]; readableLater(c, e.Subject) || (!asked && slices.Contains(needBodies, e.UID)) {
+		if unread || readableLater(c, e.Subject) {
 			settled = false
 		}
 		bucket(e.Keywords, inboxEmail{
@@ -1003,8 +988,8 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 			PGPVerified:          pgpVerified,
 			PGPSignerFingerprint: pgpSignerFingerprint,
 			PGPDecryptError:      pgpDecryptError,
-			BodyUnavailable:      contents[e.UID].Unavailable || (withBodies && body == "" && e.BodyLarge),
-			BodyLost:             contents[e.UID].Lost,
+			BodyUnavailable:      unread || c.Unavailable || (withBodies && body == "" && e.BodyLarge),
+			BodyLost:             c.Lost,
 			ChangeType:           "new",
 		})
 	}
@@ -1027,42 +1012,24 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 			ChangeType:           "updated",
 		})
 	}
-	// pins now holds only out-of-window messages.
-	for uid, z := range pins {
-		var ov imapadapter.Overview
-		found := false
-		if len(overviews) >= limit {
-			if !native {
-				continue // IMAP renumbers on wake; an older pin is just old now
-			}
-			if ov, found, err = imapadapter.OverviewByID(ctx, mailClient, mailbox, uid); err != nil {
-				settled = false
-				continue
-			}
-		}
-		if !found {
-			if pinStore.DropSnooze(z.MessageID) != nil { // left INBOX
-				settled = false // the next list tries again
-			}
-			continue
-		}
-		if readableLater(imapadapter.MessageContent{}, ov.Subject) {
-			settled = false
-		}
-		// Native answers full snapshots, so this is listed afresh every time. Without
-		// attachment and PGP flags: /api/mail/body says them when it is opened.
-		bucket(ov.Keywords, inboxEmail{
-			MessageID:  imapadapter.MessageReference(mailClient, ov.MessageID),
-			Sender:     ov.Sender,
-			SentTo:     ov.SentTo,
-			CC:         ov.CC,
-			BCC:        ov.BCC,
-			Subject:    ov.Subject,
-			Status:     ov.Status,
-			AtUTC:      ov.AtUTC,
-			WokenAt:    wokenAt(z),
+	for _, e := range woken {
+		bucket(e.Keywords, inboxEmail{
+			MessageID:  imapadapter.MessageReference(mailClient, e.MessageID),
+			Sender:     e.Sender,
+			SentTo:     e.SentTo,
+			CC:         e.CC,
+			BCC:        e.BCC,
+			Subject:    e.Subject,
+			Status:     e.Status,
+			AtUTC:      e.AtUTC,
+			WokenAt:    e.WokenAt,
 			ChangeType: "new",
 		})
+	}
+	if !cursorSync {
+		tabs = append(tabs, inboxUncategorizedTab)
+		writeJSON(w, http.StatusOK, map[string]any{"tabs": tabs, "byTab": byTab})
+		return
 	}
 
 	references := func(rs []mailcache.Removal) []string {

@@ -299,11 +299,11 @@ type entryMeta struct {
 }
 
 func (m entryMeta) equal(o entryMeta) bool {
-	return m.Subject == o.Subject &&
-		m.Sender == o.Sender &&
-		m.SentTo == o.SentTo &&
-		m.CC == o.CC &&
-		m.BCC == o.BCC &&
+	return same(m.Subject, o.Subject) &&
+		same(m.Sender, o.Sender) &&
+		same(m.SentTo, o.SentTo) &&
+		same(m.CC, o.CC) &&
+		same(m.BCC, o.BCC) &&
 		m.Status == o.Status &&
 		m.AtUTC == o.AtUTC &&
 		m.WokenAt == o.WokenAt &&

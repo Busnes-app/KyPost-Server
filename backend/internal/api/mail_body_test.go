@@ -43,10 +43,10 @@ func TestServeInboxBodiesOff(t *testing.T) {
 
 	t.Run("live fallback", func(t *testing.T) {
 		srv, userID := newSrv(t)
-		fake := &fakeMailClient{unread: []imapadapter.UnreadMessage{
-			{MessageID: "1", Subject: "a", Sender: "a@example.com", Status: "unread",
-				AtUTC: "2026-01-01T00:00:00Z", Body: "body-1", BodyMode: "plain"},
-		}}
+		fake := &fakeMailClient{overviews: []imapadapter.Overview{
+			{UID: 1, MessageID: "1", Subject: "a", Sender: "a@example.com", Status: "unread",
+				AtUTC: "2026-01-01T00:00:00Z"},
+		}, bodies: map[int]string{1: "body-1"}}
 		rec := httptest.NewRecorder()
 		srv.serveInbox(rec, context.Background(), userID, fake, testInboxCache(t), config.Default(), "", 10, 0, false, false, false)
 		assertNoBodies(t, rec)
@@ -92,10 +92,10 @@ func TestServeInboxBodiesOffStillWarmsTheCache(t *testing.T) {
 	userID := all[0].ID
 	cache := testInboxCache(t)
 
-	fake := &fakeMailClient{unread: []imapadapter.UnreadMessage{
-		{MessageID: "1", Subject: "a", Sender: "a@example.com", Status: "unread",
-			AtUTC: "2026-01-01T00:00:00Z", Body: "body-1", BodyMode: "plain"},
-	}}
+	fake := &fakeMailClient{overviews: []imapadapter.Overview{
+		{UID: 1, MessageID: "1", Subject: "a", Sender: "a@example.com", Status: "unread",
+			AtUTC: "2026-01-01T00:00:00Z"},
+	}, bodies: map[int]string{1: "body-1"}}
 	rec := httptest.NewRecorder()
 	srv.serveInbox(rec, context.Background(), userID, fake, cache, config.Default(), "", 1, 0, false, false, false)
 

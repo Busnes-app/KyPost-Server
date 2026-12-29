@@ -102,16 +102,24 @@ func (s *Store) limitTexts() {
 	}
 }
 
-// encodeLocked is the document within maxDocument. With its texts limited, only very many
-// or very long address lists reach that: then folders go, limit windows and the least
-// recently used first, and their next list builds them again.
-// ponytail: one folder that is larger alone is not cached at all; shorten its rows if that
-// is ever seen.
+// keptRows is what a folder keeps of its rows in a document that is too large otherwise:
+// the largest list anybody asks for.
+const keptRows = 500
+
+// encodeLocked is the document within maxDocument. With its texts and fields limited, one
+// folder with keptRows always fits. So first the older rows beyond that go, then folders, the
+// least recently used first; their next list builds them again.
 func (s *Store) encodeLocked() ([]byte, error) {
-	for {
+	for cut := false; ; cut = true {
 		b, err := json.Marshal(mailCacheFile{ReferencePrefix: s.referencePrefix, SourceIdentity: s.sourceIdentity, Mailboxes: s.mailboxes, OmitBodies: s.omitBodies, Sealed: s.sealed})
 		if err != nil || len(b) <= maxDocument || len(s.mailboxes) == 0 {
 			return b, err
+		}
+		if !cut {
+			for _, win := range s.mailboxes {
+				win.Entries = win.Entries[max(0, len(win.Entries)-keptRows):]
+			}
+			continue
 		}
 		oldest := ""
 		for key, win := range s.mailboxes {
@@ -124,11 +132,5 @@ func (s *Store) encodeLocked() ([]byte, error) {
 }
 
 func dropBefore(a string, wa *mailboxWindow, b string, wb *mailboxWindow) int {
-	base := func(key string) int {
-		if windowMailbox(key) == key {
-			return 1
-		}
-		return 0
-	}
-	return cmp.Or(base(a)-base(b), cmp.Compare(wa.LastUsed, wb.LastUsed), cmp.Compare(a, b))
+	return cmp.Or(cmp.Compare(wa.LastUsed, wb.LastUsed), cmp.Compare(a, b))
 }

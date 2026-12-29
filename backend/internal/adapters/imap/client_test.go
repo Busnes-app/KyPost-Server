@@ -299,7 +299,7 @@ func TestGetMessageBodiesExcludesOversizedUIDFromBufferingFetch(t *testing.T) {
 // deliberately not the same view the clients get.
 //
 // ListUnreadInbox (the poller's source) prefers the text/plain part, while
-// every client-facing path — ListUnreadMessages and GetMessageBodies — prefers
+// every client-facing path (GetMessageBodies) prefers
 // text/html. So a multipart/alternative message can hand the poller an
 // innocuous plain-text part while the clients render a hostile HTML one. That
 // asymmetry is why Message carries both: an anti-phishing scan that read only
@@ -458,8 +458,8 @@ func TestSingleMailboxSender(t *testing.T) {
 // TestOverviewFromEmailSenderBindingAddress is the Overview sibling of
 // TestSingleMailboxSender: singleMailboxSender's fix was applied to
 // MessageContent.Sender (client-protected read path) but not to
-// Overview.Sender, which flows into UnreadMessage.Sender and from there into
-// the server-side signerKeysForSender binding for server-protected accounts.
+// Overview.Sender, which once fed the server-side signerKeysForSender binding
+// for server-protected accounts.
 // Overview.Sender itself must keep doing double duty as the displayed inbox
 // sender — including for a legitimate multi-mailbox From — so this checks
 // Sender is untouched while the new SenderBindingAddress field carries the

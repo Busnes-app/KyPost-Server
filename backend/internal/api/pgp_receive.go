@@ -12,10 +12,8 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
-// pgpDecryptResult is the subset of fields both imapadapter.MessageContent
-// and imapadapter.UnreadMessage carry for an encrypted message. The two
-// shapes are structurally identical here, so the decrypt logic lives once
-// and each caller copies fields in and out.
+// pgpDecryptResult is the subset of imapadapter.MessageContent's fields that
+// decrypting a message fills.
 type pgpDecryptResult struct {
 	Body string
 	// BodyMode is the decrypted display part's render mode ("html"/"plain").
@@ -69,11 +67,6 @@ func (s *Server) decryptPGPPayload(userID, payload, senderAddress string) pgpDec
 // is able to, and otherwise leaves the ciphertext for the client. On any
 // failure it returns c with a PGPDecryptError set rather than erroring the
 // whole inbox fetch — one bad message must not break the list.
-//
-// Keep decryptPGPMessageContent and decryptPGPUnreadMessage in sync — they
-// are the same logic over two structurally-identical IMAP types that cannot be
-// unified without reflection. A drift is a silent PGP badge bug, so both
-// must call applyPGPDecryptResult.
 func (s *Server) decryptPGPMessageContent(userID, senderAddress string, c imapadapter.MessageContent) imapadapter.MessageContent {
 	c.PGPEncrypted = true
 	r := s.decryptPGPPayload(userID, c.PGPEncryptedPayload, senderAddress)
@@ -89,24 +82,6 @@ func (s *Server) decryptPGPMessageContent(userID, senderAddress string, c imapad
 	}
 	applyPGPDecryptResult(&c.Body, &c.BodyMode, &c.HasAttachments, &c.PGPSigned, &c.PGPVerified, &c.PGPSignerFingerprint, &c.PGPProtectedSubject, r)
 	return c
-}
-
-// decryptPGPUnreadMessage mirrors decryptPGPMessageContent for the
-// imapadapter.UnreadMessage shape used by ListUnreadMessages's classic
-// (non-delta) inbox path.
-func (s *Server) decryptPGPUnreadMessage(userID string, msg imapadapter.UnreadMessage) imapadapter.UnreadMessage {
-	msg.PGPEncrypted = true
-	r := s.decryptPGPPayload(userID, msg.PGPEncryptedPayload, msg.SenderBindingAddress)
-	if r.KeepPayload {
-		return msg
-	}
-	msg.PGPEncryptedPayload = ""
-	if r.DecryptError != "" {
-		msg.PGPDecryptError = r.DecryptError
-		return msg
-	}
-	applyPGPDecryptResult(&msg.Body, &msg.BodyMode, &msg.HasAttachments, &msg.PGPSigned, &msg.PGPVerified, &msg.PGPSignerFingerprint, &msg.PGPProtectedSubject, r)
-	return msg
 }
 
 func applyPGPDecryptResult(body *string, mode *string, hasAttachments *bool, signed *bool, verified *bool, fingerprint *string, protectedSubject *string, r pgpDecryptResult) {
@@ -140,21 +115,10 @@ func applyPGPDecryptResult(body *string, mode *string, hasAttachments *bool, sig
 // the raw signed part on open (handlePGPPayload), verifies with openpgp.js,
 // and renders the body it parsed out of the part it verified. PGPSigned is
 // what tells it there is something to fetch.
-//
-// Keep markSignedOnlyMessageContent and markSignedOnlyUnreadMessage in sync.
 func (s *Server) markSignedOnlyMessageContent(c imapadapter.MessageContent) imapadapter.MessageContent {
 	c.PGPSigned = true
 	c.PGPSignaturePayload = ""
 	return c
-}
-
-// markSignedOnlyUnreadMessage mirrors markSignedOnlyMessageContent for the
-// imapadapter.UnreadMessage shape used by ListUnreadMessages's classic
-// (non-delta) inbox path.
-func (s *Server) markSignedOnlyUnreadMessage(msg imapadapter.UnreadMessage) imapadapter.UnreadMessage {
-	msg.PGPSigned = true
-	msg.PGPSignaturePayload = ""
-	return msg
 }
 
 // boundSignerKey is one address-bound contact key as the client sees it.

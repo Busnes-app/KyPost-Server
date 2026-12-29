@@ -335,37 +335,6 @@ func (c *Client) EachMessageBody(ctx context.Context, folder string, uids []int,
 	}
 	return nil
 }
-func (c *Client) ListUnreadMessages(ctx context.Context, folder string, limit int) ([]imapadapter.UnreadMessage, error) {
-	defer runtime.KeepAlive(c)
-	if err := c.checkAccess(ctx); err != nil {
-		return nil, err
-	}
-	// Despite its historical name, IMAP lists read and unread messages here.
-	overviews, err := c.ListOverviews(ctx, folder, limit)
-	if err != nil {
-		return nil, err
-	}
-	ids := make([]int, len(overviews))
-	for i, o := range overviews {
-		ids[i] = o.UID
-	}
-	bodies, err := c.GetMessageBodies(ctx, folder, ids)
-	if err != nil {
-		return nil, err
-	}
-	out := []imapadapter.UnreadMessage{}
-	for _, o := range overviews {
-		b, ok := bodies[o.UID]
-		if !ok || b.TooLarge {
-			continue
-		}
-		if b.Unavailable { // this list has no way to say so
-			return nil, errUnavailable
-		}
-		out = append(out, imapadapter.UnreadMessage{MessageID: o.MessageID, Subject: o.Subject, Sender: o.Sender, SenderBindingAddress: o.SenderBindingAddress, SentTo: o.SentTo, CC: o.CC, BCC: o.BCC, Keywords: o.Keywords, AtUTC: o.AtUTC, Status: o.Status, Body: b.Body, BodyMode: b.BodyMode, HasAttachments: b.HasAttachments, PGPEncryptedPayload: b.PGPEncryptedPayload, PGPEncrypted: b.PGPEncrypted, PGPSignaturePayload: b.PGPSignaturePayload})
-	}
-	return out, nil
-}
 
 // NotifyMessage is what a resent new-mail notification for message id shows,
 // and whether one is still due: false once the message left INBOX, was read

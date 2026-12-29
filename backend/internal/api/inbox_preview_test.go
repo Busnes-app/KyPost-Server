@@ -42,12 +42,10 @@ func TestServeInboxPreviewOptIn(t *testing.T) {
 func TestServeInboxPreviewOmittedForEncryptedMail(t *testing.T) {
 	srv := newTestServer(t)
 	all, _ := srv.users.List()
-	fake := &fakeMailClient{unread: []imapadapter.UnreadMessage{
-		{MessageID: "1", Subject: "s", Sender: "a@example.com", Status: "unread", AtUTC: "2026-01-01T00:00:00Z",
-			Body: "decrypted text", BodyMode: "plain", PGPEncrypted: true},
-		{MessageID: "2", Subject: "s", Sender: "a@example.com", Status: "unread", AtUTC: "2026-01-01T00:00:00Z",
-			Body: "plain text", BodyMode: "plain"},
-	}}
+	fake := &fakeMailClient{overviews: []imapadapter.Overview{
+		{UID: 1, MessageID: "1", Subject: "s", Sender: "a@example.com", Status: "unread", AtUTC: "2026-01-01T00:00:00Z"},
+		{UID: 2, MessageID: "2", Subject: "s", Sender: "a@example.com", Status: "unread", AtUTC: "2026-01-01T00:00:00Z"},
+	}, bodies: map[int]string{1: "decrypted text", 2: "plain text"}, bodyPGPEncrypted: map[int]bool{1: true}}
 	rec := httptest.NewRecorder()
 	srv.serveInbox(rec, context.Background(), all[0].ID, fake, testInboxCache(t), config.Default(), "", 10, 0, false, false, true)
 	for _, e := range allEmails(decodeInboxResponse(t, rec)) {

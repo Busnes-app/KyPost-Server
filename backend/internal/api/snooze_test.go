@@ -139,10 +139,10 @@ func TestServeInboxClassicPathsReadPinsFromState(t *testing.T) {
 		t.Fatal(err)
 	}
 	cache := testInboxCache(t)
-	fake := &fakeMailClient{unread: []imapadapter.UnreadMessage{
-		{MessageID: "1", Subject: "s", Sender: "a@example.com", Status: "unread", AtUTC: "2026-01-01T00:00:00Z", Body: "b"},
-		{MessageID: "2", Subject: "s", Sender: "a@example.com", Status: "unread", AtUTC: "2026-01-01T00:00:00Z", Body: "b"},
-	}}
+	fake := &fakeMailClient{overviews: []imapadapter.Overview{
+		{UID: 1, MessageID: "1", Subject: "s", Sender: "a@example.com", Status: "unread", AtUTC: "2026-01-01T00:00:00Z"},
+		{UID: 2, MessageID: "2", Subject: "s", Sender: "a@example.com", Status: "unread", AtUTC: "2026-01-01T00:00:00Z"},
+	}, bodies: map[int]string{1: "b", 2: "b"}}
 	wokenOf2 := func() string {
 		t.Helper()
 		rec := httptest.NewRecorder()
@@ -174,9 +174,9 @@ func TestServeInboxClassicPathsReadPinsFromState(t *testing.T) {
 	if got := wokenOf2(); got != want {
 		t.Fatalf("cold path wokenAt = %q, want %q", got, want)
 	}
-	calls := fake.unreadCalls
-	if got := wokenOf2(); got != want || fake.unreadCalls != calls {
-		t.Fatalf("warmed path wokenAt = %q (live fetches %d->%d), want %q from cache", got, calls, fake.unreadCalls, want)
+	calls := fake.bodiesCalls
+	if got := wokenOf2(); got != want || fake.bodiesCalls != calls {
+		t.Fatalf("warmed path wokenAt = %q (live fetches %d->%d), want %q from cache", got, calls, fake.bodiesCalls, want)
 	}
 	if err := st.DropSnooze("<two@x>"); err != nil {
 		t.Fatal(err)
