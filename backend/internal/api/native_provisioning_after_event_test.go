@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -370,6 +371,46 @@ func TestProvisioningQueue(t *testing.T) {
 			t.Fatalf("%d runs, %d of the refused one", runs.Load(), lost.Load())
 		}
 	})
+	t.Run("a new event does not overtake the queue", func(t *testing.T) {
+		srv := newServer(t)
+		var slots []func()
+		for {
+			release, ok := srv.provisionSlot()
+			if !ok {
+				break
+			}
+			slots = append(slots, release)
+		}
+		var mu sync.Mutex
+		var order []string
+		note := func(_ context.Context, _, subject string) error {
+			mu.Lock()
+			defer mu.Unlock()
+			order = append(order, subject)
+			return nil
+		}
+		srv.queueProvisioning(job("first", note))
+		srv.queueProvisioning(job("second", note))
+		slots[0]() // free, and the queue has not been told yet
+		if err := srv.provisionInline(t.Context(), job("new", note)); !errors.Is(err, errProvisioningDeferred) {
+			t.Fatalf("the new event did not wait its turn: %v", err)
+		}
+		for deadline := time.Now().Add(time.Minute); ; time.Sleep(time.Millisecond) {
+			mu.Lock()
+			got := strings.Join(order, " ")
+			mu.Unlock()
+			if got == "first second new" {
+				break
+			}
+			if len(got) >= len("first second new") || time.Now().After(deadline) {
+				t.Fatalf("order: %s", got)
+			}
+		}
+		for _, release := range slots[1:] {
+			release()
+		}
+		provisioningIdle(t, srv)
+	})
 	t.Run("the event reports an error that comes in time", func(t *testing.T) {
 		srv := newServer(t)
 		if err := srv.provisionInline(t.Context(), job("a", func(context.Context, string, string) error { return sso.ErrNativeProvisioning })); !errors.Is(err, sso.ErrNativeProvisioning) {
@@ -400,8 +441,45 @@ func TestProvisioningQueue(t *testing.T) {
 	})
 }
 
-// Between the two steps of a set-up a waiting event gets its turn, also one that ends the
-// person's access, and the set-up then stops.
+// waitingForDirectory waits until n requests wait for the directory fence. Without PostgreSQL
+// nobody can see that, so it only gives them time.
+func waitingForDirectory(t *testing.T, srv *Server, n int) {
+	t.Helper()
+	if !dbbackend.Postgres() {
+		time.Sleep(100 * time.Millisecond)
+		return
+	}
+	key, _, _, err := state.FenceKey64(srv.stateDir, vol.FenceSSOLifecycle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema, _, err := dbbackend.SchemaName(filepath.Join(srv.stateDir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := dbbackend.Pool(schema, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for deadline := time.Now().Add(8 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		var waiting int
+		if err := db.QueryRow(`SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND objsubid = 1 AND classid::bigint = ? AND objid::bigint = ?`,
+			int64(uint64(key)>>32), int64(uint64(key)&0xffffffff)).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting >= n {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Errorf("%d requests wait for the directory fence, want %d", waiting, n)
+			return
+		}
+	}
+}
+
+// Events that came while a set-up held the directory fence get their turn between its two steps,
+// also one that ends the person's access, and the set-up then stops.
 func TestDirectoryEventBetweenTheSteps(t *testing.T) {
 	fx, _ := newOrgFixture(t)
 	srv := fx.srv
@@ -410,17 +488,31 @@ func TestDirectoryEventBetweenTheSteps(t *testing.T) {
 	directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "ev-new", 1, orgUser("new", orgA, true)))
 	directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "ev-stays", 1, orgUser("stays", orgA, true)))
 	var once sync.Once
+	var events sync.WaitGroup
+	send := func(typ, id string, rev int, user map[string]any) {
+		events.Go(func() {
+			if rec := postUntilTaken(t, srv, typ, id, rev, user); rec.Code != http.StatusOK {
+				t.Errorf("%s: %d %s", id, rec.Code, rec.Body)
+			}
+		})
+	}
 	restore := sso.SetAllocationStepForTest(func(step string) error {
-		if step == "between" {
+		if step == "account" { // the fence is held here
 			once.Do(func() {
-				directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "ev-other", 1, orgUser("other", orgA, true)))
-				directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.updated", "ev-new-2", 2, orgUser("new", orgA, false)))
+				send("user.created", "ev-other", 1, orgUser("other", orgA, true))
+				waitingForDirectory(t, srv, 1)
+				send("user.updated", "ev-new-2", 2, orgUser("new", orgA, false))
+				waitingForDirectory(t, srv, 2)
 			})
 		}
 		return nil
 	})
 	defer restore()
-	if err := srv.reconcileNativeSubject(t.Context(), issuer, "new"); !errors.Is(err, sso.ErrNativeProvisioning) {
+	err := srv.reconcileNativeSubject(t.Context(), issuer, "new")
+	events.Wait()
+	// PostgreSQL serves whoever waits in order. A file lock does not promise that: there the
+	// set-up may finish first, and the event then ends the access.
+	if !errors.Is(err, sso.ErrNativeProvisioning) && (dbbackend.Postgres() || err != nil) {
 		t.Fatalf("the set-up went on for a disabled person: %v", err)
 	}
 	if ready(t, srv, "new") {
@@ -432,6 +524,20 @@ func TestDirectoryEventBetweenTheSteps(t *testing.T) {
 	}
 	if !ready(t, srv, "other") || !ready(t, srv, "stays") {
 		t.Fatal("somebody else's set-up is not finished")
+	}
+}
+
+// What a waiting job keeps to hide from the log is bounded, and still hides it.
+func TestPersonErrorTextIsBounded(t *testing.T) {
+	err := errors.New(`row (Alice Example, alice) of alice@example.test`)
+	small := personErrorText([]byte(`{"userName":"alice","displayName":"Alice Example","emails":[{"value":"alice@example.test"}]}`))(err)
+	if strings.Contains(strings.ToLower(small), "alice") || !strings.Contains(small, "row (") {
+		t.Fatal(small)
+	}
+	many := `{"value":"` + strings.Repeat("x", 40) + `"},`
+	big := personErrorText([]byte(`{"userName":"alice","emails":[` + strings.Repeat(many, 200) + `{"value":""}]}`))(err)
+	if !strings.HasPrefix(big, "withheld") {
+		t.Fatal(big)
 	}
 }
 

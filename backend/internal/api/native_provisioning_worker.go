@@ -591,11 +591,12 @@ func (s *Server) provisionInline(ctx context.Context, job *provisionJob) error {
 	return <-job.done
 }
 
-// startProvisioning runs job now if a slot is free.
+// startProvisioning runs job now if a slot is free and nobody waits for one: a new event never
+// overtakes the queue.
 func (s *Server) startProvisioning(job *provisionJob) bool {
 	s.provisioning.mu.Lock()
 	defer s.provisioning.mu.Unlock()
-	return s.startProvisioningLocked(job)
+	return len(s.provisioning.queue) == 0 && s.startProvisioningLocked(job)
 }
 
 func (s *Server) startProvisioningLocked(job *provisionJob) bool {
