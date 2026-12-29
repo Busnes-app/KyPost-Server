@@ -14,6 +14,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
@@ -351,16 +352,34 @@ func (s *Store) resolveMany(ctx context.Context, bodies []storedBody, limit int6
 // once, so a page of bodies does not wait for one object after another, but never more than
 // searchBatchBytes or that budget together: a larger body is read alone, when it is asked
 // for. Each body keeps its own error. After maxUnanswered reads without an answer it still
-// returns the bodies the rows hold. Without object storage it reads one per call.
+// returns the bodies the rows hold. The shared layout reads the rows themselves together
+// too, up to the same bytes; today's layout without object storage reads one per call.
 func (s *Store) readAhead(ctx context.Context, folder string, ids []int64, limit int64) func(i int, room int64) ([]byte, error) {
 	var ahead [maxUnanswered]bodyResult
 	var sizes map[int64]int64
 	first, n, unanswered := 0, 0, 0
+	one := func(ctx context.Context, i int) ([]byte, error) { return s.rawWithin(ctx, folder, ids[i], limit) }
+	// The rows read together on the shared layout: ids[:rowsEnd] without those handed over.
+	var rows map[int64]storedBody
+	var tooLarge map[int64]bool
+	rowsEnd := 0
+	if s.shared != nil {
+		one = func(ctx context.Context, i int) ([]byte, error) {
+			if tooLarge[ids[i]] {
+				return nil, mailmsg.ErrMessageTooLarge
+			}
+			b, ok := rows[ids[i]]
+			if !ok {
+				return nil, ErrNotFound
+			}
+			return s.resolve(ctx, b, copyReadLimit(limit, b.copyID))
+		}
+	}
 	return func(i int, room int64) ([]byte, error) {
-		if s.objects == nil {
+		if s.objects == nil && s.shared == nil {
 			return s.rawWithin(ctx, folder, ids[i], limit)
 		}
-		if sizes == nil {
+		if sizes == nil && len(ids) > 1 {
 			var err error
 			if sizes, err = s.bodySizes(ctx, folder, ids); err != nil {
 				return nil, err
@@ -372,16 +391,32 @@ func (s *Store) readAhead(ctx context.Context, folder string, ids []int64, limit
 			if most == 0 {
 				ctx, most = context.WithValue(ctx, bucketSilent{}, true), len(ahead)
 			}
-			for n < most && i+n < len(ids) && total+sizes[ids[i+n]] <= min(room, searchBatchBytes) {
+			end := len(ids)
+			if s.shared != nil {
+				if i >= rowsEnd {
+					held := total
+					for rowsEnd = i + 1; rowsEnd < len(ids) && held+sizes[ids[rowsEnd]] <= min(room, searchBatchBytes); rowsEnd++ {
+						held += sizes[ids[rowsEnd]]
+					}
+					var err error
+					if rows, tooLarge, err = s.bodyRowsShared(ctx, folder, ids[i:rowsEnd], limit); err != nil {
+						first, n, rowsEnd = 0, 0, i
+						return nil, err
+					}
+				}
+				end = rowsEnd
+			}
+			for n < most && i+n < end && total+sizes[ids[i+n]] <= min(room, searchBatchBytes) {
 				total += sizes[ids[i+n]]
 				n++
 			}
 			var wg sync.WaitGroup
 			for k := range n {
-				wg.Go(func() { ahead[k].raw, ahead[k].err = s.rawWithin(ctx, folder, ids[first+k], limit) })
+				wg.Go(func() { ahead[k].raw, ahead[k].err = one(ctx, first+k) })
 			}
 			wg.Wait()
-			for _, r := range ahead[:n] {
+			for k, r := range ahead[:n] {
+				delete(rows, ids[first+k])
 				if vol.NoAnswer(r.err) {
 					unanswered++
 				}

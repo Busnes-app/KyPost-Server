@@ -1,0 +1,90 @@
+package mailbox_test
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol/objecttest"
+)
+
+// A page of bodies is read together on the shared layout, and each message still answers for
+// itself: held by its row or in the bucket, too large, gone, in another folder or asked twice.
+func TestSharedPageReadsEachMessage(t *testing.T) {
+	sharedv2test.Setup(t)
+	cell := objecttest.Cell()
+	objects, _ := objecttest.NewFake(t, true, cell)
+	mailbox.SetObjectBodies(func(mailbox.Owner) (*vol.Object, mailbox.BodyScope, error) {
+		return objects, mailbox.BodyScope{Cell: cell, Org: "0d6c8d5e-5f4e-4c1a-9a43-6f2b1c0e7a01"}, nil
+	})
+	t.Cleanup(func() { mailbox.SetObjectBodies(nil) })
+	s, other := sharedStore(t, "mbxA"), sharedStore(t, "mbxB")
+	ctx := t.Context()
+	filler := strings.Repeat(strings.Repeat("x", 62)+"\r\n", mailbox.ObjectThreshold>>6)
+	var uids []int
+	for i := range 12 { // every third in the bucket
+		body := fmt.Sprintf("needle%d.", i)
+		if i%3 == 0 {
+			body += "\r\n" + filler
+		}
+		uids = append(uids, int(importMsg(t, s, fmt.Sprint("d", i), "s", body)))
+		importMsg(t, other, fmt.Sprint("d", i), "s", "somebody else's")
+	}
+	draft, err := s.Append(ctx, "Drafts", strings.NewReader(string(msg("draft", "draft"))), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := mailbox.NewClient(s, "b@example.org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := func(tooLarge func(i int) bool) {
+		t.Helper()
+		ask := slices.Concat(uids, []int{int(draft), 1 << 30}, uids[:2])
+		got, err := c.GetMessageBodies(ctx, "INBOX", ask)
+		if err != nil || len(got) != len(uids) {
+			t.Fatalf("%d of %d messages: %v", len(got), len(uids), err)
+		}
+		for i, uid := range uids {
+			m := got[uid]
+			if m.TooLarge != tooLarge(i) || !m.TooLarge && (!strings.HasPrefix(m.Body, fmt.Sprintf("needle%d.", i)) || !slices.Equal(m.DeliveredTo, []string{"b@example.org"})) {
+				t.Errorf("message %d: too large %v, delivered to %v, body %.20q", i, m.TooLarge, m.DeliveredTo, m.Body)
+			}
+		}
+	}
+	page(func(int) bool { return false })
+
+	was := mailmsg.MaxInboundMessageBytes
+	mailmsg.MaxInboundMessageBytes = 64 << 10
+	defer func() { mailmsg.MaxInboundMessageBytes = was }()
+	page(func(i int) bool { return i%3 == 0 })
+}
+
+// Bodies that together pass what one read may hold come in several.
+func TestSharedPageOfLargeRows(t *testing.T) {
+	sharedv2test.Setup(t)
+	s := sharedStore(t, "mbxA")
+	line := strings.Repeat("x", 62) + "\r\n"
+	var uids []int
+	for i := range 5 {
+		uids = append(uids, int(importMsg(t, s, fmt.Sprint("d", i), "s", fmt.Sprintf("needle%d.\r\n", i)+strings.Repeat(line, 3<<20>>6))))
+	}
+	c, err := mailbox.NewClient(s, "b@example.org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.GetMessageBodies(t.Context(), "INBOX", uids)
+	if err != nil || len(got) != len(uids) {
+		t.Fatalf("%d of %d messages: %v", len(got), len(uids), err)
+	}
+	for i, uid := range uids {
+		if !strings.HasPrefix(got[uid].Body, fmt.Sprintf("needle%d.", i)) {
+			t.Errorf("message %d: body %.20q", i, got[uid].Body)
+		}
+	}
+}

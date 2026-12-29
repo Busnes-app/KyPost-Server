@@ -840,30 +840,54 @@ func (s *Store) Raw(ctx context.Context, folder string, id int64) ([]byte, error
 // addresses receiving bound it to, never header text. Mail without a gateway
 // receipt (drafts, Sent, file imports) has none.
 func (s *Store) DeliveredTo(ctx context.Context, id int64) ([]string, error) {
-	var envelope string
-	var err error
-	if s.shared != nil {
-		if envelope, err = s.envelopeShared(ctx, id); envelope == "" && err == nil {
-			return nil, nil
+	all, err := s.deliveredTo(ctx, []int64{id})
+	return all[id], err
+}
+
+// deliveredTo is DeliveredTo for several messages in one query.
+func (s *Store) deliveredTo(ctx context.Context, ids []int64) (map[int64][]string, error) {
+	out := make(map[int64][]string, len(ids))
+	add := func(id int64, envelope string) error {
+		if _, seen := out[id]; seen || envelope == "" {
+			return nil
 		}
-	} else {
-		err = s.db.QueryRowContext(ctx, "SELECT envelope FROM receipts WHERE message_id=? LIMIT 1", id).Scan(&envelope)
+		var r Receipt
+		if err := json.Unmarshal([]byte(envelope), &r); err != nil {
+			return err
+		}
+		to := make([]string, 0, len(r.Recipients))
+		for _, p := range r.Recipients {
+			to = append(to, p.Address)
+		}
+		out[id] = to
+		return nil
 	}
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
+	if len(ids) == 0 {
+		return out, nil
 	}
+	if s.shared != nil {
+		return out, s.envelopesShared(ctx, ids, add)
+	}
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	rows, err := s.db.QueryContext(ctx, "SELECT message_id,envelope FROM receipts WHERE message_id IN (?"+strings.Repeat(",?", len(ids)-1)+")", args...)
 	if err != nil {
 		return nil, err
 	}
-	var r Receipt
-	if err := json.Unmarshal([]byte(envelope), &r); err != nil {
-		return nil, err
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var envelope string
+		if err := rows.Scan(&id, &envelope); err != nil {
+			return nil, err
+		}
+		if err := add(id, envelope); err != nil {
+			return nil, err
+		}
 	}
-	out := make([]string, 0, len(r.Recipients))
-	for _, p := range r.Recipients {
-		out = append(out, p.Address)
-	}
-	return out, nil
+	return out, rows.Err()
 }
 
 // List is keyset pagination of live metadata, never the bounded/rebuildable mail cache.

@@ -221,7 +221,7 @@ func parseStored(raw []byte, err error) (imapadapter.ParsedContent, int64, error
 	if err != nil {
 		return imapadapter.ParsedContent{}, 0, err
 	}
-	parsed, err := imapadapter.ParseRawContent(raw)
+	parsed, err := imapadapter.ParseStoredContent(raw)
 	if err == nil && parsed.Content.PGPEncryptedPayload == "" && bytes.HasPrefix(raw, []byte(receipt.HeaderName+": ")) {
 		if line, _, ok := bytes.Cut(raw, []byte("\r\n")); ok && len(line) <= receipt.MaxHeader {
 			if _, e := receipt.Inspect(string(line)); e == nil {
@@ -244,6 +244,10 @@ func (c *Client) GetMessageBodies(ctx context.Context, folder string, uids []int
 		return nil, errors.New("mailbox body batch exceeds message limit")
 	}
 	folder, err := normalizeFolder(folder)
+	if err != nil {
+		return nil, err
+	}
+	delivered, err := c.store.deliveredTo(ctx, int64s(uids))
 	if err != nil {
 		return nil, err
 	}
@@ -283,9 +287,7 @@ func (c *Client) GetMessageBodies(ctx context.Context, folder string, uids []int
 			continue
 		}
 		content := p.Content
-		if content.DeliveredTo, err = c.store.DeliveredTo(ctx, int64(uid)); err != nil {
-			return nil, err
-		}
+		content.DeliveredTo = delivered[int64(uid)]
 		out[uid] = content
 	}
 	return out, nil
@@ -367,6 +369,10 @@ func (c *Client) ListUnreadInbox(ctx context.Context, checkpoint string) ([]imap
 	for i, m := range messages {
 		ids[i] = m.ID
 	}
+	delivered, err := c.store.deliveredTo(ctx, ids)
+	if err != nil {
+		return nil, checkpoint, err
+	}
 	read := c.store.readAhead(ctx, "INBOX", ids, mailmsg.MaxInboundMessageBytes)
 	out := []imapadapter.Message{}
 	var used int64
@@ -391,11 +397,7 @@ func (c *Client) ListUnreadInbox(ctx context.Context, checkpoint string) ([]imap
 			break
 		}
 		used += size
-		delivered, err := c.store.DeliveredTo(ctx, m.ID)
-		if err != nil {
-			return nil, checkpoint, err
-		}
-		out = append(out, imapadapter.Message{DeliveredTo: delivered, ID: o.MessageID, Subject: o.Subject, Sender: o.Sender, SentTo: o.SentTo, CC: o.CC, BCC: o.BCC, Keywords: o.Keywords, AtUTC: o.AtUTC, Body: p.Text, BodyHTML: p.HTML, HasAttachments: p.Content.HasAttachments, PGPEncrypted: p.Content.PGPEncrypted, TooLarge: tooLarge, ParseError: malformed, Lost: lost})
+		out = append(out, imapadapter.Message{DeliveredTo: delivered[m.ID], ID: o.MessageID, Subject: o.Subject, Sender: o.Sender, SentTo: o.SentTo, CC: o.CC, BCC: o.BCC, Keywords: o.Keywords, AtUTC: o.AtUTC, Body: p.Text, BodyHTML: p.HTML, HasAttachments: p.Content.HasAttachments, PGPEncrypted: p.Content.PGPEncrypted, TooLarge: tooLarge, ParseError: malformed, Lost: lost})
 		next = m.ID
 	}
 	return out, strconv.FormatInt(next, 10), nil
@@ -661,7 +663,7 @@ func bodyMatches(raw []byte, field, query string, used *int64) (bool, error) {
 			}
 		}
 	}
-	p, err := imapadapter.ParseRawContent(raw)
+	p, err := imapadapter.ParseStoredContent(raw)
 	if errors.Is(err, imapadapter.ErrMalformedMIME) {
 		return false, nil
 	}
