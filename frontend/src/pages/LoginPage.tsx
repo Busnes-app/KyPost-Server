@@ -79,6 +79,11 @@ export function LoginPage(props: LoginPageProps) {
 
 const ssoStart = "/api/auth/oidc/login";
 
+// A new organisation's mailbox is there within seconds; past the wait, somebody has to look.
+const MAILBOX_ASK_MS = 5_000;
+const MAILBOX_SIGN_IN_MS = 30_000;
+const MAILBOX_WAIT_MS = 3 * 60_000;
+
 type SignInConfig =
   | { kind: "loading" }
   | { kind: "unavailable" }
@@ -99,6 +104,7 @@ function SignInEntry(props: LoginPageProps) {
   const [email, setEmail] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [waitOver, setWaitOver] = useState(false);
   const redirected = useRef(false);
   const query = new URLSearchParams(location.search);
   const entry: unknown = location.state;
@@ -106,6 +112,7 @@ function SignInEntry(props: LoginPageProps) {
   const returnTo = query.get("returnTo") ?? previousPath;
   const ssoError = query.has("ssoError");
   const noMailbox = query.get("ssoError") === "no_mailbox";
+  const mailboxPending = query.get("ssoError") === "mailbox_pending";
   const signedOut = query.has("signedOut");
   const hosted = config.kind === "ready" && config.hosted;
 
@@ -138,18 +145,52 @@ function SignInEntry(props: LoginPageProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hosted, returnTo, signedOut, ssoError]);
 
+  // Somebody who signs in right after the sign-up waits for their mailbox. Only the server knows
+  // when signing in again is worth it, and that sign-in alone decides what they get.
+  const waiting = hosted && mailboxPending && !waitOver;
+  useEffect(() => {
+    if (!waiting) return;
+    let timer = 0;
+    const left = new AbortController();
+    // Of its own, so that a request nobody answers cannot keep the page waiting.
+    const giveUp = () => { setBusy(false); setWaitOver(true); };
+    let deadline = window.setTimeout(giveUp, MAILBOX_WAIT_MS);
+    const ask = async () => {
+      // A failed question is no answer: ask again. A server that doesn't know the question, as
+      // during an update, never answers it.
+      const answer = await getJSON<{ state?: string } | null>("/api/auth/oidc/wait", undefined, left.signal)
+        .catch((err: unknown) => err instanceof HttpError && err.status === 404 ? { state: "over" } : null);
+      if (left.signal.aborted) return;
+      if (answer?.state === "changed") {
+        window.clearTimeout(deadline);
+        deadline = window.setTimeout(giveUp, MAILBOX_SIGN_IN_MS);
+        if (!await hostedSignIn() && !left.signal.aborted) setWaitOver(true);
+      } else if (answer?.state === "over") {
+        setWaitOver(true);
+      } else {
+        timer = window.setTimeout(() => void ask(), MAILBOX_ASK_MS);
+      }
+    };
+    timer = window.setTimeout(() => void ask(), MAILBOX_ASK_MS);
+    return () => { left.abort(); window.clearTimeout(timer); window.clearTimeout(deadline); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [waiting, returnTo]);
+
   // A hosted sign-in carries this browser's key request (POST only, never in a URL). If the
   // key request cannot be made, stop: a sign-in without it would leave the mailbox locked.
+  // True means the page is leaving; false, that it says why it could not.
   async function hostedSignIn() {
     setBusy(true);
     setError("");
     try {
       await startHostedSignIn(returnTo, config.kind === "ready" ? config.issuerUrl : "");
+      return true;
     } catch (cause) {
       setError(cause instanceof KeyringError && cause.code === "storage_unavailable"
         ? "Allow site storage for this page, then try again."
         : "Could not open single sign-on. Try again.");
       setBusy(false);
+      return false;
     }
   }
 
@@ -181,7 +222,10 @@ function SignInEntry(props: LoginPageProps) {
   }
 
   async function continueWithSSO(loginHint?: string) {
-    if (hosted) return hostedSignIn();
+    if (hosted) {
+      await hostedSignIn();
+      return;
+    }
     setBusy(true);
     setError("");
     try {
@@ -233,6 +277,14 @@ function SignInEntry(props: LoginPageProps) {
       </LoginFrame>
     );
   }
+  if (waiting) {
+    return (
+      <LoginFrame hosted>
+        <h2 role="status">Your mailbox is being set up</h2>
+        <p className="ky-auth-help">This can take a minute or two after you sign up. Keep this page open: it goes on by itself.</p>
+      </LoginFrame>
+    );
+  }
   if (hosted || (config.enabled && ssoError)) {
     return (
       <LoginFrame hosted={hosted}>
@@ -240,6 +292,9 @@ function SignInEntry(props: LoginPageProps) {
           <h2 role="alert">This account has no mailbox yet</h2>
           <p className="ky-auth-help">Your administrator can add one. If they have just done so, wait a minute, then sign out here and sign in again.</p>
           {config.issuerUrl ? <button type="button" className="ky-auth-submit" disabled={busy} onClick={() => void signOutOfProvider()}>Sign out</button> : null}
+        </> : mailboxPending && !error ? <>
+          <h2 role="alert">Your mailbox isn't ready yet</h2>
+          <p className="ky-auth-help">Try again. If that doesn't help, ask your organisation's administrator. If that is you, contact support.</p>
         </> : ssoError || error ? <h2 role="alert">Single sign-on did not complete</h2> : <h2>You signed out of {APP_NAME}</h2>}
         {hosted ? noMailbox && config.issuerUrl ? null : (
           <button type="button" className="ky-auth-submit" disabled={busy} onClick={() => void continueWithSSO()}>

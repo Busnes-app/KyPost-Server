@@ -120,8 +120,8 @@ type ssoBrowserResponse struct {
 	failed   bool
 }
 
-// writeNoMailbox refuses the sign-in of somebody who has no mailbox here: none was assigned to
-// them, or it is still being set up. A phone reads the code, a browser gets the page that says so.
+// writeNoMailbox refuses the sign-in of somebody who has no mailbox here and gets none by waiting
+// (mailboxOnItsWay). A phone reads the code, a browser gets the page that says so.
 func writeNoMailbox(w http.ResponseWriter) {
 	if b, ok := w.(*ssoBrowserResponse); ok {
 		b.reason = "no_mailbox"

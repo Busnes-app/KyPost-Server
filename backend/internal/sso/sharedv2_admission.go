@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
@@ -32,8 +33,9 @@ const resolveLoginQ = `SELECT org_id, scope_id FROM kypost_volumes.sys_resolve_l
 // selects the subject fence and is resolved (sys_resolve_login) to the scope
 // to bind, which must be (hint.OrgID, userID). Under the lifecycle and
 // subject fences the live account, authority and mailbox rows are then
-// validated as the legacy path does before ROLLBACK; a hint that no longer
-// matches them fails closed. AdmitOpenMailbox calls it, serving shared_v2.
+// validated as the legacy path does before ROLLBACK, which goes out with the
+// session's reset; a hint that no longer matches them fails closed.
+// AdmitOpenMailbox calls it, serving shared_v2.
 func (s *LifecycleStore) admitOpenMailboxShared(ctx context.Context, stateRoot, issuer string, hint users.User, mailboxID string) (NativeAssignment, error) {
 	userID := hint.ID
 	if s.offline || mailboxID != userID || issuer == "" || !fsutil.SafePathComponent(userID) || hint.SSOSub == "" || state.HasHeldFence(ctx) {
@@ -255,7 +257,10 @@ func (s *LifecycleStore) admitOpenMailboxShared(ctx context.Context, stateRoot, 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if _, err := c.Exec(ctx, `ROLLBACK`); err != nil {
+		if admitAfterValidationHook != nil {
+			admitAfterValidationHook()
+		}
+		if err := pgdialect.RollbackAndReset(ctx, c); err != nil {
 			return err
 		}
 		open = false

@@ -41,7 +41,7 @@ func makeMultiTenant(t *testing.T, srv *Server) *sql.DB {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = db.Close() })
+	t.Cleanup(func() { srv.orgsSoonRuns.Wait(); _ = db.Close() })
 	srv.useTenancy(db, staffOrg)
 	if srv.nativeMail {
 		settings := srv.ssoStore.Load()

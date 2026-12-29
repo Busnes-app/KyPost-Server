@@ -122,6 +122,9 @@ func (s *Store) stash(ctx context.Context, raw []byte, always bool) ([]byte, *pe
 // shown as stored.
 const sealedSubject = "kyorg1:"
 
+// SubjectSealed reports a subject as the client sees it that did not open.
+func SubjectSealed(subject string) bool { return strings.HasPrefix(subject, sealedSubject) }
+
 func (s *Store) subjectPath() string { return s.bodyPrefix + "subject" }
 
 func (s *Store) sealSubject(ctx context.Context, subject string) (string, error) {

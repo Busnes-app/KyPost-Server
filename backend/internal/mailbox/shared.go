@@ -249,6 +249,16 @@ func (s *Store) changeShared(ctx context.Context, tx pgx.Tx, id int64, folder st
 	return err
 }
 
+func (s *Store) changeVersionShared(ctx context.Context) (string, error) {
+	var next int64
+	var generation string
+	err := s.readOne(ctx, func(ctx context.Context, r dbbackend.Reader) error {
+		return r.QueryRow(ctx, `SELECT next_change_rev, ref_gen_token FROM kypost_mail.mailboxes WHERE org_id = $1 AND mailbox_id = $2`,
+			s.org(), s.mbx()).Scan(&next, &generation)
+	})
+	return fmt.Sprintf("%s:%d", generation, next), err
+}
+
 // appendShared is append's transaction on the shared layout. a carries what
 // append prepared before it: the stored bytes, the object (if any) and the
 // receipt, import and verdict inputs.

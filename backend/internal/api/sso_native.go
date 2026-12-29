@@ -122,11 +122,14 @@ type nativeFlowToken struct {
 // nativeFlowAEAD is AES-256-GCM (random 96-bit nonce) under a key derived by HKDF from the
 // pairing secret, which every replica shares (a fingerprinted replica setting), so any replica
 // opens a token another sealed. nil when no pairing secret is configured: starts then refuse.
-func (s *Server) nativeFlowAEAD() cipher.AEAD {
+func (s *Server) nativeFlowAEAD() cipher.AEAD { return s.sealingAEAD("kypost native sign-in flow/1") }
+
+// sealingAEAD is nativeFlowAEAD's cipher under a key of its own for each purpose.
+func (s *Server) sealingAEAD(purpose string) cipher.AEAD {
 	if s.pairingSecret == "" {
 		return nil
 	}
-	key, err := hkdf.Key(sha256.New, []byte(s.pairingSecret), nil, "kypost native sign-in flow/1", 32)
+	key, err := hkdf.Key(sha256.New, []byte(s.pairingSecret), nil, purpose, 32)
 	if err != nil {
 		return nil
 	}

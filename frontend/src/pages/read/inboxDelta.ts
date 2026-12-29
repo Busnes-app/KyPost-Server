@@ -14,6 +14,10 @@ export type InboxDeltaResponse = {
   // Fell below the server's window but still exist. This page shows only
   // the window, so it drops them like removals.
   agedOut?: string[];
+  // Names this list. Sent back, it is answered with only `unchanged` and itself while
+  // the same request would still get the same list.
+  version?: string;
+  unchanged?: boolean;
 };
 
 // applyInboxDelta returns the next byTab for a delta response. The server sends

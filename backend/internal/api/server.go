@@ -186,6 +186,9 @@ type Server struct {
 	orgsReadMu   sync.Mutex
 	orgsReadNext *orgsRead
 	orgsReadRun  sync.Mutex
+	// orgsSoon limits readOrgsSoon; orgsSoonRuns counts its reads, for tests to wait for.
+	orgsSoon     *keyedLimiter
+	orgsSoonRuns sync.WaitGroup
 	// ssoSessionsEndFault, when it returns an error, fails endSSOSessions and
 	// revokeSessionsCoveredBy before they change anything.
 	ssoSessionsEndFault func() error
@@ -678,6 +681,7 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		wkdLimiter:               newKeyedLimiter(wkdRateBurst, wkdRateRefillPerSec),
 		forwardConfirmLimiter:    newKeyedLimiter(10, 0.5),
 		calendarAsks:             newKeyedLimiter(60, 60.0/3600),
+		orgsSoon:                 newKeyedLimiter(orgsSoonBurst, orgsSoonRefillPerSec),
 		sesLimiter:               newKeyedLimiter(sesRateBurst, sesRateRefillPerSec),
 		accountWriteLimiter:      newKeyedLimiter(accountWriteBurst, accountWriteRefillPerSec),
 		keyErrorLogAccount:       newKeyedLimiter(5, 5.0/60),
@@ -815,6 +819,7 @@ func (s *Server) routesAuth(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/auth/oidc/login", withPublicRoute(s.handleSSOLogin))
 	mux.HandleFunc("POST /api/auth/oidc/login", withPublicRoute(s.withSameOrigin(s.handleSSOLogin)))
 	mux.HandleFunc("GET /auth/sso/login", withPublicRoute(s.handleSSOLogin))
+	mux.HandleFunc("GET /api/auth/oidc/wait", withPublicRoute(s.handleMailboxWait))
 	mux.HandleFunc("POST /api/auth/native/oidc/start", withPublicRoute(s.handleNativeOIDCStart))
 	mux.HandleFunc("POST /api/auth/native/oidc/exchange", withPublicRoute(s.handleNativeOIDCExchange))
 	mux.HandleFunc("GET /auth/android/callback", withPublicRoute(s.handleNativeCallback("android")))

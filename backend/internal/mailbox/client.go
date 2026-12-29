@@ -183,6 +183,20 @@ func (c *Client) listOverviews(ctx context.Context, folder string, before int64,
 	}
 	return out, nil
 }
+
+// ChangeVersion names the mailbox's present contents: every change a list can show raises the
+// counter, and a restore issues a new generation. Empty where the layout keeps no such counter.
+func (c *Client) ChangeVersion(ctx context.Context) (string, error) {
+	defer runtime.KeepAlive(c)
+	if err := c.checkAccess(ctx); err != nil {
+		return "", err
+	}
+	if c.store.shared == nil {
+		return "", nil
+	}
+	return c.store.changeVersionShared(ctx)
+}
+
 func (c *Client) FetchRawMessage(ctx context.Context, folder string, uid int) ([]byte, error) {
 	defer runtime.KeepAlive(c)
 	if err := c.checkAccess(ctx); err != nil {
