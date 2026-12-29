@@ -273,3 +273,11 @@ func TestMaskedHourlyRefusals(t *testing.T) {
 		t.Error("a refused address was kept")
 	}
 }
+
+// setMaskedExpiry changes the end of a masked address in its row, which no request can.
+func setMaskedExpiry(t *testing.T, e *sharedv2test.Env, address string, at int64) {
+	t.Helper()
+	if _, err := e.Super.Exec(t.Context(), "UPDATE kypost_user_state.masked_addresses SET expires_at = $1 WHERE address = $2", at, address); err != nil {
+		t.Fatal(err)
+	}
+}

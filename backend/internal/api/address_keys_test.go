@@ -209,11 +209,7 @@ func TestMaskedAddressHasItsOwnKey(t *testing.T) {
 	}
 	update(http.MethodPut, `{"state":"active"}`)
 	shown("resumed")
-	expires := func(at int64) {
-		if _, err := e.Super.Exec(t.Context(), "UPDATE kypost_user_state.masked_addresses SET expires_at = $1 WHERE address = $2", at, masked); err != nil {
-			t.Fatal(err)
-		}
-	}
+	expires := func(at int64) { setMaskedExpiry(t, e, masked, at) }
 	expires(time.Now().Unix() - 1)
 	gone("expired")
 	if w := fx.publish(fx.b, masked, addressKeyBody(secret, name, masked)); w.Code != 409 {
