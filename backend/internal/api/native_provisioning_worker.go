@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -325,6 +326,14 @@ var (
 
 func repairBackoffKey(issuer, subject string) string { return issuer + "\x00" + subject }
 
+// generatedID is an account's or an extra mailbox's: a lock is named after it, a path holds it.
+var generatedID = regexp.MustCompile(`(?:mbx-)?[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}`)
+
+// repairErrorText is a repair's error for the log, without what tells whose it is.
+func repairErrorText(err error, subject string) string {
+	return generatedID.ReplaceAllString(logging.WithoutAddresses(err.Error(), subject), "[id]")
+}
+
 // shouldBackoffRepair reports a refusal. A temporary error is none, even one that carries a
 // refusal too: that subject is asked again in the next pass, which only the minute or a new
 // directory event starts, so an outage makes no loop.
@@ -483,7 +492,7 @@ func (s *Server) repairPass(ctx context.Context, issuer string) {
 			rctx, sink := withRepairVersionSink(ctx)
 			// Whoever waits for an organisation on hold isn't failing: asked again next pass.
 			if err := s.reconcileNativeSubject(rctx, issuer, subject); err != nil && !errors.Is(err, sso.ErrOrgOnHold) {
-				s.logger.Error("native mailbox repair pending", "error", logging.WithoutAddresses(err.Error(), subject))
+				s.logger.Error("native mailbox repair pending", "error", repairErrorText(err, subject))
 				s.repairFailingSince.LoadOrStore(repairBackoffKey(issuer, subject), now)
 				if domainErr == nil && sink.ok && shouldBackoffRepair(err) {
 					s.recordRepairBackoff(issuer, subject, sink.ver, domainGen)

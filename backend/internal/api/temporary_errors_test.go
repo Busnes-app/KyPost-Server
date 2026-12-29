@@ -20,6 +20,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
 // eachBorrow runs step with the first borrow failing, then the second, and so on, until a
@@ -247,5 +248,14 @@ func TestTemporaryErrorKeepsARedirectsAuthority(t *testing.T) {
 	}
 	if w := edit(func() {}); w.Code != http.StatusOK || grants() != 0 {
 		t.Fatalf("refused: %d %s, %d grants", w.Code, w.Body, grants())
+	}
+}
+
+func TestRepairErrorTextNamesNobody(t *testing.T) {
+	const id = "0b6e7c1e-3f0a-4c55-9d2e-6a1f2b3c4d5e"
+	err := fmt.Errorf("%w: mailbox/mbx-%s, users/%s/x, sub-7, a@example.test", vol.ErrLockWait, id, id)
+	if got, want := repairErrorText(err, "sub-7"), vol.ErrLockWait.Error()+": mailbox/[id], users/[id]/x, "; !strings.HasPrefix(got, want) ||
+		strings.Contains(got, "sub-7") || strings.Contains(got, "a@example.test") {
+		t.Fatal(got)
 	}
 }

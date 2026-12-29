@@ -106,12 +106,13 @@ export function captureHandoffFragment(): void {
   fragment = captureFragment();
 }
 
-/** Signs in with a fresh X-Wing key, so KyIdentity can hand this browser the mail subkey. */
-export async function startHostedSignIn(returnTo: string, issuerUrl: string, start = "/api/auth/oidc/login"): Promise<void> {
+/** Signs in with a fresh X-Wing key, so KyIdentity can hand this browser the mail subkey. wanted: asked once more before the page leaves. */
+export async function startHostedSignIn(returnTo: string, issuerUrl: string, start = "/api/auth/oidc/login", wanted = () => true): Promise<void> {
   const keyringPk = await beginHandoff({ adapter, store: getStore() });
   const path = stashReturnTo(returnTo);
   const result = await postJSON<{ authorizeUrl?: string }>(start, { returnTo: path, keyring_pk: keyringPk });
   const url = assertAuthorizeUrl(String(result.authorizeUrl ?? ""), { issuerOrigin: issuerUrl, keyringPk });
+  if (!wanted()) return;
   sessionStorage.setItem(PENDING, "1");
   location.replace(url);
 }
@@ -199,13 +200,14 @@ export async function bringUpHostedKeyring(scope: KeyringScope): Promise<void> {
         if (!record) throw e;
       }
     }
+    if (session !== keyringDrops) return;
     if (!record) return set({ status: "locked", code: "no_key" });
     const opened = await openedMailbox(session);
     if (!opened) return;
     const { boot, waited } = opened;
     // No key yet: only the sign-in that just proved delivery may write one (the server's
     // 60-second allowance). A cached key without that restarts the handoff once.
-    if (!boot.hasIdentity && (!fresh || waited > FRESH_WAIT_LIMIT_MS)) return await restartOnce(scope, SETUP_OWED);
+    if (!boot.hasIdentity && (!fresh || waited > FRESH_WAIT_LIMIT_MS)) return await restartOnce(scope, SETUP_OWED, session);
     // A key without v6 needs the normal step-up, which the retry button runs; never auto-run it on a reload.
     if (boot.hasIdentity && !boot.publicKeyV6 && !fresh) return set({ status: "retry", message: SETUP_OWED });
     await ensureMailKey(scope, record, fresh, session);
@@ -219,9 +221,10 @@ export async function bringUpHostedKeyring(scope: KeyringScope): Promise<void> {
     const message = "Email encryption setup did not finish.";
     if (fresh && !identityExists) {
       try {
-        return await restartOnce(scope, message);
+        return await restartOnce(scope, message, session);
       } catch {
         // A restart that cannot start must not leave the page on "checking".
+        if (session !== keyringDrops) return;
       }
     }
     set({ status: "retry", message: e instanceof PgpEngineLoadError ? e.message : message });
@@ -293,10 +296,10 @@ export async function openExportRing(scope: KeyringScope, wrapped: string): Prom
   return null;
 }
 
-async function restartOnce(scope: KeyringScope, message: string): Promise<void> {
+async function restartOnce(scope: KeyringScope, message: string, session: number): Promise<void> {
   if (sessionStorage.getItem(RESTARTED)) return set({ status: "retry", message });
   sessionStorage.setItem(RESTARTED, "1");
-  await startHostedSignIn("/read", scope.issuer);
+  await startHostedSignIn("/read", scope.issuer, undefined, () => session === keyringDrops);
 }
 
 let identityExists = false;
@@ -360,14 +363,15 @@ export async function ensureMailKey(scope: KeyringScope, record: CachedKek, fres
   if (boot.hasIdentity) {
     // A key made another way fails to open here: locked, never a passphrase fallback.
     const plaintext = await openWrapped(scope, record, boot.wrappedPrivateKey);
+    if (session !== keyringDrops) return;
     if (boot.publicKeyV6) {
       acceptCommittedPGPKey(plaintext, { fingerprint: boot.fingerprint, pgpRevision: requirePGPRevision(boot) });
       return done();
     }
-    return addV6(scope, record, plaintext, boot);
+    return addV6(scope, record, plaintext, boot, session);
   }
   // The wait may have used up the sign-in's allowance to write.
-  if (opened.waited && (!fresh || opened.waited > FRESH_WAIT_LIMIT_MS)) return restartOnce(scope, SETUP_OWED);
+  if (opened.waited && (!fresh || opened.waited > FRESH_WAIT_LIMIT_MS)) return restartOnce(scope, SETUP_OWED, session);
   boot = await waitForAddress(boot, session);
   if (!boot) return;
   if (boot.hasIdentity) return ensureMailKey(scope, record, fresh, session); // another tab or device was first
@@ -382,8 +386,9 @@ export async function ensureMailKey(scope: KeyringScope, record: CachedKek, fres
   };
   if (session !== keyringDrops) return;
   const identity = await withSSOStepUp((h) => postJSON<{ fingerprint: string; publicKey: string; pgpRevision?: number }>("/api/pgp/identity/client", body, h));
+  if (session !== keyringDrops) return;
   identityExists = true;
-  await addV6(scope, record, v4.armoredPrivateKey, { ...boot, fingerprint: identity.fingerprint, publicKey: identity.publicKey, pgpRevision: requirePGPRevision(identity) });
+  await addV6(scope, record, v4.armoredPrivateKey, { ...boot, fingerprint: identity.fingerprint, publicKey: identity.publicKey, pgpRevision: requirePGPRevision(identity) }, session);
 }
 
 function done() {
@@ -391,7 +396,7 @@ function done() {
   set({ status: "ready" });
 }
 
-async function addV6(scope: KeyringScope, record: CachedKek, privateRing: string, snap: Snapshot): Promise<void> {
+async function addV6(scope: KeyringScope, record: CachedKek, privateRing: string, snap: Snapshot, session: number): Promise<void> {
   const [email, ...aliases] = snap.suggestedUserIDs;
   const pq = await generateIdentity(snap.displayName, email, aliases, "v6");
   const { plaintext, metadata } = await addPQCertificate(privateRing, { fingerprint: snap.fingerprint, publicKey: snap.publicKey }, pq, true);
@@ -403,9 +408,10 @@ async function addV6(scope: KeyringScope, record: CachedKek, privateRing: string
     recoveryEnvelope: await sealWrapped(scope, record, plaintext, RECOVERY),
     keyring: metadata,
     credentialSecret: "",
-    isCurrent: () => true,
+    isCurrent: () => session === keyringDrops,
   });
   const current = (await loadPGPSession()).bootstrap;
+  if (session !== keyringDrops) return;
   if (!current?.publicKeyV6) throw new Error("setup not confirmed");
   acceptCommittedPGPKey(plaintext, { fingerprint: current.fingerprint, pgpRevision: requirePGPRevision(current) });
   done();
@@ -417,6 +423,7 @@ async function addV6(scope: KeyringScope, record: CachedKek, privateRing: string
  * holds the mailbox back for it. Paired phones need a new code afterwards: the ring has grown.
  */
 export async function addHostedAddressSecret(scope: KeyringScope): Promise<void> {
+  const session = keyringDrops;
   const record = await loadCachedKek(getStore(), scopeList(scope));
   const boot = (await loadPGPSession()).bootstrap;
   if (!record || !boot?.publicKeyV6) throw new Error("Your mail key is not ready. Reload the page, then try again.");
@@ -430,9 +437,10 @@ export async function addHostedAddressSecret(scope: KeyringScope): Promise<void>
     recoveryEnvelope: await sealWrapped(scope, record, plaintext, RECOVERY),
     keyring: metadata,
     credentialSecret: "",
-    isCurrent: () => true,
+    isCurrent: () => session === keyringDrops,
   });
   const current = (await loadPGPSession()).bootstrap;
+  if (session !== keyringDrops) return;
   if (current?.keyring?.addressSecret !== metadata.addressSecret) throw new Error("The change was not confirmed. Reload the page.");
   acceptCommittedPGPKey(plaintext, { fingerprint: current!.fingerprint, pgpRevision: requirePGPRevision(current!) });
 }
