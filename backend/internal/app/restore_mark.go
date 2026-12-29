@@ -428,6 +428,9 @@ func (g *restoreGuard) watch(ctx context.Context, st *state.Store) (watched cont
 	}
 	if st != nil {
 		if first = g.tick(ctx, st, restoreMarkAge); first != nil {
+			if ctx.Err() != nil && errors.Is(first, context.Canceled) {
+				first = nil // told to stop during the look: nothing is served, and a refusal still counts
+			}
 			stop()
 		} else {
 			go look()
