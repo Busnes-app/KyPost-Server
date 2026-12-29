@@ -83,7 +83,7 @@ path already falls back to a live fetch.
 
 Until 2026-09-14 this had a cost: `Store.Snapshot` counted a window as warm
 only when *every* entry had a body, so one encrypted message made the whole
-mailbox read cold and every load took the live `ListUnreadMessages` path. The
+mailbox read cold and every load read every body live. The
 entry now carries `pgpBodyOmitted`, set only by a classifying (API) write that
 found the message encrypted with no decrypt error, and `Snapshot` counts such
 an entry as warm. Serving it from cache emits `pgpEncrypted: true` with no

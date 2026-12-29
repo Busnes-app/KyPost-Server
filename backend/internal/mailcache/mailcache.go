@@ -20,7 +20,6 @@
 package mailcache
 
 import (
-	"slices"
 	"strconv"
 	"strings"
 )
@@ -99,6 +98,13 @@ type Entry struct {
 	// it, since overviews deliberately skip body content. Empty means "not
 	// warmed yet, fetch live if needed," never "empty message."
 	Body string `json:"body,omitempty"`
+
+	// BodyLarge says the message has a text that is too large to be kept here (limits.go):
+	// Body is empty, the message counts as warmed, and whoever needs the text reads it from
+	// the mailbox. Preview is then the text's preview, which a list could not make any more;
+	// it is empty while Body is here.
+	BodyLarge bool   `json:"bodyLarge,omitempty"`
+	Preview   string `json:"preview,omitempty"`
 
 	// BodyMode says which MIME part Body came from ("html" or "plain"), and
 	// follows the same warm-path-only rule as Body itself. Empty means not
@@ -292,15 +298,15 @@ type entryMeta struct {
 }
 
 func (m entryMeta) equal(o entryMeta) bool {
-	return m.Subject == o.Subject &&
-		m.Sender == o.Sender &&
-		m.SentTo == o.SentTo &&
-		m.CC == o.CC &&
-		m.BCC == o.BCC &&
+	return same(m.Subject, o.Subject) &&
+		same(m.Sender, o.Sender) &&
+		same(m.SentTo, o.SentTo) &&
+		same(m.CC, o.CC) &&
+		same(m.BCC, o.BCC) &&
 		m.Status == o.Status &&
 		m.AtUTC == o.AtUTC &&
 		m.WokenAt == o.WokenAt &&
-		slices.Equal(m.Keywords, o.Keywords)
+		sameKeywords(m.Keywords, o.Keywords)
 }
 
 func (e Entry) meta() entryMeta {

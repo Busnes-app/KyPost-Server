@@ -137,9 +137,3 @@ func pinnedAt(pins map[int]state.Snooze, uid int) string {
 	}
 	return ""
 }
-
-// msgUID reads an adapter message id; 0 (never pinned) when it is not one.
-func msgUID(id string) int {
-	uid, _ := strconv.Atoi(id)
-	return uid
-}

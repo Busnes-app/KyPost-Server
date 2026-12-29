@@ -53,11 +53,6 @@ func TestNativeClientReadParseAndActions(t *testing.T) {
 	if len(bodies) != 1 || bodies[uid].Body != "body <not a tag>" || bodies[uid].BodyMode != "plain" || !bodies[uid].HasAttachments {
 		t.Fatalf("bodies: %+v", bodies)
 	}
-	listed, err := c.ListUnreadMessages(ctx, "INBOX", 100)
-	must(t, err)
-	if len(listed) != 1 || listed[0].Body != bodies[uid].Body {
-		t.Fatal("classic/read shape drift")
-	}
 	attachments, err := c.ListAttachments(ctx, "", uid)
 	must(t, err)
 	if len(attachments) != 1 || attachments[0].Name != "test.bin" {
@@ -86,7 +81,7 @@ func TestNativeClientReadParseAndActions(t *testing.T) {
 		t.Fatalf("durable labels: %+v", labels)
 	}
 	must(t, c.ApplyInboxAction(ctx, id, "read", "INBOX", ""))
-	listed, err = c.ListUnreadMessages(ctx, "", 100)
+	listed, err := c.ListOverviews(ctx, "", 100)
 	must(t, err)
 	if len(listed) != 1 || listed[0].Status != "read" || len(listed[0].Keywords) != 1 {
 		t.Fatal("read/label state lost")
@@ -241,7 +236,7 @@ func TestNativeClientPollSearchDraftsAndBounds(t *testing.T) {
 			d.Raw = testRaw
 			must(t, c.SaveSent(ctx, d))
 		}
-		copies, err := c.ListUnreadMessages(ctx, folder, 10)
+		copies, err := c.ListOverviews(ctx, folder, 10)
 		must(t, err)
 		if len(copies) != 1 {
 			t.Fatal("missing stored copy")
@@ -334,11 +329,6 @@ func TestNativeClientMalformedMIMEIsPerMessage(t *testing.T) {
 	must(t, err)
 	if !bodies[bad].ParseError || bodies[good].Body == "" {
 		t.Fatal("poison stopped body batch")
-	}
-	classic, err := c.ListUnreadMessages(ctx, "", 10)
-	must(t, err)
-	if len(classic) != 2 {
-		t.Fatal("poison stopped classic inbox")
 	}
 	exact, err := c.FetchRawMessage(ctx, "", bad)
 	must(t, err)

@@ -128,6 +128,41 @@ func TestServeInboxCarriesWokenPinThroughDeltas(t *testing.T) {
 	}
 }
 
+type nativeFakeMailClient struct{ *fakeMailClient }
+
+func (nativeFakeMailClient) MailSourceIdentity() string { return "native" }
+
+// A message woken from snooze may be older than the window. Only its row is read, so a list
+// with texts says that this one is missing.
+func TestWokenRowOutsideTheWindowSaysItsTextIsMissing(t *testing.T) {
+	srv := newTestServer(t)
+	userID := testUserID(t, srv)
+	st, err := srv.userStore(userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Snooze("<one@x>", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkWoken("<one@x>", "1", time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	client := nativeFakeMailClient{&fakeMailClient{overviews: overviewsFor(2, 3), olderOverviews: overviewsFor(1), bodies: map[int]string{2: "b", 3: "b"}}}
+	for _, withBodies := range []bool{true, false} {
+		rec := httptest.NewRecorder()
+		srv.serveInbox(rec, context.Background(), userID, client, testInboxCache(t), config.Default(), "", 2, 0, true, withBodies, false)
+		rows := allEmails(decodeInboxResponse(t, rec))
+		if len(rows) != 3 {
+			t.Fatalf("%d rows, want 3: %s", len(rows), rec.Body)
+		}
+		for _, e := range rows {
+			if want := withBodies && e.WokenAt != ""; e.BodyUnavailable != want {
+				t.Errorf("with texts %v, woken %q: unavailable %v", withBodies, e.WokenAt, e.BodyUnavailable)
+			}
+		}
+	}
+}
+
 // Requests without since read the pin from state on both the cold and the
 // cache-warmed path, so a new pin shows and an expired one goes.
 func TestServeInboxClassicPathsReadPinsFromState(t *testing.T) {
@@ -139,10 +174,10 @@ func TestServeInboxClassicPathsReadPinsFromState(t *testing.T) {
 		t.Fatal(err)
 	}
 	cache := testInboxCache(t)
-	fake := &fakeMailClient{unread: []imapadapter.UnreadMessage{
-		{MessageID: "1", Subject: "s", Sender: "a@example.com", Status: "unread", AtUTC: "2026-01-01T00:00:00Z", Body: "b"},
-		{MessageID: "2", Subject: "s", Sender: "a@example.com", Status: "unread", AtUTC: "2026-01-01T00:00:00Z", Body: "b"},
-	}}
+	fake := &fakeMailClient{overviews: []imapadapter.Overview{
+		{UID: 1, MessageID: "1", Subject: "s", Sender: "a@example.com", Status: "unread", AtUTC: "2026-01-01T00:00:00Z"},
+		{UID: 2, MessageID: "2", Subject: "s", Sender: "a@example.com", Status: "unread", AtUTC: "2026-01-01T00:00:00Z"},
+	}, bodies: map[int]string{1: "b", 2: "b"}}
 	wokenOf2 := func() string {
 		t.Helper()
 		rec := httptest.NewRecorder()
@@ -174,9 +209,9 @@ func TestServeInboxClassicPathsReadPinsFromState(t *testing.T) {
 	if got := wokenOf2(); got != want {
 		t.Fatalf("cold path wokenAt = %q, want %q", got, want)
 	}
-	calls := fake.unreadCalls
-	if got := wokenOf2(); got != want || fake.unreadCalls != calls {
-		t.Fatalf("warmed path wokenAt = %q (live fetches %d->%d), want %q from cache", got, calls, fake.unreadCalls, want)
+	calls := fake.bodiesCalls
+	if got := wokenOf2(); got != want || fake.bodiesCalls != calls {
+		t.Fatalf("warmed path wokenAt = %q (live fetches %d->%d), want %q from cache", got, calls, fake.bodiesCalls, want)
 	}
 	if err := st.DropSnooze("<two@x>"); err != nil {
 		t.Fatal(err)

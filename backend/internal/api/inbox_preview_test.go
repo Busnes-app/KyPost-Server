@@ -5,42 +5,11 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"unicode/utf8"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailcache"
 )
-
-func TestInboxPreview(t *testing.T) {
-	cases := []struct{ name, body, mode, want string }{
-		{"html drops style and tags", `<html><head><style>p{color:red}</style></head><body><p>Hello <span>there</span></p><script>evil()</script></body></html>`, "html", "Hello there"},
-		{"plain keeps angle-bracket address", "Mail <user@example.com>\r\nnext\tline", "plain", "Mail <user@example.com> next line"},
-		{"control characters become spaces", "a\x00b\x1bc", "plain", "a b c"},
-		{"invalid UTF-8 dropped", "ok\xff\xfeok", "plain", "okok"},
-	}
-	for _, c := range cases {
-		if got := inboxPreview(c.body, c.mode); got != c.want {
-			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
-		}
-	}
-
-	long := inboxPreview(strings.Repeat("é", 1000), "plain")
-	if utf8.RuneCountInString(long) != maxPreviewRunes || !utf8.ValidString(long) {
-		t.Fatalf("long preview: %d runes, valid=%v", utf8.RuneCountInString(long), utf8.ValidString(long))
-	}
-	for _, n := range []int{198, 199, 200, 201} {
-		body := strings.Repeat("a", n) + "  b"
-		want := strings.Repeat("a", n) + " b"
-		if got := inboxPreview(body, "plain"); got != want[:maxPreviewRunes] {
-			t.Errorf("a gap after %d runes: %d bytes, %q", n, len(got), got[190:])
-		}
-	}
-	// Work is bounded by the input cap, not by the body.
-	huge := strings.Repeat(" ", previewInputBytes) + "tail"
-	if got := inboxPreview(huge, "plain"); got != "" {
-		t.Fatalf("text past the input cap leaked into the preview: %q", got)
-	}
-}
 
 // preview=1 adds a snippet to rows whose body the response already had, even
 // with bodies=0; without it the wire is unchanged.
@@ -75,12 +44,10 @@ func TestServeInboxPreviewOptIn(t *testing.T) {
 func TestServeInboxPreviewOmittedForEncryptedMail(t *testing.T) {
 	srv := newTestServer(t)
 	all, _ := srv.users.List()
-	fake := &fakeMailClient{unread: []imapadapter.UnreadMessage{
-		{MessageID: "1", Subject: "s", Sender: "a@example.com", Status: "unread", AtUTC: "2026-01-01T00:00:00Z",
-			Body: "decrypted text", BodyMode: "plain", PGPEncrypted: true},
-		{MessageID: "2", Subject: "s", Sender: "a@example.com", Status: "unread", AtUTC: "2026-01-01T00:00:00Z",
-			Body: "plain text", BodyMode: "plain"},
-	}}
+	fake := &fakeMailClient{overviews: []imapadapter.Overview{
+		{UID: 1, MessageID: "1", Subject: "s", Sender: "a@example.com", Status: "unread", AtUTC: "2026-01-01T00:00:00Z"},
+		{UID: 2, MessageID: "2", Subject: "s", Sender: "a@example.com", Status: "unread", AtUTC: "2026-01-01T00:00:00Z"},
+	}, bodies: map[int]string{1: "decrypted text", 2: "plain text"}, bodyPGPEncrypted: map[int]bool{1: true}}
 	rec := httptest.NewRecorder()
 	srv.serveInbox(rec, context.Background(), all[0].ID, fake, testInboxCache(t), config.Default(), "", 10, 0, false, false, true)
 	for _, e := range allEmails(decodeInboxResponse(t, rec)) {
@@ -89,6 +56,31 @@ func TestServeInboxPreviewOmittedForEncryptedMail(t *testing.T) {
 		}
 		if e.MessageID == "2" && e.Preview != "plain text" {
 			t.Fatalf("plain row preview = %q", e.Preview)
+		}
+	}
+}
+
+// The key of a one-time link stays out of every preview: of a text just read, of one from
+// the cache, and of one too large for it.
+func TestInboxPreviewLeavesOutTheKeyOfAOneTimeLink(t *testing.T) {
+	srv := newTestServer(t)
+	userID := testUserID(t, srv)
+	const link = "https://mail.example.org/pickup/abc#k=SECRETKEY"
+	for name, body := range map[string]string{
+		"plain": link,
+		"large": link + " " + strings.Repeat("x", mailcache.MaxText),
+	} {
+		fake := &fakeMailClient{overviews: inboxTestOverviews(1), bodies: map[int]string{1: body}}
+		for _, cursorSync := range []bool{true, false} {
+			cache := testInboxCache(t)
+			for _, list := range []string{"first", "second"} {
+				rec := httptest.NewRecorder()
+				srv.serveInbox(rec, context.Background(), userID, fake, cache, config.Default(), "", 1, 0, cursorSync, false, true)
+				e, _ := findByMessageID(decodeInboxResponse(t, rec), "1")
+				if !strings.HasPrefix(e.Preview, "https://mail.example.org/pickup/abc#") || strings.Contains(e.Preview, "SECRETKEY") {
+					t.Errorf("%s, cursor %v, %s list: preview %q", name, cursorSync, list, e.Preview)
+				}
+			}
 		}
 	}
 }

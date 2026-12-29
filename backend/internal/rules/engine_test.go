@@ -203,9 +203,6 @@ type fakeClient struct {
 func (f *fakeClient) ListUnreadInbox(context.Context, string) ([]imapadapter.Message, string, error) {
 	return nil, "", nil
 }
-func (f *fakeClient) ListUnreadMessages(context.Context, string, int) ([]imapadapter.UnreadMessage, error) {
-	return nil, nil
-}
 func (f *fakeClient) ListOverviews(context.Context, string, int) ([]imapadapter.Overview, error) {
 	return nil, nil
 }

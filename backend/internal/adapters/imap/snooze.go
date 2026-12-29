@@ -78,6 +78,27 @@ func OverviewByID(ctx context.Context, c Client, folder string, uid int) (Overvi
 	return page[0], true, nil
 }
 
+// EachBody hands fn the content of each of uids that could be read, in their order, until fn
+// returns false. A client that can (both of ours) reads them one after the other or a few at a
+// time, so a page of large messages is never in memory together. fn must not use c.
+func EachBody(ctx context.Context, c Client, folder string, uids []int, fn func(uid int, content MessageContent) bool) error {
+	if each, ok := c.(interface {
+		EachMessageBody(ctx context.Context, folder string, uids []int, fn func(uid int, content MessageContent) bool) error
+	}); ok {
+		return each.EachMessageBody(ctx, folder, uids, fn)
+	}
+	contents, err := c.GetMessageBodies(ctx, folder, uids)
+	if err != nil {
+		return err
+	}
+	for _, uid := range uids {
+		if content, ok := contents[uid]; ok && !fn(uid, content) {
+			break
+		}
+	}
+	return nil
+}
+
 func singleMessageID(lines []string) string {
 	values := HeaderMap(lines)["Message-Id"]
 	if len(values) != 1 {

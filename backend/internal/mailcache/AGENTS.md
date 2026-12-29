@@ -36,13 +36,37 @@ All code under `backend/internal/mailcache/`. Consumed by both `api/`
   here it's not hypothetical: both actually call into this package. Every
   writer holds `fsutil.LockFile(s.path())` across that cycle; `s.mu` only
   covers this process.
-- The re-read skips the JSON decode when the file's bytes equal `Store.raw`, the
-  bytes memory was decoded from (and in table mode skips reading/decrypting the
-  body when `Document.TableRevision` matches the last loaded revision).
-  `persistLocked` clears `raw` and `docRev` before writing, so a mutation whose
+- The re-read skips the JSON decode when the document's hash equals `Store.sum`, that of the
+  document memory was decoded from (and in table mode skips reading/decrypting the
+  body when `Document.TableRevision` matches the last loaded revision). The bytes
+  themselves are not kept.
+  `persistLocked` clears `loaded` and `docRev` before writing, so a mutation whose
   write fails is decoded away on the next read. A new mutation path must end in
   `persistLocked`; `Sync` skips `persistLocked` when nothing in a base window
   changed.
+- **The document has a limit (`limits.go`), because every use loads, opens and decodes it
+  whole.** `persistLocked` is the one place that keeps it: a text over `MaxText`, then the
+  largest texts of all folders until they are within `MaxTexts` (counted as JSON,
+  `EncodedSize`), become `Entry.BodyLarge` with their `Preview`; the message stays.
+  A subject, sender, address list or a message's keywords together over `maxField` are stored
+  as a mark with their hash (`long.go`); compare them only with `same`, `sameKeywords` or
+  `Entry.From`. A new field of `Entry` whose length a sender or mail server decides needs the
+  same. `Sync` fills them again
+  from the live list, so its rows are whole; other readers check `Entry.Shortened` first.
+  Should the document still be over `maxDocument`, rows beyond the newest `keptRows` go, then
+  the least recently used windows (`encodeLocked`); one window with `keptRows` always fits.
+  `readDiskLocked` reads with the same limit (`Document.ReadWithin`): a larger document, from
+  before the limits or from an older server beside this one, is never loaded but treated as
+  lost, and the next write replaces it. Only `omitBodies` outlives it: a file says it in its
+  first bytes, so it must stay before `mailboxes` in `mailCacheFile`; a sealed document can't,
+  so its replacement keeps no texts (`TestReplacedDocumentKeepsTextsOff`). A marked entry is warm (`Entry.Warm`), so lists don't
+  read it again; whoever needs the text reads the mailbox. A preview is a piece of the text:
+  wherever no text may be kept (encrypted, Sent, sealed, `OmitBodies`, limit windows) there
+  is no mark and no preview either (`TestNoPreviewWhereNoTextIsKept`). `mailcache.Preview`
+  makes every list preview and leaves the key of a one-time link out. All this is about
+  storing: "never stored" is not "never sent to its owner". An app that asks for a list with
+  texts gets these texts and previews too, read from the mailbox, since some take the text
+  from nowhere else.
 - **`Snapshot` returns that re-read's error.** Entries carry warm bodies and
   cached signature verdicts, so a window served after a failed re-read is a
   stale body and a badge this process cannot check, presented as current.
@@ -77,9 +101,11 @@ All code under `backend/internal/mailcache/`. Consumed by both `api/`
   to the caller's `since`, not `Rev` — an entry whose flags changed twice
   is still just "Updated" to a caller who saw it before either change.
 - `Entry.Body` is **only** ever written by `Store.Upsert` (the poller's warm
-  path). `Store.Sync` never sets or clears it — `imapadapter.ListOverviews`
+  path), which also takes it away when the message turns out to be encrypted, and cleared by
+  `Store.ForgetContent`: a list that finds another message under a UID forgets what was kept
+  of the earlier one's content, and the next list reads it as new. `Store.Sync` never sets or clears it — `imapadapter.ListOverviews`
   deliberately never fetches bodies, so `Sync` has nothing to write there;
-  it only carries forward whatever `Body` an entry already had.
+  it only carries forward whatever `Body` (or `BodyLarge` and `Preview`) an entry already had.
 - **`PGPBodyOmitted` is the one empty `Body` that is warm** (a classified,
   encrypted message with no decrypt error: the server holds no plaintext by
   design). `Snapshot` counts it warm, and the API's cursor path
@@ -110,8 +136,8 @@ All code under `backend/internal/mailcache/`. Consumed by both `api/`
 - **Asymmetric coverage by design:** the poller only ever calls `Upsert` for
   the `"INBOX"` key (it never polls other folders). Non-INBOX mailboxes are
   warmed lazily, the same way INBOX gets warmed for a brand-new user: the
-  first `Snapshot` miss in `handleInbox` falls back to a live fetch and then
-  calls `Upsert` itself. This is expected, not a bug.
+  first `Snapshot` miss in `handleInbox` goes on through `Sync`, which reads the
+  missing texts and calls `Upsert` itself. This is expected, not a bug.
 - **`Upsert` never removes, so the classic path reconciles before serving.**
   `handleInbox`'s `reconcileWarmInbox` asks the IMAP client for the newest
   `maxInboxLimit` UIDs (`ListUIDs`, an optional method only `APIClient` has;

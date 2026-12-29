@@ -256,95 +256,84 @@ func parseStored(raw []byte, err error) (imapadapter.ParsedContent, int64, error
 	}
 	return parsed, cost, err
 }
+
+// GetMessageBodies collects what EachMessageBody reads.
 func (c *Client) GetMessageBodies(ctx context.Context, folder string, uids []int) (map[int]imapadapter.MessageContent, error) {
-	defer runtime.KeepAlive(c)
-	if err := c.checkAccess(ctx); err != nil {
+	out := map[int]imapadapter.MessageContent{}
+	if err := c.EachMessageBody(ctx, folder, uids, func(uid int, content imapadapter.MessageContent) bool {
+		out[uid] = content
+		return true
+	}); err != nil {
 		return nil, err
 	}
+	return out, nil
+}
+
+// EachMessageBody hands fn each message of uids in their order, once, as soon as it is read,
+// so that a caller which keeps little of it never holds the page. It leaves out a message
+// that is gone, and ends when fn returns false or with the work one batch may cost.
+func (c *Client) EachMessageBody(ctx context.Context, folder string, uids []int, fn func(uid int, content imapadapter.MessageContent) bool) error {
+	defer runtime.KeepAlive(c)
+	if err := c.checkAccess(ctx); err != nil {
+		return err
+	}
 	if len(uids) > batchCount {
-		return nil, errors.New("mailbox body batch exceeds message limit")
+		return errors.New("mailbox body batch exceeds message limit")
 	}
 	folder, err := normalizeFolder(folder)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	delivered, err := c.store.deliveredTo(ctx, int64s(uids))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	read := c.store.readAhead(ctx, folder, int64s(uids), mailmsg.MaxInboundMessageBytes, nil)
-	out := map[int]imapadapter.MessageContent{}
+	seen := make(map[int]bool, len(uids))
 	var used int64
 	for i, uid := range uids {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
-		if _, seen := out[uid]; seen {
+		if seen[uid] {
 			continue
 		}
+		seen[uid] = true
 		p, size, err := parseStored(read(i, batchBytes-used))
 		if errors.Is(err, ErrNotFound) {
 			continue
 		}
 		// One body the bucket does not give must not cost the caller the others.
 		if errors.Is(err, errUnavailable) && ctx.Err() == nil {
-			out[uid] = imapadapter.MessageContent{Unavailable: true, Lost: c.bodyLost(ctx, int64(uid), err)}
+			if !fn(uid, imapadapter.MessageContent{Unavailable: true, Lost: c.bodyLost(ctx, int64(uid), err)}) {
+				return nil
+			}
 			continue
 		}
 		if err != nil && !errors.Is(err, imapadapter.ErrMalformedMIME) && !errors.Is(err, mailmsg.ErrMessageTooLarge) {
-			return nil, err
+			return err
 		}
 		// Charge wire/decoded work even when MIME is malformed and yields no body.
 		if used+size > batchBytes {
 			break
 		}
 		used += size
-		if errors.Is(err, imapadapter.ErrMalformedMIME) {
-			out[uid] = imapadapter.MessageContent{ParseError: true}
-			continue
-		}
-		if errors.Is(err, mailmsg.ErrMessageTooLarge) {
-			out[uid] = imapadapter.MessageContent{TooLarge: true}
-			continue
-		}
 		content := p.Content
-		if content.DeliveredTo, err = delivered[int64(uid)].recipients(); err != nil {
-			return nil, err
+		switch {
+		case errors.Is(err, imapadapter.ErrMalformedMIME):
+			content = imapadapter.MessageContent{ParseError: true}
+		case errors.Is(err, mailmsg.ErrMessageTooLarge):
+			content = imapadapter.MessageContent{TooLarge: true}
+		default:
+			if content.DeliveredTo, err = delivered[int64(uid)].recipients(); err != nil {
+				return err
+			}
 		}
-		out[uid] = content
-	}
-	return out, nil
-}
-func (c *Client) ListUnreadMessages(ctx context.Context, folder string, limit int) ([]imapadapter.UnreadMessage, error) {
-	defer runtime.KeepAlive(c)
-	if err := c.checkAccess(ctx); err != nil {
-		return nil, err
-	}
-	// Despite its historical name, IMAP lists read and unread messages here.
-	overviews, err := c.ListOverviews(ctx, folder, limit)
-	if err != nil {
-		return nil, err
-	}
-	ids := make([]int, len(overviews))
-	for i, o := range overviews {
-		ids[i] = o.UID
-	}
-	bodies, err := c.GetMessageBodies(ctx, folder, ids)
-	if err != nil {
-		return nil, err
-	}
-	out := []imapadapter.UnreadMessage{}
-	for _, o := range overviews {
-		b, ok := bodies[o.UID]
-		if !ok || b.TooLarge {
-			continue
+		if !fn(uid, content) {
+			return nil
 		}
-		if b.Unavailable { // this list has no way to say so
-			return nil, errUnavailable
-		}
-		out = append(out, imapadapter.UnreadMessage{MessageID: o.MessageID, Subject: o.Subject, Sender: o.Sender, SenderBindingAddress: o.SenderBindingAddress, SentTo: o.SentTo, CC: o.CC, BCC: o.BCC, Keywords: o.Keywords, AtUTC: o.AtUTC, Status: o.Status, Body: b.Body, BodyMode: b.BodyMode, HasAttachments: b.HasAttachments, PGPEncryptedPayload: b.PGPEncryptedPayload, PGPEncrypted: b.PGPEncrypted, PGPSignaturePayload: b.PGPSignaturePayload})
 	}
-	return out, nil
+	return nil
 }
 
 // NotifyMessage is what a resent new-mail notification for message id shows,

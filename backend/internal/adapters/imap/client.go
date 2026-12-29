@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"mime"
 	"os"
 	"slices"
@@ -46,8 +45,8 @@ type Message struct {
 	Body     string
 	// BodyHTML is the message's text/html part when it has one, empty otherwise.
 	// Body above is NOT what the clients render: ListUnreadInbox prefers the
-	// text/plain part while every client-facing path (ListUnreadMessages,
-	// GetMessageBodies) prefers text/html, so a multipart/alternative message can
+	// text/plain part while every client-facing path
+	// (GetMessageBodies) prefers text/html, so a multipart/alternative message can
 	// show the poller an innocuous plain-text part while the clients display a
 	// hostile HTML one. The anti-phishing scan (processor.scanForAppImpersonation)
 	// needs both for that reason. Filled from the same GetEmails parse as Body, so
@@ -68,7 +67,7 @@ type Message struct {
 	TooLarge bool
 	// PGPEncrypted reports that this message is an RFC 3156 multipart/encrypted
 	// envelope, decided by pgpEnvelopePayload — the same test that fills
-	// UnreadMessage.PGPEncryptedPayload, so the poller and the reader cannot
+	// MessageContent.PGPEncryptedPayload, so the poller and the reader cannot
 	// disagree about which messages are encrypted. Only the fact is carried,
 	// not the ciphertext: the poller never decrypts, so the payload itself
 	// would be dead weight in a struct that the rule engine and the phishing
@@ -80,53 +79,6 @@ type Message struct {
 	// nothing to classify, and to keep the sender and outer subject out of
 	// cleartext native push payloads.
 	PGPEncrypted bool
-}
-
-type UnreadMessage struct {
-	MessageID string
-	Subject   string
-	Sender    string
-	// SenderBindingAddress mirrors Overview.SenderBindingAddress — see that
-	// field's doc comment for why it exists and why "" means fail closed.
-	// decryptPGPUnreadMessage must read this, not Sender, when resolving
-	// signerKeysForSender.
-	SenderBindingAddress string
-	SentTo               string
-	CC                   string
-	BCC                  string
-	Keywords             []string
-	AtUTC                string
-	Body                 string
-	// BodyMode is BodyModeHTML or BodyModePlain — which MIME part Body was
-	// taken from. See clientBody for why the client must not re-derive this.
-	BodyMode string
-	Status   string
-	// HasAttachments comes from the same GetEmails parse as Body.
-	HasAttachments bool
-	// PGPEncryptedPayload holds the armored OpenPGP message when the fetched email's
-	// Content-Type was multipart/encrypted (RFC 3156), detected by sniffing
-	// e.Attachments — neither e.Text nor e.HTML is populated for content types
-	// goimap cannot render as plain text. Empty otherwise. Decryption happens in
-	// internal/api, which holds the reading user's key.
-	PGPEncryptedPayload string
-	// PGPSignaturePayload holds the armored OpenPGP detached signature when the
-	// email is RFC 3156 multipart/signed, detected by sniffing e.Attachments. Unlike
-	// PGPEncryptedPayload this is set alongside a normal, readable Body.
-	// Verification happens in internal/api, which holds the sender's public keys.
-	PGPSignaturePayload string
-	// PGPEncrypted/PGPSigned/PGPVerified/PGPSignerFingerprint/
-	// PGPDecryptError are populated by internal/api after decryption or
-	// signature verification; they start zero-valued here.
-	PGPEncrypted         bool
-	PGPSigned            bool
-	PGPVerified          bool
-	PGPSignerFingerprint string
-	PGPDecryptError      string
-	// PGPProtectedSubject holds the real subject recovered from the encrypted
-	// payload's protected headers, when present. Populated by internal/api
-	// after decryption; zero-valued here. Kept separate from the envelope
-	// subject so the mail cache's overview-subject diffing isn't disturbed.
-	PGPProtectedSubject string
 }
 
 // MessageContent is the per-UID result of GetMessageBodies: the rendered body,
@@ -418,13 +370,9 @@ type Overview struct {
 	// map[address]displayName, and String() ranges over that map with no
 	// fixed iteration order — measured 175/25 across 200 renders of the SAME
 	// two-mailbox message. This Overview reaches signerKeysForSender — the
-	// server-side signature binding for server-protected accounts — by two
-	// separate routes: Overview.Sender flows into UnreadMessage.Sender and
-	// from there into decryptPGPUnreadMessage (the classic inbox path); and
-	// this Overview is also read directly,
-	// without ever passing through UnreadMessage, by the inbox handler's
-	// delta-path sender lookup (server_inbox.go's senderByUID). A binding
-	// that coin-flips is not a binding, on either route.
+	// server-side signature binding for server-protected accounts — through
+	// the inbox handler's sender lookup (server_inbox.go's senderByUID). A
+	// binding that coin-flips is not a binding.
 	//
 	// SenderBindingAddress is "" whenever e.From names more than one mailbox
 	// (see singleMailboxSender) — which also has no single-signer semantics to
@@ -494,10 +442,8 @@ var ErrAttachmentNotFound = errors.New("attachment not found")
 
 type Client interface {
 	ListUnreadInbox(ctx context.Context, sinceCheckpoint string) ([]Message, string, error)
-	ListUnreadMessages(ctx context.Context, mailbox string, limit int) ([]UnreadMessage, error)
 	// ListOverviews returns UID + envelope + flags for the last N messages
-	// in mailbox, without a body fetch — the selective, cheap counterpart
-	// to ListUnreadMessages used by the mail cache's live-diff path.
+	// in mailbox, without a body fetch.
 	ListOverviews(ctx context.Context, mailbox string, limit int) ([]Overview, error)
 	// ListOverviewsBefore is ListOverviews for the page of messages with a UID
 	// below before (newest first), plus whether older messages remain.
@@ -1064,118 +1010,6 @@ func (c *APIClient) fetchUnreadPage(ctx context.Context, d *goimap.Dialer, uids 
 	return out, fetchedBytes, maxUID, nil
 }
 
-func (c *APIClient) ListUnreadMessages(ctx context.Context, mailbox string, limit int) ([]UnreadMessage, error) {
-	c.opMu.Lock()
-	defer c.opMu.Unlock()
-
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if limit <= 0 {
-		limit = 500
-	}
-	mailbox = strings.TrimSpace(mailbox)
-
-	d, err := c.ensureConnectedLocked()
-	if err != nil {
-		return nil, err
-	}
-	if err := c.selectMailboxLocked(d, mailbox); err != nil {
-		return nil, err
-	}
-
-	uids, err := d.GetLastNUIDs(limit)
-	if err != nil {
-		return nil, fmt.Errorf("imap list recent messages: %w", err)
-	}
-	if len(uids) == 0 {
-		return []UnreadMessage{}, nil
-	}
-
-	sort.Ints(uids)
-
-	// A body past the literal cap would fail its whole page, so oversized
-	// messages are listed from their overview, without a body.
-	oversized, err := d.SearchUIDs(goimap.Search().UID(uidSetCriteria(uids)).Larger(int(mailmsg.MaxInboundMessageBytes)))
-	if err != nil {
-		return nil, fmt.Errorf("imap search oversized: %w", err)
-	}
-	toFetch, tooLarge := partitionUIDsBySize(uids, oversized)
-
-	// GetEmails internally calls GetOverviews first and never overwrites
-	// Flags/Sent/Received when it later merges in body content, so
-	// overviewFromEmail(uid, e) below already has everything it needs.
-	emails, _, err := fetchEmailsBounded(d, toFetch)
-	if err != nil {
-		return nil, fmt.Errorf("imap fetch emails: %w", err)
-	}
-
-	// Root-Content-Type confirmation for whichever of these look like PGP/MIME
-	// envelopes — the reader derives its padlock from this, and the attachment
-	// shape alone is forgeable. See pgp_root_header.go.
-	clientBodyText := make(map[int]string, len(uids))
-	for _, uid := range uids {
-		if e := emails[uid]; e != nil {
-			body, _ := clientBody(e)
-			clientBodyText[uid] = body
-		}
-	}
-	envelopes := collectPGPEnvelopes(d, emails, clientBodyText)
-	invites := calendarInviteUIDs(d, emails)
-	if len(tooLarge) > 0 {
-		overviews, err := d.GetOverviews(tooLarge...)
-		if err != nil {
-			return nil, fmt.Errorf("imap fetch overviews: %w", err)
-		}
-		maps.Copy(emails, overviews)
-	}
-
-	out := make([]UnreadMessage, 0, len(uids))
-	for i := len(uids) - 1; i >= 0; i-- {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		uid := uids[i]
-		e := emails[uid]
-		if e == nil {
-			continue
-		}
-
-		ov := overviewFromEmail(uid, e)
-
-		// Prefer HTML for inbox preview so the UI can render rich email content.
-		// Fall back to plain text for text-only messages.
-		body, bodyMode := clientBody(e)
-
-		msg := UnreadMessage{
-			BodyMode:             bodyMode,
-			MessageID:            ov.MessageID,
-			Subject:              ov.Subject,
-			Sender:               ov.Sender,
-			SenderBindingAddress: ov.SenderBindingAddress,
-			SentTo:               ov.SentTo,
-			CC:                   ov.CC,
-			BCC:                  ov.BCC,
-			Keywords:             ov.Keywords,
-			AtUTC:                ov.AtUTC,
-			Body:                 body,
-			Status:               ov.Status,
-			HasAttachments:       len(e.Attachments) > 0 || invites[uid],
-		}
-		if body == "" {
-			if payload := envelopes[uid].Payload; payload != "" {
-				msg.PGPEncryptedPayload = payload
-				msg.HasAttachments = false
-			}
-		} else if sig := pgpDetectSignature(e.Attachments); sig != "" {
-			msg.PGPSignaturePayload = sig
-		}
-		out = append(out, msg)
-	}
-
-	return out, nil
-}
-
 // ListOverviews returns UID + envelope + flags for the last N messages in
 // mailbox, without a body fetch (GetLastNUIDs + GetOverviews only — no
 // GetEmails/body FETCH). Used by the mail-cache Sync path so the expensive
@@ -1407,28 +1241,41 @@ func singleMailboxSender(e *goimap.Email) string {
 	return strings.TrimSpace(e.From.String())
 }
 
-// GetMessageBodies fetches full body content (HTML preferred, falling back
-// to plain text) and attachment presence for exactly the given UIDs — the
-// selective counterpart to ListOverviews, called only for UIDs the mail cache
-// reports as new.
+// GetMessageBodies collects what EachMessageBody reads.
 func (c *APIClient) GetMessageBodies(ctx context.Context, mailbox string, uids []int) (map[int]MessageContent, error) {
+	out := make(map[int]MessageContent, len(uids))
+	if err := c.EachMessageBody(ctx, mailbox, uids, func(uid int, content MessageContent) bool {
+		out[uid] = content
+		return true
+	}); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// EachMessageBody reads full body content (HTML preferred, falling back to plain text) and
+// attachment presence for the given UIDs, the selective counterpart to ListOverviews. It hands
+// them to fn in their order, a page at a time (fetchEmailsBoundedWith), until fn returns false
+// or the byte budget is used up; the UIDs after that, and those the server no longer has,
+// aren't handed over. fn runs under the connection's lock: it must not use the client.
+func (c *APIClient) EachMessageBody(ctx context.Context, mailbox string, uids []int, fn func(uid int, content MessageContent) bool) error {
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return err
 	}
 	if len(uids) == 0 {
-		return map[int]MessageContent{}, nil
+		return nil
 	}
 	mailbox = strings.TrimSpace(mailbox)
 
 	d, err := c.ensureConnectedLocked()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if err := c.selectMailboxLocked(d, mailbox); err != nil {
-		return nil, err
+		return err
 	}
 
 	// Ask the server which of the requested UIDs are oversized BEFORE fetching any
@@ -1438,40 +1285,59 @@ func (c *APIClient) GetMessageBodies(ctx context.Context, mailbox string, uids [
 	// oversized message was fully buffered by GetEmails on every mail-cache-sync or
 	// rules-run pass over the victim's mailbox.
 	sb := goimap.Search().UID(uidSetCriteria(uids)).Larger(int(mailmsg.MaxInboundMessageBytes))
-	oversizedUIDs, err := d.SearchUIDs(sb)
+	oversized, err := d.SearchUIDs(sb)
 	if err != nil {
-		return nil, fmt.Errorf("imap search oversized: %w", err)
+		return fmt.Errorf("imap search oversized: %w", err)
 	}
-	toFetch, tooLarge := partitionUIDsBySize(uids, oversizedUIDs)
 
-	out := make(map[int]MessageContent, len(uids))
+	errStopped := errors.New("stopped")
+	_, _, err = fetchEmailsBoundedWith(uids, func(page []int) (map[int]int64, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		contents, sizes, err := messageContents(d, page, oversized)
+		if err != nil {
+			return nil, err
+		}
+		for _, uid := range page {
+			if content, ok := contents[uid]; ok && !fn(uid, content) {
+				return nil, errStopped
+			}
+		}
+		return sizes, nil
+	})
+	if errors.Is(err, errStopped) {
+		return nil
+	}
+	return err
+}
+
+// messageContents is one page of EachMessageBody, with the decoded size of each message.
+func messageContents(d *goimap.Dialer, page, oversized []int) (map[int]MessageContent, map[int]int64, error) {
+	out, sizes := make(map[int]MessageContent, len(page)), make(map[int]int64, len(page))
+	toFetch, tooLarge := partitionUIDsBySize(page, oversized)
 	for _, uid := range tooLarge {
 		out[uid] = MessageContent{TooLarge: true}
 	}
-
-	var emails map[int]*goimap.Email
-	if len(toFetch) > 0 {
-		emails, _, err = fetchEmailsBounded(d, toFetch)
-		if err != nil {
-			return nil, fmt.Errorf("imap fetch emails: %w", err)
-		}
+	if len(toFetch) == 0 {
+		return out, sizes, nil
+	}
+	emails, err := d.GetEmails(toFetch...)
+	if err != nil {
+		return nil, nil, fmt.Errorf("imap fetch emails: %w", err)
 	}
 	// See pgp_root_header.go: envelope status comes from the message's real root
 	// Content-Type, with the attachment shape used only to pick candidates.
 	bodyText := make(map[int]string, len(toFetch))
 	for _, uid := range toFetch {
 		if e := emails[uid]; e != nil {
-			body, _ := clientBody(e)
-			bodyText[uid] = body
+			bodyText[uid], _ = clientBody(e)
 		}
 	}
 	envelopes := collectPGPEnvelopes(d, emails, bodyText)
 	invites := calendarInviteUIDs(d, emails)
 
 	for _, uid := range toFetch {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
 		e := emails[uid]
 		if e == nil {
 			continue
@@ -1479,7 +1345,8 @@ func (c *APIClient) GetMessageBodies(ctx context.Context, mailbox string, uids [
 		// Defense-in-depth: the message could have grown between the SEARCH above and
 		// this fetch, so re-check the actual decoded size. Marks this one UID TooLarge
 		// and moves on instead of failing the whole batch.
-		if emailContentSize(e) > mailmsg.MaxInboundMessageBytes {
+		sizes[uid] = emailContentSize(e)
+		if sizes[uid] > mailmsg.MaxInboundMessageBytes {
 			out[uid] = MessageContent{TooLarge: true}
 			continue
 		}
@@ -1500,7 +1367,7 @@ func (c *APIClient) GetMessageBodies(ctx context.Context, mailbox string, uids [
 		}
 		out[uid] = content
 	}
-	return out, nil
+	return out, sizes, nil
 }
 
 func (c *APIClient) ApplyInboxAction(ctx context.Context, messageID, action, mailbox, targetMailbox string) error {

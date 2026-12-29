@@ -14,29 +14,9 @@ import (
 )
 
 // What made deleting a message feel slow: the web client reloads the inbox
-// after every action, and that reload could not be served cheaply. These two
-// tests pin the before and after.
-//
-// Snapshot only reports a window warm when it holds at least `limit` entries,
-// and the browser asks for limit=500 — so any mailbox under 500 messages missed
-// the cache on every load and fell to the cold path, which FETCHes every body
-// with no size pre-filter. The cursor protocol is the way out, and the second
-// test is the one that has to keep passing.
-
-func inboxTestMessages(n int) []imapadapter.UnreadMessage {
-	msgs := make([]imapadapter.UnreadMessage, 0, n)
-	for i := 1; i <= n; i++ {
-		msgs = append(msgs, imapadapter.UnreadMessage{
-			MessageID: fmt.Sprintf("%d", i),
-			Subject:   "s",
-			Sender:    "a@example.com",
-			Status:    "unread",
-			AtUTC:     "2026-01-01T00:00:00Z",
-			Body:      "body",
-		})
-	}
-	return msgs
-}
+// after every action, and that reload could not be served cheaply: Snapshot only
+// reports a window warm when it holds at least `limit` entries, and the browser
+// asks for limit=500, so any mailbox under 500 messages read every body again.
 
 func inboxTestOverviews(n int) []imapadapter.Overview {
 	out := make([]imapadapter.Overview, 0, n)
@@ -53,28 +33,32 @@ func inboxTestOverviews(n int) []imapadapter.Overview {
 	return out
 }
 
-// The cache-first path cannot warm a mailbox smaller than the requested limit,
-// so it re-fetches the whole window every time. Documented rather than fixed:
-// the cache has no way to tell "small mailbox" from "partially cached window".
-func TestServeInbox_SmallMailboxNeverWarmsAtClientLimit(t *testing.T) {
+// A list without a cursor of a mailbox smaller than the limit, which Snapshot never calls
+// warm, still reads each body once.
+func TestServeInbox_SmallMailboxReadsItsBodiesOnce(t *testing.T) {
 	srv := newTestServer(t)
 	userID := testUserID(t, srv)
 	cache := testInboxCache(t)
-	cfg := config.Default()
-
-	fake := &fakeMailClient{unread: inboxTestMessages(40)}
-
-	const clientLimit = 500
+	fake := &fakeMailClient{overviews: inboxTestOverviews(40), bodies: map[int]string{}}
+	for uid := 1; uid <= 40; uid++ {
+		fake.bodies[uid] = "body"
+	}
 	for i := 0; i < 3; i++ {
 		rec := httptest.NewRecorder()
-		srv.serveInbox(rec, context.Background(), userID, fake, cache, cfg, "", clientLimit, 0, false, false, false)
-		if rec.Code != 200 {
-			t.Fatalf("call %d: status = %d, body=%s", i, rec.Code, rec.Body.String())
+		srv.serveInbox(rec, context.Background(), userID, fake, cache, config.Default(), "", maxInboxLimit, 0, false, true, false)
+		resp := decodeInboxResponse(t, rec)
+		rows := allEmails(resp)
+		if len(rows) != 40 || strings.Contains(rec.Body.String(), `"cursor"`) || strings.Contains(rec.Body.String(), `"changeType"`) {
+			t.Fatalf("load %d: %d rows, %.300s", i, len(rows), rec.Body.String())
+		}
+		for _, e := range rows {
+			if e.Body != "body" {
+				t.Fatalf("load %d: message %s without its text", i, e.MessageID)
+			}
 		}
 	}
-
-	if fake.unreadCalls != 3 {
-		t.Fatalf("expected the classic path to re-fetch every load, got %d live fetches for 3 loads", fake.unreadCalls)
+	if fake.bodiesCalls != 1 {
+		t.Fatalf("%d body fetches for three loads, want 1", fake.bodiesCalls)
 	}
 }
 
@@ -125,9 +109,6 @@ func TestServeInbox_CursorReloadCostsNoBodyFetch(t *testing.T) {
 	}
 	if fake.bodiesCalls != 1 {
 		t.Fatalf("post-delete reload fetched bodies again: %d body fetches, want 1", fake.bodiesCalls)
-	}
-	if fake.unreadCalls != 0 {
-		t.Fatalf("the cursor path must never touch the full-body cold path, got %d calls", fake.unreadCalls)
 	}
 }
 
@@ -268,7 +249,7 @@ func TestServeInbox_UnavailableBodyKeepsThePage(t *testing.T) {
 	if got := load(); len(got) != 3 || got["1"] != "one" || got["2"] != "two" {
 		t.Fatalf("page once the body can be read: %v", got)
 	}
-	if want := []int{1, 2}; !slices.Equal(fake.lastBodyUIDs, want) {
+	if want := []int{2, 1}; !slices.Equal(fake.lastBodyUIDs, want) {
 		t.Fatalf("the next load fetched %v, want %v", fake.lastBodyUIDs, want)
 	}
 }

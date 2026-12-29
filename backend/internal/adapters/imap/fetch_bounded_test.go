@@ -2,16 +2,11 @@ package imap
 
 import "testing"
 
-// TestFetchEmailsBoundedStopsAtTheByteBudget pins the bound that
-// GetMessageBodies and ListUnreadMessages did not have.
+// TestFetchEmailsBoundedStopsAtTheByteBudget pins the bound of a body fetch.
 //
-// ListUnreadInbox has applied unreadFetchPageSize / unreadFetchByteBudget /
-// maxUnreadMessagesPerCall since it was written, with a comment explaining that
-// go-imap buffers and MIME-decodes every message in a GetEmails call before
-// returning any of it. Neither sibling inherited any of them, so a single
-// request could materialise a whole mailbox at roughly 3.3x the wire bytes —
-// measured at 4848 MiB of heap for 1500 MiB of mailbox, against an 8 GiB
-// container limit.
+// go-imap buffers and MIME-decodes every message in a GetEmails call before returning any of
+// it, so an unbounded request could materialise a whole mailbox at roughly 3.3x the wire
+// bytes: measured at 4848 MiB of heap for 1500 MiB of mailbox.
 //
 // The budget must be a RUNNING TOTAL across pages: comparing only one page at a
 // time leaves the caller's accumulated map unbounded, which is the accumulation

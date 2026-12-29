@@ -223,10 +223,18 @@ func (d *Document) Read() ([]byte, error) {
 
 func (d *Document) ReadContext(ctx context.Context) ([]byte, error) {
 	body, rev, err := d.volume.Read(ctx, d.path)
-	if err == nil || errors.Is(err, os.ErrNotExist) {
+	if err == nil || errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrTooLarge) {
 		d.revision = rev
 	}
 	return body, err
+}
+
+// ReadWithin is ReadContext for a store that can do without a large document: one over
+// limit bytes is not loaded and answers ErrTooLarge, with its first bytes when it is a file
+// (a sealed body can't be read in part). Its revision is known then, so the next Write
+// replaces it.
+func (d *Document) ReadWithin(ctx context.Context, limit int64) ([]byte, error) {
+	return d.ReadContext(context.WithValue(ctx, readLimitKey{}, limit))
 }
 
 // OpenTableUserBytes authenticates and decrypts raw user-owned document bytes

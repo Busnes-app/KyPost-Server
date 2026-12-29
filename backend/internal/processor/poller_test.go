@@ -269,9 +269,6 @@ type noopMailClient struct {
 func (c *noopMailClient) ListUnreadInbox(context.Context, string) ([]imapadapter.Message, string, error) {
 	return nil, "", nil
 }
-func (c *noopMailClient) ListUnreadMessages(context.Context, string, int) ([]imapadapter.UnreadMessage, error) {
-	return nil, nil
-}
 func (c *noopMailClient) ListOverviews(context.Context, string, int) ([]imapadapter.Overview, error) {
 	return nil, nil
 }

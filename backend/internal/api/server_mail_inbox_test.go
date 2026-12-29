@@ -28,9 +28,6 @@ import (
 // IMAP was (or wasn't) touched.
 type fakeMailClient struct {
 	savedDrafts []imapadapter.DraftMessage
-	unread      []imapadapter.UnreadMessage
-	unreadErr   error
-	unreadCalls int
 
 	overviews     []imapadapter.Overview
 	overviewsErr  error
@@ -96,11 +93,6 @@ type labelCall struct {
 
 func (f *fakeMailClient) ListUnreadInbox(_ context.Context, _ string) ([]imapadapter.Message, string, error) {
 	return nil, "", nil
-}
-
-func (f *fakeMailClient) ListUnreadMessages(_ context.Context, _ string, _ int) ([]imapadapter.UnreadMessage, error) {
-	f.unreadCalls++
-	return f.unread, f.unreadErr
 }
 
 func (f *fakeMailClient) ListOverviews(_ context.Context, _ string, _ int) ([]imapadapter.Overview, error) {
@@ -280,8 +272,8 @@ func TestServeInbox_ClassicServedFromWarmCache(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("status = %d, body=%s", rec.Code, rec.Body.String())
 	}
-	if fake.unreadCalls != 0 || fake.overviewCalls != 0 || fake.bodiesCalls != 0 {
-		t.Fatalf("expected zero IMAP calls when cache is fully warmed, got unread=%d overviews=%d bodies=%d", fake.unreadCalls, fake.overviewCalls, fake.bodiesCalls)
+	if fake.overviewCalls != 0 || fake.bodiesCalls != 0 {
+		t.Fatalf("expected zero IMAP calls when cache is fully warmed, got overviews=%d bodies=%d", fake.overviewCalls, fake.bodiesCalls)
 	}
 
 	resp := decodeInboxResponse(t, rec)
@@ -328,8 +320,8 @@ func TestServeInbox_ClassicServedFromWarmCacheWithEncryptedRow(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("status = %d, body=%s", rec.Code, rec.Body.String())
 	}
-	if fake.unreadCalls != 0 || fake.overviewCalls != 0 || fake.bodiesCalls != 0 {
-		t.Fatalf("expected zero IMAP calls, got unread=%d overviews=%d bodies=%d", fake.unreadCalls, fake.overviewCalls, fake.bodiesCalls)
+	if fake.overviewCalls != 0 || fake.bodiesCalls != 0 {
+		t.Fatalf("expected zero IMAP calls, got overviews=%d bodies=%d", fake.overviewCalls, fake.bodiesCalls)
 	}
 	var encrypted *inboxEmail
 	emails := allEmails(decodeInboxResponse(t, rec))
@@ -353,25 +345,25 @@ func TestServeInbox_ClassicFallsBackAndSelfWarms(t *testing.T) {
 	cache := testInboxCache(t)
 	cfg := config.Default()
 
-	fake := &fakeMailClient{unread: []imapadapter.UnreadMessage{
-		{MessageID: "1", Subject: "a", Sender: "a@example.com", Status: "unread", AtUTC: "2026-01-01T00:00:00Z", Body: "body-1"},
-	}}
+	fake := &fakeMailClient{overviews: []imapadapter.Overview{
+		{UID: 1, MessageID: "1", Subject: "a", Sender: "a@example.com", Status: "unread", AtUTC: "2026-01-01T00:00:00Z"},
+	}, bodies: map[int]string{1: "body-1"}}
 
 	rec1 := httptest.NewRecorder()
 	srv.serveInbox(rec1, context.Background(), userID, fake, cache, cfg, "", 1, 0, false, true, false)
 	if rec1.Code != 200 {
 		t.Fatalf("status = %d, body=%s", rec1.Code, rec1.Body.String())
 	}
-	if fake.unreadCalls != 1 {
-		t.Fatalf("expected exactly one live fetch on a cold cache, got %d", fake.unreadCalls)
+	if fake.bodiesCalls != 1 {
+		t.Fatalf("expected exactly one live fetch on a cold cache, got %d", fake.bodiesCalls)
 	}
 
 	// Second call for the same mailbox+limit should now be servable from
 	// the self-warmed cache, with no further live fetch.
 	rec2 := httptest.NewRecorder()
 	srv.serveInbox(rec2, context.Background(), userID, fake, cache, cfg, "", 1, 0, false, true, false)
-	if fake.unreadCalls != 1 {
-		t.Fatalf("expected no additional live fetch after self-warming, got %d total calls", fake.unreadCalls)
+	if fake.bodiesCalls != 1 {
+		t.Fatalf("expected no additional live fetch after self-warming, got %d total calls", fake.bodiesCalls)
 	}
 	resp := decodeInboxResponse(t, rec2)
 	emails := allEmails(resp)
@@ -446,8 +438,8 @@ func TestServeInbox_ClassicDropsExpungedUIDFromWarmCache(t *testing.T) {
 	if got := serve(cache); !slices.Equal(got, []string{"1", "3"}) {
 		t.Fatalf("served %v, want [1 3] without the expunged UID 2", got)
 	}
-	if fake.overviewCalls != 1 || fake.unreadCalls != 0 || fake.bodiesCalls != 0 {
-		t.Fatalf("expected one envelope fetch and no body fetch, got overviews=%d unread=%d bodies=%d", fake.overviewCalls, fake.unreadCalls, fake.bodiesCalls)
+	if fake.overviewCalls != 1 || fake.bodiesCalls != 0 {
+		t.Fatalf("expected one envelope fetch and no body fetch, got overviews=%d bodies=%d", fake.overviewCalls, fake.bodiesCalls)
 	}
 
 	// After a restart the reconciled window is what is on disk, and an
@@ -459,8 +451,8 @@ func TestServeInbox_ClassicDropsExpungedUIDFromWarmCache(t *testing.T) {
 	if got := serve(restarted); !slices.Equal(got, []string{"1", "3"}) {
 		t.Fatalf("after restart served %v, want [1 3]", got)
 	}
-	if fake.uidCalls != 2 || fake.overviewCalls != 1 || fake.unreadCalls != 0 || fake.bodiesCalls != 0 {
-		t.Fatalf("expected only the UID probe on an unchanged mailbox, got uids=%d overviews=%d unread=%d bodies=%d", fake.uidCalls, fake.overviewCalls, fake.unreadCalls, fake.bodiesCalls)
+	if fake.uidCalls != 2 || fake.overviewCalls != 1 || fake.bodiesCalls != 0 {
+		t.Fatalf("expected only the UID probe on an unchanged mailbox, got uids=%d overviews=%d bodies=%d", fake.uidCalls, fake.overviewCalls, fake.bodiesCalls)
 	}
 }
 
@@ -469,7 +461,7 @@ func TestServeInbox_ClassicDropsExpungedUIDFromWarmCache(t *testing.T) {
 // case) never reached the response JSON: the message would render with
 // PGPEncrypted=true, an empty body, and no error indication at all,
 // indistinguishable from "still loading". The live-fallback path must copy
-// decryptPGPUnreadMessage's PGPDecryptError onto the bucketed inboxEmail.
+// decryptPGPMessageContent's PGPDecryptError onto the bucketed inboxEmail.
 func TestServeInbox_ClassicLiveFallbackReportsDecryptError(t *testing.T) {
 	srv := newTestServer(t)
 	all, err := srv.users.List()
@@ -481,18 +473,17 @@ func TestServeInbox_ClassicLiveFallbackReportsDecryptError(t *testing.T) {
 	cfg := config.Default()
 
 	// The test user has no PGP identity configured, so
-	// decryptPGPUnreadMessage takes the "no pgp identity configured"
+	// decryptPGPMessageContent takes the "no pgp identity configured"
 	// failure branch and sets PGPDecryptError.
-	fake := &fakeMailClient{unread: []imapadapter.UnreadMessage{
+	fake := &fakeMailClient{overviews: []imapadapter.Overview{
 		{
-			MessageID:           "1",
-			Subject:             "a",
-			Sender:              "a@example.com",
-			Status:              "unread",
-			AtUTC:               "2026-01-01T00:00:00Z",
-			PGPEncryptedPayload: "-----BEGIN PGP MESSAGE-----\nfake\n-----END PGP MESSAGE-----",
+			UID: 1, MessageID: "1",
+			Subject: "a",
+			Sender:  "a@example.com",
+			Status:  "unread",
+			AtUTC:   "2026-01-01T00:00:00Z",
 		},
-	}}
+	}, bodies: map[int]string{1: ""}, bodyPGPEncryptedPayload: map[int]string{1: "-----BEGIN PGP MESSAGE-----\nfake\n-----END PGP MESSAGE-----"}}
 
 	rec := httptest.NewRecorder()
 	srv.serveInbox(rec, context.Background(), userID, fake, cache, cfg, "", 10, 0, false, true, false)
@@ -562,17 +553,14 @@ func TestServeInbox_DeltaFirstCallAllNew(t *testing.T) {
 }
 
 // TestServeInboxDeltaUsesSenderBindingAddressForVerification is the delta
-// path's counterpart of TestUnreadMessageVerificationUsesSenderBindingAddress
-// (pgp_receive_test.go). serveInbox's delta branch does not read
-// UnreadMessage.SenderBindingAddress at all: it rebuilds its own UID->sender
+// path's own test: it builds a UID->sender
 // lookup (senderByUID in server_inbox.go) straight from the freshly-fetched
 // []imapadapter.Overview this call's ListOverviews returns, then pairs it
 // with GetMessageBodies' MessageContent before calling
-// decryptPGPMessageContent. That lookup has
-// its own, independent chance to read the wrong field — Overview.Sender
-// instead of Overview.SenderBindingAddress — so it needs its own test.
+// decryptPGPMessageContent. That lookup has its chance to read the wrong field — Overview.Sender
+// instead of Overview.SenderBindingAddress — so it needs a test.
 //
-// As in the UnreadMessage test, Sender here is a single clean address, not a
+// Sender here is a single clean address, not a
 // realistic multi-address rendering: a realistic "Name <a>, Name2 <b>"
 // string already fails closed inside senderAddrSpec on its own (see
 // TestSenderAddrSpecMultiAddressFailsClosed), so it wouldn't distinguish
@@ -871,10 +859,10 @@ func TestServeInbox_TabBucketingByKeyword(t *testing.T) {
 		t.Fatalf("seed user labels: %v", err)
 	}
 
-	fake := &fakeMailClient{unread: []imapadapter.UnreadMessage{
-		{MessageID: "1", Subject: "a", Sender: "a@example.com", Status: "unread", AtUTC: "2026-01-01T00:00:00Z", Body: "b1", Keywords: []string{"Work"}},
-		{MessageID: "2", Subject: "b", Sender: "b@example.com", Status: "unread", AtUTC: "2026-01-01T00:00:00Z", Body: "b2"},
-	}}
+	fake := &fakeMailClient{overviews: []imapadapter.Overview{
+		{UID: 1, MessageID: "1", Subject: "a", Sender: "a@example.com", Status: "unread", AtUTC: "2026-01-01T00:00:00Z", Keywords: []string{"Work"}},
+		{UID: 2, MessageID: "2", Subject: "b", Sender: "b@example.com", Status: "unread", AtUTC: "2026-01-01T00:00:00Z"},
+	}, bodies: map[int]string{1: "b1", 2: "b2"}}
 
 	rec := httptest.NewRecorder()
 	srv.serveInbox(rec, context.Background(), userID, fake, cache, cfg, "", 10, 0, false, true, false)
@@ -902,9 +890,9 @@ func findByMessageID(resp inboxResponse, messageID string) (inboxEmail, bool) {
 }
 
 // TestServeInbox_KeywordsPopulatedOnAllPaths proves entry.Keywords is
-// stamped inside bucket() regardless of which of serveInbox's 4 code paths
-// built the inboxEmail: cache-warm (classic warmed), live-fallback
-// (classic cold cache), delta-new, and delta-updated. A common bug shape
+// stamped inside bucket() however serveInbox built the inboxEmail: cache-warm
+// (classic warmed), live-fallback (classic cold cache), delta-new, and
+// delta-updated. A common bug shape
 // here is patching only one call site.
 func TestServeInbox_KeywordsPopulatedOnAllPaths(t *testing.T) {
 	srv := newTestServer(t)
@@ -934,16 +922,16 @@ func TestServeInbox_KeywordsPopulatedOnAllPaths(t *testing.T) {
 		if !ok || len(e.Keywords) != 1 || e.Keywords[0] != "Work" {
 			t.Fatalf("expected Keywords=[Work] on cache-warm path, got %+v (found=%v)", e, ok)
 		}
-		if fake.unreadCalls != 0 {
-			t.Fatalf("expected zero live IMAP calls on a fully warmed cache, got %d", fake.unreadCalls)
+		if calls := fake.overviewCalls + fake.bodiesCalls; calls != 0 {
+			t.Fatalf("expected zero live IMAP calls on a fully warmed cache, got %d", calls)
 		}
 	})
 
 	t.Run("live-fallback", func(t *testing.T) {
 		cache := testInboxCache(t)
-		fake := &fakeMailClient{unread: []imapadapter.UnreadMessage{
-			{MessageID: "2", Subject: "b", Sender: "b@example.com", Status: "unread", AtUTC: "2026-01-01T00:00:00Z", Body: "b2", Keywords: []string{"Work"}},
-		}}
+		fake := &fakeMailClient{overviews: []imapadapter.Overview{
+			{UID: 2, MessageID: "2", Subject: "b", Sender: "b@example.com", Status: "unread", AtUTC: "2026-01-01T00:00:00Z", Keywords: []string{"Work"}},
+		}, bodies: map[int]string{2: "b2"}}
 		rec := httptest.NewRecorder()
 		srv.serveInbox(rec, context.Background(), userID, fake, cache, cfg, "", 10, 0, false, true, false)
 		resp := decodeInboxResponse(t, rec)
@@ -1186,11 +1174,11 @@ func TestFakeMailClient_RemoveLabelRecordsCall(t *testing.T) {
 // PGP flags. Whitespace body must be treated as empty (TrimSpace), and a
 // missing payload or a decrypt error must not be warmed.
 func TestServeInbox_BodylessPGPWarmPreservesFlags(t *testing.T) {
-	// Direct unit check of the warm guard introduced in server_inbox.go:513:
+	// Direct unit check of the warm guard introduced in serveInbox:
 	// strings.TrimSpace(Body)=="" && (TrimSpace(Payload)=="" || DecryptError!="") → not warm
 	// strings.TrimSpace(Body)=="" && TrimSpace(Payload)!="" && DecryptError=="" → warm
 	shouldWarm := func(body, payload, decryptErr string) bool {
-		// ponytail: exact condition from server_inbox.go:513
+		// ponytail: exact condition from serveInbox
 		if strings.TrimSpace(body) == "" && (strings.TrimSpace(payload) == "" || decryptErr != "") {
 			return false
 		}
