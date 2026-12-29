@@ -439,3 +439,26 @@ func TestNativeClientBatchAdmitsOnce(t *testing.T) {
 		t.Fatal("refused admission read bodies", err)
 	}
 }
+
+// A damaged receipt costs the caller only what comes from its message on, not the page.
+func TestDamagedReceiptWaitsForItsMessage(t *testing.T) {
+	s, c := newTestClient(t)
+	first := importClient(t, s, "first", testRaw)
+	second := importClient(t, s, "second", testRaw)
+	_, err := s.db.Exec("UPDATE receipts SET envelope='{' WHERE message_id=?", second)
+	must(t, err)
+	delivered, err := s.deliveredTo(t.Context(), int64s([]int{first, second}))
+	must(t, err)
+	if to, err := delivered[int64(first)].recipients(); err != nil || len(to) == 0 {
+		t.Errorf("the first message was delivered to %v: %v", to, err)
+	}
+	if _, err := delivered[int64(second)].recipients(); err == nil {
+		t.Error("a damaged receipt was read")
+	}
+	if got, err := c.GetMessageBodies(t.Context(), "INBOX", []int{first}); err != nil || len(got) != 1 {
+		t.Errorf("%d messages: %v", len(got), err)
+	}
+	if _, err := c.GetMessageBodies(t.Context(), "INBOX", []int{second}); err == nil {
+		t.Error("the damaged receipt's message was given without its addresses")
+	}
+}

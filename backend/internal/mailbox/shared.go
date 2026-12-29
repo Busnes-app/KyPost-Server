@@ -13,7 +13,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
 	"net/mail"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -643,19 +646,64 @@ func (s *Store) rawShared(ctx context.Context, folder string, id, limit int64) (
 	return s.resolve(ctx, b, copyReadLimit(limit, b.copyID))
 }
 
+// bodyWithin selects a body whose bytes leave the database only within the limits $1 and $2;
+// bodiesCounted selects several, each only up to its own size in $7 as well.
+const (
+	bodyWithin    = bodyUpTo + bodyFrom + ` AND m.id = $6`
+	bodiesCounted = bodyUpTo + ` AND m.size_bytes <= ($7::bigint[])[array_position($6::bigint[], m.id)]` + bodyFrom + ` AND m.id = ANY ($6)`
+
+	bodyUpTo = `SELECT m.id, m.copy_id, m.size_bytes,
+ CASE WHEN m.size_bytes <= CASE WHEN m.copy_id = '' THEN $1::bigint ELSE $2::bigint END`
+	bodyFrom = ` THEN b.raw END, o.object, o.size, o.sha256
+ FROM kypost_mail.messages AS m
+ LEFT JOIN kypost_mail.message_bodies AS b ON b.org_id = m.org_id AND b.mailbox_id = m.mailbox_id AND b.message_id = m.id AND b.mailbox_id = $4
+ LEFT JOIN kypost_mail.bodies AS o ON o.org_id = m.org_id AND o.mailbox_id = m.mailbox_id AND o.message_id = m.id
+ WHERE m.org_id = $3 AND m.mailbox_id = $4 AND m.folder = $5 AND m.body_state > 0`
+)
+
+// bodyRowsShared reads the rows of the live messages among ids in one query: the bodies the
+// rows hold, and where the others are. refused has those over limit (mailmsg.ErrMessageTooLarge)
+// and, if sizes were counted, those that are larger by now (errGrown).
+func (s *Store) bodyRowsShared(ctx context.Context, folder string, ids []int64, limit int64, counted map[int64]int64) (rows map[int64]storedBody, refused map[int64]error, err error) {
+	rows, refused = make(map[int64]storedBody, len(ids)), map[int64]error{}
+	sizes := make([]int64, len(ids))
+	for i, id := range ids {
+		if sizes[i] = math.MaxInt64; counted != nil {
+			sizes[i] = counted[id]
+		}
+	}
+	err = s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
+		found, err := tx.Query(ctx, bodiesCounted, limit, StampedCopyLimit(limit), s.org(), s.mbx(), folder, ids, sizes)
+		if err != nil {
+			return err
+		}
+		defer found.Close()
+		for found.Next() {
+			b, size, err := scanBody(found)
+			if err != nil {
+				return err
+			}
+			switch {
+			case size > copyReadLimit(limit, b.copyID):
+				refused[b.id] = mailmsg.ErrMessageTooLarge
+			case counted != nil && max(size, b.size) > counted[b.id]:
+				refused[b.id] = errGrown
+			default:
+				rows[b.id] = b
+			}
+		}
+		return found.Err()
+	})
+	return rows, refused, err
+}
+
 // bodyRowShared is rawShared's row read: where the body is, not its bytes.
 func (s *Store) bodyRowShared(ctx context.Context, folder string, id, limit int64) (storedBody, error) {
 	var b storedBody
 	err := s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		var size int64
 		var err error
-		b, size, err = scanBody(tx.QueryRow(ctx, `SELECT m.id, m.copy_id, m.size_bytes,
- CASE WHEN m.size_bytes <= CASE WHEN m.copy_id = '' THEN $5::bigint ELSE $6::bigint END THEN b.raw END, o.object, o.size, o.sha256
- FROM kypost_mail.messages AS m
- LEFT JOIN kypost_mail.message_bodies AS b ON b.org_id = m.org_id AND b.mailbox_id = m.mailbox_id AND b.message_id = m.id AND b.mailbox_id = $2
- LEFT JOIN kypost_mail.bodies AS o ON o.org_id = m.org_id AND o.mailbox_id = m.mailbox_id AND o.message_id = m.id
- WHERE m.org_id = $1 AND m.mailbox_id = $2 AND m.folder = $3 AND m.id = $4 AND m.body_state > 0`,
-			s.org(), s.mbx(), folder, id, limit, StampedCopyLimit(limit)))
+		b, size, err = scanBody(tx.QueryRow(ctx, bodyWithin, limit, StampedCopyLimit(limit), s.org(), s.mbx(), folder, id))
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -670,30 +718,18 @@ func (s *Store) bodyRowShared(ctx context.Context, folder string, id, limit int6
 // rawManyShared reads the live messages among ids in folder in one query,
 // then their objects with at most four reads in flight. Search never asks
 // it for OpenPGP mail in a body search (spec §3.1 #5).
-func (s *Store) rawManyShared(ctx context.Context, folder string, ids []int64, limit int64) (map[int64]bodyResult, error) {
-	var bodies []storedBody
-	err := s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
-		rows, err := tx.Query(ctx, sharedBodySelect+`
- WHERE m.org_id = $1 AND m.mailbox_id = $2 AND m.folder = $3 AND m.id = ANY ($4) AND m.body_state > 0
-   AND m.size_bytes <= CASE WHEN m.copy_id = '' THEN $5::bigint ELSE $6::bigint END`,
-			s.org(), s.mbx(), folder, ids, limit, StampedCopyLimit(limit))
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			b, _, err := scanBody(rows)
-			if err != nil {
-				return err
-			}
-			bodies = append(bodies, b)
-		}
-		return rows.Err()
-	})
+func (s *Store) rawManyShared(ctx context.Context, folder string, ids []int64, limit int64, sizes map[int64]int64) (map[int64]bodyResult, error) {
+	rows, refused, err := s.bodyRowsShared(ctx, folder, ids, limit, sizes)
 	if err != nil {
 		return nil, err
 	}
-	return s.resolveMany(ctx, bodies, limit), nil
+	out := s.resolveMany(ctx, slices.Collect(maps.Values(rows)), limit)
+	for id, err := range refused {
+		if errors.Is(err, errGrown) {
+			out[id] = bodyResult{err: err}
+		}
+	}
+	return out, nil
 }
 
 // readShared runs fn in a read-only scoped transaction.
@@ -710,16 +746,19 @@ func (s *Store) hasReceiptShared(ctx context.Context, gateway, delivery string) 
 	return ok, err
 }
 
-func (s *Store) envelopeShared(ctx context.Context, id int64) (string, error) {
-	var envelope string
-	err := s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
-		return tx.QueryRow(ctx, `SELECT envelope FROM kypost_mail.receipts WHERE org_id = $1 AND mailbox_id = $2 AND message_id = $3 LIMIT 1`,
-			s.org(), s.mbx(), id).Scan(&envelope)
+// envelopesShared hands add the frozen envelopes of the received messages among ids.
+func (s *Store) envelopesShared(ctx context.Context, ids []int64, add func(id int64, envelope string) error) error {
+	return s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
+		rows, err := tx.Query(ctx, `SELECT message_id, envelope FROM kypost_mail.receipts WHERE org_id = $1 AND mailbox_id = $2 AND message_id = ANY ($3)`,
+			s.org(), s.mbx(), ids)
+		if err != nil {
+			return err
+		}
+		var id int64
+		var envelope string
+		_, err = pgx.ForEachRow(rows, []any{&id, &envelope}, func() error { return add(id, envelope) })
+		return err
 	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil
-	}
-	return envelope, err
 }
 
 const sharedMetadata = `SELECT id, folder, sender, subject, sent_to, cc, bcc, at_utc, seen, starred, draft, labels, size_bytes, is_pgp

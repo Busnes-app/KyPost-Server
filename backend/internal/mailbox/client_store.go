@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -298,11 +299,17 @@ func (s *Store) rawWithin(ctx context.Context, folder string, id, limit int64) (
 	if s.shared != nil {
 		return s.rawShared(ctx, folder, id, limit)
 	}
+	return s.rawCounted(ctx, folder, id, limit, math.MaxInt64)
+}
+
+// rawCounted is rawWithin on today's layout for a body counted as counted bytes: errGrown, and
+// none of its bytes, when it is larger by now.
+func (s *Store) rawCounted(ctx context.Context, folder string, id, limit, counted int64) ([]byte, error) {
 	var raw []byte
 	var size int64
 	var copyID string
-	err := s.db.QueryRowContext(ctx, `SELECT CASE WHEN length(raw)<=CASE WHEN copy_id='' THEN CAST(? AS BIGINT) ELSE CAST(? AS BIGINT) END THEN raw ELSE NULL END,
-	    length(raw),copy_id FROM messages WHERE folder=? AND id=? AND raw IS NOT NULL`, limit, StampedCopyLimit(limit), folder, id).Scan(&raw, &size, &copyID)
+	err := s.db.QueryRowContext(ctx, `SELECT CASE WHEN length(raw)<=CASE WHEN copy_id='' THEN CAST(? AS BIGINT) ELSE CAST(? AS BIGINT) END AND length(raw)<=CAST(? AS BIGINT) THEN raw ELSE NULL END,
+	    length(raw),copy_id FROM messages WHERE folder=? AND id=? AND raw IS NOT NULL`, limit, StampedCopyLimit(limit), counted, folder, id).Scan(&raw, &size, &copyID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -313,7 +320,20 @@ func (s *Store) rawWithin(ctx context.Context, folder string, id, limit int64) (
 	if size > limit {
 		return nil, mailmsg.ErrMessageTooLarge
 	}
-	return s.body(ctx, s.db, id, raw, limit)
+	if size > counted {
+		return nil, errGrown
+	}
+	if s.objects == nil || size > 0 {
+		return raw, nil
+	}
+	b, err := bodyObject(ctx, s.db, id)
+	if err != nil {
+		return nil, err
+	}
+	if b.size > counted {
+		return nil, errGrown
+	}
+	return s.resolve(ctx, b, limit)
 }
 
 // editedFlags applies a seen edit and one label addition or removal to a

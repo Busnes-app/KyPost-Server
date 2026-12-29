@@ -465,6 +465,7 @@ func Run(args []string) (err error) {
 	if nativeMail {
 		// Here, not for the receiving commands above: they run under ulimit -n 256.
 		mailbox.HoldAdmissionHandles(mailbox.MaxHeldAdmissions())
+		mailbox.LimitMemory()
 	}
 	switch *mode {
 	case "daemon":

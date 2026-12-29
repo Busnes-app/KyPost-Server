@@ -149,7 +149,7 @@ func TestLargeBodiesAreReadWithinBounds(t *testing.T) {
 	peak := func(ids []int64, room int64, want int) int {
 		t.Helper()
 		b.watch(want)
-		read := s.readAhead(ctx, "INBOX", ids, mailmsg.MaxInboundMessageBytes)
+		read := s.readAhead(ctx, "INBOX", ids, mailmsg.MaxInboundMessageBytes, nil)
 		for i := range ids {
 			if raw, err := read(i, room); err != nil || len(raw) == 0 {
 				t.Fatalf("body %d: %d bytes: %v", i, len(raw), err)
