@@ -554,8 +554,9 @@ func (c *Client) SearchCountingLost(ctx context.Context, folder, field, query st
 	return found, lost, err
 }
 
-func (c *Client) search(ctx context.Context, folder, field, query string, limit, before int, lost *int) ([]imapadapter.Overview, error) {
+func (c *Client) search(ctx context.Context, folder, field, query string, limit, before int, lost *int) (result []imapadapter.Overview, err error) {
 	defer runtime.KeepAlive(c)
+	caller := ctx
 	field = strings.ToLower(strings.TrimSpace(field))
 	if field == "from" {
 		field = "sender"
@@ -566,6 +567,15 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit,
 	query = strings.TrimSpace(query)
 	access := ctx
 	if query != "" && (field == "body" || field == "all") {
+		// Texts can be waited for in several places, so access is asked live once more for all
+		// that was found, also by an incomplete search.
+		defer func() {
+			if err == nil || errors.Is(err, imapadapter.ErrIncomplete) {
+				if ended := c.checkAccess(WithLiveAccess(caller)); ended != nil {
+					result, err = nil, ended
+				}
+			}
+		}()
 		done, waited, err := c.store.bodySearch(ctx)
 		if err != nil {
 			return nil, err
@@ -588,7 +598,7 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit,
 	if query == "" {
 		return []imapadapter.Overview{}, nil
 	}
-	folder, err := normalizeFolder(folder)
+	folder, err = normalizeFolder(folder)
 	if err != nil {
 		return nil, err
 	}
@@ -604,7 +614,6 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit,
 	cursor := int64(before)
 	var incomplete error // the reason, once a body was left out
 	unanswered := 0
-	caller := ctx
 	ctx, cancel := context.WithTimeout(ctx, searchTime)
 	var denied error // access that ended while the search waited
 	// stop ends the scan at err: with what was found if it is this search's own time or budget.
