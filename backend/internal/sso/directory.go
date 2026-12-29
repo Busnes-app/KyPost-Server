@@ -694,7 +694,7 @@ func (s *LifecycleStore) DirectoryVersions(ctx context.Context, issuer string, s
 // Directory returns the last applied state for a subject, and whether the
 // directory has ever spoken about it.
 func (s *LifecycleStore) Directory(issuer, subject string) (st DirectoryState, ok bool, err error) {
-	err = s.authority().View(context.Background(), func(r authorityReader) error {
+	err = storeAuthority{s}.viewOne(context.Background(), issuer, subject, func(r authorityReader) error {
 		st, ok, err = r.Directory(issuer, subject)
 		return err
 	})

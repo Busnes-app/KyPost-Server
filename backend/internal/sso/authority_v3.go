@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -544,6 +545,28 @@ func queryRows(ctx context.Context, db queryer, name, query string, r authorityR
 		return err
 	}
 	defer rows.Close()
+	return addRows(rows, name, r)
+}
+
+// readTables is readTable for several tables of one Postgres transaction, in one round trip.
+func readTables(ctx context.Context, tx queryer, tables []string, r authorityRows) error {
+	rows, err := tx.QueryContext(ctx, "SELECT * FROM "+strings.Join(tables, "; SELECT * FROM ")) // fixed table names only
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for i, table := range tables {
+		if i > 0 && !rows.NextResultSet() {
+			return cmp.Or(rows.Err(), io.ErrUnexpectedEOF)
+		}
+		if err := addRows(rows, table, r); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func addRows(rows *sql.Rows, name string, r authorityRows) error {
 	columns, err := rows.Columns()
 	if err != nil {
 		return err
