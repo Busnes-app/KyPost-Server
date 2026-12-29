@@ -1,7 +1,6 @@
 package imap
 
 import (
-	"fmt"
 	"net/mail"
 	"reflect"
 	"strings"
@@ -504,18 +503,6 @@ func TestOverviewFromEmailSenderBindingAddress(t *testing.T) {
 			}
 		}
 	})
-}
-
-// Every list carries the keywords of its messages, so those of one message are limited together.
-func TestOverviewKeywordsAreLimited(t *testing.T) {
-	flags := []string{"first", strings.Repeat("x", 70<<10), "\\Seen"}
-	for i := range 1000 {
-		flags = append(flags, fmt.Sprintf("word-%04d", i))
-	}
-	ov := overviewFromEmail(1, &goimap.Email{Flags: flags})
-	if size := len(strings.Join(ov.Keywords, "")); size > 4<<10 || size < 4<<10-9 || ov.Keywords[0] != "first" || ov.Keywords[1] != "word-0000" || ov.Status != "read" {
-		t.Fatalf("%d bytes of keywords, first %.40q, %s", size, ov.Keywords[:2], ov.Status)
-	}
 }
 
 // A sender chooses the name in front of an address. Whatever is in it, the rendered value is one

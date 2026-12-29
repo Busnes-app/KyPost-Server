@@ -3,10 +3,12 @@ package api
 import (
 	"context"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailcache"
 )
 
 // preview=1 adds a snippet to rows whose body the response already had, even
@@ -54,6 +56,31 @@ func TestServeInboxPreviewOmittedForEncryptedMail(t *testing.T) {
 		}
 		if e.MessageID == "2" && e.Preview != "plain text" {
 			t.Fatalf("plain row preview = %q", e.Preview)
+		}
+	}
+}
+
+// The key of a one-time link stays out of every preview: of a text just read, of one from
+// the cache, and of one too large for it.
+func TestInboxPreviewLeavesOutTheKeyOfAOneTimeLink(t *testing.T) {
+	srv := newTestServer(t)
+	userID := testUserID(t, srv)
+	const link = "https://mail.example.org/pickup/abc#k=SECRETKEY"
+	for name, body := range map[string]string{
+		"plain": link,
+		"large": link + " " + strings.Repeat("x", mailcache.MaxText),
+	} {
+		fake := &fakeMailClient{overviews: inboxTestOverviews(1), bodies: map[int]string{1: body}}
+		for _, cursorSync := range []bool{true, false} {
+			cache := testInboxCache(t)
+			for _, list := range []string{"first", "second"} {
+				rec := httptest.NewRecorder()
+				srv.serveInbox(rec, context.Background(), userID, fake, cache, config.Default(), "", 1, 0, cursorSync, false, true)
+				e, _ := findByMessageID(decodeInboxResponse(t, rec), "1")
+				if !strings.HasPrefix(e.Preview, "https://mail.example.org/pickup/abc#") || strings.Contains(e.Preview, "SECRETKEY") {
+					t.Errorf("%s, cursor %v, %s list: preview %q", name, cursorSync, list, e.Preview)
+				}
+			}
 		}
 	}
 }

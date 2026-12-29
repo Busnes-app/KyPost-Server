@@ -63,7 +63,10 @@ All code under `backend/internal/mailcache/`. Consumed by both `api/`
   read it again; whoever needs the text reads the mailbox. A preview is a piece of the text:
   wherever no text may be kept (encrypted, Sent, sealed, `OmitBodies`, limit windows) there
   is no mark and no preview either (`TestNoPreviewWhereNoTextIsKept`). `mailcache.Preview`
-  makes every list preview.
+  makes every list preview and leaves the key of a one-time link out. All this is about
+  storing: "never stored" is not "never sent to its owner". An app that asks for a list with
+  texts gets these texts and previews too, read from the mailbox, since some take the text
+  from nowhere else.
 - **`Snapshot` returns that re-read's error.** Entries carry warm bodies and
   cached signature verdicts, so a window served after a failed re-read is a
   stale body and a badge this process cannot check, presented as current.

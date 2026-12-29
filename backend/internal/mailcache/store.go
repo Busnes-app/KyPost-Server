@@ -791,7 +791,8 @@ func (s *Store) evictLimitWindowLocked(mailbox string) {
 //
 // Enforced here rather than at the two internal/api call sites so a future third
 // caller cannot bypass it, and so the caller's own response entry keeps the body
-// it just fetched.
+// it just fetched: "never stored" is not "never sent to its owner". The same goes
+// for OmitBodies.
 func warmBody(mailboxKey string, in Entry) string {
 	if in.PGPEncrypted || isSentMailbox(windowMailbox(mailboxKey)) {
 		return ""

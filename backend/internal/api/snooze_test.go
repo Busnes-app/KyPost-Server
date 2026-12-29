@@ -128,6 +128,41 @@ func TestServeInboxCarriesWokenPinThroughDeltas(t *testing.T) {
 	}
 }
 
+type nativeFakeMailClient struct{ *fakeMailClient }
+
+func (nativeFakeMailClient) MailSourceIdentity() string { return "native" }
+
+// A message woken from snooze may be older than the window. Only its row is read, so a list
+// with texts says that this one is missing.
+func TestWokenRowOutsideTheWindowSaysItsTextIsMissing(t *testing.T) {
+	srv := newTestServer(t)
+	userID := testUserID(t, srv)
+	st, err := srv.userStore(userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Snooze("<one@x>", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkWoken("<one@x>", "1", time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	client := nativeFakeMailClient{&fakeMailClient{overviews: overviewsFor(2, 3), olderOverviews: overviewsFor(1), bodies: map[int]string{2: "b", 3: "b"}}}
+	for _, withBodies := range []bool{true, false} {
+		rec := httptest.NewRecorder()
+		srv.serveInbox(rec, context.Background(), userID, client, testInboxCache(t), config.Default(), "", 2, 0, true, withBodies, false)
+		rows := allEmails(decodeInboxResponse(t, rec))
+		if len(rows) != 3 {
+			t.Fatalf("%d rows, want 3: %s", len(rows), rec.Body)
+		}
+		for _, e := range rows {
+			if want := withBodies && e.WokenAt != ""; e.BodyUnavailable != want {
+				t.Errorf("with texts %v, woken %q: unavailable %v", withBodies, e.WokenAt, e.BodyUnavailable)
+			}
+		}
+	}
+}
+
 // Requests without since read the pin from state on both the cold and the
 // cache-warmed path, so a new pin shows and an expired one goes.
 func TestServeInboxClassicPathsReadPinsFromState(t *testing.T) {
