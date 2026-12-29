@@ -25,7 +25,8 @@ import (
 // The storage is built first, under the directory fence and outside the account
 // transaction: that transaction is serializable, and PostgreSQL keeps every finished
 // serializable transaction of the whole cluster while one stays open. The account row
-// follows after point checks (confirmPrepared), then the ledger acknowledges the source.
+// follows after point checks (confirmPrepared), then the ledger acknowledges the source, under
+// a second hold of the directory fence and after the same checks.
 // Until then the ledger row stays pending without a source, so nothing is admitted or
 // delivered, and in table mode the schemas stay pending too. If an attempt ends in between,
 // the next one keeps the reserved ID: before the account exists it may build the storage
@@ -105,11 +106,12 @@ func (s *LifecycleStore) AllocateNativeAccount(ctx context.Context, stateRoot, i
 	if _, nowConfigured := current.Domains[domain]; configured != nowConfigured || eligible && !current.CurrentProof(proof) {
 		return users.User{}, ErrNativeDomain
 	}
-	ctx, releaseDirectory, err := s.LockDirectoryContext(ctx)
+	domainCtx := ctx
+	ctx, releaseDirectory, err := s.LockDirectoryContext(domainCtx)
 	if err != nil {
 		return users.User{}, err
 	}
-	defer releaseDirectory()
+	defer func() { releaseDirectory() }()
 	d, found, err := s.Directory(issuer, subject)
 	if err != nil {
 		return users.User{}, err
@@ -151,6 +153,10 @@ func (s *LifecycleStore) AllocateNativeAccount(ctx context.Context, stateRoot, i
 	case err != nil && !isNew:
 		return users.User{}, err
 	}
+	// Another attempt finished while this one waited for the fences.
+	if !isNew && reserved.Status == "applied" && reserved.Revision == d.Revision && reserved.Digest == d.Digest {
+		return existing, nil
+	}
 	// Storage is built only while no account exists. An existing account's is finished.
 	prepare := prepareStorage(mailbox.PrepareAccountStorageContext)
 	if !isNew {
@@ -187,6 +193,21 @@ func (s *LifecycleStore) AllocateNativeAccount(ctx context.Context, stateRoot, i
 	if err := allocationStep("account"); err != nil {
 		return users.User{}, err
 	}
+	// Directory events wait for this fence, and their sender not for long. Whoever waits goes
+	// first; then everything is checked again, as an attempt that found the account would.
+	releaseDirectory()
+	releaseDirectory = func() {}
+	if err := allocationStep("between"); err != nil {
+		return users.User{}, err
+	}
+	ctx, releaseAgain, err := s.LockDirectoryContext(domainCtx)
+	if err != nil {
+		return users.User{}, err
+	}
+	releaseDirectory = releaseAgain
+	if err := s.confirmPrepared(ctx, root, issuer, subject, org, d, prepared, domains, proof, false); err != nil {
+		return users.User{}, err
+	}
 	_, err = s.reconcileNativeMailboxLocked(ctx, root, issuer, subject, id, proof.Domain, limits, false, org != "", false, finishAccount(user))
 	if err != nil {
 		return users.User{}, err
@@ -195,7 +216,7 @@ func (s *LifecycleStore) AllocateNativeAccount(ctx context.Context, stateRoot, i
 }
 
 // allocationStep lets a test act, or end the attempt, once the storage or the account is
-// committed.
+// committed, and "between" the two holds of the directory fence.
 var allocationStep = func(string) error { return nil }
 
 // SetAllocationStepForTest puts step there for another package's test; restore takes it away.

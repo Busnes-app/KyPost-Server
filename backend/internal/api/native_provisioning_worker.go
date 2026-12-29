@@ -3,9 +3,11 @@ package api
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
@@ -526,46 +528,189 @@ func (s *Server) kickProvisioning() {
 	}
 }
 
-// Inline provisioning during a directory event: a few at a time, each bounded, so a burst
-// of events is acknowledged at the rate it arrives and the worker drains the backlog.
+// Provisioning started by a directory event: a few at a time. The event waits for its own no
+// longer than inlineProvisionBudget; the work itself goes on, holding its slot, until it is done
+// or provisionLimit ends it. What finds no slot waits in provisionQueue.
 const (
 	inlineProvisionSlots = 4
 	inlineProvisionBurst = 16 // then one a second
+	provisionLimit       = 30 * time.Second
+	provisionQueueMax    = 1024
+	provisionTries       = 3 // for one that only waited for a lock, or ran out of time
+	provisionStopWait    = 5 * time.Second
 )
 
 var inlineProvisionBudget = time.Second
 
-// provisionInline reconciles subject within the event's request when a slot is free and the
-// budget allows. Otherwise the worker owns it and the answer is "pending".
-func (s *Server) provisionInline(ctx context.Context, reconcile func(context.Context, string, string) error, issuer, subject string) error {
+var errProvisioningDeferred = errors.New("native mailbox provisioning goes on after the event")
+
+// provisionJob is one subject's provisioning after a directory event.
+type provisionJob struct {
+	reconcile       func(ctx context.Context, issuer, subject string) error
+	issuer, subject string
+	eventID         string
+	errorText       func(error) string // the error for the log, without the person's data
+	asked           time.Time
+	tries           int
+	done            chan error  // buffered: the outcome, for the event that waits
+	settled         atomic.Bool // set by the event when it stops waiting, or by the job when it ends first
+}
+
+// provisionJobs are the jobs of this process. They run on ctx, not on their event's request,
+// and hold no fence of it.
+type provisionJobs struct {
+	mu     sync.Mutex // also held while a slot is taken, so a waiting job is never overlooked
+	queue  []*provisionJob
+	max    int // provisionQueueMax
+	closed bool
+	ctx    context.Context
+	cancel context.CancelFunc
+	runs   sync.WaitGroup
+}
+
+// provisionInline provisions job's subject and waits for it as long as the budget and ctx allow.
+// errProvisioningDeferred means "pending": the work goes on, waits for a slot, or is the worker's.
+func (s *Server) provisionInline(ctx context.Context, job *provisionJob) error {
+	job.asked, job.done = time.Now(), make(chan error, 1)
 	// Past a few a second, events are a burst: acknowledge them at once, provision later.
-	if ok, _ := s.inlineProvisionRate.allow("inline"); !ok {
-		s.kickProvisioning()
+	if ok, _ := s.inlineProvisionRate.allow("inline"); !ok || !s.startProvisioning(job) {
+		s.queueProvisioning(job)
 		return errProvisioningDeferred
 	}
+	budget := time.NewTimer(inlineProvisionBudget)
+	defer budget.Stop()
+	select {
+	case err := <-job.done:
+		return err
+	case <-budget.C:
+	case <-ctx.Done():
+	}
+	if job.settled.CompareAndSwap(false, true) {
+		return errProvisioningDeferred
+	}
+	return <-job.done
+}
+
+// startProvisioning runs job now if a slot is free and nobody waits for one: a new event never
+// overtakes the queue.
+func (s *Server) startProvisioning(job *provisionJob) bool {
+	s.provisioning.mu.Lock()
+	defer s.provisioning.mu.Unlock()
+	return len(s.provisioning.queue) == 0 && s.startProvisioningLocked(job)
+}
+
+func (s *Server) startProvisioningLocked(job *provisionJob) bool {
+	p := &s.provisioning
+	if p.closed {
+		return false
+	}
+	release, ok := s.provisionSlot()
+	if !ok {
+		return false
+	}
+	if p.ctx == nil {
+		p.ctx, p.cancel = context.WithCancel(context.Background())
+	}
+	ctx := p.ctx
+	p.runs.Go(func() {
+		s.runProvisioning(ctx, job)
+		release()
+		s.startQueuedProvisioning()
+	})
+	return true
+}
+
+func (s *Server) provisionSlot() (release func(), ok bool) {
 	select {
 	case s.inlineProvision <- struct{}{}:
-		defer func() { <-s.inlineProvision }()
 	default:
+		return nil, false
+	}
+	if !dbbackend.Postgres() || s.inlineProvisionPG == nil {
+		return func() { <-s.inlineProvision }, true
+	}
+	select {
+	case s.inlineProvisionPG <- struct{}{}:
+		return func() { <-s.inlineProvisionPG; <-s.inlineProvision }, true
+	default:
+		<-s.inlineProvision
+		return nil, false
+	}
+}
+
+// queueProvisioning leaves job to the next free slot. A subject waits once: the job reads its
+// newest state when it runs. With the queue full or closed the worker finds it.
+func (s *Server) queueProvisioning(job *provisionJob) {
+	if job.asked.IsZero() {
+		job.asked, job.done = time.Now(), make(chan error, 1)
+	}
+	job.settled.Store(true) // no event waits for it
+	p := &s.provisioning
+	p.mu.Lock()
+	if p.closed || len(p.queue) >= p.max {
+		p.mu.Unlock()
 		s.kickProvisioning()
-		return errProvisioningDeferred
+		return
 	}
-	if dbbackend.Postgres() && s.inlineProvisionPG != nil {
-		select {
-		case s.inlineProvisionPG <- struct{}{}:
-			defer func() { <-s.inlineProvisionPG }()
-		default:
-			s.kickProvisioning()
-			return errProvisioningDeferred
-		}
+	if !slices.ContainsFunc(p.queue, func(w *provisionJob) bool { return w.issuer == job.issuer && w.subject == job.subject }) {
+		p.queue = append(p.queue, job)
 	}
-	ctx, cancel := context.WithTimeout(ctx, inlineProvisionBudget)
+	p.mu.Unlock()
+	s.startQueuedProvisioning()
+}
+
+func (s *Server) startQueuedProvisioning() {
+	p := &s.provisioning
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for len(p.queue) > 0 && s.startProvisioningLocked(p.queue[0]) {
+		p.queue[0] = nil
+		p.queue = p.queue[1:]
+	}
+}
+
+func (s *Server) runProvisioning(ctx context.Context, job *provisionJob) {
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, provisionLimit)
 	defer cancel()
-	err := reconcile(ctx, issuer, subject)
+	err := job.reconcile(ctx, job.issuer, job.subject)
+	job.tries++
+	if isSyncBusy(err) && job.tries < provisionTries && job.settled.Load() {
+		s.queueProvisioning(job)
+		return
+	}
 	if err != nil {
 		s.kickProvisioning()
 	}
-	return err
+	job.done <- err
+	if job.settled.CompareAndSwap(false, true) {
+		return // the event answers with the outcome and logs it
+	}
+	times := []string{"event_id", job.eventID, "waited_ms", strconv.FormatInt(started.Sub(job.asked).Milliseconds(), 10),
+		"duration_ms", strconv.FormatInt(time.Since(started).Milliseconds(), 10)}
+	switch {
+	case err == nil:
+		s.logger.Info("native mailbox provisioned after its event", times...)
+	case !errors.Is(err, sso.ErrOrgOnHold): // that one waits for its organisation
+		s.logger.Error("native mailbox provisioning pending", append(times, "error", job.errorText(err))...)
+	}
 }
 
-var errProvisioningDeferred = errors.New("native mailbox provisioning deferred to the worker")
+// stopProvisioning starts nothing more, ends what runs and waits for it, at most until ctx ends.
+// What is unfinished is in the directory state, where the worker of the next process finds it.
+func (s *Server) stopProvisioning(ctx context.Context) {
+	p := &s.provisioning
+	p.mu.Lock()
+	p.closed, p.queue = true, nil
+	if p.cancel != nil {
+		p.cancel()
+	}
+	p.mu.Unlock()
+	ended := make(chan struct{})
+	go func() { p.runs.Wait(); close(ended) }()
+	select {
+	case <-ended:
+	case <-ctx.Done():
+		s.logger.Warn("native mailbox provisioning still running at shutdown")
+	}
+}

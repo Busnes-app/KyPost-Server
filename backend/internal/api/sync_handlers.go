@@ -159,7 +159,14 @@ func (s *Server) writeSyncNotApplied(w http.ResponseWriter, eventID string, body
 }
 
 // syncErrorText is an error for the log: a database error can quote the person's record.
-func syncErrorText(err error, body []byte) string {
+func syncErrorText(err error, body []byte) string { return personErrorText(body)(err) }
+
+// maxPersonText bounds what a waiting job keeps of its event.
+const maxPersonText = 4 << 10
+
+// personErrorText is syncErrorText for later. It keeps only what it hides from the log, not body;
+// where that is too much to keep, the log gets no error text.
+func personErrorText(body []byte) func(error) string {
 	var u struct {
 		UserName    string `json:"userName"`
 		DisplayName string `json:"displayName"`
@@ -175,7 +182,14 @@ func syncErrorText(err error, body []byte) string {
 	for _, e := range u.Emails {
 		known = append(known, e.Value)
 	}
-	return logging.WithoutAddresses(err.Error(), known...)
+	size := 0
+	for _, text := range known {
+		size += len(text) + 16
+	}
+	if size > maxPersonText {
+		return func(error) string { return "withheld: the event has too much personal data to hide" }
+	}
+	return func(err error) string { return logging.WithoutAddresses(err.Error(), known...) }
 }
 
 // writeSyncRefusal answers with the refusal's own text; what caused it goes to the log only.
@@ -358,19 +372,21 @@ func (s *Server) receiveDirectoryEvent(w http.ResponseWriter, r *http.Request, b
 		s.beforeSyncProvisionInline(event.ID)
 	}
 	if s.nativeMail && !u.Erased {
-		// Multi-tenant: a replay has nothing new to provision (the worker finishes any earlier
-		// unfinished work), and a burst is acknowledged at once, its provisioning left to the worker.
+		// Multi-tenant: a replay has nothing new to provision, so nobody waits for the look at any
+		// earlier unfinished work, and a burst is acknowledged at once and provisioned after it.
 		var err error
+		job := &provisionJob{reconcile: s.reconcileNativeSubject, issuer: settings.IssuerURL, subject: u.ID,
+			eventID: event.ID, errorText: personErrorText(body)}
 		switch {
 		case sso.RequireNativeRestoreReleased(s.stateDir) != nil:
 			err = errProvisioningDeferred // the worker does it after the release, and says so once
 		case !s.multiTenant():
 			err = s.reconcileNativeSubject(r.Context(), settings.IssuerURL, u.ID)
 		case syncStatus == sso.DirectoryAlreadyApplied:
-			s.kickProvisioning()
+			s.queueProvisioning(job)
 			err = errProvisioningDeferred
 		default:
-			err = s.provisionInline(r.Context(), s.reconcileNativeSubject, settings.IssuerURL, u.ID)
+			err = s.provisionInline(r.Context(), job)
 		}
 		if err != nil {
 			if !errors.Is(err, errProvisioningDeferred) {

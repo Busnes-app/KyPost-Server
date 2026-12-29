@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -27,16 +28,24 @@ func TestDirectoryEventWaitsFitTheTimeout(t *testing.T) {
 	}
 	fx, _ := newOrgFixture(t)
 	asked := false
-	err := fx.srv.provisionInline(t.Context(), func(ctx context.Context, _, _ string) error {
+	err := fx.srv.provisionInline(t.Context(), &provisionJob{reconcile: func(ctx context.Context, _, _ string) error {
 		asked = true
-		latest := time.Now().Add(inlineProvisionBudget)
+		latest := time.Now().Add(provisionLimit)
 		if end, ok := ctx.Deadline(); !ok || end.After(latest) {
 			t.Errorf("provisioning may run until %v (%v), want %v at the latest", end, ok, latest)
 		}
 		return nil
-	}, "issuer", "subject")
+	}, issuer: "issuer", subject: "subject"})
 	if err != nil || !asked {
 		t.Fatalf("not provisioned inline: %v", err)
+	}
+	// One that doesn't end in time is not waited for: only the budget can end this wait.
+	err = fx.srv.provisionInline(t.Context(), &provisionJob{reconcile: func(ctx context.Context, _, _ string) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}, issuer: "issuer", subject: "slow", errorText: error.Error})
+	if !errors.Is(err, errProvisioningDeferred) {
+		t.Fatalf("an event waited for its provisioning: %v", err)
 	}
 }
 
