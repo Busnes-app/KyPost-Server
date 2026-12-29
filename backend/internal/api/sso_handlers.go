@@ -1070,6 +1070,19 @@ func (s *Server) resolveSSOUserMode(w http.ResponseWriter, settings sso.SSOSetti
 		return users.User{}, err
 	}
 	if s.nativeMail {
+		if s.multiTenant() && !exportOnly {
+			pending, err := s.mailboxOnItsWay(context.Background(), claims.Issuer, claims.Sub, org)
+			if err != nil {
+				s.logger.Error("a sign-in without an account could not be checked", "error", "organisation or directory state unreadable")
+				writeTryLater(w)
+				return users.User{}, err
+			}
+			if pending {
+				s.logger.Info("sign-in refused", "reason", "mailbox_pending", "kyidentity_id", claims.Sub)
+				s.writeMailboxPending(w, settings, claims.Sub, org)
+				return users.User{}, sso.ErrNativeProvisioning
+			}
+		}
 		s.logger.Info("sign-in refused", "reason", "no_mailbox", "kyidentity_id", claims.Sub)
 		writeNoMailbox(w)
 		return users.User{}, sso.ErrNativeProvisioning

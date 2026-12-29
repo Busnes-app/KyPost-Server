@@ -10,8 +10,29 @@ import (
 	"testing"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso/ssotest"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
+
+// browserGet is a page load of a browser with cookies.
+func browserGet(srv *Server, path string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(http.MethodGet, "http://"+ssoTestHost+path, nil)
+	r.Header.Set("Accept", "text/html")
+	for _, c := range cookies {
+		r.AddCookie(c)
+	}
+	w := httptest.NewRecorder()
+	srv.routes().ServeHTTP(w, r)
+	return w
+}
+
+// browserSignIn signs in with idp's claims and returns what the browser gets on its way back.
+func browserSignIn(t *testing.T, srv *Server, idp *ssotest.IdP) *httptest.ResponseRecorder {
+	t.Helper()
+	start := browserGet(srv, "/api/auth/oidc/login?returnTo=%2Fread")
+	code, state := idp.Authorize(t, start.Header().Get("Location"))
+	return browserGet(srv, "/api/auth/oidc/callback?"+url.Values{"code": {code}, "state": {state}}.Encode(), start.Result().Cookies()...)
+}
 
 // Somebody whom KyIdentity gave no mailbox signs in there and comes back: the browser gets the
 // page that says so and stops, a phone the code. Neither gets an account or a sign-in.
@@ -30,19 +51,7 @@ func TestPersonWithoutAMailboxIsToldSo(t *testing.T) {
 	claims["sid"] = "sid-1"
 
 	idp.SetClaims(claims)
-	browser := func(path string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
-		r := httptest.NewRequest(http.MethodGet, "http://"+ssoTestHost+path, nil)
-		r.Header.Set("Accept", "text/html")
-		for _, c := range cookies {
-			r.AddCookie(c)
-		}
-		w := httptest.NewRecorder()
-		srv.routes().ServeHTTP(w, r)
-		return w
-	}
-	start := browser("/api/auth/oidc/login?returnTo=%2Fread")
-	code, state := idp.Authorize(t, start.Header().Get("Location"))
-	back := browser("/api/auth/oidc/callback?"+url.Values{"code": {code}, "state": {state}}.Encode(), start.Result().Cookies()...)
+	back := browserSignIn(t, srv, idp)
 	if to := back.Header().Get("Location"); back.Code != http.StatusSeeOther || to != "/login?returnTo=%2Fread&ssoError=no_mailbox" || sessionCookieFrom(back) != nil {
 		t.Fatalf("browser: %d %q", back.Code, to)
 	}

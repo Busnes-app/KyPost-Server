@@ -162,6 +162,7 @@ var publicRoutes = map[string]string{
 	"POST /api/auth/oidc/backchannel-logout": "receives a signed logout token from the identity provider; the token is the credential",
 	"GET /auth/sso/login":                    "alias for OIDC authorization flow initialization",
 	"GET /api/auth/oidc/callback":            "redeems OIDC authorization code for a session",
+	"GET /api/auth/oidc/wait":                "tells a browser that has no account yet whether signing in again is worth it; one of three words, only for the person a verified sign-in sealed into its cookie, names nobody and grants nothing",
 	"POST /api/auth/native/oidc/start":       "starts hosted native Android or iPhone OIDC + keyring_pk authorization flow before any credential exists; per-prefix rate limited and quota-bounded",
 	"POST /api/auth/native/oidc/exchange":    "exchanges hosted native Android or iPhone OIDC authorization code + PKCE verifier for a paired device credential and narrow setup token",
 	"GET /auth/android/callback":             "fail-closed hosted fallback page when Android App Link verification did not intercept the redirect; clears #kh= and sets no session",

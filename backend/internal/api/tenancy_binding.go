@@ -119,6 +119,7 @@ func (s *Server) bindDirectoryOrg(ctx context.Context, issuer, eventID string, b
 			s.logger.Info("directory event refused", "event_id", eventID, "reason", "org of another cell")
 			return "", http.StatusUnprocessableEntity, errors.New("directory event refused: the org is served by another cell")
 		case !o.Known:
+			s.readOrgsSoon() // so that the first retry, seconds from now, finds it
 			return "", http.StatusServiceUnavailable, errors.New("directory event refused for now: the org is not cached yet; retry after the next org poll")
 		}
 	}

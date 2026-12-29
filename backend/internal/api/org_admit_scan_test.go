@@ -70,6 +70,7 @@ var orgAdmitExempt = map[string]string{
 	"resolveSSOUserMode":               orgExemptAuthN + " (the verified sign-in token's account, which it finds or provisions; rememberIdentityName reads only that account)",
 	"handleNativeOIDCExchange":         orgExemptAuthN + " (the native OIDC exchange's account, org-checked by tokenOrg and resolveSSOUser)",
 	"withNativeSetupAuth":              orgExemptAuthN + " (the narrow native setup token's account; checks orgServe and sets AuthContext.OrgID)",
+	"handleMailboxWait":                orgExemptAuthN + " (the person a verified sign-in sealed into the cookie; it only says whether an account is there)",
 	"handleSSOCallback":                orgExemptAuthN + " (linkUserID is the session's own account, read by currentUser)",
 	"stepUpFresh":                      orgExemptAuthN + " (the session's own account; it is only compared)",
 	"linkSSOIdentity":                  "SSO link; it answers 404 in multi mode (PR 2) before this lookup",
