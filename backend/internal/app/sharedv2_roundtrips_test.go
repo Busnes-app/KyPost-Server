@@ -30,6 +30,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailcache"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
@@ -212,6 +213,50 @@ func TestRequestRoundTrips(t *testing.T) {
 			t.Fatalf("%s: the list never settles", what)
 		}
 		settle("at first")
+		// A list nobody asked to compare writes nothing either while the mailbox stays as it is.
+		written := func() (revision int64) {
+			t.Helper()
+			if err := e.Super.QueryRow(t.Context(), `SELECT revision FROM kypost_volumes.documents WHERE path = 'users/' || $1 || '/mailcache.json'`, members[0].ID).Scan(&revision); err != nil {
+				t.Fatal(err)
+			}
+			return revision
+		}
+		before = written()
+		for range 5 {
+			do(http.MethodGet, page, "")
+		}
+		if after := written(); after != before {
+			t.Errorf("five lists of the same mail wrote the list cache %d times", after-before)
+		}
+		// Recipients stored in another order, as before they had a fixed one: put right by the next
+		// list, once.
+		cache, err := mailcache.New(config.UserDir(config.StateDir(), members[0].ID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows, _, err := cache.Snapshot("INBOX", 500)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reordered := 0
+		for i := range rows {
+			cc := strings.Split(rows[i].CC, ", ")
+			if slices.Reverse(cc); len(cc) > 1 {
+				rows[i].CC, reordered = strings.Join(cc, ", "), reordered+1
+			}
+		}
+		before = written()
+		if err := cache.Upsert("INBOX", rows); err != nil || reordered == 0 || written() == before {
+			t.Fatalf("%d rows with recipients in another order, %v", reordered, err)
+		}
+		settle("recipients in another order")
+		before = written()
+		for range 5 {
+			do(http.MethodGet, page, "")
+		}
+		if after := written(); after != before {
+			t.Errorf("after recipients in another order, five lists wrote the list cache %d times", after-before)
+		}
 		changed := func(what, shows string, change func()) {
 			t.Helper()
 			change()

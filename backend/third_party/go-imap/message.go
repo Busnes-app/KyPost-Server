@@ -3,8 +3,10 @@ package imap
 import (
 	"fmt"
 	"io"
+	"maps"
 	"mime"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -74,7 +76,11 @@ var escapeName = strings.NewReplacer(`\`, `\\`, `"`, `\"`)
 func (e EmailAddresses) String() string {
 	emails := strings.Builder{}
 	i := 0
-	for e, n := range e {
+	// KyPost patch: ordered by address. The order of a map differs at each call, and the lists
+	// take another text for a changed message.
+	addresses := e
+	for _, e := range slices.Sorted(maps.Keys(addresses)) {
+		n := addresses[e]
 		if i != 0 {
 			emails.WriteString(", ")
 		}
