@@ -912,6 +912,24 @@ func TestRawEncryptedFailsClosed(t *testing.T) {
 			t.Errorf("%s: rawEncrypted = %t, want %t", name, got, c.want)
 		}
 	}
+	// A page gets the same verdict whether it is flattened whole or looked through in pieces.
+	for name, c := range map[string]struct {
+		page string
+		want bool
+	}{
+		"plain":     {"<p>-----BEGIN PGP</p><p>nothing</p>", false},
+		"armor":     {"<pre>" + armor + "</pre>", true},
+		"in tags":   {"<p>-----BEGIN <span>PGP</span> MESSAGE-----</p>", true},
+		"entities":  {"<p>&#45;----BEGIN&#32;PGP MESSAGE-----</p>", true},
+		"invisible": {"<p>-----BEGIN P\u200bGP MES&#8203;SAGE-----</p>", true},
+	} {
+		for _, padding := range []int{0, maxFlatPage} {
+			raw := "Content-Type: text/html; charset=utf-8\n\n" + strings.Repeat("<i>x</i>\n", padding/9) + c.page + strings.Repeat("\n<i>y</i>", padding/9) + "\n"
+			if got := rawEncrypted([]byte(raw)); got != c.want {
+				t.Errorf("page %s, padding %d: rawEncrypted = %t, want %t", name, padding, got, c.want)
+			}
+		}
+	}
 }
 
 // Requirement: /mcp refuses any request carrying an Origin, whatever the

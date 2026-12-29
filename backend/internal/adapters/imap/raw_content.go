@@ -165,7 +165,7 @@ func ParseStoredContent(raw []byte) (ParsedContent, error) {
 	return parseContent(raw, func(raw []byte) (*enmime.Envelope, error) { return readDeclared(raw) })
 }
 
-// ParseLargeStoredContent is ParseStoredContent for searching a large message: one that has only
+// ParseLargeStoredContent is ParseStoredContent for showing a message and searching a large one: one that has only
 // HTML gets no text version, so the caller looks through the HTML itself. Making the text takes
 // ten times the size of the HTML, and both together may be over the size limit.
 func ParseLargeStoredContent(raw []byte) (ParsedContent, error) {

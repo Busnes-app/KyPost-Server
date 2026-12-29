@@ -17,6 +17,10 @@ func openingsLeft() bool {
 		return true
 	}
 	openBytes.Release(openBytesMax)
+	if !hugeBytes.TryAcquire(hugeBytesMax) {
+		return true
+	}
+	hugeBytes.Release(hugeBytesMax)
 	return len(accountOpens) != 0
 }
 
@@ -56,15 +60,22 @@ func TestLargeOpeningsAreBounded(t *testing.T) {
 		return read(ctx, c, id)
 	}
 
-	held, first := hold(alice, largest)
-	must(t, alice.store.admitOpening(held, largest)) // the same request again takes no more
+	held, first := hold(alice, 12<<20)
+	must(t, alice.store.admitOpening(held, 12<<20)) // the same request again takes no more
 	_, second := hold(extra, largeOpen+1<<20)
-	_, third := hold(extra, 6<<20)
+	_, third := hold(extra, 10<<20)
 	if err := open(alice, large); !errors.Is(err, imapadapter.ErrOpenBusy) {
 		t.Fatalf("an account over its memory: %v", err)
 	}
 	_, fourth := hold(bob, largest)
-	_, fifth := hold(carol, 15<<20)
+	busy, stop := Opening(ctx)
+	if err := carol.store.admitOpening(busy, largest); !errors.Is(err, imapadapter.ErrOpenBusy) {
+		t.Fatalf("a server full of the largest messages: %v", err)
+	}
+	stop()
+	must(t, open(carol, large)) // the largest always leave memory for the others
+	_, fifth := hold(carol, hugeOpen)
+	_, sixth := hold(carol, hugeOpen)
 	if err := open(carol, large); !errors.Is(err, imapadapter.ErrOpenBusy) {
 		t.Fatalf("a server without memory: %v", err)
 	}
@@ -104,7 +115,7 @@ func TestLargeOpeningsAreBounded(t *testing.T) {
 	if got := bodies(listing); got[large].Unavailable || got[large].Body == "" {
 		t.Fatal("a list with memory left the message out")
 	}
-	for _, done := range []func(){first, second, third, fourth, fifth, listed, first} {
+	for _, done := range []func(){first, second, third, fourth, fifth, sixth, listed, first} {
 		done()
 	}
 	if openingsLeft() {

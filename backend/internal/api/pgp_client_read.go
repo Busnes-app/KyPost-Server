@@ -185,7 +185,7 @@ func (s *Server) handlePGPPayload(w http.ResponseWriter, r *http.Request) {
 		responseID = imapadapter.MessageReference(mailClient, strconv.Itoa(uid))
 	}
 	mailOpened(r.Context(), len(encrypted)+len(signedPartBase64)+len(responseBody))
-	writeJSON(w, http.StatusOK, map[string]any{
+	writeTextJSON(w, http.StatusOK, map[string]any{
 		"messageId":        responseID,
 		"mailbox":          mailbox,
 		"encryptedPayload": encrypted,

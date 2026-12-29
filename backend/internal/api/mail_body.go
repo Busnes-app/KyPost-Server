@@ -119,5 +119,5 @@ func (s *Server) handleMailBody(w http.ResponseWriter, r *http.Request) {
 		answer["receipt"] = content.Receipt
 	}
 	mailOpened(r.Context(), len(content.Body))
-	writeJSON(w, http.StatusOK, answer)
+	writeTextJSON(w, http.StatusOK, answer)
 }

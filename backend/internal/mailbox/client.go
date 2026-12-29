@@ -237,15 +237,25 @@ func int64s(ids []int) []int64 {
 
 // parsed reads through raw; its callers admit first.
 func (c *Client) parsed(ctx context.Context, folder string, uid int) (imapadapter.ParsedContent, int64, error) {
-	return parseStored(c.raw(ctx, folder, uid))
+	return parseShown(c.raw(ctx, folder, uid))
 }
 
 // parseStored parses a stored message as read (or its read error) and prices the work.
 func parseStored(raw []byte, err error) (imapadapter.ParsedContent, int64, error) {
+	return parseWith(imapadapter.ParseStoredContent, raw, err)
+}
+
+// parseShown is parseStored for a caller that takes only what a page shows. A message that has
+// only HTML gets no text version: nobody would see it, and making it takes many times its size.
+func parseShown(raw []byte, err error) (imapadapter.ParsedContent, int64, error) {
+	return parseWith(imapadapter.ParseLargeStoredContent, raw, err)
+}
+
+func parseWith(parse func([]byte) (imapadapter.ParsedContent, error), raw []byte, err error) (imapadapter.ParsedContent, int64, error) {
 	if err != nil {
 		return imapadapter.ParsedContent{}, 0, err
 	}
-	parsed, err := imapadapter.ParseStoredContent(raw)
+	parsed, err := parse(raw)
 	if err == nil && parsed.Content.PGPEncryptedPayload == "" && bytes.HasPrefix(raw, []byte(receipt.HeaderName+": ")) {
 		if line, _, ok := bytes.Cut(raw, []byte("\r\n")); ok && len(line) <= receipt.MaxHeader {
 			if _, e := receipt.Inspect(string(line)); e == nil {
@@ -302,7 +312,7 @@ func (c *Client) EachMessageBody(ctx context.Context, folder string, uids []int,
 			continue
 		}
 		seen[uid] = true
-		p, size, err := parseStored(read(i, batchBytes-used))
+		p, size, err := parseShown(read(i, batchBytes-used))
 		if errors.Is(err, ErrNotFound) {
 			continue
 		}
@@ -840,17 +850,17 @@ func bodyMatches(raw []byte, field, query string, used *int64) (bool, error) {
 		return false, nil
 	}
 	if p.Text == p.HTML { // the message has no text of its own, and none was made
-		return strings.Contains(strings.ToLower(p.HTML), query) || pageShows(p.HTML, query), nil
+		return strings.Contains(strings.ToLower(p.HTML), query) || PageShows(p.HTML, query), nil
 	}
 	return strings.Contains(strings.ToLower(p.Text), query) || strings.Contains(strings.ToLower(p.HTML), query), nil
 }
 
-// pageShows reports whether what page says to a reader contains query, which is lower case: its
+// PageShows reports whether what page says to a reader contains query, which is lower case: its
 // text without tags and entities, each run of white space as one space, or the address of a link
 // or the description of a picture. It keeps only a small part at a time, for a page whose whole
 // text version would take too much memory. A text version writes the address of a link behind
 // it, "text ( address )", so a query with a bracket is looked for in that form as well.
-func pageShows(page, query string) bool {
+func PageShows(page, query string) bool {
 	return pageSays(page, query, false) || strings.ContainsAny(query, "()") && pageSays(page, query, true)
 }
 
@@ -949,7 +959,7 @@ func pageSays(page, query string, addresses bool) bool {
 	}
 }
 
-// pageShowsBatch is how much text pageShows gathers before it looks for a match.
+// pageShowsBatch is how much text PageShows gathers before it looks for a match.
 const pageShowsBatch = 32 << 10
 
 // inlineTags don't end a word; any other tag, known or not, does.

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"math"
 	"mime"
@@ -24,6 +25,7 @@ import (
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/agentskill"
 	"github.com/Busnes-app/kypost-server/backend/internal/appversion"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
@@ -63,7 +65,10 @@ const (
 	maxAgentActionIDs   = 100
 	maxAgentDraftBody   = 256 << 10
 	// maxListedWalk is the largest message a listing walks for encryption.
-	maxListedWalk      = 4 << 20
+	maxListedWalk = 4 << 20
+	// maxFlatPage is the largest HTML that is flattened whole to look for armor: that can
+	// take thirty times its size. A larger one is looked through piece by piece.
+	maxFlatPage        = 256 << 10
 	maxAgentRecipients = 100
 )
 
@@ -850,6 +855,11 @@ func partEncrypted(p *enmime.Part, depth int) bool {
 	// Armor also counts as the agent would see it: HTML flattened, hidden characters dropped.
 	content, mode := string(p.Content), ""
 	if p.ContentType == "text/html" {
+		if len(content) > maxFlatPage {
+			armor := strings.ToLower(pgpArmor)
+			return strings.Contains(content, pgpArmor) || mailbox.PageShows(content, armor) ||
+				mailbox.PageShows(cleanText(html.UnescapeString(content), true), armor)
+		}
 		mode = "html"
 	}
 	text, _ := agentText(content, mode, len(content)+1)

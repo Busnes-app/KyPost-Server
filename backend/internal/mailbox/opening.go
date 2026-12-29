@@ -12,14 +12,17 @@ import (
 )
 
 // Opening one message holds its stored bytes, their decoded copy and what the parser needs
-// beside them: about openCost times its size. A message over largeOpen takes that much of
+// beside them: under openCost times its size. A message over largeOpen takes that much of
 // openBytesMax before it is read, and at most accountOpenMax for one account; smaller ones
-// take nothing and never wait.
+// take nothing and never wait. Those over hugeOpen take at most hugeBytesMax together, so
+// that they always leave some for the others.
 const (
-	largeOpen      = 4 << 20
-	openCost       = 3
-	openBytesMax   = 240 << 20 // three of the largest messages at once
-	accountOpenMax = 120 << 20 // one of them, beside answers still being sent
+	largeOpen      = 1 << 20
+	hugeOpen       = 4 << 20
+	openCost       = 5
+	openBytesMax   = 280 << 20
+	hugeBytesMax   = 240 << 20 // two of the largest messages at once
+	accountOpenMax = 120 << 20 // one of them
 )
 
 // openWait is how long an opening waits for its memory; a variable for the tests.
@@ -27,6 +30,7 @@ var openWait = 5 * time.Second
 
 var (
 	openBytes      = semaphore.NewWeighted(openBytesMax)
+	hugeBytes      = semaphore.NewWeighted(hugeBytesMax)
 	accountOpensMu sync.Mutex
 	accountOpens   = map[Owner]*accountOpen{} // by Owner without Mailbox
 )
@@ -45,6 +49,7 @@ type opening struct {
 	key     Owner
 	account *accountOpen
 	held    int64
+	huge    int64 // what of held is taken from hugeBytes too
 }
 
 // Opening marks ctx as a request that opens a message, so that a large one is read only when
@@ -86,6 +91,10 @@ func OpeningKind(ctx context.Context) string {
 }
 
 func (o *opening) keep(n int64) {
+	if n < o.huge {
+		hugeBytes.Release(o.huge - n)
+		o.huge = n
+	}
 	if n < o.held {
 		openBytes.Release(o.held - n)
 		o.account.bytes.Release(o.held - n)
@@ -110,7 +119,8 @@ func (o *opening) done() {
 
 // admitOpening waits up to openWait for the memory a message of size bytes takes, when ctx is
 // an Opening. One that waits for its account holds none of the server's.
-func (s *Store) admitOpening(ctx context.Context, size int64) error {
+func (s *Store) admitOpening(request context.Context, size int64) error {
+	ctx := request
 	o, ok := ctx.Value(openingKey{}).(*opening)
 	if !ok || size <= largeOpen {
 		return nil
@@ -131,33 +141,41 @@ func (s *Store) admitOpening(ctx context.Context, size int64) error {
 		o.account.users++
 		accountOpensMu.Unlock()
 	}
-	if o.list {
-		if !o.account.bytes.TryAcquire(more) {
+	takes := []take{{o.account.bytes, more}, {openBytes, more}}
+	if size > hugeOpen {
+		takes = []take{takes[0], {hugeBytes, o.held + more - o.huge}, takes[1]}
+	}
+	if !o.list {
+		wait, cancel := context.WithTimeout(ctx, openWait)
+		defer cancel()
+		ctx = wait
+	}
+	for i, t := range takes {
+		if o.list && t.from.TryAcquire(t.n) || !o.list && t.from.Acquire(ctx, t.n) == nil {
+			continue
+		}
+		for _, t := range takes[:i] {
+			t.from.Release(t.n)
+		}
+		switch {
+		case o.list:
 			return fmt.Errorf("%w: %w", errUnavailable, imapadapter.ErrOpenBusy)
+		case request.Err() != nil:
+			return request.Err()
 		}
-		if !openBytes.TryAcquire(more) {
-			o.account.bytes.Release(more)
-			return fmt.Errorf("%w: %w", errUnavailable, imapadapter.ErrOpenBusy)
-		}
-		o.held += more
-		return nil
+		return imapadapter.ErrOpenBusy
 	}
-	wait, cancel := context.WithTimeout(ctx, openWait)
-	defer cancel()
-	err := o.account.bytes.Acquire(wait, more)
-	if err == nil {
-		if err = openBytes.Acquire(wait, more); err != nil {
-			o.account.bytes.Release(more)
-		}
+	o.held += more
+	if size > hugeOpen {
+		o.huge = o.held
 	}
-	if err == nil {
-		o.held += more
-		return nil
-	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	return imapadapter.ErrOpenBusy
+	return nil
+}
+
+// take is an amount of memory and the limit it comes from.
+type take struct {
+	from *semaphore.Weighted
+	n    int64
 }
 
 // admitInline is admitOpening for a store that keeps bodies in their rows, where reading the

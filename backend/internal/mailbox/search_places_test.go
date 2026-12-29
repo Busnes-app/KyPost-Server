@@ -374,7 +374,7 @@ func TestPageShows(t *testing.T) {
 		{far, "needle", false},
 		{"needl", "needle", false},
 	} {
-		if got := pageShows(c.page, c.query); got != c.want {
+		if got := PageShows(c.page, c.query); got != c.want {
 			t.Errorf("%.60q shows %q: %v", c.page, c.query, got)
 		}
 	}
@@ -383,13 +383,13 @@ func TestPageShows(t *testing.T) {
 	text, err := html2text.FromString(page)
 	must(t, err)
 	for _, query := range []string{"terms", "( http://example.test/a ) and our logo ( http://example.test/b ) first"} {
-		if !strings.Contains(strings.ToLower(text), query) || !pageShows(page, query) {
+		if !strings.Contains(strings.ToLower(text), query) || !PageShows(page, query) {
 			t.Errorf("%q: not found in the page, or not in its text version %q", query, text)
 		}
 	}
 	// Every place a match can have around the end of a part.
 	for at := pageShowsBatch - 20; at < pageShowsBatch+40; at++ {
-		if !pageShows(strings.Repeat("x", at)+"needle"+strings.Repeat("y", 100), "needle") {
+		if !PageShows(strings.Repeat("x", at)+"needle"+strings.Repeat("y", 100), "needle") {
 			t.Errorf("not found at %d", at)
 		}
 	}
