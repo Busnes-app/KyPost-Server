@@ -96,7 +96,8 @@ func (t *Table) Read(ctx context.Context, path string) ([]byte, int64, error) {
 	if err := CheckPath(path); err != nil {
 		return nil, 0, err
 	}
-	// A body over the caller's limit (Document.ReadWithin) stays in the database.
+	// A body over the caller's limit (Document.ReadWithin) stays in the database. A restore
+	// reads these tables from SQLite too, so the statements are standard SQL.
 	limit := readLimit(ctx)
 	stored := storedLimit(limit)
 	expected, ownerErr := owner(path)
@@ -106,7 +107,7 @@ func (t *Table) Read(ctx context.Context, path string) ([]byte, int64, error) {
 			var rev, size int64
 			var own sql.NullString
 			err := t.db.QueryRowContext(ctx,
-				`SELECT CASE WHEN octet_length(d.body) <= ?::bigint THEN d.body END, octet_length(d.body), d.revision, d.owner, k.wrapped FROM documents d LEFT JOIN doc_keys k ON k.org_id = ? WHERE d.root = ? AND d.path = ?`,
+				`SELECT CASE WHEN octet_length(d.body) <= CAST(? AS bigint) THEN d.body END, octet_length(d.body), d.revision, d.owner, k.wrapped FROM documents d LEFT JOIN doc_keys k ON k.org_id = ? WHERE d.root = ? AND d.path = ?`,
 				stored, org, t.root, path).Scan(&body, &size, &rev, &own, &wrapped)
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil, 0, fs.ErrNotExist
@@ -140,7 +141,7 @@ func (t *Table) Read(ctx context.Context, path string) ([]byte, int64, error) {
 	var body []byte
 	var rev, size int64
 	var own sql.NullString
-	err := t.db.QueryRowContext(ctx, `SELECT CASE WHEN octet_length(body) <= ?::bigint THEN body END, octet_length(body), revision, owner FROM documents WHERE root = ? AND path = ?`, stored, t.root, path).Scan(&body, &size, &rev, &own)
+	err := t.db.QueryRowContext(ctx, `SELECT CASE WHEN octet_length(body) <= CAST(? AS bigint) THEN body END, octet_length(body), revision, owner FROM documents WHERE root = ? AND path = ?`, stored, t.root, path).Scan(&body, &size, &rev, &own)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, 0, fs.ErrNotExist
 	}
