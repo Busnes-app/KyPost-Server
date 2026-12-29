@@ -81,7 +81,7 @@ func (floor NativeReleaseFloor) refuses(revision int64, active bool) bool {
 func (s *LifecycleStore) CheckNativeReleaseFloor(issuer, subject string, d DirectoryState) error {
 	var floor NativeReleaseFloor
 	var ok bool
-	if err := s.authority().View(context.Background(), func(r authorityReader) (err error) {
+	if err := (storeAuthority{s}).viewFloor(context.Background(), issuer, subject, func(r authorityReader) (err error) {
 		floor, ok, err = r.ReleaseFloor(issuer, subject)
 		return err
 	}); err != nil {

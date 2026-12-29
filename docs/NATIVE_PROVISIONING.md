@@ -295,7 +295,7 @@ are refused.
 Reuse an existing durable reservation's local ID or reserve a new UUID. Resolve
 username collisions under the users lock with a stable `native-<localID>` name.
 Existing linked IMAP accounts are refused before anything is reserved; no
-migration or adoption is attempted. A new account then takes three commits, all
+migration or adoption is attempted. A new account then takes three commits, each
 under the directory fence:
 
 1. **Storage.** The mailbox and prebound state are built. The ledger row stays
@@ -313,6 +313,11 @@ under the directory fence:
 3. **Acknowledgement.** The storage is opened for use, compared with the source the
    account names, the manifest is written and the ledger row becomes `applied`
    with the source.
+
+Between steps 2 and 3 the attempt lets go of the directory fence, but not of the
+domain fence, and takes it again. Directory events that waited are applied first,
+because their sender waits only a few seconds. Step 3 then repeats the checks of
+step 2, and the attempt ends there if the person changed or was deactivated.
 
 Until step 3 nothing is admitted: mail for the address, from outside or from a
 colleague, is refused for now and the sender tries again (for good if the person

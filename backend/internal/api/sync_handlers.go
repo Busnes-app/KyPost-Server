@@ -358,19 +358,21 @@ func (s *Server) receiveDirectoryEvent(w http.ResponseWriter, r *http.Request, b
 		s.beforeSyncProvisionInline(event.ID)
 	}
 	if s.nativeMail && !u.Erased {
-		// Multi-tenant: a replay has nothing new to provision (the worker finishes any earlier
-		// unfinished work), and a burst is acknowledged at once, its provisioning left to the worker.
+		// Multi-tenant: a replay has nothing new to provision, so nobody waits for the look at any
+		// earlier unfinished work, and a burst is acknowledged at once and provisioned after it.
 		var err error
+		job := &provisionJob{reconcile: s.reconcileNativeSubject, issuer: settings.IssuerURL, subject: u.ID,
+			eventID: event.ID, errorText: func(err error) string { return syncErrorText(err, body) }}
 		switch {
 		case sso.RequireNativeRestoreReleased(s.stateDir) != nil:
 			err = errProvisioningDeferred // the worker does it after the release, and says so once
 		case !s.multiTenant():
 			err = s.reconcileNativeSubject(r.Context(), settings.IssuerURL, u.ID)
 		case syncStatus == sso.DirectoryAlreadyApplied:
-			s.kickProvisioning()
+			s.queueProvisioning(job)
 			err = errProvisioningDeferred
 		default:
-			err = s.provisionInline(r.Context(), s.reconcileNativeSubject, settings.IssuerURL, u.ID)
+			err = s.provisionInline(r.Context(), job)
 		}
 		if err != nil {
 			if !errors.Is(err, errProvisioningDeferred) {

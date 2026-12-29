@@ -57,7 +57,7 @@ func TestRepairFinishesPeopleWhoAreGone(t *testing.T) {
 		}},
 		{"the organisation was deleted", "member-b", true, false, func(t *testing.T, px *purgeFixture) {
 			mountServerDocuments(t, px.srv)
-			px.srv.inlineProvisionRate = newKeyedLimiter(0, 0) // the removal is left to the worker
+			leaveToWorker(px.srv)
 			directoryStatus(t, postDirectory(t, px.srv, testSyncKey, "user.updated", "off", 2, orgUser("member-b", orgB, false)))
 			setOrg(t, px.db, orgB, "deleted", true, "{}")
 		}},
@@ -122,7 +122,7 @@ func TestRepairMakesNoMailboxInADeletedOrganisation(t *testing.T) {
 			px := newPurgeFixture(t)
 			srv := px.srv
 			mountServerDocuments(t, srv)
-			srv.inlineProvisionRate = newKeyedLimiter(0, 0) // the mailbox is left to the worker
+			leaveToWorker(srv)
 			directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "late", 1, orgUser("late", orgB, true)))
 			issuer := srv.ssoStore.Load().IssuerURL
 			if _, err := srv.users.GetBySSOSubIssuer(issuer, "late"); !errors.Is(err, users.ErrNotFound) {
