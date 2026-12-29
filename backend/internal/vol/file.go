@@ -40,12 +40,16 @@ func (f File) Read(ctx context.Context, path string) ([]byte, int64, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	if info.Size() > limit {
-		return nil, 1, ErrTooLarge
+	size := info.Size()
+	if size > limit {
+		size = min(limit, headBytes)
 	}
-	b := make([]byte, info.Size())
+	b := make([]byte, size)
 	if _, err := io.ReadFull(file, b); err != nil {
 		return nil, 0, err
+	}
+	if info.Size() > limit {
+		return b, 1, ErrTooLarge
 	}
 	return b, 1, nil
 }

@@ -72,6 +72,9 @@ func checkWrite(path string, body []byte, rev int64) error {
 	return nil
 }
 
+// headBytes is how much of a file over the caller's limit is read all the same.
+const headBytes = 4 << 10
+
 type readLimitKey struct{}
 
 // readLimit is the largest body the caller of a Read wants (Document.ReadWithin).

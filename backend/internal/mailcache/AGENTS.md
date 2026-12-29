@@ -51,7 +51,9 @@ All code under `backend/internal/mailcache/`. Consumed by both `api/`
   Should the document still be over `maxDocument`, whole windows go (`encodeLocked`).
   `readDiskLocked` reads with the same limit (`Document.ReadWithin`): a larger document, from
   before the limits or from an older server beside this one, is never loaded but treated as
-  lost, and the next write replaces it. A marked entry is warm (`Entry.Warm`), so lists don't
+  lost, and the next write replaces it. Only `omitBodies` outlives it: a file says it in its
+  first bytes, so it must stay before `mailboxes` in `mailCacheFile`; a sealed document can't,
+  so its replacement keeps no texts (`TestReplacedDocumentKeepsTextsOff`). A marked entry is warm (`Entry.Warm`), so lists don't
   read it again; whoever needs the text reads the mailbox. A preview is a piece of the text:
   wherever no text may be kept (encrypted, Sent, sealed, `OmitBodies`, limit windows) there
   is no mark and no preview either (`TestNoPreviewWhereNoTextIsKept`). `mailcache.Preview`
