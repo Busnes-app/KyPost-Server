@@ -703,6 +703,46 @@ func (s NativeOutbound) giveBack(c nativeOutboundClaim) {
 	})
 }
 
+// recordLater records the outcome of an attempt that couldn't be recorded at once. Left alone the
+// delivery would stay submitting: never tried again after a 4xx, unconfirmed though accepted. What
+// follows an acceptance (Sent, accounting) is Recover's.
+func (s NativeOutbound) recordLater(c nativeOutboundClaim, submission error, directID string) {
+	path, owner, limits, source, id, sequence, token, keyPath := filepath.Join(c.dir, "mailbox"), c.owner, c.limits, c.source, c.id, c.sequence, c.token, s.keyPath()
+	submission = bareOutcome(submission)
+	dbbackend.Owe(func(ctx context.Context) error { // as in giveBack
+		box, err := mailbox.OpenExisting(path, owner, limits, source)
+		if err != nil {
+			return err
+		}
+		defer box.Close()
+		if err := completeOutbound(ctx, box, keyPath, id, sequence, token, submission, directID); !errors.Is(err, mailbox.ErrOutbound) {
+			return err
+		}
+		return nil // recorded by a commit whose answer was lost, or ended since
+	})
+}
+
+// completeOutbound records an outcome even without the key: only compaction then waits.
+func completeOutbound(ctx context.Context, box *mailbox.Store, keyPath, id string, sequence int, token string, submission error, directID string) error {
+	key, _ := cryptutil.LoadKey(keyPath)
+	if directID != "" {
+		return box.CompleteTrackedOutbound(ctx, key, id, sequence, token, submission, directID)
+	}
+	return box.CompleteOutbound(ctx, key, id, sequence, token, submission)
+}
+
+// bareOutcome is what CompleteOutbound needs of a submission's result, without the server's words.
+func bareOutcome(submission error) error {
+	var reply *textproto.Error
+	switch {
+	case submission == nil, errors.Is(submission, mailmsg.ErrSMTPAcceptedThenFailed):
+		return nil
+	case !errors.Is(submission, mailmsg.ErrSMTPAcceptanceUncertain) && errors.As(submission, &reply):
+		return &textproto.Error{Code: reply.Code}
+	}
+	return mailmsg.ErrSMTPAcceptanceUncertain
+}
+
 // Submit rechecks current authority for a stored attempt, never a cached grant.
 func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequence int) (NativeOutboundResult, error) {
 	// The stored From selects the domain to prove; the job is reread under the fence.
@@ -906,19 +946,17 @@ func (s NativeOutbound) deliver(ctx context.Context, c nativeOutboundClaim) (Nat
 	defer cancel()
 	box, err := mailbox.OpenExisting(filepath.Join(c.dir, "mailbox"), c.owner, c.limits, c.source)
 	if err != nil {
+		s.recordLater(c, submission, directID)
 		return result, mailbox.ErrOutbound
 	}
 	defer box.Close()
-	// Without the key the outcome is still recorded; only compaction and Sent wait.
-	key, keyErr := cryptutil.LoadKey(s.keyPath())
-	if directID != "" {
-		err = box.CompleteTrackedOutbound(finish, key, c.id, c.sequence, c.token, submission, directID)
-	} else {
-		err = box.CompleteOutbound(finish, key, c.id, c.sequence, c.token, submission)
-	}
-	if err != nil {
+	if err := completeOutbound(finish, box, s.keyPath(), c.id, c.sequence, c.token, submission, directID); err != nil {
+		if !errors.Is(err, mailbox.ErrOutbound) {
+			s.recordLater(c, submission, directID)
+		}
 		return result, mailbox.ErrOutbound
 	}
+	key, keyErr := cryptutil.LoadKey(s.keyPath()) // without it Sent waits
 	if directID != "" && result.Accepted {
 		if err := s.reconcileOutboundFeedback(finish, box, key, c.id); err != nil && s.Logger != nil {
 			s.Logger.Error("direct acceptance accounting deferred", "correlation_id", c.id, "result", "ledger_unavailable")

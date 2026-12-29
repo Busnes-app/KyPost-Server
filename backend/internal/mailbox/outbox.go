@@ -582,8 +582,8 @@ func (s *Store) ClaimOutbound(ctx context.Context, master []byte, id string, seq
 const releasePause = "30"
 
 // ReleaseOutbound takes back an attempt after which nothing was sent: the claim, and its count
-// among the six. nil also when the claim is no longer held, so it is safe to repeat; unlike
-// CompleteOutbound, an error always says that the database didn't answer.
+// among the six. nil also when the claim is no longer held, so it is safe to repeat: an
+// error always says that the database didn't answer.
 func (s *Store) ReleaseOutbound(ctx context.Context, id string, sequence int, claim string) error {
 	if !outboundID(id) || !outboundID(claim) {
 		return ErrOutbound
@@ -646,7 +646,8 @@ const releaseSet = "state=CASE WHEN attempts=1 THEN 'queued' ELSE 'retryable' EN
 // CompleteOutbound fences late/duplicate completions by the immutable attempt
 // token. Generic failures are conservatively uncertain. Only definite 4xx can
 // retry automatically, with six total attempts and bounded backoff. A definite
-// outcome may finish the job, which is then compacted with master.
+// outcome may finish the job, which is then compacted with master. ErrOutbound says that the
+// claim is no longer held; after any other error the same completion is safe to repeat.
 func (s *Store) CompleteOutbound(ctx context.Context, master []byte, id string, sequence int, claim string, submission error) error {
 	return s.completeOutbound(ctx, master, id, sequence, claim, submission, "")
 }
@@ -670,7 +671,11 @@ func (s *Store) completeOutbound(ctx context.Context, master []byte, id string, 
 	defer func() { _ = tx.Rollback() }()
 	var state, token string
 	var attempts int
-	if err = tx.QueryRowContext(ctx, "SELECT state,claim,attempts FROM outbox_deliveries WHERE job=? AND sequence=?", id, sequence).Scan(&state, &token, &attempts); err != nil || state != "submitting" || token != claim || attempts < 1 || attempts > 6 {
+	err = tx.QueryRowContext(ctx, "SELECT state,claim,attempts FROM outbox_deliveries WHERE job=? AND sequence=?", id, sequence).Scan(&state, &token, &attempts)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if err != nil || state != "submitting" || token != claim || attempts < 1 || attempts > 6 {
 		return ErrOutbound
 	}
 	outcome, retryDelay := outboundOutcome(submission, attempts)

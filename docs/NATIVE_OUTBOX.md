@@ -173,8 +173,10 @@ fenced by its claim token) is what keeps two replicas from submitting one recipi
 Scheduled sends record their claimant replica instead (`scheduled_sends.claimant`): only a
 row whose replica is no longer live is marked uncertain.
 
-A killed submitter remains `submitting`; no lease expiry reclaims it, and there is no automatic
-retry of it or of an `uncertain` delivery. Unclaimed work can become `quarantined` after
+If the database can't record an attempt's outcome, the process keeps the outcome in memory and
+records it once the database answers, for up to a day; nothing is sent again meanwhile. A killed
+submitter remains `submitting`; no lease expiry reclaims it, and there is no automatic retry of it
+or of an `uncertain` delivery. Unclaimed work can become `quarantined` after
 authority/config changes; in-flight mail cannot be recalled. All three end, see
 [messages that nobody confirms](#messages-that-nobody-confirms). On a hosted server a delivery whose recipient takes mail
 only encrypted to another key by now ends as `failed`. The same transaction tells the sender in

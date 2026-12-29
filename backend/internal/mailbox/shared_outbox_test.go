@@ -70,8 +70,23 @@ func TestSharedOutboxLifecycle(t *testing.T) {
 	if pending, err := s.PendingOutbound(ctx, 10); err != nil || len(pending) != 0 {
 		t.Fatalf("submitting job scheduled: %v, %v", pending, err)
 	}
+	// Only a claim that is no longer held is ErrOutbound; what can be repeated is not.
+	rename := func(from, to string) {
+		t.Helper()
+		if _, err := e.Super.Exec(ctx, `ALTER TABLE kypost_mail.`+from+` RENAME TO `+to); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rename("outbox_deliveries", "away")
+	if err := s.CompleteOutbound(ctx, master, id, 0, claim, nil); err == nil || errors.Is(err, mailbox.ErrOutbound) {
+		t.Fatalf("unreadable claim: %v", err)
+	}
+	rename("away", "outbox_deliveries")
 	if err := s.CompleteOutbound(ctx, master, id, 0, claim, mailmsg.ErrSMTPAcceptedThenFailed); err != nil {
 		t.Fatal(err)
+	}
+	if err := s.CompleteOutbound(ctx, master, id, 0, claim, nil); !errors.Is(err, mailbox.ErrOutbound) {
+		t.Fatalf("completed twice: %v", err)
 	}
 	if pending, err := s.PendingOutbound(ctx, 10); err != nil || len(pending) != 1 {
 		t.Fatalf("accepted Sent obligation not scheduled: %v, %v", pending, err)

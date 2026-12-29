@@ -19,11 +19,14 @@ func provenNativeDomain(t testing.TB, config string) *NativeDomainStore {
 		t.Fatal(err)
 	}
 	s.SetLookupForTest(func(_ context.Context, name string) ([]string, error) {
-		d, e := s.Read()
+		d, err := s.Read()
+		if err != nil {
+			return nil, err
+		}
 		if name != d.RecordName()+"." {
 			t.Errorf("wrong purpose %q", name)
 		}
-		return []string{d.RecordValue()}, e
+		return []string{d.RecordValue()}, nil
 	})
 	return s
 }
