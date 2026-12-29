@@ -44,6 +44,8 @@ export type PGPSessionState = {
   /** Set when the bootstrap fetch itself failed, so callers can say so
    *  rather than rendering "no PGP identity" for a network error. */
   error: string;
+  /** The server refused it because this account's mailbox is still being set up. */
+  mailboxPending?: boolean;
 };
 
 let state: PGPSessionState = { loaded: false, bootstrap: null, unlocked: false, error: "" };
@@ -95,14 +97,15 @@ export async function loadPGPSession(): Promise<PGPSessionState> {
   try {
     const bootstrap = await getPGPBootstrap();
     if (generation !== sessionGeneration) return state; // about a session that ended meanwhile
-    state = { ...state, bootstrap }; // isUnlocked compares the held key with it
+    state = { ...state, bootstrap, mailboxPending: false }; // isUnlocked compares the held key with it
     setState({ loaded: true, unlocked: isUnlocked(), error: "" });
   } catch (e) {
     if (generation !== sessionGeneration) return state;
     // A failed bootstrap must not read as "this account has no key" — that
     // is how a client ends up offering to generate a second identity over
     // an existing one.
-    setState({ loaded: true, bootstrap: null, error: e instanceof Error ? e.message : "failed to load PGP state" });
+    setState({ loaded: true, bootstrap: null, error: e instanceof Error ? e.message : "failed to load PGP state",
+      mailboxPending: (e as { body?: { code?: string } | null } | null)?.body?.code === "mailbox_pending" });
   }
   return state;
 }

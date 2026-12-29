@@ -22,7 +22,7 @@ func groupFromPayload(id, name string) groups.Group {
 func (s *Server) handleGroups(w http.ResponseWriter, r *http.Request) {
 	store, err := s.groupsFor(r)
 	if err != nil {
-		http.Error(w, "failed to open groups store", documentStatus(w, err, http.StatusInternalServerError))
+		writeOpenError(w, "groups store", err)
 		return
 	}
 	switch r.Method {
@@ -61,7 +61,7 @@ func (s *Server) handleGroups(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGroupByID(w http.ResponseWriter, r *http.Request) {
 	store, err := s.groupsFor(r)
 	if err != nil {
-		http.Error(w, "failed to open groups store", documentStatus(w, err, http.StatusInternalServerError))
+		writeOpenError(w, "groups store", err)
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))

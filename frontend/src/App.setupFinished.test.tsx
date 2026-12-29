@@ -73,3 +73,21 @@ it("waits on the setup page while the server still wants setup, and asks again o
   await waitFor(() => expect(path).toBe("/read"));
   expect(asked).toBe(2);
 });
+
+it("shows a mailbox that is still being set up, and asks for its mail only afterwards", async () => {
+  getJSON.mockImplementation(async (url: string) => (url !== "/api/auth/me" ? {} : {
+    authenticated: true, userId: "u1", username: "ann", role: "user", nativeOnly: true, sessionMark: "m1",
+    keyring: { issuer: "https://id.test", orgId: "org_a", userId: "ann", clientId: "kypost" },
+  }));
+  getJSON.mockClear();
+  render(<MemoryRouter initialEntries={["/read"]}><App /></MemoryRouter>);
+  await screen.findByText("Opening your mailbox…");
+  act(() => keyring.set({ status: "checking", waiting: true }));
+  await screen.findByRole("heading", { name: "Setting up your mailbox" });
+  const needMailbox = ["/api/status", "/api/mailboxes", "/api/inbox/folders"];
+  const asked = () => needMailbox.filter((path) => getJSON.mock.calls.some(([url]) => url === path));
+  expect(asked()).toEqual([]);
+  act(() => keyring.set({ status: "ready" }));
+  await waitFor(() => expect(asked()).toEqual(needMailbox));
+  expect(screen.queryByRole("heading", { name: "Setting up your mailbox" })).toBeNull();
+});

@@ -79,7 +79,7 @@ func (s *Server) handlePGPRecipientsResolve(w http.ResponseWriter, r *http.Reque
 
 	contactsStore, err := s.userContactsStore(ac.UserID)
 	if err != nil {
-		http.Error(w, "failed to open contacts store", http.StatusInternalServerError)
+		writeOpenError(w, "contacts store", err)
 		return
 	}
 	settings, err := pgpdiscovery.Load(s.userStateDir(ac.UserID))

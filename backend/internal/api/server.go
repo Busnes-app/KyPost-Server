@@ -446,11 +446,12 @@ type Server struct {
 	// repairFailingSince is when each subject's repair first failed in this process,
 	// cleared when it succeeds or leaves the work list. Same key.
 	repairFailingSince sync.Map
-	// provisionKick wakes the provisioning worker; inlineProvision and inlineProvisionRate bound provisioning done inside a directory event.
+	// provisionKick wakes the provisioning worker; inlineProvision and inlineProvisionRate bound provisioning started by a directory event, which provisioning runs.
 	provisionKick       chan struct{}
 	inlineProvision     chan struct{}
 	inlineProvisionPG   chan struct{}
 	inlineProvisionRate *keyedLimiter
+	provisioning        provisionJobs
 
 	// maskedIdle is when each account was last seen without masked addresses.
 	maskedIdle sync.Map
@@ -631,6 +632,7 @@ func NewServer(cfg config.Config, logger *logging.Logger, healthSvc *health.Serv
 		inlineProvision:          make(chan struct{}, inlineProvisionSlots),
 		inlineProvisionPG:        make(chan struct{}, max(1, syncWebhookConcurrency()/2)),
 		inlineProvisionRate:      newKeyedLimiter(inlineProvisionBurst, 1),
+		provisioning:             provisionJobs{max: provisionQueueMax},
 		cfg:                      cfg,
 		onConfigUpdated:          onConfigUpdated,
 		ipHasher:                 iphash.New(),
@@ -1429,6 +1431,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	httpErr := s.httpServer.Shutdown(ctx)
 	s.cancelImports()
 	s.stopNameChecks()
+	provisionCtx, stopped := context.WithTimeout(context.Background(), provisionStopWait)
+	s.stopProvisioning(provisionCtx)
+	stopped()
 	backupCtx, cancel := context.WithTimeout(context.Background(), depositBudget)
 	defer cancel()
 	return errors.Join(httpErr, s.waitForBackups(backupCtx))
@@ -1721,7 +1726,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	s.cfgMu.RUnlock()
 	store, err := s.storeFor(r)
 	if err != nil {
-		http.Error(w, "failed to open user state", http.StatusInternalServerError)
+		writeOpenError(w, "user state", err)
 		return
 	}
 	processedSince := time.Now().UTC().Add(-1 * time.Hour)

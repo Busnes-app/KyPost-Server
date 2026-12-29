@@ -108,7 +108,7 @@ func (s *Server) handleMFAPushEnabled(w http.ResponseWriter, r *http.Request) {
 		}
 		store, err := s.userStore(ac.UserID)
 		if err != nil {
-			http.Error(w, "failed to open user state", http.StatusInternalServerError)
+			writeOpenError(w, "user state", err)
 			return
 		}
 		// Must match dispatchPushChallenge exactly, or we accept the setting and
@@ -159,7 +159,7 @@ func (s *Server) handleNativeDeviceMFA(w http.ResponseWriter, r *http.Request) {
 	}
 	store, err := s.storeFor(r)
 	if err != nil {
-		http.Error(w, "failed to open user state", http.StatusInternalServerError)
+		writeOpenError(w, "user state", err)
 		return
 	}
 	deviceID := strings.TrimSpace(r.PathValue("deviceId"))

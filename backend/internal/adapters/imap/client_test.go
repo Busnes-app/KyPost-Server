@@ -482,27 +482,63 @@ func TestOverviewFromEmailSenderBindingAddress(t *testing.T) {
 			"eve@evil.example": "Eve",
 		}}
 		// The inbox row must still show a sender for this legitimate, if
-		// unusual, header — Overview.Sender is unchanged from before this
-		// fix: still e.From.String(), TrimSpace'd. Run it repeatedly since
-		// the map-ordering nondeterminism this guards against is exactly
-		// what would make a naive assertion here flaky.
+		// unusual, header: e.From.String(), TrimSpace'd. Run it repeatedly, as
+		// the addresses come from a map.
 		for i := 0; i < 50; i++ {
 			ov := overviewFromEmail(1, e)
-			if ov.Sender == "" {
-				t.Fatal("Sender is empty for a multi-mailbox From — the inbox row would show no sender")
-			}
-			// e.From.String() itself is the nondeterministic renderer under
-			// test (map iteration order), so re-calling it here for a direct
-			// comparison would just race the same coin flip — assert on its
-			// content instead: both mailboxes must still be present.
-			if !strings.Contains(ov.Sender, "bob@example.com") || !strings.Contains(ov.Sender, "eve@evil.example") {
-				t.Fatalf("Sender = %q, want both mailboxes present", ov.Sender)
+			if want := "Bob <bob@example.com>, Eve <eve@evil.example>"; ov.Sender != want {
+				t.Fatalf("Sender = %q, want %q", ov.Sender, want)
 			}
 			if ov.SenderBindingAddress != "" {
 				t.Fatalf("SenderBindingAddress = %q, want empty for a multi-mailbox From (fail closed)", ov.SenderBindingAddress)
 			}
 		}
 	})
+}
+
+// Every reading of a message gives the same addresses in the same order: the list cache takes
+// another text for a change, and then no list is answered with "unchanged".
+func TestAddressesKeepTheirOrder(t *testing.T) {
+	header := mail.Header{"From": {"a@x.test"}}
+	for _, field := range []string{"To", "Cc", "Bcc"} {
+		header[field] = []string{`Eve <e@x.test>, "D, D" <d@x.test>, c@x.test, Bob <B@x.test>, a@x.test`}
+	}
+	const want = `a@x.test, Bob <b@x.test>, c@x.test, "D, D" <d@x.test>, Eve <e@x.test>`
+	for range 100 {
+		if o := OverviewFromHeaders(1, header); o.SentTo != want || o.CC != want || o.BCC != want {
+			t.Fatalf("to %q, cc %q, bcc %q; want %q", o.SentTo, o.CC, o.BCC, want)
+		}
+	}
+}
+
+// Mail on another IMAP server takes its addresses from the ENVELOPE.
+func TestFetchedAddressesKeepTheirOrder(t *testing.T) {
+	quietRetries(t, 0)
+	server := newFakeIMAPServer(t, "/", true, []fakeFolder{{name: "INBOX"}})
+	const people = `(("Eve" NIL "e" "x.test")(NIL NIL "d" "x.test")(NIL NIL "c" "x.test")("Bob" NIL "b" "x.test")(NIL NIL "a" "x.test"))`
+	server.mu.Lock()
+	server.commandHook = func(tag, command string) (string, bool) {
+		ok := tag + " OK done\r\n"
+		switch {
+		case strings.HasPrefix(command, "UID SEARCH"):
+			return "* SEARCH 7\r\n" + ok, true
+		case strings.HasPrefix(command, "UID FETCH 7 "):
+			return `* 1 FETCH (UID 7 FLAGS () INTERNALDATE "02-Oct-2026 12:00:00 +0000" RFC822.SIZE 300 ENVELOPE ("Fri, 2 Oct 2026 12:00:00 +0000" "s" (("O" NIL "o" "x.test")) NIL NIL ` + people + " " + people + " " + people + ` NIL "<i@x.test>"))` + "\r\n" + ok, true
+		}
+		return "", false
+	}
+	server.mu.Unlock()
+	client := server.client("INBOX")
+	const want = `a@x.test, Bob <b@x.test>, c@x.test, d@x.test, Eve <e@x.test>`
+	for range 20 {
+		list, err := client.ListOverviews(t.Context(), "INBOX", 10)
+		if err != nil || len(list) != 1 {
+			t.Fatal(list, err)
+		}
+		if o := list[0]; o.SentTo != want || o.CC != want || o.BCC != want {
+			t.Fatalf("to %q, cc %q, bcc %q; want %q", o.SentTo, o.CC, o.BCC, want)
+		}
+	}
 }
 
 // A sender chooses the name in front of an address. Whatever is in it, the rendered value is one

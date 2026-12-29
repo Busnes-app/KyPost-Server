@@ -36,8 +36,17 @@ func (s *LifecycleStore) WithNativeForwardingAccess(ctx context.Context, stateDi
 	if err != nil {
 		return err
 	}
-	settings := settingsStore.Load()
+	settings, err := settingsStore.LoadStrict(ctx)
+	if Temporary(err) {
+		return err
+	}
+	if err != nil {
+		return ErrNativeProvisioning
+	}
 	domains, err := domainsStore.ReadSet()
+	if Temporary(err) {
+		return err
+	}
 	if err != nil || !settings.Enabled || domains.Issuer != settings.IssuerURL {
 		return ErrNativeProvisioning
 	}

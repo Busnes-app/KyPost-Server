@@ -158,7 +158,7 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 				message = refusedMailText
 			}
 		}
-		if errors.Is(sendErr, sso.ErrNativeOutboundStale) || errors.Is(sendErr, sso.ErrNativeProvisioning) {
+		if (errors.Is(sendErr, sso.ErrNativeOutboundStale) || errors.Is(sendErr, sso.ErrNativeProvisioning)) && !sso.Temporary(sendErr) {
 			message = "native sender authority changed; reload account and domain setup before sending"
 			if first.NotStored && errors.Is(sendErr, sso.ErrCustomerDomainGone) {
 				message = domainGoneText
@@ -484,6 +484,8 @@ func nativeSendErrorReason(err error) string {
 		return "customer_domain_waits"
 	case errors.Is(err, sso.ErrCustomerDomainGone):
 		return "customer_domain_gone"
+	case sso.Temporary(err): // a failed read is also a provisioning error
+		return "unavailable"
 	case errors.Is(err, sso.ErrNativeOutboundStale):
 		return "stale_authority"
 	case errors.Is(err, sso.ErrNativeProvisioning):

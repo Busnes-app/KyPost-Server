@@ -332,6 +332,9 @@ func (s *Server) sendITIP(ctx context.Context, eventID string, body []byte, seal
 func (s *Server) nativeITIPMailbox(ctx context.Context, userID string, primary sso.NativeAssignment, from string) (string, *itipRefusal) {
 	relay, exists, err := mailmsg.ReadDomainRelay(filepath.Join(s.configDir, "native-relay.json"), filepath.Join(config.SecretDir(), "native-relay.key"))
 	noRelay := refuse(http.StatusConflict, "no_mailbox", "no outgoing relay is configured for this address's domain")
+	if sso.Temporary(err) {
+		return "", errUnavailable
+	}
 	if err != nil || !exists {
 		return "", noRelay
 	}
@@ -347,7 +350,7 @@ func (s *Server) nativeITIPMailbox(ctx context.Context, userID string, primary s
 		}
 		if x.Mailbox != primary.Owner.Mailbox {
 			_, _, err := s.nativeMailboxAssignment(ctx, userID, x.Mailbox)
-			if errors.Is(err, sso.ErrNativeProvisioning) {
+			if errors.Is(err, sso.ErrNativeProvisioning) && !sso.Temporary(err) {
 				return "", badFrom
 			}
 			if err != nil {

@@ -3,6 +3,7 @@ package mailbox
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"path/filepath"
 	"runtime"
@@ -453,6 +454,36 @@ func TestLargeMessagesAreParsedInTurn(t *testing.T) {
 	must(t, <-searching)
 	if !WaitedToOpen(ctx) {
 		t.Error("the wait is not noted, so access isn't asked again")
+	}
+}
+
+// A large message that nests too many multiparts gives its turn back at once.
+func TestLargeNestedMessageGivesItsTurnBack(t *testing.T) {
+	ctx, done := Opening(t.Context())
+	defer done()
+	nested := append(nestedMultiparts(40), strings.Repeat("some words\r\n", largeOpen/12+1)...)
+	large := append([]byte("Subject: large\r\n\r\n"), strings.Repeat("some words\r\n", largeOpen/12+1)...)
+	ended := make(chan error, 1)
+	go func() {
+		for range 3 {
+			if _, _, err := parseShown(ctx, nested, nil); !errors.Is(err, imapadapter.ErrMalformedMIME) {
+				ended <- fmt.Errorf("nested: %w", err)
+				return
+			}
+			var used int64
+			if _, err := bodyMatches(nested, "body", "nowhere", &used); err != nil && !errors.Is(err, imapadapter.ErrMalformedMIME) {
+				ended <- fmt.Errorf("search: %w", err)
+				return
+			}
+		}
+		_, _, err := parseShown(ctx, large, nil)
+		ended <- err
+	}()
+	select {
+	case err := <-ended:
+		must(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the turn is still taken")
 	}
 }
 

@@ -3,8 +3,10 @@ package imap
 import (
 	"fmt"
 	"io"
+	"maps"
 	"mime"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -36,6 +38,7 @@ type Email struct {
 	Text        string
 	HTML        string
 	Attachments []Attachment
+	Unparsed    bool // KyPost patch: the message was fetched but can't be parsed
 }
 
 // Attachment represents an email attachment
@@ -74,7 +77,11 @@ var escapeName = strings.NewReplacer(`\`, `\\`, `"`, `\"`)
 func (e EmailAddresses) String() string {
 	emails := strings.Builder{}
 	i := 0
-	for e, n := range e {
+	// KyPost patch: ordered by address. The order of a map differs at each call, and the lists
+	// take another text for a changed message.
+	addresses := e
+	for _, e := range slices.Sorted(maps.Keys(addresses)) {
+		n := addresses[e]
 		if i != 0 {
 			emails.WriteString(", ")
 		}
@@ -346,11 +353,14 @@ func (d *Dialer) SetFlags(uid int, flags Flags) (err error) {
 	return err
 }
 
+// ReadEnvelope parses a fetched message. KyPost patch: replace it to limit what a parse takes.
+var ReadEnvelope = enmime.ReadEnvelope
+
 // parseEmailBody parses an RFC 2822 message body string and populates the Email fields.
 // Returns true if parsing succeeded.
 func (d *Dialer) parseEmailBody(e *Email, bodyStr string) bool {
 	r := strings.NewReader(bodyStr)
-	env, err := enmime.ReadEnvelope(r)
+	env, err := ReadEnvelope(r)
 	if err != nil {
 		if Verbose {
 			warnLog(d.ConnNum, d.Folder, "email body could not be parsed", "error", err)
@@ -501,7 +511,11 @@ func (d *Dialer) GetEmails(uids ...int) (emails map[int]*Email, err error) {
 				emails[e.UID].HTML = e.HTML
 				emails[e.UID].Attachments = e.Attachments
 			} else {
-				delete(emails, e.UID)
+				// KyPost patch: kept and marked, not left out as if the server didn't have it.
+				if emails[e.UID] == nil {
+					emails[e.UID] = &Email{UID: e.UID}
+				}
+				emails[e.UID].Unparsed = true
 			}
 		}
 		return err

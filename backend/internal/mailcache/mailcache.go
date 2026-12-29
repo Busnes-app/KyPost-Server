@@ -106,6 +106,11 @@ type Entry struct {
 	BodyLarge bool   `json:"bodyLarge,omitempty"`
 	Preview   string `json:"preview,omitempty"`
 
+	// Unparsed says the message was read and can't be parsed, so there is no text to be had:
+	// it counts as warmed and no list reads it again. It is no part of the text, so it is kept
+	// where no text may be.
+	Unparsed bool `json:"unparsed,omitempty"`
+
 	// BodyMode says which MIME part Body came from ("html" or "plain"), and
 	// follows the same warm-path-only rule as Body itself. Empty means not
 	// warmed yet, or written before this field existed; the client falls back to

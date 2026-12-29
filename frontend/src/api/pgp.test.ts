@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { checkPGPRecipients, resolveRecipientKeys, deleteDeviceEnvelope, putDeviceEnvelope, putRecoveryEnvelope, getRecoveryBackup, getPasswordSnapshot, rewrapPGPKeyring, putPGPKeyringRecovery } from "./pgp";
+import { checkPGPRecipients, resolveRecipientKeys, deleteDeviceEnvelope, putDeviceEnvelope, putRecoveryEnvelope, getRecoveryBackup, getPasswordSnapshot, rewrapPGPKeyring, putPGPKeyringRecovery, upgradePGPToPQC } from "./pgp";
 import type { HpkeDeviceEnvelope } from "../lib/deviceEnrollment";
 
 const getJSON = vi.fn();
@@ -173,4 +173,14 @@ it("says that this app can encrypt to v6 when it asks for recipients' keys", asy
     ["/api/pgp/recipients/check", { addresses: ["bob@example.com"], sign: true, acceptsV6: true }],
     ["/api/pgp/recipients/resolve", { addresses: ["bob@example.com"], sign: false, acceptsV6: true }]
   ]);
+});
+
+it("sends an upgrade without the caller's own stop signal and check", async () => {
+  postJSON.mockReset().mockResolvedValue({ ok: true, pgpRevision: 2 });
+  const prepared = { expectedRevision: 1, expectedFingerprint: "FPR", wrapped: "W", recoveryEnvelope: "R", keyring: {} as never };
+  await upgradePGPToPQC({ ...prepared, credentialSecret: "", isCurrent: () => true, signal: new AbortController().signal });
+  expect(postJSON.mock.calls).toHaveLength(1);
+  expect(Object.keys(postJSON.mock.calls[0][1] as object)).toEqual(expect.arrayContaining(Object.keys(prepared)));
+  expect(postJSON.mock.calls[0][1]).not.toHaveProperty("signal");
+  expect(postJSON.mock.calls[0][1]).not.toHaveProperty("isCurrent");
 });

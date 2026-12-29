@@ -68,7 +68,7 @@ func workerPasses(t *testing.T, s *Server) {
 
 func assertFloorLoggedOnce(t *testing.T, logs *bytes.Buffer) {
 	t.Helper()
-	if n := strings.Count(logs.String(), "release floor"); n != 1 || !strings.Contains(logs.String(), "native-runtime-one") {
+	if n := strings.Count(logs.String(), "release floor"); n != 1 || strings.Contains(logs.String(), "native-runtime-one") {
 		t.Fatalf("floor refusal logged %d times: %s", n, logs.String())
 	}
 }

@@ -31,7 +31,7 @@ func unacknowledged(t *testing.T, srv *Server, sub, org string) users.User {
 	defer restore()
 	srv.inlineProvisionRate = newKeyedLimiter(inlineProvisionBurst, 1)
 	directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "new-"+sub, 1, orgUser(sub, org, true)))
-	srv.inlineProvisionRate = newKeyedLimiter(0, 0)
+	leaveToWorker(srv)
 	u, err := srv.users.GetBySSOSub(sub)
 	if err != nil {
 		t.Fatal(err)

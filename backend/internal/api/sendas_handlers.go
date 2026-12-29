@@ -27,7 +27,7 @@ func (s *Server) handleSendAs(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		store, err := s.sendAsFor(r)
 		if err != nil {
-			http.Error(w, "failed to open send-as store", documentStatus(w, err, http.StatusInternalServerError))
+			writeOpenError(w, "send-as store", err)
 			return
 		}
 		list, err := store.List()
@@ -108,7 +108,7 @@ func (s *Server) handleSendAsCreate(w http.ResponseWriter, r *http.Request) {
 	// 5. Enforce the per-user cap.
 	store, err := s.sendAsFor(r)
 	if err != nil {
-		http.Error(w, "failed to open send-as store", documentStatus(w, err, http.StatusInternalServerError))
+		writeOpenError(w, "send-as store", err)
 		return
 	}
 	existing, err := store.List()
@@ -274,7 +274,7 @@ func (s *Server) ownSendAsRecord(w http.ResponseWriter, r *http.Request) (*senda
 	}
 	store, err := s.sendAsFor(r)
 	if err != nil {
-		http.Error(w, "failed to open send-as store", documentStatus(w, err, http.StatusInternalServerError))
+		writeOpenError(w, "send-as store", err)
 		return nil, sendas.Alias{}, false
 	}
 	record, ok, err := store.Get(id)

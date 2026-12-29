@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"os"
 	"slices"
@@ -20,6 +21,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/netguard"
 
 	goimap "github.com/BrianLeishman/go-imap"
+	"github.com/jhillyerd/enmime/v2"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 )
@@ -113,17 +115,15 @@ type MessageContent struct {
 	// first one.
 	//
 	// The re-render's own quoting is imperfect: a display name is
-	// double-quoted only when it contains a comma. senderAddrSpec's angle-addr fallback (LastIndex "<" ... ">")
-	// exists to catch what net/mail.ParseAddressList then rejects because of
-	// that imperfect quoting — it is load-bearing for this field, not a
-	// spare code path.
+	// double-quoted only when it contains a comma. senderAddrSpec's
+	// angle-addr fallback (LastIndex "<" ... ">") exists to catch what
+	// net/mail.ParseAddressList then rejects because of that imperfect
+	// quoting — it is load-bearing for this field, not a spare code path.
 	//
 	// Set only when the envelope names exactly one mailbox (see
-	// GetMessageBodies) — EmailAddresses is a map, and String() ranges over
-	// it in random order, so a From with two or more mailboxes would
-	// otherwise re-render in a different order on every call. A multi-mailbox
-	// From has no single-signer semantics to bind to anyway, so "" is the
-	// correct value, not an arbitrary pick of one of the mailboxes.
+	// GetMessageBodies). A multi-mailbox From has no single-signer semantics
+	// to bind to anyway, so "" is the correct value, not an arbitrary pick of
+	// one of the mailboxes.
 	//
 	// Carried here so handlePGPPayload can resolve the signature binding with
 	// the SAME parser the rest of the server uses on the sender it displays.
@@ -1001,6 +1001,7 @@ func (c *APIClient) fetchUnreadPage(ctx context.Context, d *goimap.Dialer, uids 
 			// weaker test was something a sender could aim at deliberately.
 			// collectPGPEnvelopes already applied the bodyless requirement.
 			PGPEncrypted: envelopes[uid].Payload != "",
+			ParseError:   e.Unparsed,
 		})
 		if uid > maxUID {
 			maxUID = uid
@@ -1223,17 +1224,11 @@ func (c *APIClient) SearchMessages(ctx context.Context, mailbox, field, query st
 // of the parsed From envelope, but only when the envelope names exactly one
 // mailbox.
 //
-// e.From is EmailAddresses, a map[address]displayName, and its String()
-// ranges over that map with no fixed iteration order. Measured over 200
-// renders of a two-mailbox From, the output split roughly 175/25 between the
-// two possible orderings — the same message rendering differently on
-// different fetches of the SAME UID. That is tolerable for display text, but
-// this value is the sole input to senderAddrSpec, which is now the entire
-// signer-key binding: a security decision that returns a different answer on
-// every call is not a decision. A From naming more than one mailbox also has
-// no single-signer semantics to bind a signature to in the first place, so ""
-// — which senderAddrSpec and boundSignerKeysForSender already both treat as
-// "match nothing" — is correct here, not an arbitrary pick of one mailbox.
+// This value is the sole input to senderAddrSpec, which is the entire
+// signer-key binding. A From naming more than one mailbox has no
+// single-signer semantics to bind a signature to, so "" — which senderAddrSpec
+// and boundSignerKeysForSender already both treat as "match nothing" — is
+// correct here, not an arbitrary pick of one mailbox.
 func singleMailboxSender(e *goimap.Email) string {
 	if len(e.From) != 1 {
 		return ""
@@ -1340,6 +1335,10 @@ func messageContents(d *goimap.Dialer, page, oversized []int) (map[int]MessageCo
 	for _, uid := range toFetch {
 		e := emails[uid]
 		if e == nil {
+			continue
+		}
+		if e.Unparsed {
+			out[uid] = MessageContent{ParseError: true}
 			continue
 		}
 		// Defense-in-depth: the message could have grown between the SEARCH above and
@@ -1479,6 +1478,7 @@ func init() {
 	goimap.MaxLiteralSize = maxIMAPLiteral
 	goimap.MaxLineSize = maxIMAPLine
 	goimap.MaxResponseSize = maxIMAPResponse
+	goimap.ReadEnvelope = func(r io.Reader) (*enmime.Envelope, error) { return readEnvelope(r) }
 }
 
 // Close tears down this client's IMAP connection, if it has opened one.

@@ -721,13 +721,14 @@ export async function setIncomingEncryption(enabled: boolean, password: string, 
  * `publicKeyV6` it only adds the address secret that `keyring` names.
  */
 export async function upgradePGPToPQC(input: { expectedRevision: number; expectedFingerprint: string; publicKeyV6?: string;
-  wrapped: string; recoveryEnvelope: string; keyring: KeyringMetadata; credentialSecret: string; isCurrent: () => boolean }) {
+  wrapped: string; recoveryEnvelope: string; keyring: KeyringMetadata; credentialSecret: string; isCurrent: () => boolean;
+  /** Closes the confirmation that may be open. */ signal?: AbortSignal }) {
   const credential = await stepUp(input.credentialSecret);
   if (!input.isCurrent()) throw new Error("The encryption session changed. Prepare the upgrade again.");
-  const { credentialSecret: _credentialSecret, isCurrent, ...prepared } = input;
+  const { credentialSecret: _credentialSecret, isCurrent, signal, ...prepared } = input;
   const body = { ...prepared, ...credential };
   return withSSOStepUp((h) => {
     if (!isCurrent()) throw new Error("The encryption session changed. Prepare the upgrade again.");
     return postJSON<{ ok: boolean; pgpRevision: number }>("/api/pgp/identity/pqc", body, h);
-  });
+  }, undefined, signal && { headers: {}, signal });
 }

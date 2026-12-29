@@ -2,7 +2,6 @@ package api
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -14,7 +13,6 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
-	"github.com/Busnes-app/kypost-server/backend/internal/users"
 )
 
 func provisioned(t *testing.T, srv *Server, sub string) bool {
@@ -24,6 +22,13 @@ func provisioned(t *testing.T, srv *Server, sub string) bool {
 		t.Fatal(err)
 	}
 	return reserved
+}
+
+// leaveToWorker keeps this process from provisioning anybody after a directory event, as a full
+// queue does.
+func leaveToWorker(srv *Server) {
+	srv.inlineProvisionRate = newKeyedLimiter(0, 0)
+	srv.provisioning.max = 0
 }
 
 func pendingBody(t *testing.T, body []byte) (status, mailbox string) {
@@ -61,6 +66,7 @@ func TestDirectoryBurstIsAcknowledgedBeforeProvisioning(t *testing.T) {
 	for range inlineProvisionSlots { // every inline slot is busy
 		srv.inlineProvision <- struct{}{}
 	}
+	srv.provisioning.max = 0 // and so is the queue
 	const n = 12
 	var wg sync.WaitGroup
 	for i := range n {
@@ -101,37 +107,15 @@ func TestDirectoryBurstIsAcknowledgedBeforeProvisioning(t *testing.T) {
 	}
 }
 
-// An event that outlasts its inline budget is acknowledged as pending and left to the worker.
-func TestDirectoryEventBeyondItsBudgetIsDeferred(t *testing.T) {
-	fx, _ := newOrgFixture(t)
-	old := inlineProvisionBudget
-	inlineProvisionBudget = time.Nanosecond
-	t.Cleanup(func() { inlineProvisionBudget = old })
-	rec := postDirectory(t, fx.srv, testSyncKey, "user.created", "ev-slow", 1, orgUser("slow", orgA, true))
-	if _, mailbox := pendingBody(t, rec.Body.Bytes()); rec.Code != 200 || mailbox != "pending" {
-		t.Fatalf("%d %s", rec.Code, rec.Body)
-	}
-	if _, err := fx.srv.users.GetBySSOSub("slow"); !errors.Is(err, users.ErrNotFound) {
-		t.Fatalf("account before the worker ran: %v", err)
-	}
-	fx.srv.repairPass(t.Context(), fx.srv.ssoStore.Load().IssuerURL)
-	if !provisioned(t, fx.srv, "slow") {
-		t.Fatal("the worker did not finish it")
-	}
-	if u, err := fx.srv.users.GetBySSOSub("slow"); err != nil || u.OrgID != orgA {
-		t.Fatalf("account after the worker ran: %+v %v", u, err)
-	}
-}
-
 // A subject whose repair keeps failing is logged once it has failed for
 // stuckProvisioningAfter, as a count and an age without naming it, and no longer
 // once it is provisioned.
 func TestStuckProvisioningIsLogged(t *testing.T) {
 	fx, logs := newOrgFixture(t)
 	srv := fx.srv
-	old, prevNow := inlineProvisionBudget, repairNow
-	inlineProvisionBudget = time.Nanosecond
-	t.Cleanup(func() { inlineProvisionBudget, repairNow = old, prevNow })
+	prevNow := repairNow
+	leaveToWorker(srv)
+	t.Cleanup(func() { repairNow = prevNow })
 	settings := srv.ssoStore.Load()
 	directoryStatus(t, postDirectory(t, srv, testSyncKey, "user.created", "ev-waiting", 1, orgUser("waiting", orgA, true)))
 	off := settings
@@ -173,6 +157,7 @@ func TestDirectoryReplayIsANoOp(t *testing.T) {
 	for range inlineProvisionSlots {
 		srv.inlineProvision <- struct{}{}
 	}
+	srv.provisioning.max = 0
 	user := orgUser("replayed", orgA, true)
 	first := postDirectory(t, srv, testSyncKey, "user.created", "ev-replayed", 1, user)
 	if status, _ := pendingBody(t, first.Body.Bytes()); status != "applied" {
@@ -205,6 +190,7 @@ func TestDirectoryRapidEventsAreAcknowledgedUnprovisioned(t *testing.T) {
 	fx, _ := newOrgFixture(t)
 	srv := fx.srv
 	srv.inlineProvisionRate = newKeyedLimiter(inlineProvisionBurst, 0) // no refill, whatever the database's speed
+	srv.provisioning.max = 0
 	const n = 40
 	for i := range n {
 		sub := fmt.Sprintf("rapid-%d", i)
@@ -238,9 +224,7 @@ func TestDirectoryRapidEventsAreAcknowledgedUnprovisioned(t *testing.T) {
 func TestInactiveArrivalIsProvisionedOnceActive(t *testing.T) {
 	fx, _ := newOrgFixture(t)
 	srv := fx.srv
-	old := inlineProvisionBudget
-	inlineProvisionBudget = time.Nanosecond
-	t.Cleanup(func() { inlineProvisionBudget = old })
+	leaveToWorker(srv)
 	issuer := srv.ssoStore.Load().IssuerURL
 	listed := func() bool {
 		t.Helper()

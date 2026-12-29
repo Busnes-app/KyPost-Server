@@ -19,10 +19,10 @@ const (
 	maxDocument = 16 << 20
 )
 
-// Warm reports whether e says everything a list needs: it was classified, and its text is
-// here, too large to be here, or never readable for the server.
+// Warm reports whether e says everything a list needs: it can't be parsed, or it was classified
+// and its text is here, too large to be here, or never readable for the server.
 func (e *Entry) Warm() bool {
-	return e.PGPClassified && (e.Body != "" || e.BodyLarge || e.PGPBodyOmitted)
+	return e.Unparsed || e.PGPClassified && (e.Body != "" || e.BodyLarge || e.PGPBodyOmitted)
 }
 
 // MarkLarge replaces the text by the mark and the preview a list shows.

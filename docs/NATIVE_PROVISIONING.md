@@ -295,7 +295,7 @@ are refused.
 Reuse an existing durable reservation's local ID or reserve a new UUID. Resolve
 username collisions under the users lock with a stable `native-<localID>` name.
 Existing linked IMAP accounts are refused before anything is reserved; no
-migration or adoption is attempted. A new account then takes three commits, all
+migration or adoption is attempted. A new account then takes three commits, each
 under the directory fence:
 
 1. **Storage.** The mailbox and prebound state are built. The ledger row stays
@@ -313,6 +313,11 @@ under the directory fence:
 3. **Acknowledgement.** The storage is opened for use, compared with the source the
    account names, the manifest is written and the ledger row becomes `applied`
    with the source.
+
+Between steps 2 and 3 the attempt lets go of the directory fence, but not of the
+domain fence, and takes it again. Directory events that waited are applied first,
+because their sender waits only a few seconds. Step 3 then repeats the checks of
+step 2, and the attempt ends there if the person changed or was deactivated.
 
 Until step 3 nothing is admitted: mail for the address, from outside or from a
 colleague, is refused for now and the sender tries again (for good if the person
@@ -808,8 +813,9 @@ JIT creation is refused while provisioning is pending. Webhooks retain desired
 state before attempting allocation outside the directory lock. A failed attempt
 returns the normal accepted-directory status with `mailboxStatus:pending`;
 the API worker retries retained subjects at startup and every minute. In multi-tenant
-mode a burst is acknowledged the same way after the first few events, and the worker is
-woken to drain it. Signed newer
+mode a burst is acknowledged the same way after the first few events; the process that
+took an event goes on with its set-up in the background, and the worker retries what that
+leaves unfinished. Signed newer
 revisions apply activity/roles before retention; storage retries leave local
 deactivation intact. Mailboxes get the [native limits](#mailbox-quotas); a
 reservation keeps its ledger limits, which `migrate-native` keeps current.

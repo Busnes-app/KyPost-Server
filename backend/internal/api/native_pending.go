@@ -322,7 +322,7 @@ func (s *Server) handleNativePairingStatus(w http.ResponseWriter, r *http.Reques
 func (s *Server) writeApprovedStatus(w http.ResponseWriter, userID, deviceID, transport string) {
 	store, err := s.userStore(userID)
 	if err != nil {
-		http.Error(w, "failed to open user state", http.StatusInternalServerError)
+		writeOpenError(w, "user state", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, s.withRelayIdentity(map[string]any{

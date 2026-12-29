@@ -68,10 +68,32 @@ func nativeUserRoot(stateRoot string, u users.User) (string, error) {
 	return filepath.Abs(stateRoot)
 }
 
+// matchNativeAssignment refuses an assignment that is not u's own. Every admission path asks it,
+// so that all of them tell a mailbox still being set up from a refusal that waiting won't change.
+func matchNativeAssignment(root string, u users.User, a NativeAssignment, ok bool) error {
+	switch {
+	case !ok || a.Owner != (mailbox.Owner{Issuer: u.NativeMailboxIssuer, Subject: u.SSOSub, Mailbox: u.ID}) || a.StateRoot != root:
+		return ErrNativeProvisioning
+	case a.Source == u.NativeMailboxSource:
+		return nil
+	case a.Source != "" || !a.DesiredActive || !u.Active || a.refused():
+		return ErrNativeProvisioning
+	case u.Role == users.RoleAdmin && !a.LegacyMixedUse:
+		return ErrNativeAdministrator // administrators get no mailbox
+	}
+	return ErrNativeMailboxPending // the account is written, its storage not acknowledged yet
+}
+
+// refused reports a set-up that ended for the address the directory gave: only another address
+// changes that. The other failures, storage and a domain not verified yet, end by themselves.
+func (a NativeAssignment) refused() bool {
+	return a.Status == "failed" && a.Failure != "storage_conflict_or_unavailable" && a.Failure != "primary_domain_unavailable"
+}
+
 // held, when non-nil, is an open client's storage; see mailbox.Prepared.
 func validateNativeUserAssignment(root string, u users.User, a NativeAssignment, ok bool, held *mailbox.Prepared) (NativeAssignment, error) {
-	if !ok || a.Owner != (mailbox.Owner{Issuer: u.NativeMailboxIssuer, Subject: u.SSOSub, Mailbox: u.ID}) || a.Source != u.NativeMailboxSource || a.StateRoot != root {
-		return NativeAssignment{}, ErrNativeProvisioning
+	if err := matchNativeAssignment(root, u, a, ok); err != nil {
+		return NativeAssignment{}, err
 	}
 	source, err := held.ValidatePreparedMailbox(filepath.Join(root, "users"), a.Owner, a.Address, a.Limits)
 	if err != nil {

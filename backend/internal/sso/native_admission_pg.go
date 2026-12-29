@@ -508,8 +508,8 @@ func (s *LifecycleStore) admitOpenMailboxTablePG(ctx context.Context, stateRoot,
 			return false, ErrNativeProvisioning
 		}
 		a := snap.acct
-		if !snap.acctOK || a.Owner != (mailbox.Owner{Issuer: u.NativeMailboxIssuer, Subject: u.SSOSub, Mailbox: u.ID}) || a.Source != u.NativeMailboxSource || a.StateRoot != absStateRoot {
-			return false, ErrNativeProvisioning
+		if err := matchNativeAssignment(absStateRoot, u, a, snap.acctOK); err != nil {
+			return false, err
 		}
 		if !prepRowFound || !prepOwner.Valid || prepOwner.String != u.ID || len(prepBody) == 0 {
 			return false, mailbox.ErrPreparation

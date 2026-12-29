@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 )
 
 // Tests run their stores on Postgres when KYPOST_TEST_DATABASE_URL is set: a store at a
@@ -498,4 +500,19 @@ func KnowFixedDDLForTest(t testing.TB, schema, digest string) {
 	was := fixedDDL
 	fixedDDL = schema + " " + digest + "\n" + was
 	t.Cleanup(func() { fixedDDL = was })
+}
+
+// FailBorrowForTest lets a test empty the pool for one borrow: after fail(n), the nth borrow
+// gets ErrPoolWait at once. failed reports whether it did, and disarms.
+func FailBorrowForTest(t testing.TB) (fail func(n int32), failed func() bool) {
+	t.Helper()
+	RequirePostgres(t)
+	var left atomic.Int32
+	t.Cleanup(pgdialect.BorrowFaultForTest(func() error {
+		if left.Load() > 0 && left.Add(-1) == 0 {
+			return ErrPoolWait
+		}
+		return nil
+	}))
+	return left.Store, func() bool { return left.Swap(0) <= 0 }
 }

@@ -378,7 +378,10 @@ func readDomainRelayDocument(doc *vol.Document, keyPath string) (DomainRelay, in
 	if errors.Is(err, os.ErrNotExist) {
 		return DomainRelay{}, 0, nil
 	}
-	if err != nil || len(raw) > maxDomainRelayFile {
+	if err != nil {
+		return DomainRelay{}, 0, fmt.Errorf("%w: %w", ErrDomainRelay, err) // the cause tells whether it is temporary
+	}
+	if len(raw) > maxDomainRelayFile {
 		return DomainRelay{}, 0, ErrDomainRelay
 	}
 	key, err := cryptutil.LoadKey(keyPath)

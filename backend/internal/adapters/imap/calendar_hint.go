@@ -17,7 +17,7 @@ import (
 func calendarInviteUIDs(d *goimap.Dialer, emails map[int]*goimap.Email) map[int]bool {
 	var uids []string
 	for uid, e := range emails {
-		if e != nil && len(e.Attachments) == 0 {
+		if e != nil && !e.Unparsed && len(e.Attachments) == 0 {
 			uids = append(uids, strconv.Itoa(uid))
 		}
 	}
