@@ -153,7 +153,7 @@ func ParseRawContent(raw []byte) (ParsedContent, error) {
 
 // ParseStoredContent is ParseRawContent for a page or a search: a text whose own character
 // set is plainly right is read as it says, not guessed. MIMEWarnings leaves the guess's
-// warnings out; what decides about new mail uses ParseRawContent.
+// warnings out; what admits, encrypts and sorts arriving mail uses ParseRawContent.
 func ParseStoredContent(raw []byte) (ParsedContent, error) {
 	return parseContent(raw, readDeclared)
 }
