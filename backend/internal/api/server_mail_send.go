@@ -1104,11 +1104,12 @@ func partialDeliveryWarning(bccFailed, bccTotal, pickupFailed, pickupTotal int) 
 
 // unconfirmedCopiesWarning is the same for the deliveries after the first of an encrypted or scheduled send.
 // To and Cc are split by kind of key, so these are not only blind copies.
+// Keep the words "blind copies": KyPost for Linux looks for "blind cop" to warn about Bcc.
 func unconfirmedCopiesWarning(failed, total int) string {
 	if failed <= 0 {
 		return ""
 	}
-	return withRetryAdvice([]string{fmt.Sprintf("delivery could not be confirmed for %d of %d further copies, which can include To and Cc recipients", failed, total)})
+	return withRetryAdvice([]string{fmt.Sprintf("delivery could not be confirmed for %d of %d further copies (To, Cc or blind copies)", failed, total)})
 }
 
 func withRetryAdvice(parts []string) string {
