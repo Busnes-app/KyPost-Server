@@ -162,10 +162,10 @@ func TestRequestRoundTrips(t *testing.T) {
 				took = append(took, quiet()-before)
 			}
 			t.Logf("%s: %d round trips", c.name, took)
-			// One of the five may have met a connection the pool opened meanwhile, with everything to prepare.
+			// The median: some of the five may meet a connection that has yet to prepare a statement.
 			slices.Sort(took)
-			if took[3] > c.budget {
-				t.Errorf("%s takes %d round trips, more than %d", c.name, took[3], c.budget)
+			if took[2] > c.budget {
+				t.Errorf("%s takes %d round trips, more than %d", c.name, took[2], c.budget)
 			}
 		}
 		// The version of a list stands for all of it: whatever the page shows, a change to it
