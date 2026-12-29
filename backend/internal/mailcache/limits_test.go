@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -312,6 +313,7 @@ func TestLongFieldsAreKeptAsMarks(t *testing.T) {
 		for uid := 1; uid <= n; uid++ {
 			o := ov(uid, "m", status)
 			o.Subject, o.Sender = fmt.Sprint(uid, " ", long), fmt.Sprint("from ", uid, long)
+			o.Keywords = []string{"kept", fmt.Sprint("k", uid, long)}
 			o.SentTo, o.CC, o.BCC = fmt.Sprint("to ", uid, long), fmt.Sprint("cc ", uid, long), fmt.Sprint("bcc ", uid, long)
 			out = append(out, o)
 		}
@@ -324,7 +326,7 @@ func TestLongFieldsAreKeptAsMarks(t *testing.T) {
 		}
 		for i, e := range got {
 			l := live[i]
-			if e.Subject != l.Subject || e.Sender != l.Sender || e.SentTo != l.SentTo || e.CC != l.CC || e.BCC != l.BCC {
+			if e.Subject != l.Subject || e.Sender != l.Sender || e.SentTo != l.SentTo || e.CC != l.CC || e.BCC != l.BCC || !slices.Equal(e.Keywords, l.Keywords) {
 				t.Fatalf("message %d of the list isn't whole", e.UID)
 			}
 		}
@@ -374,6 +376,10 @@ func TestLongFieldsAreKeptAsMarks(t *testing.T) {
 	other, err := s.Sync("INBOX", n, live, read.Cursor)
 	if err != nil || len(other.Updated) != 1 || other.Updated[0].SentTo != live[0].SentTo {
 		t.Fatalf("a changed address list: %d updates, %v", len(other.Updated), err)
+	}
+	live[0].Keywords = []string{"kept", live[0].Keywords[1] + "x"}
+	if other, err = s.Sync("INBOX", n, live, other.Cursor); err != nil || len(other.Updated) != 1 || other.Updated[0].Keywords[1] != live[0].Keywords[1] || other.Updated[0].Body == "" {
+		t.Fatalf("a changed keyword: %d updates, %v", len(other.Updated), err)
 	}
 	live[0].Sender += "x"
 	if other, err = s.Sync("INBOX", n, live, other.Cursor); err != nil || len(other.Updated) != 1 || other.Updated[0].Body != "" {
@@ -545,5 +551,57 @@ func TestMarkedPollerEntryIsClassifiedOnce(t *testing.T) {
 	}
 	if _, warm = mustSnapshot(t, s, "INBOX", 1); !warm {
 		t.Fatal("still cold after its classification")
+	}
+}
+
+// Folders whose keywords alone are larger than the document may be are kept, and so are their
+// texts.
+func TestLongKeywordsKeepTheirFolder(t *testing.T) {
+	const n = keptRows
+	live := make([]Overview, 0, n)
+	for uid := 1; uid <= n; uid++ {
+		o := ov(uid, "m", "unread")
+		o.Keywords = []string{strings.Repeat("k", 70<<10)}
+		live = append(live, o)
+	}
+	s := newTestStore(t)
+	if _, err := s.Sync("INBOX", n, live, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Upsert("INBOX", textEntries(live, 10)); err != nil {
+		t.Fatal(err)
+	}
+	again, err := s.Sync("INBOX", n, live, 0)
+	if err != nil || len(again.New) != n || again.New[0].Body == "" || !slices.Equal(again.New[0].Keywords, live[0].Keywords) {
+		t.Fatalf("%d rows, %v", len(again.New), err)
+	}
+}
+
+// An encrypted message leaves neither the text nor the mark and preview that were stored under
+// its number, and forgotten content is read again.
+func TestEncryptedMessageTakesTheTextAway(t *testing.T) {
+	for _, size := range []int{10, MaxText + 1} {
+		s, live := newTestStore(t), []Overview{ov(1, "a", "unread"), ov(2, "b", "unread")}
+		if _, err := s.Sync("INBOX", 2, live, 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Upsert("INBOX", textEntries(live, size)); err != nil {
+			t.Fatal(err)
+		}
+		encrypted := entryFromOverview(live[0])
+		encrypted.PGPEncrypted, encrypted.PGPClassified = true, true
+		if err := s.Upsert("INBOX", []Entry{encrypted}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.ForgetContent("INBOX", []int{2}); err != nil {
+			t.Fatal(err)
+		}
+		got := storedDocument(t, s).Mailboxes["INBOX"].Entries
+		if e := got[0]; e.Body != "" || e.BodyLarge || e.Preview != "" || !e.Warm() {
+			t.Errorf("%d bytes, encrypted now: %+v", size, e)
+		}
+		if e := got[1]; e.Body != "" || e.BodyLarge || e.Preview != "" || e.Warm() {
+			t.Errorf("%d bytes, forgotten: %+v", size, e)
+		}
 	}
 }

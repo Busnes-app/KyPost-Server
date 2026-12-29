@@ -48,8 +48,10 @@ All code under `backend/internal/mailcache/`. Consumed by both `api/`
   whole.** `persistLocked` is the one place that keeps it: a text over `MaxText`, then the
   largest texts of all folders until they are within `MaxTexts` (counted as JSON,
   `EncodedSize`), become `Entry.BodyLarge` with their `Preview`; the message stays.
-  A subject, sender or address list over `maxField` is stored as a mark with its hash
-  (`long.go`); compare such fields only with `same` or `Entry.From`. `Sync` fills them again
+  A subject, sender, address list or a message's keywords together over `maxField` are stored
+  as a mark with their hash (`long.go`); compare them only with `same`, `sameKeywords` or
+  `Entry.From`. A new field of `Entry` whose length a sender or mail server decides needs the
+  same. `Sync` fills them again
   from the live list, so its rows are whole; other readers check `Entry.Shortened` first.
   Should the document still be over `maxDocument`, rows beyond the newest `keptRows` go, then
   the least recently used windows (`encodeLocked`); one window with `keptRows` always fits.
@@ -96,7 +98,9 @@ All code under `backend/internal/mailcache/`. Consumed by both `api/`
   to the caller's `since`, not `Rev` — an entry whose flags changed twice
   is still just "Updated" to a caller who saw it before either change.
 - `Entry.Body` is **only** ever written by `Store.Upsert` (the poller's warm
-  path). `Store.Sync` never sets or clears it — `imapadapter.ListOverviews`
+  path), which also takes it away when the message turns out to be encrypted, and cleared by
+  `Store.ForgetContent`: a list that finds another message under a UID forgets what was kept
+  of the earlier one's content, and the next list reads it as new. `Store.Sync` never sets or clears it — `imapadapter.ListOverviews`
   deliberately never fetches bodies, so `Sync` has nothing to write there;
   it only carries forward whatever `Body` (or `BodyLarge` and `Preview`) an entry already had.
 - **`PGPBodyOmitted` is the one empty `Body` that is warm** (a classified,
