@@ -813,8 +813,9 @@ JIT creation is refused while provisioning is pending. Webhooks retain desired
 state before attempting allocation outside the directory lock. A failed attempt
 returns the normal accepted-directory status with `mailboxStatus:pending`;
 the API worker retries retained subjects at startup and every minute. In multi-tenant
-mode a burst is acknowledged the same way after the first few events, and the worker is
-woken to drain it. Signed newer
+mode a burst is acknowledged the same way after the first few events; the process that
+took an event goes on with its set-up in the background, and the worker retries what that
+leaves unfinished. Signed newer
 revisions apply activity/roles before retention; storage retries leave local
 deactivation intact. Mailboxes get the [native limits](#mailbox-quotas); a
 reservation keeps its ledger limits, which `migrate-native` keeps current.

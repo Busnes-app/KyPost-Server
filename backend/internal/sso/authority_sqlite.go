@@ -55,7 +55,7 @@ func judgeStub(raw []byte, err error, stub map[string]any) (int, error) {
 	case errors.Is(err, os.ErrNotExist):
 		return fileAbsent, nil
 	case err != nil:
-		return 0, ErrNativeMigration
+		return 0, formatUnread(err)
 	case isStub(raw, stub):
 		return fileStub, nil
 	}
@@ -69,11 +69,20 @@ func detectAuthority(dir string) (authorityFormat, error) {
 	return format, err
 }
 
+// formatUnread is the refusal when the format couldn't be read. Only a temporary cause is
+// kept: any other, such as a missing file, could pass for a fresh install further up.
+func formatUnread(err error) error {
+	if Temporary(err) {
+		return fmt.Errorf("%w: %w", ErrNativeMigration, err)
+	}
+	return ErrNativeMigration
+}
+
 // detectAuthorityDocs also returns the documents it judged, the domain set's among them.
 func detectAuthorityDocs(dir string) (authorityFormat, *vol.PlatformSet, error) {
 	docs, err := vol.ReadPlatformSet(context.Background(), dir, legacyNativeDomainFile, nativeLifecycleFile, nativeProvisioningFile, NativeDomainsFile)
 	if err != nil {
-		return 0, nil, ErrNativeMigration
+		return 0, nil, formatUnread(err)
 	}
 	format, err := judgeAuthority(dir, docs)
 	return format, docs, err
@@ -87,7 +96,7 @@ func judgeAuthority(dir string, docs *vol.PlatformSet) (authorityFormat, error) 
 	}
 	db, err := authorityExists(filepath.Join(dir, NativeAuthorityFile))
 	if err != nil {
-		return 0, ErrNativeMigration
+		return 0, formatUnread(err)
 	}
 	raw, err = docs.Read(nativeLifecycleFile)
 	l, err := judgeStub(raw, err, lifecycleStubV3)

@@ -15,7 +15,7 @@ const REDIRECT = "https://mail.example.test/api/auth/oidc/callback";
 const seeds = new Map<string, { keyring_pk: string; seed: Uint8Array; expiresAt: number }>();
 let kekRecord: CachedKek | undefined;
 const memStore: KeyringStore = {
-  putSeed: async (r) => void seeds.set(r.keyring_pk, r),
+  putSeed: async (r) => { onSeed(); seeds.set(r.keyring_pk, r); },
   getSeed: async (pk) => seeds.get(pk),
   deleteSeed: async (pk) => void seeds.delete(pk),
   purgeSeeds: async (now) => { for (const [k, v] of seeds) if (v.expiresAt <= now) seeds.delete(k); },
@@ -38,13 +38,33 @@ let user: PGPBootstrap;
 let binding: Record<string, unknown> | null;
 let failPqc: boolean;
 let failClient: boolean;
+let onWrite: () => void;
+let beforePqc: () => void;
+let onLogin: () => void;
+let onSeed: () => void;
+let challenge: boolean;
+let onConfirm: (signal?: AbortSignal) => void;
 let refusal: Error | null;
+
+// The person's confirmation, without its dialog: onConfirm runs while that is open.
+vi.mock("../api/stepup", async (original) => ({
+  ...(await original<object>()),
+  withSSOStepUp: async (run: (h: Record<string, string>) => Promise<unknown>, _purpose?: string, scope?: { signal: AbortSignal }) => {
+    try {
+      return await run({});
+    } catch (e) {
+      if (!(e instanceof HttpError) || e.status !== 403) throw e;
+      onConfirm(scope?.signal);
+      return run({ "X-Kypost-Step-Up": "granted" });
+    }
+  },
+}));
 
 vi.mock("../api/client", async (original) => ({
   ...(await original<object>()),
   postJSON: vi.fn(async (path: string, body: Record<string, unknown>) => {
     calls.push({ path, body });
-    if (path === "/api/auth/oidc/login") return { authorizeUrl: `${ISSUER}/oauth/authorize?keyring_pk=${body.keyring_pk}` };
+    if (path === "/api/auth/oidc/login") { onLogin(); return { authorizeUrl: `${ISSUER}/oauth/authorize?keyring_pk=${body.keyring_pk}` }; }
     if (path === "/api/auth/sso/keyring-binding") {
       if (!binding) throw new HttpError("gone", 404, null);
       const b = binding;
@@ -52,6 +72,8 @@ vi.mock("../api/client", async (original) => ({
       return b;
     }
     if (path === "/api/pgp/identity/client") {
+      onWrite();
+      if (challenge) { challenge = false; throw new HttpError("confirm", 403, { error: "sso_step_up_required", challenge: "c" }); }
       if (failClient) throw new Error("network");
       const info = await wasmEngine.inspect(body.publicKey as string);
       user = { ...user, hasIdentity: true, protection: "client", fingerprint: info.fingerprint, publicKey: body.publicKey as string, wrappedPrivateKey: body.wrapped as string, pgpRevision: 1 };
@@ -67,6 +89,8 @@ vi.mock("../api/pgp", async (original) => ({
     return user;
   }),
   upgradePGPToPQC: vi.fn(async (input: Record<string, unknown>) => {
+    beforePqc();
+    if (!(input.isCurrent as () => boolean)()) throw new Error("session changed"); // as the real one, right before it sends
     calls.push({ path: "/api/pgp/identity/pqc", body: input });
     if (failPqc) throw new Error("network");
     user = { ...user, publicKeyV6: (input.publicKeyV6 as string | undefined) ?? user.publicKeyV6, wrappedPrivateKey: input.wrapped as string, keyring: input.keyring as never, pgpRevision: 2 };
@@ -79,7 +103,7 @@ const loc = { origin: "https://mail.example.test", pathname: "/read", search: ""
 
 beforeEach(() => {
   vi.resetModules();
-  calls = []; binding = null; failPqc = false; failClient = false; refusal = null; engine.fails = false;
+  calls = []; binding = null; failPqc = false; failClient = false; onWrite = () => {}; beforePqc = () => {}; onLogin = () => {}; onSeed = () => {}; challenge = false; onConfirm = () => {}; refusal = null; engine.fails = false;
   seeds.clear(); kekRecord = undefined; store.clear(); loc.hash = ""; loc.replace.mockClear();
   user = { hasIdentity: false, protection: "", fingerprint: "", keyId: "", publicKey: "", keySource: "", createdAt: "", wrappedPrivateKey: "", unlockRequired: false,
     canDecryptServerSide: false, migrationAvailable: false, signerKeys: [], suggestedUserIDs: ["member@example.test"], displayName: "Member", pgpRevision: 0 };
@@ -441,6 +465,103 @@ describe("hosted keyring", () => {
       expect(calls.some((c) => c.path === "/api/pgp/identity/client")).toBe(false);
       expect(loc.replace).toHaveBeenCalledTimes(1);
     } finally { vi.useRealTimers(); }
+  });
+
+  it("stops as soon as a sign-out begins, and goes on if the person comes back", async () => {
+    const { mod } = await handoff();
+    pendingMailbox();
+    timers();
+    try {
+      const run = mod.bringUpHostedKeyring(SCOPE);
+      await vi.waitFor(() => expect(mod.keyringStatus()).toEqual(waiting));
+      mod.stopHostedSetup();
+      readyMailbox();
+      await pass(3000);
+      vi.useRealTimers();
+      await run;
+      expect(mod.keyringStatus()).toMatchObject({ status: "retry" });
+      expect(calls.some((c) => c.path === "/api/pgp/identity/client")).toBe(false);
+      expect(loc.replace).toHaveBeenCalledTimes(1);
+      await mod.retryHostedSetup(SCOPE); // the key it had is still there
+      expect(mod.keyringStatus()).toEqual({ status: "ready" });
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("starts no new sign-in when a write fails after a sign-out began", async () => {
+    const { mod } = await handoff();
+    failClient = true;
+    onWrite = mod.stopHostedSetup;
+    await mod.bringUpHostedKeyring(SCOPE);
+    expect(loc.replace).toHaveBeenCalledTimes(1);
+    expect(mod.keyringStatus()).toMatchObject({ status: "retry" });
+  });
+
+  it("doesn't leave for a new sign-in when a sign-out begins while that starts", async () => {
+    const { mod } = await handoff();
+    failClient = true;
+    let logins = 0;
+    onLogin = () => { if (++logins) mod.stopHostedSetup(); };
+    await mod.bringUpHostedKeyring(SCOPE);
+    expect(logins).toBe(1);
+    expect(loc.replace).toHaveBeenCalledTimes(1); // the handoff's own
+    expect(mod.keyringStatus()).toMatchObject({ status: "retry" });
+  });
+
+  it("starts no sign-in, and keeps no seed, when a sign-out begins while its key is stored", async () => {
+    const { mod } = await handoff();
+    failClient = true;
+    onSeed = mod.stopHostedSetup;
+    calls = [];
+    await mod.bringUpHostedKeyring(SCOPE);
+    expect(calls.map((c) => c.path)).toEqual(["/api/auth/sso/keyring-binding", "/api/pgp/identity/client"]);
+    expect(seeds.size).toBe(0);
+    expect(store.get("kypost-keyring-restarted")).toBeUndefined(); // the one new sign-in is still there to use
+    expect(mod.keyringStatus()).toMatchObject({ status: "retry" });
+  });
+
+  it("writes no key when a sign-out begins while the confirmation is open", async () => {
+    const { mod } = await handoff();
+    failClient = true;
+    onWrite = mod.stopHostedSetup;
+    await mod.bringUpHostedKeyring(SCOPE); // leaves the first key owed
+    failClient = false;
+    onWrite = () => {};
+    challenge = true;
+    let closed: boolean | undefined;
+    onConfirm = (signal) => { mod.stopHostedSetup(); closed = signal?.aborted; };
+    calls = [];
+    await mod.retryHostedSetup(SCOPE);
+    expect(calls.map((c) => c.path)).toEqual(["/api/pgp/identity/client"]); // only the refused one
+    expect(user.hasIdentity).toBe(false);
+    expect(closed).toBe(true);
+    challenge = true;
+    onConfirm = () => {};
+    await mod.retryHostedSetup(SCOPE);
+    expect(mod.keyringStatus()).toEqual({ status: "ready" });
+  });
+
+  it("writes no second key when a sign-out begins during the set-up", async () => {
+    for (const when of ["first write", "second write"]) {
+      calls = [];
+      user = { ...user, hasIdentity: false, publicKeyV6: undefined, wrappedPrivateKey: "", pgpRevision: 0 };
+      const { mod } = await handoff();
+      if (when === "first write") onWrite = mod.stopHostedSetup;
+      else { onWrite = () => {}; beforePqc = mod.stopHostedSetup; }
+      const starts = loc.replace.mock.calls.length;
+      await mod.bringUpHostedKeyring(SCOPE);
+      expect(calls.filter((c) => c.path.startsWith("/api/pgp/")).map((c) => c.path), when).toEqual(["/api/pgp/identity/client"]);
+      expect(loc.replace, when).toHaveBeenCalledTimes(starts);
+      expect(mod.keyringStatus(), when).toMatchObject({ status: "retry" });
+      beforePqc = () => {};
+      await mod.retryHostedSetup(SCOPE); // back without a sign-out: what is owed is written
+      expect(mod.keyringStatus(), when).toEqual({ status: "ready" });
+      user = { ...user, keyring: { ...user.keyring!, addressSecret: undefined } };
+      calls = [];
+      beforePqc = mod.stopHostedSetup;
+      await expect(mod.addHostedAddressSecret(SCOPE), when).rejects.toThrow();
+      expect(calls, when).toEqual([]);
+      vi.resetModules();
+    }
   });
 
   it("restarts sign-in once when the first write itself fails, then stops on the retry screen", async () => {

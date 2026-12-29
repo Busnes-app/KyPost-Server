@@ -102,7 +102,9 @@ func (s *Server) ruleForwardGuard(w http.ResponseWriter, r *http.Request, consen
 				authority[id] = ingress.ForwardRedirectProof{Authority: stamp, Required: required[id]}
 				return nil
 			}); err != nil {
-				if required[id] || !errors.Is(err, ingress.ErrForwardDestination) && !errors.Is(err, sso.ErrNativeProvisioning) {
+				// Only a refusal leaves an old redirect without its authority; one that can't be
+				// checked now would lose it for good.
+				if required[id] || sso.Temporary(err) || !errors.Is(err, ingress.ErrForwardDestination) && !errors.Is(err, sso.ErrNativeProvisioning) {
 					return err
 				}
 			}
@@ -139,6 +141,8 @@ func writeRuleEditError(w http.ResponseWriter, err error, reason string) {
 	case errors.Is(err, errRuleProof):
 	case errors.Is(err, errRuleConsent):
 		http.Error(w, errRuleConsent.Error(), http.StatusConflict)
+	case sso.Temporary(err):
+		writeTryLater(w)
 	case errors.Is(err, ingress.ErrForwardDestination), errors.Is(err, sso.ErrNativeProvisioning):
 		http.Error(w, "verified forwarding destination unavailable", http.StatusNotFound)
 	default:

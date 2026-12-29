@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -127,7 +128,7 @@ func (s *Server) reconcileNativeSubjectHeld(ctx context.Context, issuer, subject
 			return err
 		}
 		if _, logged := s.releaseFloorLogged.LoadOrStore(issuer+"\x00"+subject, true); !logged {
-			s.logger.Info("native subject held below restore release floor; run a KyIdentity resync", "target", subject)
+			s.logger.Info("native subject held below restore release floor; run a KyIdentity resync")
 		}
 		return nil
 	}
@@ -300,7 +301,7 @@ func (s *Server) reconcileNativeAdminHeld(ctx context.Context, issuer, subject s
 			return err
 		}
 		if _, logged := s.releaseFloorLogged.LoadOrStore(issuer+"\x00"+subject, true); !logged {
-			s.logger.Info("native subject held below restore release floor; run a KyIdentity resync", "target", subject)
+			s.logger.Info("native subject held below restore release floor; run a KyIdentity resync")
 		}
 		return nil
 	}
@@ -325,7 +326,21 @@ var (
 
 func repairBackoffKey(issuer, subject string) string { return issuer + "\x00" + subject }
 
+// generatedID is an account's or an extra mailbox's: a lock is named after it, a path holds it.
+var generatedID = regexp.MustCompile(`(?:mbx-)?[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}`)
+
+// repairErrorText is a repair's error for the log, without what tells whose it is.
+func repairErrorText(err error, subject string) string {
+	return generatedID.ReplaceAllString(logging.WithoutAddresses(err.Error(), subject), "[id]")
+}
+
+// shouldBackoffRepair reports a refusal. A temporary error is none, even one that carries a
+// refusal too: that subject is asked again in the next pass, which only the minute or a new
+// directory event starts, so an outage makes no loop.
 func shouldBackoffRepair(err error) bool {
+	if sso.Temporary(err) {
+		return false
+	}
 	return errors.Is(err, sso.ErrNativeProvisioning) || errors.Is(err, tenancy.ErrNotServed)
 }
 
@@ -477,7 +492,7 @@ func (s *Server) repairPass(ctx context.Context, issuer string) {
 			rctx, sink := withRepairVersionSink(ctx)
 			// Whoever waits for an organisation on hold isn't failing: asked again next pass.
 			if err := s.reconcileNativeSubject(rctx, issuer, subject); err != nil && !errors.Is(err, sso.ErrOrgOnHold) {
-				s.logger.Error("native mailbox repair pending", "error", err.Error())
+				s.logger.Error("native mailbox repair pending", "error", repairErrorText(err, subject))
 				s.repairFailingSince.LoadOrStore(repairBackoffKey(issuer, subject), now)
 				if domainErr == nil && sink.ok && shouldBackoffRepair(err) {
 					s.recordRepairBackoff(issuer, subject, sink.ver, domainGen)

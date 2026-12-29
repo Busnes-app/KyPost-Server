@@ -27,6 +27,9 @@ func TestOnlyAnUnfinishedMailboxIsPending(t *testing.T) {
 		"switched off":         {func(p *pair) { p.a.DesiredActive = false }, ErrNativeProvisioning, false},
 		"inactive account":     {func(p *pair) { p.u.Active = false }, ErrNativeProvisioning, false},
 		"administrator":        {func(p *pair) { p.u.Role = users.RoleAdmin }, ErrNativeAdministrator, false},
+		"address refused":      {func(p *pair) { p.a.Status, p.a.Failure = "failed", "address_conflict" }, ErrNativeProvisioning, false},
+		"storage failed":       {func(p *pair) { p.a.Status, p.a.Failure = "failed", "storage_conflict_or_unavailable" }, ErrNativeMailboxPending, true},
+		"domain not verified":  {func(p *pair) { p.a.Status, p.a.Failure = "failed", "primary_domain_unavailable" }, ErrNativeMailboxPending, true},
 		"earlier mixed use":    {func(p *pair) { p.u.Role, p.a.LegacyMixedUse = users.RoleAdmin, true }, ErrNativeMailboxPending, true},
 	} {
 		p := pair{

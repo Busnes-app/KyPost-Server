@@ -70,6 +70,17 @@ describe("withSSOStepUp", () => {
     expect(document.querySelector("dialog")).toBeNull();
   });
 
+  it("closes the open confirmation and sends nothing more once stopped", async () => {
+    const run = vi.fn().mockRejectedValue(refusal());
+    const control = new AbortController();
+    const pending = withSSOStepUp(run, undefined, { headers: {}, signal: control.signal });
+    await vi.waitFor(() => expect(document.querySelector("dialog")).not.toBeNull());
+    control.abort();
+    await expect(pending).rejects.toThrow();
+    expect(document.querySelector("dialog")).toBeNull();
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
   it("proves the action in a detached popup and replays with the grant", async () => {
     const popup = fakePopup();
     let navigatedWithOpener: unknown = "unset";
