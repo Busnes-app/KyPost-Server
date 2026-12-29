@@ -8,13 +8,14 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"math"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
@@ -353,6 +354,12 @@ func (s *Store) resolveMany(ctx context.Context, bodies []storedBody, limit int6
 // pageBatchBytes bounds the bodies readAhead reads together.
 const pageBatchBytes = 8 << 20
 
+// errGrown is a body that was replaced by a larger one since its size was read.
+var errGrown = errors.New("mailbox message has grown since its size was read")
+
+// aloneSize stands for the size of a body that is read alone, however large it is.
+const aloneSize = 1 << 40
+
 // readAhead returns a reader of ids' bodies, asked for by index in ascending order with
 // the bytes the caller's budget has left. With object storage it reads up to four ahead at
 // once, so a page of bodies does not wait for one object after another, but never more than
@@ -361,18 +368,28 @@ const pageBatchBytes = 8 << 20
 // returns the bodies the rows hold. The shared layout reads the rows of those four in one
 // query, and no further ahead: a message moved or deleted meanwhile is then not found.
 // Today's layout without object storage reads one per call.
-func (s *Store) readAhead(ctx context.Context, folder string, ids []int64, limit int64) func(i int, room int64) ([]byte, error) {
+//
+// A body read together with others is never larger than its size said: one that was replaced by
+// a larger one since is read alone, when it is asked for. A caller that counted the bodies
+// itself gives their sizes, and gets errGrown for such a body.
+func (s *Store) readAhead(ctx context.Context, folder string, ids []int64, limit int64, sizes map[int64]int64) (read func(i int, room int64) ([]byte, error)) {
 	var ahead [maxUnanswered]bodyResult
-	var sizes map[int64]int64
+	given := sizes != nil
 	first, n, unanswered := 0, 0, 0
-	one := func(ctx context.Context, i int) ([]byte, error) { return s.rawWithin(ctx, folder, ids[i], limit) }
+	one := func(ctx context.Context, i int) ([]byte, error) {
+		counted := int64(math.MaxInt64)
+		if given || n > 1 {
+			counted = sizes[ids[i]]
+		}
+		return s.rawCounted(ctx, folder, ids[i], limit, counted)
+	}
 	// On the shared layout, the rows of the bodies read ahead.
 	var rows map[int64]storedBody
-	var tooLarge map[int64]bool
+	var refused map[int64]error
 	if s.shared != nil {
 		one = func(ctx context.Context, i int) ([]byte, error) {
-			if tooLarge[ids[i]] {
-				return nil, mailmsg.ErrMessageTooLarge
+			if err := refused[ids[i]]; err != nil {
+				return nil, err
 			}
 			b, ok := rows[ids[i]]
 			if !ok {
@@ -381,9 +398,9 @@ func (s *Store) readAhead(ctx context.Context, folder string, ids []int64, limit
 			return s.resolve(ctx, b, copyReadLimit(limit, b.copyID))
 		}
 	}
-	return func(i int, room int64) ([]byte, error) {
+	read = func(i int, room int64) ([]byte, error) {
 		if s.objects == nil && s.shared == nil {
-			return s.rawWithin(ctx, folder, ids[i], limit)
+			return one(ctx, i)
 		}
 		if sizes == nil && len(ids) > 1 {
 			var err error
@@ -402,18 +419,14 @@ func (s *Store) readAhead(ctx context.Context, folder string, ids []int64, limit
 				n++
 			}
 			if s.shared != nil {
+				counted := sizes
+				if !given && n == 1 {
+					counted = nil
+				}
 				var err error
-				if rows, tooLarge, err = s.bodyRowsShared(ctx, folder, ids[i:i+n], limit); err != nil {
+				if rows, refused, err = s.bodyRowsShared(ctx, folder, ids[i:i+n], limit, counted); err != nil {
 					first, n = 0, 0
 					return nil, err
-				}
-				// A body may have been replaced since its size was read: those that no longer
-				// fit are read on their own, when they are asked for.
-				total = rows[ids[i]].length()
-				for k := 1; k < n; k++ {
-					if total += rows[ids[i+k]].length(); total > min(room, pageBatchBytes) {
-						n = k
-					}
 				}
 			}
 			var wg sync.WaitGroup
@@ -422,16 +435,26 @@ func (s *Store) readAhead(ctx context.Context, folder string, ids []int64, limit
 			}
 			wg.Wait()
 			rows = nil
+			grown := slices.IndexFunc(ahead[:n], func(r bodyResult) bool { return errors.Is(r.err, errGrown) })
+			if grown >= 0 && !given {
+				sizes[ids[i+grown]] = aloneSize
+				clear(ahead[grown:])
+				n = grown
+			}
 			for _, r := range ahead[:n] {
 				if vol.NoAnswer(r.err) {
 					unanswered++
 				}
+			}
+			if n == 0 {
+				return read(i, room)
 			}
 		}
 		r := ahead[i-first]
 		ahead[i-first] = bodyResult{} // held once: the caller's budget counts it from here
 		return r.raw, r.err
 	}
+	return read
 }
 
 // bodySizes returns the stored size of each live message among ids in folder.
