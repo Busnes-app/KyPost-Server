@@ -184,7 +184,7 @@ func (s *Server) suggestedKeyUserIDsWhy(userID string) ([]string, string) {
 		case errors.Is(err, sso.ErrNativeMailDisabled):
 			s.logger.Error("native mailbox refused for key user IDs", "user_id", userID, "error", err.Error())
 			return out, mailboxUnavailable
-		case errors.Is(err, sso.ErrNativeProvisioning):
+		case mailboxBeingSetUp(err):
 			return out, mailboxPending
 		case err != nil:
 			s.logger.Error("failed to resolve native mailbox for key user IDs", "user_id", userID, "error", err.Error())
@@ -235,7 +235,7 @@ func (s *Server) accountAddresses(userID string) []string {
 	out := []string{}
 	if s.users != nil {
 		a, native, err := s.nativeMailAssignment(context.Background(), userID)
-		if errors.Is(err, sso.ErrNativeProvisioning) && !errors.Is(err, sso.ErrNativeUnavailable) {
+		if mailboxBeingSetUp(err) {
 			return out // still being set up: the page asks again until it is ready
 		}
 		if err != nil {

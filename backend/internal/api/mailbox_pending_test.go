@@ -18,11 +18,17 @@ func TestRequestsWhileTheMailboxIsBeingSetUp(t *testing.T) {
 	fx, _ := newOrgFixture(t)
 	srv := fx.srv
 	u := unacknowledged(t, srv, "new-person", orgA)
-	paths := []string{"/api/status", "/api/mailboxes", "/api/rules", "/api/notifications/native/devices"}
+	paths := []string{"/api/status", "/api/mailboxes", "/api/pgp/bootstrap", "/api/rules", "/api/notifications/native/devices"}
 	for _, path := range paths {
 		w := requestAs(srv, u.ID, http.MethodGet, path)
 		if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != mailboxRetryAfter || !strings.Contains(w.Body.String(), `"code":"mailbox_pending"`) {
 			t.Errorf("%s while the mailbox is set up: %d %s", path, w.Code, w.Body)
+		}
+	}
+	// A tab of somebody who was signed in before hears that first.
+	for _, path := range paths {
+		if w := requestAs(srv, u.ID, http.MethodGet, path+"?kypostUser=somebody-else"); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"sessionChanged":true`) {
+			t.Errorf("%s from another account's tab: %d %s", path, w.Code, w.Body)
 		}
 	}
 	srv.repairPass(t.Context(), srv.ssoStore.Load().IssuerURL)
@@ -47,6 +53,7 @@ func TestStoreOpenErrors(t *testing.T) {
 	}{
 		"being set up":  {fmt.Errorf("x: %w", sso.ErrNativeProvisioning), 503, mailboxRetryAfter, `"code":"mailbox_pending"`},
 		"not decidable": {fmt.Errorf("%w: %w", sso.ErrNativeProvisioning, sso.ErrNativeUnavailable), 503, "", `"code":"unavailable"`},
+		"switched off":  {sso.ErrNativeMailDisabled, 500, "", "failed to open user state"},
 		"locked":        {vol.ErrLockWait, 503, "5", "failed to open user state"},
 		"anything else": {errors.New("secret detail"), 500, "", "failed to open user state"},
 	} {

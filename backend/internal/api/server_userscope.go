@@ -777,7 +777,7 @@ func (s *Server) resolveMailAuthContext(r *http.Request) (AuthContext, error) {
 	}
 	if ok {
 		if _, _, err := s.nativeMailAssignment(r.Context(), ac.UserID); err != nil {
-			if errors.Is(err, sso.ErrNativeProvisioning) && !errors.Is(err, sso.ErrNativeUnavailable) {
+			if mailboxBeingSetUp(err) {
 				return ac, err // the session is good: a 401 would only reload the page, again and again
 			}
 			return ac, mailAdmissionError(err)

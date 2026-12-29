@@ -1590,7 +1590,11 @@ func (s *Server) withMailAuth(next http.HandlerFunc) http.HandlerFunc {
 			if s.refuseNativeAdministrator(w, r, ac.UserID, err) {
 				return
 			}
-			if errors.Is(err, sso.ErrNativeProvisioning) {
+			if mailboxBeingSetUp(err) {
+				// A tab of somebody signed in before must hear that first.
+				if refuseOtherSession(w, r, ac) {
+					return
+				}
 				writeOpenError(w, "mailbox", err)
 				return
 			}

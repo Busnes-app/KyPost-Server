@@ -38,6 +38,7 @@ let user: PGPBootstrap;
 let binding: Record<string, unknown> | null;
 let failPqc: boolean;
 let failClient: boolean;
+let refusal: Error | null;
 
 vi.mock("../api/client", async (original) => ({
   ...(await original<object>()),
@@ -61,7 +62,10 @@ vi.mock("../api/client", async (original) => ({
 }));
 vi.mock("../api/pgp", async (original) => ({
   ...(await original<object>()),
-  getPGPBootstrap: vi.fn(async () => user),
+  getPGPBootstrap: vi.fn(async () => {
+    if (refusal) throw refusal;
+    return user;
+  }),
   upgradePGPToPQC: vi.fn(async (input: Record<string, unknown>) => {
     calls.push({ path: "/api/pgp/identity/pqc", body: input });
     if (failPqc) throw new Error("network");
@@ -75,7 +79,7 @@ const loc = { origin: "https://mail.example.test", pathname: "/read", search: ""
 
 beforeEach(() => {
   vi.resetModules();
-  calls = []; binding = null; failPqc = false; failClient = false; engine.fails = false;
+  calls = []; binding = null; failPqc = false; failClient = false; refusal = null; engine.fails = false;
   seeds.clear(); kekRecord = undefined; store.clear(); loc.hash = ""; loc.replace.mockClear();
   user = { hasIdentity: false, protection: "", fingerprint: "", keyId: "", publicKey: "", keySource: "", createdAt: "", wrappedPrivateKey: "", unlockRequired: false,
     canDecryptServerSide: false, migrationAvailable: false, signerKeys: [], suggestedUserIDs: ["member@example.test"], displayName: "Member", pgpRevision: 0 };
@@ -320,8 +324,8 @@ describe("hosted keyring", () => {
   });
 
   // A mailbox still being set up, and the server's answers from then on.
-  function pendingMailbox() { user = { ...user, suggestedUserIDs: [], mailbox: "pending" }; }
-  function readyMailbox() { user = { ...user, suggestedUserIDs: ["member@example.test"], mailbox: "ready" }; }
+  function pendingMailbox() { refusal = new HttpError("not ready", 503, { code: "mailbox_pending" }); }
+  function readyMailbox() { refusal = null; user = { ...user, suggestedUserIDs: ["member@example.test"], mailbox: "ready" }; }
   const waiting = { status: "checking", waiting: true };
   const settle = () => new Promise((r) => setImmediate(r));
   const timers = () => vi.useFakeTimers({ toFake: ["setTimeout", "Date"] });
@@ -392,6 +396,32 @@ describe("hosted keyring", () => {
       await pass(3000);
       vi.useRealTimers();
       await vi.waitFor(() => expect(loc.replace).toHaveBeenCalledTimes(1));
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each([
+    ["the server stops answering", 15_000, () => { refusal = new Error("network"); }],
+    ["the mailbox never gets ready", 620_000, () => {}],
+  ])("stops waiting when %s, and goes on from the retry button", async (_name, ms, change) => {
+    const { mod } = await handoff();
+    pendingMailbox();
+    timers();
+    try {
+      const run = mod.bringUpHostedKeyring(SCOPE);
+      await vi.waitFor(() => expect(mod.keyringStatus()).toEqual(waiting));
+      change();
+      await pass(ms);
+      await run;
+      expect(mod.keyringStatus()).toEqual({ status: "retry", message: "Your mailbox is not ready yet. Try again in a few minutes." });
+      expect(loc.replace).toHaveBeenCalledTimes(1); // no second sign-in
+      pendingMailbox();
+      const again = mod.retryHostedSetup(SCOPE);
+      await vi.waitFor(() => expect(mod.keyringStatus()).toEqual(waiting));
+      readyMailbox();
+      await pass(3000);
+      vi.useRealTimers();
+      await again;
+      expect(loc.replace).toHaveBeenCalledTimes(2); // the write needs a new sign-in
     } finally { vi.useRealTimers(); }
   });
 

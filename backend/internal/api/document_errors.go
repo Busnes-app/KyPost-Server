@@ -24,13 +24,24 @@ func documentStatus(w http.ResponseWriter, err error, fallback int) int {
 
 const mailboxRetryAfter = "2"
 
+// mailboxBeingSetUp reports a refusal that ends by itself: not one that can't be decided right now,
+// and none that waiting never changes.
+func mailboxBeingSetUp(err error) bool {
+	for _, other := range []error{sso.ErrNativeUnavailable, sso.ErrNativeMailDisabled, sso.ErrNativeAdministrator, sso.ErrNativeMailboxUnknown} {
+		if errors.Is(err, other) {
+			return false
+		}
+	}
+	return errors.Is(err, sso.ErrNativeProvisioning)
+}
+
 // writeOpenError answers a person's store that could not be opened. While their mailbox is still
 // being set up, or cannot be checked right now, that is a 503 to ask again after.
 func writeOpenError(w http.ResponseWriter, store string, err error) {
 	switch {
 	case errors.Is(err, sso.ErrNativeUnavailable):
 		writeTryLater(w)
-	case errors.Is(err, sso.ErrNativeProvisioning):
+	case mailboxBeingSetUp(err):
 		w.Header().Set("Retry-After", mailboxRetryAfter)
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"code": "mailbox_pending", "error": "Your mailbox is not ready yet. Try again shortly."})
 	default:
