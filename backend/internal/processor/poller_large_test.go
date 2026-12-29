@@ -346,7 +346,7 @@ func TestTickGoesOnBehindBusyMessages(t *testing.T) {
 	if left, err = p.passMailbox(u, "", time.Now()); err != nil || left != passMore {
 		t.Fatalf("next pass: %v, %v", left, err)
 	}
-	if left, err = p.passMailbox(u, "", time.Now()); err != nil || !slices.Equal(labelled, larges) {
+	if _, err = p.passMailbox(u, "", time.Now()); err != nil || !slices.Equal(labelled, larges) {
 		t.Fatalf("next pass: labelled %v, want %v, %v", labelled, larges, err)
 	}
 	if n := cached(); n != len(larges) {
