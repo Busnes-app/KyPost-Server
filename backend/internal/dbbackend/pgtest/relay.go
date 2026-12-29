@@ -16,6 +16,7 @@ type Relay struct {
 	mu     sync.Mutex
 	frozen bool
 	thaw   chan struct{}
+	held   chan struct{} // closed with the first bytes the present freeze holds back
 	conns  []net.Conn
 }
 
@@ -60,14 +61,17 @@ func Target(t testing.TB, raw string) string {
 	return u.Host
 }
 
-// Freeze stops forwarding until Thaw.
-func (r *Relay) Freeze() {
+// Freeze stops forwarding until Thaw. The channel it returns is closed once the freeze holds
+// bytes back: from then on a query, or its answer, is on its way.
+func (r *Relay) Freeze() <-chan struct{} {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !r.frozen {
 		r.frozen = true
 		r.thaw = make(chan struct{})
+		r.held = make(chan struct{})
 	}
+	return r.held
 }
 
 // Thaw resumes forwarding.
@@ -91,9 +95,17 @@ func (r *Relay) Close() {
 	}
 }
 
+// gate is what bytes just read have to wait for.
 func (r *Relay) gate() <-chan struct{} {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.frozen {
+		select {
+		case <-r.held:
+		default:
+			close(r.held)
+		}
+	}
 	return r.thaw
 }
 

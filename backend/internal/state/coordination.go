@@ -233,7 +233,8 @@ func advisoryKey(space int) string {
 // pooling). Taking it is bounded by lockAcquireTimeout. While work runs the connection is
 // probed every lockProbeInterval; a probe that fails or does not answer within
 // lockProbeTimeout cancels work's context with ErrOwnershipLost. Release order: cancel, wait
-// for work, stop the probe, discard the connection. SQLite: a flock beside state.db.
+// for work, let a ping in flight end (within its own timeout), unlock, discard the
+// connection. SQLite: a flock beside state.db.
 func (s *Store) WithLock(ctx context.Context, name string, work func(context.Context) error) (bool, error) {
 	return s.withLock(ctx, name, lockProbeTimeout, 0, work)
 }
@@ -314,7 +315,8 @@ func (s *Store) tryLock(ctx context.Context, space int, name string) (*sql.Conn,
 // busy, if set, is held by a fence set waiting on conn: that tick is skipped. bound, if set, is
 // the longest from one ping that was answered to the end of the next one: an answer only
 // proves the lock at the time of its ping, so one that came late leaves the next less time.
-// proven is when the lock was asked for: it stands for the ping before the first.
+// proven is when the lock was asked for: it stands for the ping before the first. Once owned
+// ends no further ping starts, and one in flight has until its own deadline to answer.
 func probe(owned context.Context, conn *sql.Conn, cancel context.CancelCauseFunc, busy *sync.Mutex, timeout, bound time.Duration, proven time.Time) {
 	ticker := time.NewTicker(lockProbeInterval)
 	defer ticker.Stop()
@@ -324,6 +326,9 @@ func probe(owned context.Context, conn *sql.Conn, cancel context.CancelCauseFunc
 			return
 		case <-ticker.C:
 		}
+		if owned.Err() != nil { // both were ready: a release waits for one ping, never for another
+			return
+		}
 		if busy != nil && !busy.TryLock() {
 			continue
 		}
@@ -332,7 +337,10 @@ func probe(owned context.Context, conn *sql.Conn, cancel context.CancelCauseFunc
 		if last := proven.Add(bound); bound > 0 && last.Before(end) {
 			end = last
 		}
-		ping, stop := context.WithDeadline(owned, end)
+		// Not ended with owned: a cancelled ping closes conn, and the release that waits for this
+		// one could no longer unlock. The lock would then stay taken until PostgreSQL has reaped
+		// the session, and refuse the next taker after a clean release.
+		ping, stop := context.WithDeadline(context.WithoutCancel(owned), end)
 		res := make(chan error, 1)
 		go func() { res <- conn.PingContext(ping) }()
 		var err error
