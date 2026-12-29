@@ -108,6 +108,22 @@ func TestSharedMailboxReadsOnlySealedGrants(t *testing.T) {
 		}
 	}
 	setOrg(t, s.tenancy, orgA, "active", true, `{}`)
+	// A large message may have waited for its turn: who is no member any more gets nothing.
+	large := importRaw(strings.Repeat("large ", 300_000))
+	for _, member := range []bool{true, false} {
+		if !member {
+			set()
+		}
+		r := httptest.NewRequest(http.MethodGet, "/api/mail/pgp-payload?messageId="+url.QueryEscape(large), nil)
+		r.Pattern = "GET /api/mail/pgp-payload"
+		ac := AuthContext{UserID: fx.other.ID, OrgID: orgA}
+		w := httptest.NewRecorder()
+		s.serveSharedMailbox(w, r.WithContext(withAuthContext(r.Context(), ac)), a, ac)
+		if want := map[bool]int{true: http.StatusOK, false: http.StatusNotFound}[member]; w.Code != want {
+			t.Errorf("a large message, member %v: %d", member, w.Code)
+		}
+	}
+	set(fx.other.ID)
 	for _, path := range []string{"/api/inbox/actions", "/api/inbox/folders", "/api/mail/send", "/api/import", "/api/export"} {
 		body := `{"mailbox":"` + box + `","format":"mbox"}`
 		want := http.StatusNotFound

@@ -66,9 +66,9 @@ var errBody = errors.New("mailbox body failed its size or digest check")
 // included: that one message cannot be read now, the mailbox itself can.
 var errUnavailable = errors.New("mailbox body unavailable")
 
-// largeBody is a body whose read holds one of largeReads: at most four such reads run at
-// once in the process, so many people opening large mail together hold no more than about
-// 200 MiB in flight (each up to 25 MiB, sealed and opened).
+// Reading a body over largeBody holds one of largeReads: at most four such reads run at once
+// in the process, so many people opening large mail together hold no more than about 200 MiB
+// in flight (each up to 25 MiB, sealed and opened).
 const largeBody = 1 << 20
 
 var largeReads = make(chan struct{}, 4)
@@ -258,6 +258,9 @@ func (s *Store) readFirst(ctx context.Context, id int64) (context.Context, error
 		if b.size > StampedCopyLimit(s.limits.MessageBytes) {
 			continue // refused by its row
 		}
+		if err := s.admitOpening(ctx, b.size); err != nil {
+			return nil, err
+		}
 		if read[b.object], err = s.readObject(ctx, b.object, b.size, b.sum); err != nil {
 			return nil, err
 		}
@@ -304,16 +307,9 @@ func (s *Store) readObject(ctx context.Context, object string, size int64, sum [
 		}
 		return nil, fmt.Errorf("%w: the message changed meanwhile", errUnavailable)
 	}
-	if size >= largeBody {
-		select {
-		case largeReads <- struct{}{}:
-		default:
-			select {
-			case largeReads <- struct{}{}:
-				waitEnded(ctx)
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
+	if size > largeBody {
+		if err := largeTurn(ctx); err != nil {
+			return nil, err
 		}
 		defer func() { <-largeReads }()
 	}
@@ -375,7 +371,8 @@ const aloneSize = 1 << 40
 // Today's layout without object storage reads one per call.
 //
 // A body read together with others is never larger than its size said: one that was replaced by
-// a larger one since is read alone, when it is asked for. A caller that counted the bodies
+// a larger one since is read alone, when it is asked for. A marked request (opening.go) reads
+// each body over largeOpen alone too: it has memory for one of them. A caller that counted the bodies
 // itself gives their sizes, and gets errGrown for such a body.
 func (s *Store) readAhead(ctx context.Context, folder string, ids []int64, limit int64, sizes map[int64]int64) (read func(i int, room int64) ([]byte, error)) {
 	var ahead [maxUnanswered]bodyResult
@@ -393,6 +390,9 @@ func (s *Store) readAhead(ctx context.Context, folder string, ids []int64, limit
 	var refused map[int64]error
 	if s.shared != nil {
 		one = func(ctx context.Context, i int) ([]byte, error) {
+			if n == 1 && !given {
+				return s.rawShared(ctx, folder, ids[i], limit)
+			}
 			if err := refused[ids[i]]; err != nil {
 				return nil, err
 			}
@@ -405,9 +405,6 @@ func (s *Store) readAhead(ctx context.Context, folder string, ids []int64, limit
 	}
 	read = func(i int, room int64) ([]byte, error) {
 		if s.objects == nil && s.shared == nil {
-			if err := s.admitInline(ctx, folder, ids[i]); err != nil {
-				return nil, err
-			}
 			return one(ctx, i)
 		}
 		if sizes == nil && len(ids) > 1 {
@@ -422,17 +419,17 @@ func (s *Store) readAhead(ctx context.Context, folder string, ids []int64, limit
 			if most == 0 {
 				ctx, most = context.WithValue(ctx, bucketSilent{}, true), len(ahead)
 			}
-			for n < most && i+n < len(ids) && total+sizes[ids[i+n]] <= min(room, pageBatchBytes) {
+			alone := int64(math.MaxInt64)
+			if openRoom(ctx) < alone {
+				alone = largeOpen
+			}
+			for n < most && i+n < len(ids) && total+sizes[ids[i+n]] <= min(room, pageBatchBytes) && max(sizes[ids[i]], sizes[ids[i+n]]) <= alone {
 				total += sizes[ids[i+n]]
 				n++
 			}
-			if s.shared != nil {
-				counted := sizes
-				if !given && n == 1 {
-					counted = nil
-				}
+			if s.shared != nil && (given || n > 1) {
 				var err error
-				if rows, refused, err = s.bodyRowsShared(ctx, folder, ids[i:i+n], limit, counted); err != nil {
+				if rows, refused, err = s.bodyRowsShared(ctx, folder, ids[i:i+n], limit, sizes); err != nil {
 					first, n = 0, 0
 					return nil, err
 				}

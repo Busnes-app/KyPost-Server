@@ -26,8 +26,9 @@ func writeTextJSON(w http.ResponseWriter, status int, v map[string]any) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	out := io.Writer(w)
+	out, end := io.Writer(w), "}\n"
 	if gw, ok := w.(gzipWriter); ok {
+		end = "}" // as writeJSON
 		gw.Header().Set("Content-Encoding", "gzip")
 		zw := gzip.NewWriter(gw)
 		defer func() { _ = zw.Close() }()
@@ -68,5 +69,5 @@ func writeTextJSON(w http.ResponseWriter, status int, v map[string]any) {
 			return
 		}
 	}
-	put([]byte{'}'})
+	put([]byte(end))
 }

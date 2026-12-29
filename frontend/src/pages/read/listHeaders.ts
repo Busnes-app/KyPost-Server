@@ -1,5 +1,5 @@
 import { useEffect, useSyncExternalStore } from "react";
-import { getJSON, mailboxHeaders } from "../../api/client";
+import { HttpError, getJSON, mailboxHeaders } from "../../api/client";
 import { firstAddressFromText } from "../../lib/addressText";
 import { NAME_HEADER_MAX, displayName, senderName } from "./format";
 import { isUnlocked, onVaultChange } from "../../lib/keyVault";
@@ -38,8 +38,14 @@ let version = 0;
 const listeners = new Set<() => void>();
 let notifyTimer: ReturnType<typeof setTimeout> | undefined;
 
-type Job = { key: string; folder: string; box: string; messageId: string };
+type Job = { key: string; folder: string; box: string; messageId: string; retries?: number };
 let pending: Job[] = [];
+/** The rows on screen; one that waits in `retrying` is asked for again only while it is here. */
+let onScreen = new Set<string>();
+/** Rows a busy server refused (503), each asked for again after RETRY_MS, at most RETRIES times. */
+const retrying = new Map<string, ReturnType<typeof setTimeout>>();
+const RETRY_MS = 5000;
+const RETRIES = 6;
 /**
  * Jobs in flight, as generation + key, with the controller that cancels them.
  * A job outdated by forget() or no longer on screen is aborted and removed at
@@ -63,6 +69,7 @@ function notify() {
 function forget() {
   cache.clear();
   pending = [];
+  stopRetrying();
   generation++;
   abortRunning(() => true);
   notify();
@@ -217,6 +224,23 @@ function abortRunning(stale: (key: string) => boolean) {
   }
 }
 
+function stopRetrying() {
+  for (const timer of retrying.values()) clearTimeout(timer);
+  retrying.clear();
+}
+
+/** The row stays unknown, not failed: after the last try the next list asks for it again. */
+function retryLater(job: Job) {
+  const retries = (job.retries ?? 0) + 1;
+  if (retries > RETRIES || retrying.has(job.key)) return;
+  retrying.set(job.key, setTimeout(() => {
+    retrying.delete(job.key);
+    if (!onScreen.has(job.key)) return;
+    pending.push({ ...job, retries });
+    pump();
+  }, RETRY_MS));
+}
+
 function pump() {
   while (running.size < FETCHES && pending.length > 0) {
     const job = pending.shift()!;
@@ -253,9 +277,11 @@ async function run(job: Job, gen: number, signal: AbortSignal) {
     });
     decrypting = task.catch(() => {});
     await task;
-  } catch {
+  } catch (err) {
+    if (stale()) return;
+    if (err instanceof HttpError && err.status === 503) return retryLater(job);
     // The placeholder stays; reloading the page tries again.
-    if (!stale()) remember(job.key, null);
+    remember(job.key, null);
   }
 }
 
@@ -285,10 +311,12 @@ export function useListHeaders(account: string, box: string, folder: string, ite
     // A job for a row that left the list is aborted so the new rows get its slot.
     const keys = new Set(jobs.map((job) => job.key));
     abortRunning((key) => !keys.has(key));
-    pending = jobs.filter((job) => !cache.has(job.key));
+    onScreen = keys;
+    pending = jobs.filter((job) => !cache.has(job.key) && !retrying.has(job.key));
     pump();
     return () => {
       pending = [];
+      onScreen = new Set();
     };
     // signature names exactly the rows in `wanted`.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -307,6 +335,7 @@ export function useListHeaders(account: string, box: string, folder: string, ite
 export function resetListHeaders() {
   cache.clear();
   pending = [];
+  stopRetrying();
   abortRunning(() => true);
   decrypting = Promise.resolve();
   scope = undefined;

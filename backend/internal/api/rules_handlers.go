@@ -418,6 +418,9 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 			uids = append(uids, ov.UID)
 		}
 		headerLines, err = mailClient.FetchHeaderFields(r.Context(), mailbox, uids, names...)
+		if writeOpenBusy(w, err) {
+			return
+		}
 		if err != nil {
 			http.Error(w, "failed to fetch message headers", http.StatusBadGateway)
 			return
@@ -448,13 +451,18 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 
 	// The list doesn't say which messages are encrypted. Each is judged as a readable and as an
 	// encrypted one, and only those where that differs are read, in one call and before
-	// anything is applied. A rule about the body needs them all.
+	// anything is applied. A rule about the body needs them all. Only what the rules said of a
+	// message is kept, so its text is in memory no longer than its turn.
 	// ponytail: what doesn't fit into that call's byte limit stays unjudged; read in batches
 	// if that turns out to matter.
 	var uids []int
+	toRead := map[int]imapadapter.Overview{}
 	for _, ov := range overviews {
 		if r.Context().Err() != nil {
 			break // the reading below fails, or the run stops at its first message
+		}
+		if _, notice := imapadapter.SentMailNotice(mailClient, ov.Keywords); notice {
+			continue
 		}
 		if !needsBody {
 			in := input(ov)
@@ -466,22 +474,34 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		uids = append(uids, ov.UID)
+		toRead[ov.UID] = ov
 	}
-	var bodies map[int]imapadapter.MessageContent
+	judged := map[int]rules.Outcome{}
 	if len(uids) > 0 {
-		bodies, err = mailClient.GetMessageBodies(r.Context(), mailbox, uids)
+		reader := mailClient
+		if imapadapter.MailSourceIdentity(mailClient) == "imap" {
+			// Its own way of reading one after the other keeps the connection, which the
+			// poller waits for, until the last one is judged. Without that method: all at once.
+			reader = struct{ imapadapter.Client }{mailClient}
+		}
+		unread := false // a rule must not judge a body nobody read
+		err := imapadapter.EachBody(r.Context(), reader, mailbox, uids, func(uid int, content imapadapter.MessageContent) bool {
+			if unread = content.Unavailable && !content.Lost; unread || r.Context().Err() != nil {
+				return false
+			}
+			in := input(toRead[uid])
+			in.Body = content.Body
+			in.Encrypted = content.Lost || content.TooLarge || content.ParseError || content.PGPEncrypted || content.PGPEncryptedPayload != ""
+			judged[uid] = rules.Evaluate(r.Context(), in, activeRules)
+			mailOpened(r.Context(), 0)
+			return true
+		})
 		if writeOpenBusy(w, err) {
 			return
 		}
-		if err != nil {
+		if err != nil || unread {
 			http.Error(w, "failed to fetch message bodies", http.StatusBadGateway)
 			return
-		}
-		for _, c := range bodies {
-			if c.Unavailable && !c.Lost { // a rule must not judge a body nobody read
-				http.Error(w, "failed to fetch message bodies", http.StatusBadGateway)
-				return
-			}
 		}
 	}
 
@@ -502,13 +522,14 @@ func (s *Server) handleRulesRun(w http.ResponseWriter, r *http.Request) {
 			continue // no rule sorts it on arrival either
 		}
 		in := input(ov)
-		content, read := bodies[ov.UID]
-		in.Body = content.Body
-		// Only what was read is judged by its content. For what nobody asked to read, both
-		// answers were the same.
-		in.Encrypted = !read || content.Lost || content.TooLarge || content.ParseError || content.PGPEncrypted || content.PGPEncryptedPayload != ""
-		outcome := rules.Evaluate(r.Context(), in, activeRules)
-		if outcome.Unjudged && (slices.Contains(uids, ov.UID) || ov.Subject == pgpmail.OuterPlaceholderSubject) {
+		outcome, read := judged[ov.UID]
+		if !read {
+			// Only what was read is judged by its content. For what nobody asked to read, both
+			// answers were the same.
+			in.Encrypted = true
+			outcome = rules.Evaluate(r.Context(), in, activeRules)
+		}
+		if _, asked := toRead[ov.UID]; outcome.Unjudged && (asked || ov.Subject == pgpmail.OuterPlaceholderSubject) {
 			result.Unjudged++
 		}
 		if len(outcome.Matched) == 0 {

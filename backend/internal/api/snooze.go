@@ -43,7 +43,9 @@ func snoozeMessage(ctx context.Context, c imapadapter.Client, store *state.Store
 	if err != nil {
 		return errors.New("invalid message id")
 	}
-	messageID, err := imapadapter.MessageIDOf(ctx, c, mailbox, uid)
+	opening, done := openingMail(ctx)
+	messageID, err := imapadapter.MessageIDOf(opening, c, mailbox, uid)
+	done()
 	if err != nil {
 		return err
 	}
@@ -88,6 +90,9 @@ func (s *Server) handleSnoozes(w http.ResponseWriter, r *http.Request) {
 	out := []snoozed{}
 	if len(rows) > 0 {
 		refs, _, err := imapadapter.MessageIDRefs(r.Context(), mailClient, imapadapter.SnoozedFolder, state.MaxSnoozes)
+		if writeOpenBusy(w, err) {
+			return
+		}
 		if err != nil {
 			http.Error(w, "failed to fetch snoozed mail", http.StatusBadGateway)
 			return

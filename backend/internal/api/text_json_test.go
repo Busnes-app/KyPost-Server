@@ -49,7 +49,7 @@ func TestTextAnswerInPieces(t *testing.T) {
 			if err != nil || w.Code != http.StatusAccepted {
 				t.Fatal(name, w.Code, err)
 			}
-			return w.Header(), strings.TrimSpace(string(got)), w.most
+			return w.Header(), string(got), w.most
 		}
 		for _, encoding := range []string{"", "gzip"} {
 			whole, want, _ := write(func(w http.ResponseWriter, status int, v map[string]any) { writeJSON(w, status, v) }, encoding)

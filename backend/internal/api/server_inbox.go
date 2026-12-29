@@ -926,6 +926,7 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 		warmEntries := make([]mailcache.Entry, 0, len(needBodies))
 		kept := 0
 		reading, done := listingMail(ctx)
+		defer done()
 		err := imapadapter.EachBody(reading, mailClient, mailbox, needBodies, func(uid int, c imapadapter.MessageContent) bool {
 			c = s.classifyContent(userID, senderByUID[uid], c)
 			e := &result.New[cold[uid]]

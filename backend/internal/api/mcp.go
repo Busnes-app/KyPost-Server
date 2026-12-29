@@ -531,6 +531,8 @@ func encryptedContentType(value string) bool {
 // and a listing never pulls more than maxListedWalk per message.
 func encryptedMessages(ctx context.Context, client imapadapter.Client, folder string, overviews []imapadapter.Overview) (map[string]bool, error) {
 	out := map[string]bool{}
+	reading, done := listingMail(ctx) // a large one there is no memory for counts as encrypted too
+	defer done()
 	for _, ov := range overviews {
 		uid, err := strconv.Atoi(ov.MessageID)
 		if err != nil || ov.Size <= 0 || ov.Size > maxListedWalk {
@@ -538,7 +540,7 @@ func encryptedMessages(ctx context.Context, client imapadapter.Client, folder st
 			out[ov.MessageID] = true
 			continue
 		}
-		raw, err := client.FetchRawMessage(ctx, folder, uid)
+		raw, err := client.FetchRawMessage(reading, folder, uid)
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -756,6 +758,9 @@ func readForAgent(ctx context.Context, client imapadapter.Client, folder string,
 		return messageOf(client, folder, ov, true), nil
 	}
 	contents, err := client.GetMessageBodies(ctx, folder, []int{uid})
+	if errors.Is(err, imapadapter.ErrOpenBusy) {
+		return mcpMessage{}, err
+	}
 	if err != nil {
 		return mcpMessage{}, errors.New(msgMailUnavailable)
 	}
@@ -774,7 +779,9 @@ func readForAgent(ctx context.Context, client imapadapter.Client, folder string,
 	}
 	var attachments []imapadapter.AttachmentInfo
 	if c.HasAttachments {
-		if attachments, err = client.ListAttachments(ctx, folder, uid); err != nil {
+		if attachments, err = client.ListAttachments(ctx, folder, uid); errors.Is(err, imapadapter.ErrOpenBusy) {
+			return mcpMessage{}, err
+		} else if err != nil {
 			return mcpMessage{}, errors.New(msgMailUnavailable)
 		}
 	}
@@ -995,7 +1002,13 @@ func (t mcpTools) readThread(ctx context.Context, _ *mcp.CallToolRequest, in rea
 		return nil, threadOut{}, err
 	}
 	fields := []string{"Message-ID", "In-Reply-To", "References", "Subject"}
-	lines, err := client.FetchHeaderFields(ctx, folder, []int{uid}, fields...)
+	reading, done := openingMail(ctx)
+	defer done()
+	lines, err := client.FetchHeaderFields(reading, folder, []int{uid}, fields...)
+	mailOpened(reading, 0)
+	if errors.Is(err, imapadapter.ErrOpenBusy) {
+		return nil, threadOut{}, err
+	}
 	if err != nil {
 		return nil, threadOut{}, errors.New(msgMailUnavailable)
 	}
@@ -1047,7 +1060,11 @@ func (t mcpTools) readThread(ctx context.Context, _ *mcp.CallToolRequest, in rea
 			if len(uids) == 0 {
 				continue
 			}
-			heads, err := client.FetchHeaderFields(ctx, f, uids, fields[:3]...)
+			heads, err := client.FetchHeaderFields(reading, f, uids, fields[:3]...)
+			mailOpened(reading, 0)
+			if errors.Is(err, imapadapter.ErrOpenBusy) {
+				return nil, threadOut{}, err
+			}
 			if err != nil {
 				return nil, threadOut{}, errors.New(msgMailUnavailable)
 			}

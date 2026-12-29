@@ -81,6 +81,9 @@ func (c *Client) GetRawMessage(ctx context.Context, folder string, uid int) ([]b
 		return nil, imapadapter.ErrMessageNotFound
 	}
 	raw, err := c.store.Raw(ctx, folder, int64(uid))
+	if denied := c.accessAfterWait(ctx); denied != nil {
+		return nil, denied
+	}
 	if errors.Is(err, ErrNotFound) {
 		return nil, imapadapter.ErrMessageNotFound
 	}
@@ -112,6 +115,9 @@ func (c *Client) beforeReplacement(ctx context.Context, folder string, id int64,
 		return ctx, nil, nil, nil, err
 	}
 	raw, err := s.Raw(first, folder, id)
+	if denied := c.accessAfterWait(ctx); denied != nil {
+		return ctx, nil, nil, nil, denied
+	}
 	if errors.Is(err, ErrNotFound) {
 		err = imapadapter.ErrMessageNotFound
 	}
@@ -165,10 +171,11 @@ func (c *Client) replaceRawCAS(ctx context.Context, folder string, uid int, expe
 	var oldRaw []byte
 	var oldSize int64
 	var digest string
+	room := openRoom(ctx) // for what the request has read already; a transaction doesn't wait for more
 	err = tx.QueryRowContext(
 		ctx,
 		"SELECT CASE WHEN length(raw)<=? THEN raw ELSE NULL END, length(raw), digest FROM messages WHERE folder=? AND id=? AND raw IS NOT NULL",
-		c.store.limits.MessageBytes, folder, int64(uid),
+		min(c.store.limits.MessageBytes, room), folder, int64(uid),
 	).Scan(&oldRaw, &oldSize, &digest)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, imapadapter.ErrMessageNotFound
@@ -178,6 +185,9 @@ func (c *Client) replaceRawCAS(ctx context.Context, folder string, uid int, expe
 	}
 	if oldSize > c.store.limits.MessageBytes {
 		return 0, mailmsg.ErrMessageTooLarge
+	}
+	if oldSize > room {
+		return 0, imapadapter.ErrOpenBusy
 	}
 	inRow := len(oldRaw) > 0
 	if oldRaw, err = c.store.body(ctx, tx, int64(uid), oldRaw, c.store.limits.MessageBytes); err != nil {

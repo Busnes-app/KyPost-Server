@@ -49,6 +49,8 @@ func (s *Server) flagTaskUser(userID string) *users.User {
 
 // flagSubject reads a message's Subject for its task: decoded, one line, at most 255 bytes.
 func flagSubject(ctx context.Context, c imapadapter.Client, folder string, uid int) string {
+	ctx, done := openingMail(ctx)
+	defer done()
 	lines, err := c.FetchHeaderFields(ctx, folder, []int{uid}, "Subject")
 	if err != nil {
 		return ""
@@ -177,7 +179,12 @@ func (s *Server) handleFlagRef(w http.ResponseWriter, r *http.Request) {
 		gone()
 		return
 	}
-	lines, err := c.FetchHeaderFields(r.Context(), f.Folder, []int{uid}, "Subject")
+	ctx, done := openingMail(r.Context())
+	defer done()
+	lines, err := c.FetchHeaderFields(ctx, f.Folder, []int{uid}, "Subject")
+	if writeOpenBusy(w, err) {
+		return
+	}
 	if err != nil {
 		http.Error(w, "mailbox unavailable", http.StatusBadGateway)
 		return

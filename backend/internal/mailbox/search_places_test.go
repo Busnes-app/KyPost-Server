@@ -168,7 +168,12 @@ func TestSearchAsksForAccessAfterItsWait(t *testing.T) {
 		go func() { // the next in line, for all of it
 			must(t, searchBytes.Acquire(context.Background(), searchBytesMax))
 			ended.Store(true)
-			searchBytes.Release(searchBytesMax)
+			searchBytes.Release(1)
+			for searchBytes.TryAcquire(1) { // until the search is in line for its next text
+				searchBytes.Release(1)
+				time.Sleep(time.Millisecond)
+			}
+			searchBytes.Release(searchBytesMax - 1)
 		}()
 		for searchBytes.TryAcquire(1) {
 			searchBytes.Release(1)

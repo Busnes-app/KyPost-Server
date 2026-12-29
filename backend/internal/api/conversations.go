@@ -283,6 +283,9 @@ func (s *Server) handleInboxConversations(w http.ResponseWriter, r *http.Request
 		writeMailboxError(w, err)
 		return
 	}
+	if writeOpenBusy(w, err) {
+		return
+	}
 	if err != nil {
 		http.Error(w, "failed to fetch inbox", http.StatusBadGateway)
 		return
@@ -293,6 +296,9 @@ func (s *Server) handleInboxConversations(w http.ResponseWriter, r *http.Request
 	}
 	for _, sent := range sentFoldersBesides(ctx, client, folder) {
 		more, err := listThreadMembers(ctx, client, ver, sent, limit)
+		if writeOpenBusy(w, err) {
+			return
+		}
 		if err != nil && ver >= 0 {
 			// The shared layout lists an absent folder as empty, so an error
 			// here is a database or storage failure, never "no Sent folder":

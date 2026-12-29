@@ -14,7 +14,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"net/mail"
 	"slices"
 	"sort"
@@ -599,7 +598,7 @@ type storedBody struct {
 	copyID string
 }
 
-const sharedBodySelect = `SELECT m.id, m.copy_id, m.size_bytes, b.raw, o.object, o.size, o.sha256
+const sharedBodySelect = `SELECT m.id, m.copy_id, m.size_bytes, CASE WHEN m.size_bytes <= $5::bigint THEN b.raw END, o.object, o.size, o.sha256
  FROM kypost_mail.messages AS m
  LEFT JOIN kypost_mail.message_bodies AS b ON b.org_id = m.org_id AND b.mailbox_id = m.mailbox_id AND b.message_id = m.id AND b.mailbox_id = $2
  LEFT JOIN kypost_mail.bodies AS o ON o.org_id = m.org_id AND o.mailbox_id = m.mailbox_id AND o.message_id = m.id`
@@ -618,8 +617,10 @@ func (s *Store) resolve(ctx context.Context, b storedBody, limit int64) ([]byte,
 	if b.size > limit {
 		return nil, mailmsg.ErrMessageTooLarge
 	}
-	if err := s.admitOpening(ctx, b.size); err != nil {
-		return nil, err
+	if ctx.Value(readBefore{}) == nil { // else in memory already, and maybe in a transaction, which waits for nothing
+		if err := s.admitOpening(ctx, b.size); err != nil {
+			return nil, err
+		}
 	}
 	return s.readObject(ctx, b.object, b.size, b.sum)
 }
@@ -649,10 +650,10 @@ func (s *Store) rawShared(ctx context.Context, folder string, id, limit int64) (
 	return s.resolve(ctx, b, copyReadLimit(limit, b.copyID))
 }
 
-// bodyWithin selects a body whose bytes leave the database only within the limits $1 and $2;
-// bodiesCounted selects several, each only up to its own size in $7 as well.
+// bodyWithin selects a body whose bytes leave the database only within the limits $1, $2 and
+// $7; bodiesCounted selects several, each only up to its own size in $7.
 const (
-	bodyWithin    = bodyUpTo + bodyFrom + ` AND m.id = $6`
+	bodyWithin    = bodyUpTo + ` AND m.size_bytes <= $7::bigint` + bodyFrom + ` AND m.id = $6`
 	bodiesCounted = bodyUpTo + ` AND m.size_bytes <= ($7::bigint[])[array_position($6::bigint[], m.id)]` + bodyFrom + ` AND m.id = ANY ($6)`
 
 	bodyUpTo = `SELECT m.id, m.copy_id, m.size_bytes,
@@ -666,14 +667,12 @@ const (
 
 // bodyRowsShared reads the rows of the live messages among ids in one query: the bodies the
 // rows hold, and where the others are. refused has those over limit (mailmsg.ErrMessageTooLarge)
-// and, if sizes were counted, those that are larger by now (errGrown).
+// and those that are larger by now than counted says (errGrown).
 func (s *Store) bodyRowsShared(ctx context.Context, folder string, ids []int64, limit int64, counted map[int64]int64) (rows map[int64]storedBody, refused map[int64]error, err error) {
 	rows, refused = make(map[int64]storedBody, len(ids)), map[int64]error{}
 	sizes := make([]int64, len(ids))
 	for i, id := range ids {
-		if sizes[i] = math.MaxInt64; counted != nil {
-			sizes[i] = counted[id]
-		}
+		sizes[i] = counted[id]
 	}
 	err = s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
 		found, err := tx.Query(ctx, bodiesCounted, limit, StampedCopyLimit(limit), s.org(), s.mbx(), folder, ids, sizes)
@@ -689,7 +688,7 @@ func (s *Store) bodyRowsShared(ctx context.Context, folder string, ids []int64, 
 			switch {
 			case size > copyReadLimit(limit, b.copyID):
 				refused[b.id] = mailmsg.ErrMessageTooLarge
-			case counted != nil && max(size, b.size) > counted[b.id]:
+			case max(size, b.size) > counted[b.id]:
 				refused[b.id] = errGrown
 			default:
 				rows[b.id] = b
@@ -700,22 +699,37 @@ func (s *Store) bodyRowsShared(ctx context.Context, folder string, ids []int64, 
 	return rows, refused, err
 }
 
-// bodyRowShared is rawShared's row read: where the body is, not its bytes.
+// bodyRowShared is rawShared's row read: where the body is, and its bytes when the row has them.
 func (s *Store) bodyRowShared(ctx context.Context, folder string, id, limit int64) (storedBody, error) {
-	var b storedBody
-	err := s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) error {
+	return s.bodyRowAdmitted(ctx, bodyWithin, limit, limit, StampedCopyLimit(limit), s.org(), s.mbx(), folder, id)
+}
+
+// bodyRowAdmitted reads one body row with query, whose parameter after args is the most bytes
+// it may return: a large body in the row is read again once there is memory for it, so what
+// query asks for beside the body holds after the wait.
+func (s *Store) bodyRowAdmitted(ctx context.Context, query string, limit int64, args ...any) (storedBody, error) {
+	for room := openRoom(ctx); ; {
+		var b storedBody
 		var size int64
-		var err error
-		b, size, err = scanBody(tx.QueryRow(ctx, bodyWithin, limit, StampedCopyLimit(limit), s.org(), s.mbx(), folder, id))
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrNotFound
+		err := s.readOne(ctx, func(ctx context.Context, tx dbbackend.Reader) (err error) {
+			b, size, err = scanBody(tx.QueryRow(ctx, query, append(slices.Clone(args), room)...))
+			return err
+		})
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			return storedBody{}, ErrNotFound
+		case err != nil:
+			return storedBody{}, err
+		case size > copyReadLimit(limit, b.copyID):
+			return b, mailmsg.ErrMessageTooLarge
+		case b.object != "" || size <= room:
+			return b, nil
 		}
-		if err == nil && size > copyReadLimit(limit, b.copyID) {
-			return mailmsg.ErrMessageTooLarge
+		if err := s.admitOpening(ctx, size); err != nil {
+			return storedBody{}, err
 		}
-		return err
-	})
-	return b, err
+		room = size
+	}
 }
 
 // rawManyShared reads the live messages among ids in folder in one query,

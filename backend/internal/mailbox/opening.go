@@ -3,6 +3,7 @@ package mailbox
 import (
 	"context"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -50,8 +51,11 @@ type opening struct {
 	key     Owner
 	account *accountOpen
 	held    int64
+	largest int64       // the largest message that is held for
 	huge    int64       // what of held is taken from hugeBytes too
-	waited  atomic.Bool // a wait has ended since waitedToOpen was asked last
+	until   time.Time   // when the wait for the message being opened ends
+	closed  bool        // done was called: nothing would give back what is taken now
+	waited  atomic.Bool // a wait has ended since WaitedToOpen was asked last
 }
 
 // Opening marks ctx as a request that opens a message, so that a large one is read only when
@@ -77,17 +81,18 @@ func Opened(ctx context.Context, n int) {
 		o.mu.Lock()
 		defer o.mu.Unlock()
 		o.keep(int64(n))
+		o.largest = 0
 	}
 }
 
-// waitedToOpen reports whether a wait of ctx's request, for memory or for its turn to read a
-// large body, has ended since this was asked last.
-func waitedToOpen(ctx context.Context) bool {
+// WaitedToOpen reports whether a wait of ctx's request, for memory or for its turn to read a
+// large body, has ended since this was asked last: whoever asked may have lost access by then.
+func WaitedToOpen(ctx context.Context) bool {
 	o, ok := ctx.Value(openingKey{}).(*opening)
 	return ok && o.waited.Swap(false)
 }
 
-// waitEnded notes for waitedToOpen that ctx's request has just waited.
+// waitEnded notes for WaitedToOpen that ctx's request has just waited.
 func waitEnded(ctx context.Context) {
 	if o, ok := ctx.Value(openingKey{}).(*opening); ok {
 		o.waited.Store(true)
@@ -121,6 +126,7 @@ func (o *opening) keep(n int64) {
 func (o *opening) done() {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	o.closed = true
 	o.keep(0)
 	if o.account == nil {
 		return
@@ -133,6 +139,58 @@ func (o *opening) done() {
 	o.account = nil
 }
 
+// busy is what a request hears when the wait is over.
+func (o *opening) busy() error {
+	if o.list {
+		return fmt.Errorf("%w: %w", errUnavailable, imapadapter.ErrOpenBusy)
+	}
+	return imapadapter.ErrOpenBusy
+}
+
+// openRoom is the largest body that ctx's request may read before it asks admitOpening. The
+// statement that reads a body compares it with this, so one that has grown since its size was
+// read stays in the database too.
+func openRoom(ctx context.Context) int64 {
+	if o, ok := ctx.Value(openingKey{}).(*opening); ok {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		return max(largeOpen, o.largest)
+	}
+	return math.MaxInt64
+}
+
+// largeTurn takes one of largeReads. A marked request waits for it no longer than for the
+// memory of the same message; a list, no longer than openWait for all its messages.
+func largeTurn(ctx context.Context) error {
+	select {
+	case largeReads <- struct{}{}:
+		return nil
+	default:
+	}
+	var over <-chan time.Time
+	o, ok := ctx.Value(openingKey{}).(*opening)
+	if ok {
+		o.mu.Lock()
+		if o.until.IsZero() {
+			o.until = time.Now().Add(openWait)
+		}
+		left := time.Until(o.until)
+		o.mu.Unlock()
+		timer := time.NewTimer(left)
+		defer timer.Stop()
+		over = timer.C
+	}
+	select {
+	case largeReads <- struct{}{}:
+		waitEnded(ctx)
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-over:
+		return o.busy()
+	}
+}
+
 // admitOpening waits up to openWait for the memory a message of size bytes takes, when ctx is
 // an Opening. One that waits for its account holds none of the server's.
 func (s *Store) admitOpening(request context.Context, size int64) error {
@@ -143,8 +201,15 @@ func (s *Store) admitOpening(request context.Context, size int64) error {
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	if o.closed {
+		return o.busy()
+	}
+	if !o.list || o.until.IsZero() {
+		o.until = time.Now().Add(openWait)
+	}
 	more := min(size*openCost, accountOpenMax) - o.held
 	if more <= 0 {
+		o.largest = max(o.largest, size)
 		return nil
 	}
 	if o.account == nil {
@@ -162,7 +227,7 @@ func (s *Store) admitOpening(request context.Context, size int64) error {
 		takes = []take{takes[0], {hugeBytes, o.held + more - o.huge}, takes[1]}
 	}
 	if !o.list {
-		wait, cancel := context.WithTimeout(ctx, openWait)
+		wait, cancel := context.WithDeadline(ctx, o.until)
 		defer cancel()
 		ctx = wait
 	}
@@ -180,15 +245,13 @@ func (s *Store) admitOpening(request context.Context, size int64) error {
 		for _, t := range takes[:i] {
 			t.from.Release(t.n)
 		}
-		switch {
-		case o.list:
-			return fmt.Errorf("%w: %w", errUnavailable, imapadapter.ErrOpenBusy)
-		case request.Err() != nil:
+		if !o.list && request.Err() != nil {
 			return request.Err()
 		}
-		return imapadapter.ErrOpenBusy
+		return o.busy()
 	}
 	o.held += more
+	o.largest = max(o.largest, size)
 	if size > hugeOpen {
 		o.huge = o.held
 	}
@@ -199,17 +262,4 @@ func (s *Store) admitOpening(request context.Context, size int64) error {
 type take struct {
 	from *semaphore.Weighted
 	n    int64
-}
-
-// admitInline is admitOpening for a store that keeps bodies in their rows, where reading the
-// row is reading the message: it asks for the size first.
-func (s *Store) admitInline(ctx context.Context, folder string, id int64) error {
-	if _, ok := ctx.Value(openingKey{}).(*opening); !ok || s.objects != nil {
-		return nil
-	}
-	sizes, err := s.bodySizes(ctx, folder, []int64{id})
-	if err != nil {
-		return err
-	}
-	return s.admitOpening(ctx, sizes[id])
 }

@@ -606,6 +606,9 @@ func replyThreading(ctx context.Context, mailClient imapadapter.Client, referenc
 		}
 	}
 	lines, err := mailClient.FetchHeaderFields(ctx, mailbox, []int{uid}, "Message-ID", "References", "In-Reply-To")
+	if errors.Is(err, imapadapter.ErrOpenBusy) {
+		return "", nil, http.StatusServiceUnavailable, "the message being replied to is very large and the server is busy; nothing was sent, try again shortly"
+	}
 	if err != nil {
 		return "", nil, http.StatusBadGateway, "could not read the message being replied to; nothing was sent"
 	}
@@ -631,8 +634,13 @@ func (s *Server) replyThreadingFor(w http.ResponseWriter, r *http.Request, refer
 		http.Error(w, "could not open the mailbox holding the message being replied to", http.StatusServiceUnavailable)
 		return "", nil, false
 	}
-	inReplyTo, references, status, msg := replyThreading(r.Context(), mailClient, reference, mailbox)
+	ctx, done := openingMail(r.Context())
+	defer done()
+	inReplyTo, references, status, msg := replyThreading(ctx, mailClient, reference, mailbox)
 	if status != 0 {
+		if status == http.StatusServiceUnavailable {
+			w.Header().Set("Retry-After", openRetryAfter)
+		}
 		http.Error(w, msg, status)
 		return "", nil, false
 	}

@@ -25,6 +25,23 @@ func openingsLeft() bool {
 	return len(accountOpens) != 0
 }
 
+// WhileOpeningWaits takes all the memory for large messages, and gives it back once an opening
+// stands in line for it and then has run.
+func WhileOpeningWaits(t *testing.T, then func()) {
+	t.Helper()
+	must(t, openBytes.Acquire(t.Context(), openBytesMax))
+	go func() {
+		for openBytes.TryAcquire(0) { // until the opening is in line
+			time.Sleep(time.Millisecond)
+		}
+		then()
+		openBytes.Release(openBytesMax)
+	}()
+}
+
+// OpeningHolds is the memory ctx's opening has now.
+func OpeningHolds(ctx context.Context) int64 { return ctx.Value(openingKey{}).(*opening).held }
+
 // Large messages are opened as long as there is memory for them, for the account and for all;
 // the next one waits, then answers that the server is busy. Small ones never wait.
 func TestLargeOpeningsAreBounded(t *testing.T) {
@@ -151,6 +168,10 @@ func TestOpeningAsksForAccessAfterItsWait(t *testing.T) {
 			got, err := c.FetchHeaderFields(ctx, "INBOX", []int{id}, "Subject")
 			return len(got), err
 		},
+		"stored bytes": func(ctx context.Context) (int, error) {
+			raw, err := c.GetRawMessage(ctx, "INBOX", id)
+			return len(raw), err
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ended.Store(false)
@@ -160,14 +181,7 @@ func TestOpeningAsksForAccessAfterItsWait(t *testing.T) {
 				t.Fatalf("without a wait: %d, %v", n, err)
 			}
 			done()
-			must(t, openBytes.Acquire(t.Context(), openBytesMax))
-			go func() {
-				for openBytes.TryAcquire(0) { // until the opening is in line
-					time.Sleep(time.Millisecond)
-				}
-				ended.Store(true)
-				openBytes.Release(openBytesMax)
-			}()
+			WhileOpeningWaits(t, func() { ended.Store(true) })
 			ctx, done = Opening(t.Context())
 			defer done()
 			if n, err := open(ctx); n != 0 || !errors.Is(err, ErrOwner) {
@@ -217,5 +231,109 @@ func TestOpeningAsksForAccessAfterALargeRead(t *testing.T) {
 		if still && (err != nil || len(raw) == 0) || !still && (len(raw) != 0 || !errors.Is(err, ErrOwner)) {
 			t.Fatalf("access %v: %d bytes, %v", still, len(raw), err)
 		}
+	}
+}
+
+// A message that grows while its opening waits is read only once there is memory for all of it.
+func TestOpeningHasMemoryForWhatItReads(t *testing.T) {
+	limits := Limits{MessageBytes: 12 << 20, PayloadBytes: 40 << 20, Records: 100}
+	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, limits)
+	raw := func(size int) []byte {
+		return []byte("From: a@outside.test\r\nTo: alice@example.test\r\nSubject: large\r\n\r\n" + strings.Repeat("large text\r\n", size/12))
+	}
+	id := importClient(t, s, "large", raw(2*largeOpen))
+	_, err := s.db.Exec("INSERT INTO shared_reads(member,message_id) VALUES(?,?)", "m1", id)
+	must(t, err)
+	c, err := NewClient(s, "alice@example.test")
+	must(t, err)
+	for i, read := range []func(context.Context) ([]byte, error){
+		func(ctx context.Context) ([]byte, error) { return c.FetchRawMessage(ctx, "INBOX", id) },
+		func(ctx context.Context) ([]byte, error) { return s.RawShared(ctx, "m1", "INBOX", int64(id)) },
+	} {
+		_, err = s.db.Exec("UPDATE messages SET raw=? WHERE id=?", raw(2*largeOpen), id)
+		must(t, err)
+		WhileOpeningWaits(t, func() {
+			if _, err := s.db.Exec("UPDATE messages SET raw=? WHERE id=?", raw(5*largeOpen), id); err != nil {
+				t.Error(err)
+			}
+		})
+		ctx, done := Opening(t.Context())
+		got, err := read(ctx)
+		if err != nil || len(got) < 5*largeOpen-100 || OpeningHolds(ctx) < openCost*int64(len(got)) {
+			t.Errorf("read %d: %d bytes with memory for %d, %v", i, len(got), OpeningHolds(ctx)/openCost, err)
+		}
+		done()
+	}
+
+	// A replacement reads the stored message again in its transaction, which waits for nothing.
+	_, err = s.db.Exec("UPDATE messages SET raw=? WHERE id=?", raw(2*largeOpen), id)
+	must(t, err)
+	replacing, done := Opening(t.Context())
+	old, err := c.GetRawMessage(replacing, "INBOX", id)
+	must(t, err)
+	_, err = s.db.Exec("UPDATE messages SET raw=? WHERE id=?", raw(5*largeOpen), id)
+	must(t, err)
+	if _, err := c.ReplaceRawMessageCAS(replacing, "INBOX", id, sha256Hex(old), raw(100)); !errors.Is(err, imapadapter.ErrOpenBusy) {
+		t.Errorf("a replacement of a message that has grown: %v", err)
+	}
+	_, err = s.db.Exec("UPDATE messages SET raw=? WHERE id=?", old, id)
+	must(t, err)
+	if _, err := c.ReplaceRawMessageCAS(replacing, "INBOX", id, sha256Hex(old), raw(2*largeOpen)); err != nil {
+		t.Errorf("a replacement: %v", err)
+	}
+	done()
+
+	// Who lost the grant during the wait gets nothing.
+	_, err = s.db.Exec("INSERT INTO shared_reads(member,message_id) VALUES(?,?)", "m1", id)
+	must(t, err)
+	WhileOpeningWaits(t, func() {
+		if _, err := s.db.Exec("DELETE FROM shared_reads"); err != nil {
+			t.Error(err)
+		}
+	})
+	ctx, done := Opening(t.Context())
+	defer done()
+	if got, err := s.RawShared(ctx, "m1", "INBOX", int64(id)); len(got) != 0 || !errors.Is(err, ErrNotFound) {
+		t.Errorf("after the grant ended: %d bytes, %v", len(got), err)
+	}
+	done()
+	if openingsLeft() {
+		t.Fatal("memory is left over")
+	}
+}
+
+// The wait for a turn to read a large body ends as the one for memory does, and an opening
+// whose request is over takes nothing more.
+func TestOpeningWaitsForALargeReadOnlySoLong(t *testing.T) {
+	watchedBodies(t).watch(1)
+	wait := openWait
+	openWait = 50 * time.Millisecond
+	t.Cleanup(func() { openWait = wait })
+	limits := Limits{MessageBytes: 12 << 20, PayloadBytes: 40 << 20, Records: 100}
+	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, limits)
+	id := importClient(t, s, "large", []byte("From: a@outside.test\r\nTo: alice@example.test\r\nSubject: large\r\n\r\n"+strings.Repeat("large text\r\n", 200_000)))
+	c, err := NewClient(s, "alice@example.test")
+	must(t, err)
+	for range cap(largeReads) {
+		largeReads <- struct{}{}
+	}
+	ctx, done := Opening(t.Context())
+	if raw, err := c.FetchRawMessage(ctx, "INBOX", id); len(raw) != 0 || !errors.Is(err, imapadapter.ErrOpenBusy) {
+		t.Errorf("without a turn: %d bytes, %v", len(raw), err)
+	}
+	done()
+	ctx, done = Listing(t.Context())
+	if got, err := c.GetMessageBodies(ctx, "INBOX", []int{id}); err != nil || !got[id].Unavailable || got[id].Lost {
+		t.Errorf("a list without a turn: %+v, %v", got[id], err)
+	}
+	done()
+	for range cap(largeReads) {
+		<-largeReads
+	}
+	if raw, err := c.FetchRawMessage(ctx, "INBOX", id); len(raw) != 0 || !errors.Is(err, imapadapter.ErrOpenBusy) {
+		t.Errorf("after the end of its request: %d bytes, %v", len(raw), err)
+	}
+	if openingsLeft() {
+		t.Fatal("memory is left over")
 	}
 }

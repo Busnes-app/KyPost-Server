@@ -221,9 +221,6 @@ func (c *Client) raw(ctx context.Context, folder string, uid int) ([]byte, error
 	if uid <= 0 {
 		return nil, ErrNotFound
 	}
-	if err := c.store.admitInline(ctx, folder, int64(uid)); err != nil {
-		return nil, err
-	}
 	raw, err := c.store.rawWithin(ctx, folder, int64(uid), mailmsg.MaxInboundMessageBytes)
 	if denied := c.accessAfterWait(ctx); denied != nil {
 		return nil, denied
@@ -233,7 +230,7 @@ func (c *Client) raw(ctx context.Context, folder string, uid int) ([]byte, error
 
 // accessAfterWait asks for access live when the message just read had to wait for its memory.
 func (c *Client) accessAfterWait(ctx context.Context) error {
-	if !waitedToOpen(ctx) {
+	if !WaitedToOpen(ctx) {
 		return nil
 	}
 	return c.checkAccess(WithLiveAccess(ctx))
