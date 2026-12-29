@@ -229,6 +229,39 @@ func (s *Store) attemptInvalidatePGPVerdicts() error {
 	return s.persistLocked()
 }
 
+// ForgetContent drops what the cache knows of the content of uids, so that they are read and
+// classified again. For numbers that turned out to name another message than the cache knew.
+func (s *Store) ForgetContent(mailboxKey string, uids []int) error {
+	if len(uids) == 0 {
+		return nil
+	}
+	return vol.Retry(func() error { return s.attemptForgetContent(mailboxKey, uids) })
+}
+
+func (s *Store) attemptForgetContent(mailboxKey string, uids []int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	release, err := s.document.Lock()
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err := s.refreshFromDiskLocked(); err != nil {
+		return err
+	}
+	win := s.mailboxes[mailboxKey]
+	if win == nil {
+		return nil
+	}
+	for i := range win.Entries {
+		if e := &win.Entries[i]; slices.Contains(uids, e.UID) {
+			clearPGPVerdict(e)
+			e.PGPEncrypted, e.PGPClassified, e.PGPProtectedSubject = false, false, ""
+		}
+	}
+	return s.persistLocked()
+}
+
 // refreshFromDiskLocked re-reads mailcache.json into memory. Its error is
 // never discarded: entries carry PGP signature verdicts and warm bodies, so an
 // in-memory copy served after a failed re-read is a message body and a trust
@@ -920,7 +953,9 @@ func (s *Store) attemptUpsert(mailboxKey string, entries []Entry) error {
 		// uncached and retryable. Hence the error must be empty too.
 		classified := in.PGPEncrypted && in.PGPDecryptError == ""
 		if in.Body != "" || in.BodyLarge || classified {
-			if in.Body != "" || in.BodyLarge {
+			// A message classified as encrypted has no text here; one that is still stored under
+			// its number, or its mark and preview, was another message's.
+			if in.Body != "" || in.BodyLarge || bodyOmitted(in) {
 				// setText, not in.Body: a decrypted OpenPGP body is never
 				// persisted. Assigning it here also clears any plaintext an
 				// older build already wrote for this UID.

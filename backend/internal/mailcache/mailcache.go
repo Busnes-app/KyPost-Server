@@ -20,7 +20,6 @@
 package mailcache
 
 import (
-	"slices"
 	"strconv"
 	"strings"
 )
@@ -307,7 +306,7 @@ func (m entryMeta) equal(o entryMeta) bool {
 		m.Status == o.Status &&
 		m.AtUTC == o.AtUTC &&
 		m.WokenAt == o.WokenAt &&
-		slices.Equal(m.Keywords, o.Keywords)
+		sameKeywords(m.Keywords, o.Keywords)
 }
 
 func (e Entry) meta() entryMeta {

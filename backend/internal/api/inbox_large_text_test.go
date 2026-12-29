@@ -141,7 +141,7 @@ func TestInboxAnswerIsLimited(t *testing.T) {
 func TestLargeTextThatCannotBeReadNow(t *testing.T) {
 	fake := &fakeMailClient{bodyUnavailable: map[int]bool{1: true}}
 	rows := []mailcache.Entry{{UID: 1, BodyLarge: true, PGPClassified: true}}
-	complete, err := fillLarge(t.Context(), fake, "", rows, maxInboxTexts)
+	_, complete, err := newTestServer(t).fillLarge(t.Context(), "", fake, "", rows, maxInboxTexts)
 	if err != nil || complete || rows[0].Body != "" || !rows[0].BodyLarge {
 		t.Fatalf("complete %v, %v, row %+v", complete, err, rows[0])
 	}
@@ -149,6 +149,7 @@ func TestLargeTextThatCannotBeReadNow(t *testing.T) {
 
 // Texts that fit into no answer are read in vain only a few times for one list.
 func TestFillLargePassesOverAFew(t *testing.T) {
+	srv := newTestServer(t)
 	for _, large := range []int{maxPassedTexts, maxPassedTexts + 1} {
 		fake := &fakeMailClient{bodies: map[int]string{1: "short"}}
 		rows := []mailcache.Entry{{UID: 1, BodyLarge: true}}
@@ -157,7 +158,7 @@ func TestFillLargePassesOverAFew(t *testing.T) {
 			fake.bodies[uid] = tooLarge
 			rows = append(rows, mailcache.Entry{UID: uid, BodyLarge: true})
 		}
-		complete, err := fillLarge(context.Background(), fake, "INBOX", rows, maxInboxTexts)
+		_, complete, err := srv.fillLarge(context.Background(), "", fake, "INBOX", rows, maxInboxTexts)
 		if err != nil || !complete {
 			t.Fatalf("%v %v", complete, err)
 		}
@@ -283,5 +284,92 @@ func TestListSaysWhichTextsItDidNotGetTo(t *testing.T) {
 		if fake.bodiesCalls != 3 {
 			t.Errorf("cursor %v: %d reads, want 3", cursorSync, fake.bodiesCalls)
 		}
+	}
+}
+
+// A number under which an outside server has another message now, encrypted or signed, with the
+// same sender and time: the list says what it read, and shows nothing of the message before.
+func TestLargeTextWhoseNumberNamesAnotherMessage(t *testing.T) {
+	srv := newTestServer(t)
+	userID := clientProtectedUser(t, srv).ID
+	large := strings.Repeat("before ", 100<<10)
+	for name, next := range map[string]func(*fakeMailClient){
+		"encrypted": func(f *fakeMailClient) { f.bodies[2] = ""; f.bodyPGPEncryptedPayload = map[int]string{2: "armor"} },
+		"signed":    func(f *fakeMailClient) { f.bodies[2] = "after"; f.bodyPGPSignaturePayload = map[int]string{2: "armor"} },
+		"no text":   func(f *fakeMailClient) { f.bodies[2] = "" },
+		"too large": func(f *fakeMailClient) { f.bodyTooLarge = map[int]bool{2: true} },
+	} {
+		for _, cursorSync := range []bool{true, false} {
+			fake := &fakeMailClient{overviews: inboxTestOverviews(3), bodies: map[int]string{1: "b", 2: large, 3: "b"}}
+			cache := testInboxCache(t)
+			list := func(withBodies bool) inboxEmail {
+				t.Helper()
+				rec := httptest.NewRecorder()
+				srv.serveInbox(rec, context.Background(), userID, fake, cache, config.Default(), "", 3, 0, cursorSync, withBodies, true)
+				e, _ := findByMessageID(decodeInboxResponse(t, rec), "2")
+				return e
+			}
+			if e := list(true); e.Body != large {
+				t.Fatalf("%s: text of %d bytes at first", name, len(e.Body))
+			}
+			next(fake)
+			for round := range 3 {
+				e := list(true)
+				if strings.Contains(e.Body+e.Preview, "before") {
+					t.Errorf("%s, cursor %v, round %d: shows the message before", name, cursorSync, round)
+				}
+				if e.PGPEncrypted != (name == "encrypted") || e.PGPSigned != (name == "signed") || (e.Body == "after") != (name == "signed") || e.BodyUnavailable != (name == "too large") {
+					t.Errorf("%s, cursor %v, round %d: %+v", name, cursorSync, round, e)
+				}
+			}
+			if e := list(false); strings.Contains(e.Preview, "before") || e.PGPEncrypted != (name == "encrypted") {
+				t.Errorf("%s, cursor %v, without texts: %+v", name, cursorSync, e)
+			}
+		}
+	}
+}
+
+// A message whose text no list can have says so instead of looking empty.
+func TestListSaysWhichMessagesHaveNoReadableText(t *testing.T) {
+	srv := newTestServer(t)
+	userID := testUserID(t, srv)
+	fake := &fakeMailClient{overviews: inboxTestOverviews(4), bodies: map[int]string{1: "b", 4: ""},
+		bodyTooLarge: map[int]bool{2: true}, bodyParseError: map[int]bool{3: true}}
+	for _, cursorSync := range []bool{true, false} {
+		cache := testInboxCache(t)
+		for range 2 {
+			rec := httptest.NewRecorder()
+			srv.serveInbox(rec, context.Background(), userID, fake, cache, config.Default(), "", 4, 0, cursorSync, true, false)
+			for _, e := range allEmails(decodeInboxResponse(t, rec)) {
+				if want := e.MessageID == "2" || e.MessageID == "3"; e.BodyUnavailable != want {
+					t.Errorf("cursor %v, message %s: unavailable %v", cursorSync, e.MessageID, e.BodyUnavailable)
+				}
+			}
+		}
+	}
+}
+
+// Keywords alone larger than the cache may be: the folder is still read only once.
+func TestFolderWithLongKeywordsIsReadOnce(t *testing.T) {
+	srv := newTestServer(t)
+	userID := testUserID(t, srv)
+	const messages = 250
+	fake := &fakeMailClient{overviews: inboxTestOverviews(messages), bodies: map[int]string{}}
+	for i := range fake.overviews {
+		fake.overviews[i].Keywords = []string{strings.Repeat("k", 70<<10)}
+		fake.bodies[fake.overviews[i].UID] = "text"
+	}
+	cache := testInboxCache(t)
+	for range 3 {
+		rec := httptest.NewRecorder()
+		srv.serveInbox(rec, context.Background(), userID, fake, cache, config.Default(), "", messages, 0, true, false, true)
+		for _, e := range allEmails(decodeInboxResponse(t, rec)) {
+			if len(e.Keywords) != 1 || len(e.Keywords[0]) != 70<<10 {
+				t.Fatalf("message %s: keywords cut", e.MessageID)
+			}
+		}
+	}
+	if fake.bodiesCalls != 1 {
+		t.Fatalf("%d reads of texts for three lists, want 1", fake.bodiesCalls)
 	}
 }

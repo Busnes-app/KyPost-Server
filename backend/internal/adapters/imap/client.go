@@ -636,10 +636,11 @@ func decryptStoredPayload(raw []byte, keyPath string) ([]byte, error) {
 // overviewFromEmail builds an Overview from a go-imap *Email, parsing IMAP
 // flags into Keywords/Status (a \Seen flag maps to Status "read", leading
 // backslash flags are otherwise ignored, everything else is a label
-// keyword). Works regardless of whether e came from GetOverviews directly
-// or from GetEmails (which internally calls GetOverviews first and never
+// keyword, up to maxKeywordBytes). Works regardless of whether e came from
+// GetOverviews directly or from GetEmails (which internally calls GetOverviews first and never
 // overwrites Flags/Sent/Received when it later merges in body content).
 func overviewFromEmail(uid int, e *goimap.Email) Overview {
+	const maxKeywordBytes = 4 << 10 // of one message together: every list carries them
 	if e == nil {
 		return Overview{MessageID: strconv.Itoa(uid), UID: uid, Status: "unread"}
 	}
@@ -647,6 +648,7 @@ func overviewFromEmail(uid int, e *goimap.Email) Overview {
 	keywords := []string{}
 	status := "unread"
 	seen := map[string]bool{}
+	size := 0
 	for _, flag := range e.Flags {
 		clean := strings.TrimSpace(flag)
 		if clean == "" {
@@ -664,6 +666,10 @@ func overviewFromEmail(uid int, e *goimap.Email) Overview {
 			continue
 		}
 		seen[key] = true
+		if size+len(clean) > maxKeywordBytes {
+			continue
+		}
+		size += len(clean)
 		keywords = append(keywords, clean)
 	}
 
