@@ -50,6 +50,7 @@ type opening struct {
 	account *accountOpen
 	held    int64
 	huge    int64 // what of held is taken from hugeBytes too
+	waited  bool  // for memory, since waitedToOpen was asked last
 }
 
 // Opening marks ctx as a request that opens a message, so that a large one is read only when
@@ -76,6 +77,19 @@ func Opened(ctx context.Context, n int) {
 		defer o.mu.Unlock()
 		o.keep(int64(n))
 	}
+}
+
+// waitedToOpen reports whether ctx's request waited for memory since this was asked last.
+func waitedToOpen(ctx context.Context) bool {
+	o, ok := ctx.Value(openingKey{}).(*opening)
+	if !ok {
+		return false
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	waited := o.waited
+	o.waited = false
+	return waited
 }
 
 // OpeningKind names what ctx is marked as: "opening", "listing" or nothing; for api's tests.
@@ -151,7 +165,11 @@ func (s *Store) admitOpening(request context.Context, size int64) error {
 		ctx = wait
 	}
 	for i, t := range takes {
-		if o.list && t.from.TryAcquire(t.n) || !o.list && t.from.Acquire(ctx, t.n) == nil {
+		if t.from.TryAcquire(t.n) {
+			continue
+		}
+		o.waited = !o.list
+		if !o.list && t.from.Acquire(ctx, t.n) == nil {
 			continue
 		}
 		for _, t := range takes[:i] {

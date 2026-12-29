@@ -224,7 +224,19 @@ func (c *Client) raw(ctx context.Context, folder string, uid int) ([]byte, error
 	if err := c.store.admitInline(ctx, folder, int64(uid)); err != nil {
 		return nil, err
 	}
-	return c.store.rawWithin(ctx, folder, int64(uid), mailmsg.MaxInboundMessageBytes)
+	raw, err := c.store.rawWithin(ctx, folder, int64(uid), mailmsg.MaxInboundMessageBytes)
+	if denied := c.accessAfterWait(ctx); denied != nil {
+		return nil, denied
+	}
+	return raw, err
+}
+
+// accessAfterWait asks for access live when the message just read had to wait for its memory.
+func (c *Client) accessAfterWait(ctx context.Context) error {
+	if !waitedToOpen(ctx) {
+		return nil
+	}
+	return c.checkAccess(WithLiveAccess(ctx))
 }
 
 func int64s(ids []int) []int64 {
@@ -312,7 +324,11 @@ func (c *Client) EachMessageBody(ctx context.Context, folder string, uids []int,
 			continue
 		}
 		seen[uid] = true
-		p, size, err := parseShown(read(i, batchBytes-used))
+		raw, err := read(i, batchBytes-used)
+		if denied := c.accessAfterWait(ctx); denied != nil {
+			return denied
+		}
+		p, size, err := parseShown(raw, err)
 		if errors.Is(err, ErrNotFound) {
 			continue
 		}
@@ -516,6 +532,9 @@ func (c *Client) FetchHeaderFields(ctx context.Context, folder string, uids []in
 			continue
 		}
 		raw, err := read(i, batchBytes-used)
+		if denied := c.accessAfterWait(ctx); denied != nil {
+			return nil, denied
+		}
 		if errors.Is(err, ErrNotFound) || errors.Is(err, mailmsg.ErrMessageTooLarge) || err != nil && c.bodyLost(ctx, int64(uid), err) {
 			continue
 		}

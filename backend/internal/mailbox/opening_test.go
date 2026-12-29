@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -120,5 +121,61 @@ func TestLargeOpeningsAreBounded(t *testing.T) {
 	}
 	if openingsLeft() {
 		t.Fatalf("memory or %d accounts are left over", len(accountOpens))
+	}
+}
+
+// Whoever loses access while an opening waits for its memory gets nothing of the message.
+func TestOpeningAsksForAccessAfterItsWait(t *testing.T) {
+	limits := Limits{MessageBytes: 12 << 20, PayloadBytes: 40 << 20, Records: 100}
+	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, limits)
+	id := importClient(t, s, "large", []byte("From: a@outside.test\r\nTo: alice@example.test\r\nSubject: large\r\n\r\n"+strings.Repeat(strings.Repeat("long ", 12)+"\r\n", 2*largeOpen/62)))
+	c, err := NewClient(s, "alice@example.test")
+	must(t, err)
+	var ended atomic.Bool
+	c.admit = func(ctx context.Context, _ *Prepared) error {
+		if ended.Load() && LiveAccess(ctx) {
+			return ErrOwner
+		}
+		return nil
+	}
+	for name, open := range map[string]func(context.Context) (int, error){
+		"one": func(ctx context.Context) (int, error) {
+			raw, err := c.FetchRawMessage(ctx, "INBOX", id)
+			return len(raw), err
+		},
+		"page": func(ctx context.Context) (int, error) {
+			got, err := c.GetMessageBodies(ctx, "INBOX", []int{id})
+			return len(got), err
+		},
+		"headers": func(ctx context.Context) (int, error) {
+			got, err := c.FetchHeaderFields(ctx, "INBOX", []int{id}, "Subject")
+			return len(got), err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ended.Store(false)
+			ctx, done := Opening(t.Context())
+			defer done()
+			if n, err := open(ctx); n == 0 || err != nil {
+				t.Fatalf("without a wait: %d, %v", n, err)
+			}
+			done()
+			must(t, openBytes.Acquire(t.Context(), openBytesMax))
+			go func() {
+				for openBytes.TryAcquire(0) { // until the opening is in line
+					time.Sleep(time.Millisecond)
+				}
+				ended.Store(true)
+				openBytes.Release(openBytesMax)
+			}()
+			ctx, done = Opening(t.Context())
+			defer done()
+			if n, err := open(ctx); n != 0 || !errors.Is(err, ErrOwner) {
+				t.Fatalf("after a wait: %d, %v", n, err)
+			}
+		})
+	}
+	if openingsLeft() {
+		t.Fatal("memory is left over")
 	}
 }
