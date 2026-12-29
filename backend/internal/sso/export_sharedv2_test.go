@@ -10,6 +10,13 @@ import (
 // store, so an in-package test could not import sharedv2test.
 var AdmitOpenMailboxSharedForTest = (*LifecycleStore).admitOpenMailboxShared
 
+// SetAfterValidationForTest runs fn whenever an admission has checked everything it read.
+func SetAfterValidationForTest(fn func()) (restore func()) {
+	prior := admitAfterValidationHook
+	admitAfterValidationHook = fn
+	return func() { admitAfterValidationHook = prior }
+}
+
 // SetLimitsStepForTest puts step between the two writes of a mailbox's new limits.
 func SetLimitsStepForTest(step func() error) (restore func()) {
 	prior := nativeLimitsStep

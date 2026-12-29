@@ -488,7 +488,7 @@ func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if r.URL.Query().Has("version") {
 		at := s.inboxVersionAt(ctx, ac, mailClient, mailbox, limit, withBodies, withPreview)
-		if at.version != "" && at.version == r.URL.Query().Get("version") {
+		if at.version != "" && at.version == r.URL.Query().Get("version") && s.addressBookReadable(ac.UserID) {
 			writeJSON(w, http.StatusOK, map[string]any{"unchanged": true, "version": at.version})
 			return
 		}
@@ -931,6 +931,7 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 			// Bodies are kept once per mailbox, in the base window.
 			if err := cache.Upsert(cacheKey, stampKeyGen(warmEntries)); err != nil {
 				s.logger.Error("failed to warm mail cache from delta fetch", "error", err.Error())
+				settled = false // the next request tries again
 			}
 		}
 	}

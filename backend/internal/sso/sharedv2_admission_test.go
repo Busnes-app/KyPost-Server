@@ -135,6 +135,33 @@ func TestAdmitOpenMailboxShared(t *testing.T) {
 		t.Fatalf("after the fence: %v", err)
 	}
 
+	// What an admission read is checked before a sign-out or a removal, which takes these
+	// fences alone, can go on.
+	lifecycle, _, _, err := state.FenceKey64(abs, vol.FenceSSOLifecycle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	free := func() (lifecycleFree, subjectFree bool) {
+		t.Helper()
+		if err := e.Super.QueryRow(ctx, `WITH took AS MATERIALIZED (SELECT pg_try_advisory_lock($1) AS a, pg_try_advisory_lock($2) AS b)
+ SELECT a, b FROM took, LATERAL (SELECT CASE WHEN a THEN pg_advisory_unlock($1) END, CASE WHEN b THEN pg_advisory_unlock($2) END) AS gave`, lifecycle, key).Scan(&lifecycleFree, &subjectFree); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	checked := 0
+	restore := sso.SetAfterValidationForTest(func() {
+		checked++
+		if a, b := free(); a || b {
+			t.Errorf("fences free while the admission is checked: lifecycle %t, subject %t", a, b)
+		}
+	})
+	_, err = admit(u1)
+	restore()
+	if a, b := free(); err != nil || checked != 1 || !a || !b {
+		t.Fatalf("admitted: %v, checked %d times, then lifecycle free %t, subject free %t", err, checked, a, b)
+	}
+
 	// Serving the layout, the admission every caller uses takes this path and reads the
 	// sign-in identity from the account itself; under a fence the caller holds it takes the
 	// general one, which checks the same rows and also needs the published document.

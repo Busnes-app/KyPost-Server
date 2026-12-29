@@ -86,6 +86,16 @@ func (s *Server) inboxVersionAt(ctx context.Context, ac AuthContext, mail imapad
 	return at
 }
 
+// addressBookReadable reports whether the contacts can be read now. A signature verdict on the
+// page rests on them, and the list drops every verdict when they can't be: then it is asked.
+func (s *Server) addressBookReadable(userID string) bool {
+	store, err := s.userContactsStore(userID)
+	if err == nil {
+		_, err = store.PGPKeyGeneration()
+	}
+	return err == nil
+}
+
 // readableLater reports list content that could not be read or opened this time and may be
 // there next time without anything stored having changed.
 func readableLater(c imapadapter.MessageContent, subject string) bool {
