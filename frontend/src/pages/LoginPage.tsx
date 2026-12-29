@@ -81,6 +81,7 @@ const ssoStart = "/api/auth/oidc/login";
 
 // A new organisation's mailbox is there within seconds; past the wait, somebody has to look.
 const MAILBOX_ASK_MS = 5_000;
+const MAILBOX_SIGN_IN_MS = 30_000;
 const MAILBOX_WAIT_MS = 3 * 60_000;
 
 type SignInConfig =
@@ -151,8 +152,9 @@ function SignInEntry(props: LoginPageProps) {
     if (!waiting) return;
     let timer = 0;
     const left = new AbortController();
-    // Of its own, so that a question nobody answers cannot keep the page waiting.
-    const deadline = window.setTimeout(() => setWaitOver(true), MAILBOX_WAIT_MS);
+    // Of its own, so that a request nobody answers cannot keep the page waiting.
+    const giveUp = () => { setBusy(false); setWaitOver(true); };
+    let deadline = window.setTimeout(giveUp, MAILBOX_WAIT_MS);
     const ask = async () => {
       // A failed question is no answer: ask again. A server that doesn't know the question, as
       // during an update, never answers it.
@@ -161,6 +163,7 @@ function SignInEntry(props: LoginPageProps) {
       if (left.signal.aborted) return;
       if (answer?.state === "changed") {
         window.clearTimeout(deadline);
+        deadline = window.setTimeout(giveUp, MAILBOX_SIGN_IN_MS);
         if (!await hostedSignIn() && !left.signal.aborted) setWaitOver(true);
       } else if (answer?.state === "over") {
         setWaitOver(true);

@@ -496,7 +496,7 @@ describe("browser SSO sign-in", () => {
     await pass(16_000);
     expect(asked()).toBe(3); // a failed question is asked again
     expect(startHostedSignIn).not.toHaveBeenCalled();
-    await pass(60_000);
+    await pass(20_000);
     expect(startHostedSignIn).toHaveBeenCalledOnce();
     expect(startHostedSignIn).toHaveBeenCalledWith("/scheduled", "https://identity.example.test");
     expect(asked()).toBe(4);
@@ -533,6 +533,16 @@ describe("browser SSO sign-in", () => {
     const { pass } = await openWait(["changed"]);
     await pass(6_000);
     expect(screen.getByText("Could not open single sign-on. Try again.")).toBeTruthy();
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Try again" }).disabled).toBe(false);
+  });
+
+  it("offers another try when the sign-in after the wait never answers", async () => {
+    vi.mocked(startHostedSignIn).mockImplementationOnce(() => new Promise(() => {}));
+    const { pass } = await openWait(["changed"]);
+    await pass(30_000);
+    expect(screen.getByRole("status").textContent).toBe("Your mailbox is being set up");
+    await pass(6_000);
+    expect(screen.getByRole("alert").textContent).toBe("Your mailbox isn't ready yet");
     expect(screen.getByRole<HTMLButtonElement>("button", { name: "Try again" }).disabled).toBe(false);
   });
 
