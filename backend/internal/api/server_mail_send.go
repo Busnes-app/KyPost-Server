@@ -1099,6 +1099,19 @@ func partialDeliveryWarning(bccFailed, bccTotal, pickupFailed, pickupTotal int) 
 	if pickupFailed > 0 {
 		parts = append(parts, fmt.Sprintf("delivery could not be confirmed for %d of %d secure links", pickupFailed, pickupTotal))
 	}
+	return withRetryAdvice(parts)
+}
+
+// unconfirmedCopiesWarning is the same for the deliveries after the first of an encrypted or scheduled send.
+// To and Cc are split by kind of key, so these are not only blind copies.
+func unconfirmedCopiesWarning(failed, total int) string {
+	if failed <= 0 {
+		return ""
+	}
+	return withRetryAdvice([]string{fmt.Sprintf("delivery could not be confirmed for %d of %d further copies, which can include To and Cc recipients", failed, total)})
+}
+
+func withRetryAdvice(parts []string) string {
 	if len(parts) > 0 {
 		parts = append(parts, "some may already have arrived; check provider evidence before retrying to avoid duplicates")
 	}
