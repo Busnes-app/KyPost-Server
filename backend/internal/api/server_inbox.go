@@ -609,6 +609,11 @@ func (s *Server) fillLarge(ctx context.Context, userID string, mailClient imapad
 	return others, complete, err
 }
 
+// noText says whether a list has to say that the text of e isn't in it.
+func noText(e mailcache.Entry, withBodies bool) bool {
+	return e.Unparsed || withBodies && e.Body == "" && e.BodyLarge
+}
+
 // classifyContent says what c is besides its text: encrypted, signed, or neither.
 func (s *Server) classifyContent(userID, sender string, c imapadapter.MessageContent) imapadapter.MessageContent {
 	switch {
@@ -623,6 +628,7 @@ func (s *Server) classifyContent(userID, sender string, c imapadapter.MessageCon
 // fillRow gives e all that reading and classifying its message told.
 func fillRow(e *mailcache.Entry, c imapadapter.MessageContent) {
 	e.Body, e.BodyMode, e.BodyLarge, e.Preview = c.Body, c.BodyMode, false, ""
+	e.Unparsed = c.ParseError && !c.Lost // lost content may come back with a restore
 	e.HasAttachments = c.HasAttachments
 	e.PGPEncrypted = c.PGPEncrypted
 	e.PGPSigned = c.PGPSigned
@@ -790,7 +796,7 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 					Subject:              inboxSubject(e.Subject, e.PGPProtectedSubject),
 					Body:                 e.Body,
 					Preview:              e.Preview,
-					BodyUnavailable:      withBodies && e.Body == "" && e.BodyLarge,
+					BodyUnavailable:      noText(e, withBodies),
 					BodyMode:             e.BodyMode,
 					Status:               e.Status,
 					AtUTC:                e.AtUTC,
@@ -932,7 +938,8 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 			// Check payload directly — the IMAP layer already decided bodyless
 			// means PGPEncrypted, so re-deriving from flags duplicates that
 			// decision. TrimSpace mirrors pgp_client_read.go:88.
-			ok := strings.TrimSpace(c.Body) != "" || (strings.TrimSpace(c.PGPEncryptedPayload) != "" && c.PGPDecryptError == "")
+			// One that can't be parsed is marked (fillRow), so lists don't read it again.
+			ok := (c.ParseError && !c.Lost) || strings.TrimSpace(c.Body) != "" || (strings.TrimSpace(c.PGPEncryptedPayload) != "" && c.PGPDecryptError == "")
 			if ok {
 				if withBodies {
 					room += mailcache.EncodedSize(e.Body) // replaced now
@@ -1032,7 +1039,7 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 			PGPDecryptError:      pgpDecryptError,
 			// Too large or not readable as mail is for good, so the answer keeps its version;
 			// GET /api/mail/body says which.
-			BodyUnavailable: unread || c.Unavailable || c.TooLarge || c.ParseError || (withBodies && body == "" && e.BodyLarge),
+			BodyUnavailable: unread || c.Unavailable || c.TooLarge || c.ParseError || noText(e, withBodies),
 			BodyLost:        c.Lost,
 			ChangeType:      "new",
 		})

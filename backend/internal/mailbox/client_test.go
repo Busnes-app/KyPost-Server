@@ -314,20 +314,30 @@ func TestNativeClientAtomicLabelsAndReadAcrossWriters(t *testing.T) {
 	}
 }
 
+// nestedMultiparts is a message with n multiparts in each other; more than 16 aren't read.
+func nestedMultiparts(n int) []byte {
+	raw := "From: sender@outside.test\r\nSubject: nested\r\n"
+	for i := range n {
+		raw += fmt.Sprintf("Content-Type: multipart/mixed; boundary=b%d\r\n\r\n--b%d\r\n", i, i)
+	}
+	return []byte(raw + "Content-Type: text/plain\r\n\r\nthe text\r\n")
+}
+
 func TestNativeClientMalformedMIMEIsPerMessage(t *testing.T) {
 	ctx := context.Background()
 	s, c := newTestClient(t)
 	malformed := []byte("From: sender@outside.test\r\nSubject: malformed\r\nContent-Type: multipart/mixed\r\nX-Trace: custom-header-value\r\n\r\nraw body")
 	bad := importClient(t, s, "bad", malformed)
+	nested := importClient(t, s, "nested", nestedMultiparts(17))
 	good := importClient(t, s, "good", testRaw)
 	poll, next, err := c.ListUnreadInbox(ctx, "")
 	must(t, err)
-	if len(poll) != 2 || !poll[0].ParseError || poll[1].ParseError || next != strconv.Itoa(good) {
+	if len(poll) != 3 || !poll[0].ParseError || !poll[1].ParseError || poll[2].ParseError || next != strconv.Itoa(good) {
 		t.Fatalf("poison stopped poll: %+v %s", poll, next)
 	}
-	bodies, err := c.GetMessageBodies(ctx, "", []int{bad, good})
+	bodies, err := c.GetMessageBodies(ctx, "", []int{bad, nested, good})
 	must(t, err)
-	if !bodies[bad].ParseError || bodies[good].Body == "" {
+	if !bodies[bad].ParseError || !bodies[nested].ParseError || bodies[good].Body == "" {
 		t.Fatal("poison stopped body batch")
 	}
 	exact, err := c.FetchRawMessage(ctx, "", bad)

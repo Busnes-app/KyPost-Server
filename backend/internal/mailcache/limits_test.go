@@ -605,3 +605,74 @@ func TestEncryptedMessageTakesTheTextAway(t *testing.T) {
 		}
 	}
 }
+
+// That a message can't be parsed is no text, so the mark stays where no text may be and across
+// a change of its flags. It goes when the number holds something else.
+func TestUnparsedMarkIsKept(t *testing.T) {
+	first := []Overview{ov(1, "a", "unread")}
+	for _, c := range []struct {
+		mailbox string
+		omit    bool
+	}{{"INBOX", false}, {"Sent", false}, {"INBOX", true}} {
+		marked := func() *Store {
+			s := newTestStore(t)
+			if c.omit {
+				if err := s.OmitBodies(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := s.Sync(c.mailbox, 1, first, 0); err != nil {
+				t.Fatal(err)
+			}
+			e := entryFromOverview(first[0])
+			e.Unparsed = true
+			if err := s.Upsert(c.mailbox, []Entry{e}); err != nil {
+				t.Fatal(err)
+			}
+			return s
+		}
+		list := func(s *Store, key, subject, status string) Entry {
+			t.Helper()
+			got, err := s.Sync(key, 1, []Overview{ov(1, subject, status)}, 0)
+			if err != nil || len(got.New) != 1 {
+				t.Fatalf("%d rows, %v", len(got.New), err)
+			}
+			return got.New[0]
+		}
+		s := marked()
+		for _, status := range []string{"unread", "read", "read"} {
+			for _, key := range []string{c.mailbox, WindowKey(c.mailbox, 1)} {
+				if e := list(s, key, "a", status); !e.Unparsed || !e.Warm() || e.BodyLarge || e.Status != status {
+					t.Errorf("%+v, %s, %s: %+v", c, key, status, e)
+				}
+			}
+		}
+		if _, warm, err := s.Snapshot(c.mailbox, 1); err != nil || !warm {
+			t.Errorf("%+v: warm %v, %v", c, warm, err)
+		}
+
+		text, encrypted := entryFromOverview(first[0]), entryFromOverview(first[0])
+		text.Body, text.PGPClassified = "text", true
+		encrypted.PGPEncrypted, encrypted.PGPClassified = true, true
+		for name, change := range map[string]func(*Store) error{
+			"a text":    func(s *Store) error { return s.Upsert(c.mailbox, []Entry{text}) },
+			"encrypted": func(s *Store) error { return s.Upsert(c.mailbox, []Entry{encrypted}) },
+			"forgotten": func(s *Store) error { return s.ForgetContent(c.mailbox, []int{1}) },
+			"sealed":    func(s *Store) error { return s.PinSealed(1, "...") },
+			"another message": func(s *Store) error {
+				o := ov(1, "a", "unread")
+				o.Sender = "someone-else@example.com"
+				_, err := s.Sync(c.mailbox, 1, []Overview{o}, 0)
+				return err
+			},
+		} {
+			s := marked()
+			if err := change(s); err != nil {
+				t.Fatal(err)
+			}
+			if e := storedDocument(t, s).Mailboxes[c.mailbox].Entries[0]; e.Unparsed {
+				t.Errorf("%+v, %s: still marked", c, name)
+			}
+		}
+	}
+}

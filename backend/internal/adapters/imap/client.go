@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"os"
 	"slices"
@@ -20,6 +21,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/netguard"
 
 	goimap "github.com/BrianLeishman/go-imap"
+	"github.com/jhillyerd/enmime/v2"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 )
@@ -999,6 +1001,7 @@ func (c *APIClient) fetchUnreadPage(ctx context.Context, d *goimap.Dialer, uids 
 			// weaker test was something a sender could aim at deliberately.
 			// collectPGPEnvelopes already applied the bodyless requirement.
 			PGPEncrypted: envelopes[uid].Payload != "",
+			ParseError:   e.Unparsed,
 		})
 		if uid > maxUID {
 			maxUID = uid
@@ -1334,6 +1337,10 @@ func messageContents(d *goimap.Dialer, page, oversized []int) (map[int]MessageCo
 		if e == nil {
 			continue
 		}
+		if e.Unparsed {
+			out[uid] = MessageContent{ParseError: true}
+			continue
+		}
 		// Defense-in-depth: the message could have grown between the SEARCH above and
 		// this fetch, so re-check the actual decoded size. Marks this one UID TooLarge
 		// and moves on instead of failing the whole batch.
@@ -1471,6 +1478,7 @@ func init() {
 	goimap.MaxLiteralSize = maxIMAPLiteral
 	goimap.MaxLineSize = maxIMAPLine
 	goimap.MaxResponseSize = maxIMAPResponse
+	goimap.ReadEnvelope = func(r io.Reader) (*enmime.Envelope, error) { return readEnvelope(r) }
 }
 
 // Close tears down this client's IMAP connection, if it has opened one.

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -157,6 +158,10 @@ func TestSortAtImport(t *testing.T) {
 
 func TestSortAtImportForwardSafety(t *testing.T) {
 	p, uc, owner, _, _, _, _, _ := importSortFixture(t)
+	nested := ""
+	for i := range 17 {
+		nested += fmt.Sprintf("Content-Type: multipart/mixed; boundary=b%d\r\n\r\n--b%d\r\n", i, i)
+	}
 	for _, tc := range []struct {
 		name  string
 		raw   []byte
@@ -169,6 +174,7 @@ func TestSortAtImportForwardSafety(t *testing.T) {
 		{"smime", append([]byte("Content-Type: application/pkcs7-mime; smime-type=enveloped-data\r\n"), importRaw("Encrypted", "opaque")...), false},
 		{"duplicate-from", append([]byte("From: other@example.com\r\n"), importRaw("Notice", "Hello")...), false},
 		{"malformed-mime", append([]byte("Content-Type: multipart/mixed\r\n"), importRaw("Notice", "Hello")...), false},
+		{"nested-multiparts", append([]byte(nested), importRaw("Notice", "Hello")...), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			v, ok := p.SortIncoming(t.Context(), owner, tc.raw)
