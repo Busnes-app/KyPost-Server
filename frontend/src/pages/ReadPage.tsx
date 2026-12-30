@@ -2851,7 +2851,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                   <p className="contacts-muted">The signature couldn&apos;t be checked. {STORAGE_SLOW}</p>
                 ) : null}
                 {bodyRetry || payloadSlow === "stopped" || signatureSlow ? (
-                  <button type="button" className="btn-ghost" onClick={() => {
+                  <button type="button" onClick={() => {
                     slowSince.current = 0;
                     setPayloadSlow("");
                     setSignatureSlow(false);
