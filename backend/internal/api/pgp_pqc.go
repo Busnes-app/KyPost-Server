@@ -145,45 +145,44 @@ func (s *Server) pgpV6Readiness(u users.User) (bool, error) {
 	return store.PGPV6Ready(u.PGPKeyring.MaterialGeneration, u.PGPFingerprint, u.OrgID != "")
 }
 
-// accountKey is the key u's mail can be encrypted to now: v6 when it may be used and u
-// is ready for it, else v4. Capability names the best one u has.
-func (s *Server) accountKey(u users.User, preferV6 bool) (resolvedKey, error) {
+// accountKeys are the keys u's mail can be encrypted to now: best is v6 when u is ready for
+// it, else v4, and v4 is for a sender who can't use v6. Both come from one reading of u's
+// devices. Capability names the best one u has.
+func (s *Server) accountKeys(u users.User) (best, v4 resolvedKey, err error) {
 	none := resolvedKey{Tier: tierNone}
 	if u.PGPProtection() != users.PGPProtectionClient {
-		return none, nil
+		return none, none, nil
 	}
 	for _, key := range []string{u.PGPPublicKey, u.PGPPublicKeyV6} {
 		if key != "" && pgpmail.KeyVersion(key) == 0 {
-			return none, errors.New("a stored certificate does not parse")
+			return none, none, errors.New("a stored certificate does not parse")
 		}
 	}
 	ready, err := s.pgpV6Readiness(u)
 	if err != nil {
-		return none, err
+		return none, none, err
 	}
-	var v4, v6 resolvedKey
 	switch version := pgpmail.KeyVersion(u.PGPPublicKey); {
 	case ready:
-		v6 = resolvedKey{Armored: u.PGPPublicKeyV6, Fingerprint: u.PGPFingerprintV6}
+		best = resolvedKey{Armored: u.PGPPublicKeyV6, Fingerprint: u.PGPFingerprintV6}
 	case version == 6 && pgpmail.EncryptsNow(u.PGPPublicKey):
-		v6 = resolvedKey{Armored: u.PGPPublicKey, Fingerprint: u.PGPFingerprint}
+		best = resolvedKey{Armored: u.PGPPublicKey, Fingerprint: u.PGPFingerprint}
 	}
 	if pgpmail.KeyVersion(u.PGPPublicKey) == 4 && pgpmail.EncryptsStrongly(u.PGPPublicKey) {
 		v4 = resolvedKey{Armored: u.PGPPublicKey, Fingerprint: u.PGPFingerprint}
 	}
-	use, best := v4, v6
-	if preferV6 && v6.Armored != "" {
-		use = v6
-	}
 	if best.Armored == "" {
 		best = v4
 	}
-	if use.Armored == "" {
-		return none, nil
+	capability := armoredCapability(best.Armored)
+	for _, k := range []*resolvedKey{&best, &v4} {
+		if k.Armored == "" {
+			*k = none
+			continue
+		}
+		k.Tier, k.Usable, k.Capability, k.SelectedCapability = tierContactVerified, true, capability, armoredCapability(k.Armored)
 	}
-	use.Tier, use.Usable = tierContactVerified, true
-	use.Capability, use.SelectedCapability = armoredCapability(best.Armored), armoredCapability(use.Armored)
-	return use, nil
+	return best, v4, nil
 }
 
 // preferV6 is false only for a signed send when the sender has no currently
@@ -281,7 +280,7 @@ func (s *Server) internalPQIndexFor(sender users.User, resolver *keyResolver) (*
 				delete(idx.owners, norm)
 				continue
 			}
-			idx.owners[norm] = u // whichever key it has: accountKey chooses
+			idx.owners[norm] = u // whichever key it has: accountKeys chooses
 		}
 	}
 	if resolver != nil {
@@ -347,7 +346,7 @@ func (s *Server) hasOwnKey(ctx context.Context, u users.User, address string) (b
 	return err == nil && (!hosted || owner != nil && owner.ID == u.ID), err // not hosted: a send-as alias elsewhere
 }
 
-// keyReadHook is a test seam: called before every read of keyHolderOf and recipientKey.
+// keyReadHook is a test seam: called before every read of keyHolderOf and recipientKeys.
 var keyReadHook func(what string)
 
 func keyRead(what string) {
@@ -369,7 +368,7 @@ func (s *Server) keyOwnerOf(ctx context.Context, asker, address string) (hosted 
 // keyHolderOf is the active account whose key address has as its own, for an address in
 // this server's ledger (hosted), or nil. For a masked address in use it is the account that
 // holds it, and masked is the address as it was made, without a plus tag: its key is
-// recipientKey's, never the account's. Nil is an answer only for this closed list: the
+// recipientKeys', never the account's. Nil is an answer only for this closed list: the
 // address is unknown, disabled, released, refused or a shared mailbox's, or its
 // account is deactivated. (An account not set up yet is returned; it has no key.) Anything
 // else, such as a half-made mailbox or an owner without a record, is an error.
@@ -457,7 +456,7 @@ func (s *Server) keyless(ctx context.Context, address string) (bool, error) {
 }
 
 // Internal discovery uses only the sender's own organization and only proven
-// address bindings, and finds an account with a v4 key alone too (accountKey); an
+// address bindings, and finds an account with a v4 key alone too (accountKeys); an
 // address two accounts prove is ambiguous and yields no internal key. Existing contact
 // pins still veto a changed certificate; adding v6 never replaces the v4 pin.
 func (s *Server) localPQRecipient(sender users.User, address string, resolver *keyResolver) (resolvedKey, bool, error) {
@@ -484,7 +483,10 @@ func (s *Server) localPQRecipient(sender users.User, address string, resolver *k
 	if err != nil {
 		return resolvedKey{}, false, err
 	}
-	key, err := s.accountKey(u, resolver.preferV6)
+	key, v4, err := s.accountKeys(u)
+	if !resolver.preferV6 {
+		key = v4
+	}
 	if err != nil || !key.Usable {
 		return resolvedKey{}, false, err
 	}

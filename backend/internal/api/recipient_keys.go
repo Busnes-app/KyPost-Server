@@ -35,7 +35,10 @@ import (
 func (s *Server) internalKeys(ctx context.Context, asker string, addresses []string, preferV6 bool) (map[string]resolvedKey, error) {
 	out := map[string]resolvedKey{}
 	err := s.internalAccounts(ctx, asker, addresses, func(address string, u *users.User, masked string) error {
-		rk, err := s.recipientKey(ctx, asker, u, masked, preferV6)
+		rk, v4, err := s.recipientKeys(ctx, asker, u, masked, preferV6)
+		if !preferV6 {
+			rk = v4
+		}
 		out[address] = rk
 		return err
 	})
@@ -45,18 +48,23 @@ func (s *Server) internalKeys(ctx context.Context, asker string, addresses []str
 	return out, nil
 }
 
-// recipientKey is the key of an address as keyHolderOf found it: accountKey, or for a masked
-// address the key of its own that its owner's webmail published, which nothing ties to the
-// account. A masked address without one has tierNone.
+// recipientKeys are the keys of an address as keyHolderOf found it, the best one and the v4
+// one: accountKeys, or for a masked address the keys of its own that its owner's webmail
+// published, which nothing ties to the account. A masked address without any has tierNone.
+// preferV6 says that the best one will do for the caller, who has no use for v4 alone.
 //
-// Like the reads before it, it costs an address without a key as much as a masked one: the
-// asker's own list is read then, and not used. Whether the owner's devices are ready for v6
-// isn't asked for a masked address: the answer would tell something about the account.
-func (s *Server) recipientKey(ctx context.Context, asker string, u *users.User, masked string, preferV6 bool) (resolvedKey, error) {
+// Each call reads again: what it says holds for the check that asked, never for a later one,
+// since a device or an account may have ended in between. Like the reads before it, it costs
+// an address without a key as much as a masked one: the asker's own list is read then, and
+// not used. Whether the owner's devices are ready for v6 isn't asked for a masked address:
+// the answer would tell something about the account.
+func (s *Server) recipientKeys(ctx context.Context, asker string, u *users.User, masked string, preferV6 bool) (best, v4 resolvedKey, err error) {
 	none := resolvedKey{Tier: tierNone}
+	best, v4 = none, none
 	if u != nil && masked == "" {
-		if rk, err := s.accountKey(*u, preferV6); err != nil || rk.Usable {
-			return rk, err
+		best, v4, err = s.accountKeys(*u)
+		if err = errors.Join(err, ctx.Err()); err != nil || v4.Usable || preferV6 && best.Usable {
+			return best, v4, err
 		}
 	}
 	id, address := asker, "none"
@@ -64,7 +72,7 @@ func (s *Server) recipientKey(ctx context.Context, asker string, u *users.User, 
 		id, address = u.ID, masked
 	}
 	if id == "" {
-		return none, nil
+		return best, v4, nil
 	}
 	keyRead("store")
 	store, err := s.userStore(id)
@@ -74,25 +82,25 @@ func (s *Server) recipientKey(ctx context.Context, asker string, u *users.User, 
 		k, found, err = store.PublishedAddressKey(ctx, address)
 	}
 	if err := ctx.Err(); err != nil {
-		return none, err
+		return none, none, err
 	}
 	switch {
 	case masked == "":
-		return none, nil // the asker's own, read for the time only
+		return best, v4, nil // the asker's own, read for the time only
 	case err != nil:
-		return none, err
+		return none, none, err
 	case !found, u.PGPProtection() != users.PGPProtectionClient, u.PGPKeyring == nil, k.Secret != u.PGPKeyring.AddressSecret:
-		return none, nil // none yet, or calculated from a secret the account no longer has or uses
+		return none, none, nil // none yet, or calculated from a secret the account no longer has or uses
 	}
-	certificate, fingerprint, selected := k.V4Certificate, k.V4, "v4"
-	if preferV6 {
-		certificate, fingerprint, selected = k.V6Certificate, k.V6, "pq"
+	armoredV6, err := armorCertificate(k.V6Certificate)
+	armoredV4, errV4 := armorCertificate(k.V4Certificate)
+	if err = errors.Join(err, errV4); err != nil {
+		return none, none, err
 	}
-	armored, err := armorCertificate(certificate)
-	if err != nil {
-		return none, err
-	}
-	return resolvedKey{Armored: armored, Fingerprint: fingerprint, Tier: tierContactVerified, Usable: true, Capability: "pq", SelectedCapability: selected, masked: true}, nil
+	best = resolvedKey{Armored: armoredV6, Fingerprint: k.V6, Tier: tierContactVerified, Usable: true, Capability: "pq", SelectedCapability: "pq", masked: true}
+	v4 = best
+	v4.Armored, v4.Fingerprint, v4.SelectedCapability = armoredV4, k.V4, "v4"
+	return best, v4, nil
 }
 
 // armorCertificate writes the bytes as they are, so that the owner can compare them.
