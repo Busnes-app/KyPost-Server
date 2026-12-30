@@ -69,7 +69,7 @@ func TestMailTableParts(t *testing.T) {
 		t.Fatal(err)
 	}
 	sharedv2test.Repartition(t, conn, 16)
-	if _, err := conn.Exec(ctx, `UPDATE kypost_catalog.releases SET n = n - 1, definitions = 'before', rights = ARRAY(SELECT kypost_catalog.current_rights());`+partSeed); err != nil {
+	if _, err := conn.Exec(ctx, `UPDATE kypost_catalog.releases SET n = n - 1, definitions = 'before', rights = ARRAY(SELECT r FROM kypost_catalog.current_rights() AS r WHERE r NOT LIKE '% is part of %');`+partSeed); err != nil {
 		t.Fatal(err)
 	}
 	before := partSums(t, conn)
@@ -146,6 +146,12 @@ func TestIncompletePartsAreRefused(t *testing.T) {
 	refused("16 beside 32", "messages 32, message_bodies 32, changes 16", "is part of table kypost_mail.changes, FOR VALUES WITH (modulus 16, ")
 	sharedv2test.Repartition(t, e.super, 0)
 	refused("none left", "messages 0, message_bodies 0, changes 0", "missing: table kypost_mail.messages_p")
+	// A restore that stopped halfway: only the mail came back, or the release table without its rows.
+	exec(`ALTER TABLE kypost_catalog.releases RENAME TO releases_away`)
+	refused("no release table", "messages 0, message_bodies 0, changes 0", "")
+	exec(`ALTER TABLE kypost_catalog.releases_away RENAME TO releases`)
+	exec(`SET session_replication_role = replica; DELETE FROM kypost_catalog.releases; TRUNCATE kypost_mail.mailboxes CASCADE; SET session_replication_role = origin`)
+	refused("no release and no mailbox", "messages 0, message_bodies 0, changes 0", "")
 }
 
 // B2: under both custom and generic plans, the RLS-wrapped hot reads touch only one part of each

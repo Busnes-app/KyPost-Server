@@ -149,13 +149,14 @@ CREATE INDEX IF NOT EXISTS changes_message_rev
 
 -- A new database gets 32 parts of each. One set up with 16 keeps them: provisioning never moves
 -- rows. Anything but one complete set, the same for all three tables, is refused, because the
--- mail of a missing part could be neither read nor stored. processed (04_user_state.sql) has 16.
+-- mail of a missing part could be neither read nor stored. New means no parts, no mailbox and
+-- no release table, which an earlier provisioning or a restore that stopped halfway leaves
+-- behind. processed (04_user_state.sql) has 16.
 DO $parts$
 DECLARE
     v_tables CONSTANT TEXT[] := ARRAY['messages', 'message_bodies', 'changes'];
     v_found TEXT[];
     v_counts TEXT;
-    v_used BOOLEAN := FALSE;
     v_n INT;
 BEGIN
     SELECT pg_catalog.array_agg(l.line ORDER BY l.line) INTO v_found FROM (
@@ -174,10 +175,8 @@ BEGIN
             RETURN;
         END IF;
     END LOOP;
-    IF pg_catalog.to_regclass('kypost_catalog.releases') IS NOT NULL THEN
-        SELECT EXISTS (SELECT 1 FROM kypost_catalog.releases) INTO v_used;
-    END IF;
-    IF v_found IS NOT NULL OR v_used THEN
+    IF v_found IS NOT NULL OR pg_catalog.to_regclass('kypost_catalog.releases') IS NOT NULL
+        OR EXISTS (SELECT 1 FROM kypost_mail.mailboxes) THEN
         SELECT pg_catalog.string_agg(t || ' ' || (SELECT pg_catalog.count(*) FROM pg_catalog.unnest(v_found) AS l
             WHERE pg_catalog.starts_with(l, t || ' ')), ', ' ORDER BY o) INTO v_counts
         FROM pg_catalog.unnest(v_tables) WITH ORDINALITY AS u (t, o);
