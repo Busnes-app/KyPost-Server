@@ -271,7 +271,7 @@ func TestFullPoolIsNoUnpaidAddress(t *testing.T) {
 	unpaid := errors.New("outside sending isn't paid for")
 	sender.Orgs = &servedOrgs{err: unpaid}
 	check := func() error {
-		_, err := sender.checkExternal(t.Context(), "org", []string{"one@example.test"}, false)
+		_, err := sender.checkExternal(t.Context(), "org", []string{"one@example.test"}, mailbox.OutboundJob{})
 		return err
 	}
 	if err := check(); !errors.Is(err, unpaid) {

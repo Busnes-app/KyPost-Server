@@ -964,6 +964,57 @@ func TestCalendarSendUnderAGrant(t *testing.T) {
 	send("CANCEL", "late@outside.test")
 }
 
+// Under a grant the message itself is read: mail that a client built with a calendar part stays in,
+// also when it was stored in a paid time. Other mail goes, and so does a calendar part within Krotri.
+func TestClientBuiltCalendarMailUnderAGrant(t *testing.T) {
+	fx := newCalendarFixture(t)
+	stored := func(external string, date int64) {
+		t.Helper()
+		must1(fx.srv.tenancy.Exec(`UPDATE orgs SET external_send = ?, external_send_since = ? WHERE id = ?`, external, date, fx.a.OrgID))
+	}
+	calendar := "Content-Type: multipart/alternative; boundary=x\r\n\r\n--x\r\n\r\nhi\r\n--x\r\nContent-Type: text/calendar; method=REQUEST\r\n\r\n" + fx.event("REQUEST", fx.from, outsider, 0) + "--x--\r\n"
+	signed := "Content-Type: multipart/signed; protocol=\"application/pgp-signature\"; boundary=s\r\n\r\n--s\r\n" + calendar + "--s\r\nContent-Type: application/pgp-signature\r\n\r\nx\r\n--s--\r\n"
+	queue := func(content string, to ...string) (string, error) {
+		u, id := must1(fx.srv.users.Get(fx.a.ID)), newID(fx.orgFixture)
+		job := mailbox.OutboundJob{From: fx.from, Account: u.ID, NativeSendEpoch: u.NativeSendEpoch, PGPRevision: u.PGPRevision}
+		for _, r := range to {
+			job.Deliveries = append(job.Deliveries, mailbox.OutboundDelivery{Recipients: []string{r}, Raw: []byte("From: " + fx.from + "\r\nTo: " + r + "\r\nSubject: s\r\nMIME-Version: 1.0\r\n" + content)})
+		}
+		return id, fx.srv.nativeOutbound().Queue(t.Context(), fx.a.ID, id, job)
+	}
+	usage := func() string {
+		messages, recipients, err := fx.srv.globalStore.OrgSendUsage(t.Context(), []string{fx.a.ID}, time.Now().Unix())
+		check(fx.orgFixture, err)
+		return fmt.Sprint(messages, recipients, len(must1(fx.box.PendingOutbound(t.Context(), 100))))
+	}
+
+	stored("plan", time.Now().Add(-8*24*time.Hour).Unix())
+	waiting, err := queue(calendar, outsider)
+	check(fx.orgFixture, err)
+
+	stored("granted", time.Now().Add(time.Hour).Unix())
+	before := usage()
+	for name, content := range map[string]string{"readable": calendar, "signed": signed} {
+		var refused *tenancy.ExternalSendError
+		if _, err := queue(content, outsider); !errors.As(err, &refused) || !refused.Calendar || usage() != before {
+			t.Error(name, err, usage(), "before", before)
+		}
+	}
+	if _, err := fx.srv.nativeOutbound().Submit(t.Context(), fx.a.ID, waiting, 0); !errors.Is(err, sso.ErrNativeOutboundHeld) {
+		t.Error("stored before the grant:", err)
+	}
+	if _, err := queue("\r\nContent-Type: text/calendar\r\n", outsider); err != nil {
+		t.Error("mail that only names one:", err)
+	}
+	if _, err := queue(calendar, "nobody@other-krotri.test"); err != nil {
+		t.Error("a calendar part within Krotri:", err)
+	}
+	stored("ramp", time.Now().Unix())
+	if _, err := queue(calendar, outsider); err != nil {
+		t.Error("after the first payment:", err)
+	}
+}
+
 // Whom the organizer types: told for the organisation's own people and others alike, counted as a
 // key lookup, and never "outside" while nobody can tell.
 func TestCalendarRecipients(t *testing.T) {

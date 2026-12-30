@@ -64,6 +64,9 @@ func (e *ExternalSendError) Error() string {
 	return "Sending outside Krotri unlocks when your subscription starts"
 }
 
+// CalendarOnly tells package sso, which can't import this one, that only calendar mail is refused.
+func (e *ExternalSendError) CalendarOnly() bool { return e.Calendar }
+
 func (o Org) ExternalAllowed(now time.Time) (allowed, ramp bool) {
 	if !o.Served(now) {
 		return false, false

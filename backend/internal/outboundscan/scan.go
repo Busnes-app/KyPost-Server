@@ -238,6 +238,18 @@ func bodyOnly(raw []byte) error {
 	return w.walk(textproto.MIMEHeader(message.Header), message.Body, "", 0)
 }
 
+// HasCalendar reports whether raw carries a calendar part that bodyOnly would let through. One in
+// a file or in encrypted mail isn't seen: Check refuses the first, and nobody can read the second.
+func HasCalendar(raw []byte) bool {
+	message, err := mail.ReadMessage(bytes.NewReader(raw))
+	if err != nil {
+		return false // Check refuses it
+	}
+	w := walker{control: maxControlBytes}
+	_ = w.walk(textproto.MIMEHeader(message.Header), message.Body, "", 0)
+	return w.calendar
+}
+
 // Calendar, header and signature parts are not body text: together they may carry
 // at most maxControlBytes, and a signature only as part of multipart/signed.
 const (
@@ -246,8 +258,9 @@ const (
 )
 
 type walker struct {
-	parts   int
-	control int64
+	parts    int
+	control  int64
+	calendar bool // a calendar part was met
 }
 
 // spend reads a control part, counting it against the shared budget and its own cap.
@@ -425,6 +438,7 @@ func (w *walker) walk(h textproto.MIMEHeader, body io.Reader, expectedSigProtoco
 	case "text/html":
 		return htmlFile(h, params["charset"], body)
 	case "text/calendar":
+		w.calendar = true
 		data, err := w.spend(body, maxControlBytes)
 		if err != nil {
 			return err
