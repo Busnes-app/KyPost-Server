@@ -544,14 +544,23 @@ func (s *Server) handleIMAPImportRun(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.importMu.Lock()
-	job.cancel = cancel
-	if s.importClosed { // shutdown began meanwhile: the job ends as cancelled
+	if s.importClosed { // shutdown began meanwhile
+		s.importMu.Unlock()
 		cancel()
+		clear(password)
+		s.finishImport(job, "cancelled", "")
+		http.Error(w, "the server is shutting down; import again after it restarts", http.StatusServiceUnavailable)
+		return
 	}
+	job.cancel = cancel
 	started := *job
+	s.importRuns.Add(1)
 	s.importMu.Unlock()
 	s.auditImport(started, "started", "")
-	go s.runIMAPImport(ctx, job, im, account, password, folders)
+	go func() {
+		defer s.importRuns.Done()
+		s.runIMAPImport(ctx, job, im, account, password, folders)
+	}()
 	writeJSON(w, http.StatusAccepted, started)
 }
 

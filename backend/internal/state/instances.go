@@ -98,7 +98,10 @@ ON CONFLICT (instance_id) DO UPDATE SET boot_id = excluded.boot_id, volume_id = 
 	return func() {
 		stop()
 		<-done
-		_, _ = s.db.ExecContext(context.WithoutCancel(ctx), `DELETE FROM replica_instances WHERE instance_id = ?`, in.ID)
+		// Bounded: a row that stays is pruned by the next LiveInstances.
+		end, cancel := context.WithTimeout(context.WithoutCancel(ctx), lockAcquireTimeout)
+		defer cancel()
+		_, _ = s.db.ExecContext(end, `DELETE FROM replica_instances WHERE instance_id = ?`, in.ID)
 	}, nil
 }
 

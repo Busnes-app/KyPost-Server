@@ -456,6 +456,36 @@ func TestInstanceReleasedDuringAPingIsGoneAtOnce(t *testing.T) {
 	}
 }
 
+// A frozen database holds a stopping process only for a bounded time.
+func TestInstanceReleaseIsBoundedOnAFrozenDatabase(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	shortProbe(t, 100*time.Millisecond)
+	old := lockAcquireTimeout
+	t.Cleanup(func() { lockAcquireTimeout = old })
+	dir := t.TempDir()
+	b, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	a, relay := relayedStore(t, dir)
+	a.db.SetMaxIdleConns(1) // as a server's pool: the DELETE takes an open connection
+	release, err := a.RegisterInstance(context.Background(), Instance{ID: "i-frozen", BootID: "boot", VolumeID: "vol", Role: "api", Started: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockAcquireTimeout = 200 * time.Millisecond
+	relay.Freeze()
+	defer relay.Thaw()
+	released := make(chan struct{})
+	go func() { release(); close(released) }()
+	select {
+	case <-released:
+	case <-time.After(20 * time.Second):
+		t.Fatal("release waits for a database that does not answer")
+	}
+}
+
 // A replica whose liveness connection drops is pruned by another's LiveInstances; once it
 // holds its lock again it must be listed again, or the topology and accept-replica-config
 // guards stop seeing a running replica.
