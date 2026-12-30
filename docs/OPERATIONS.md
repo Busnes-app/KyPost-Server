@@ -192,7 +192,8 @@ While the older release runs, records that 21 deleted stay gone, and two things 
 ##### Going back from release 22
 
 Release 22 changes no table and no right, only the list of code that uses them. A database provisioned with 21 and then 22 goes
-back to 21: stop every KyPost process and start the image of 21. Past 21, the section above applies.
+back to 21: stop every KyPost process and start the image of 21. A database that went from 19 or 20 straight to 22 goes back
+to that release, not to 21, which it was never provisioned for. The section above says what differs while 19 or 20 runs.
 
 ##### Going back past the masked address table
 

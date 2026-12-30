@@ -20,10 +20,11 @@ var ErrMessageRecipientLimit = config.ErrMessageRecipientLimit
 // ExternalSend is KyIdentity's KyPost-only, top-level payment entitlement.
 // It is never read from editable quotas or from a sending client's claims.
 type ExternalSend struct {
-	State            string `json:"external_send"`
-	Since            int64  `json:"external_send_since,omitempty"`
-	PerHour          int    `json:"externalSendPerHour,omitempty"`
-	RecipientsPerDay int    `json:"externalRecipientsPerDay,omitempty"`
+	State string `json:"external_send"`
+	Since int64  `json:"external_send_since,omitempty"`
+	// Both limits: 0 is the default, and below 0 is none at all. ListOrgs reads a grant's 0 as -1.
+	PerHour          int `json:"externalSendPerHour,omitempty"`
+	RecipientsPerDay int `json:"externalRecipientsPerDay,omitempty"`
 	// Until is when externalGranted ends, in Unix seconds. No other state reads it.
 	Until int64 `json:"external_send_until,omitempty"`
 }

@@ -877,10 +877,27 @@ func TestCalendarSendUnderAGrant(t *testing.T) {
 	refused("an answer", "REPLY", outsider)
 	refused("a cancellation without an invitation", "CANCEL", outsider)
 	refused("a cancellation of one that hasn't left", "CANCEL", waits)
-	_, _, rec := fx.signed("/api/calendar/recipients", kycalendar.EventRecipients, newID(fx.orgFixture), map[string]any{"sub": fx.sub, "issuer": fx.iss, "org_id": fx.a.OrgID, "recipients": []string{outsider}})
-	if !strings.Contains(rec.Body.String(), `"left":0`) {
-		t.Error("recipients:", rec.Body)
+	noneLeft := func(what string) {
+		t.Helper()
+		_, _, rec := fx.signed("/api/calendar/recipients", kycalendar.EventRecipients, newID(fx.orgFixture), map[string]any{"sub": fx.sub, "issuer": fx.iss, "org_id": fx.a.OrgID, "recipients": []string{outsider}})
+		if !strings.Contains(rec.Body.String(), `"left":0`) {
+			t.Error(what, "recipients:", rec.Body)
+		}
 	}
+	noneLeft("a grant")
+
+	// A grant with a limit of 0 (stored as -1) lets nothing out, not even that cancellation.
+	limits := func(hour, day int) {
+		t.Helper()
+		must1(fx.srv.tenancy.Exec(`UPDATE orgs SET external_send_per_hour = ?, external_recipients_per_day = ? WHERE id = ?`, hour, day, fx.a.OrgID))
+	}
+	for _, l := range [][2]int{{-1, 30}, {10, -1}} {
+		limits(l[0], l[1])
+		refused(fmt.Sprint("limits ", l), "REQUEST", outsider)
+		refused(fmt.Sprint("limits ", l), "CANCEL", reached)
+		noneLeft(fmt.Sprint("limits ", l))
+	}
+	limits(0, 0)
 
 	// What was stored before stays where it is.
 	attempts := func(id string) (n int) {

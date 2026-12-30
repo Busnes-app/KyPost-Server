@@ -321,6 +321,20 @@ func TestExternalGrantAdmission(t *testing.T) {
 			t.Fatalf("%+v: %v", e, err)
 		}
 	}
+	for i, e := range []tenancy.ExternalSend{{State: "granted", Until: end, PerHour: -1}, {State: "granted", Until: end, RecipientsPerDay: -1}} {
+		apply(e)
+		none := member(fmt.Sprint("grant-none", i))
+		// Refused, not told to wait, and nothing is counted.
+		if wait, err := a.Admit(ctx, fmt.Sprint("none", i), none, outside(1), install, now); !errors.As(err, &denied) || wait != 0 {
+			t.Fatalf("%+v: %v, wait %s", e, err, wait)
+		}
+		if messages, recipients, err := a.Store.OrgSendUsage(ctx, []string{none.ID}, now.Unix()); err != nil || messages != 0 || recipients != 0 {
+			t.Fatalf("%+v counted %d and %d, %v", e, messages, recipients, err)
+		}
+		if _, err := a.Admit(ctx, fmt.Sprint("none-local", i), none, []string{"x@local.test"}, install, now); err != nil {
+			t.Fatalf("%+v, mail inside: %v", e, err)
+		}
+	}
 	apply(tenancy.ExternalSend{State: "ramp", Since: now.Add(-time.Minute).Unix(), Until: end})
 	if _, err := a.Admit(ctx, "paid", member("grant-paid"), outside(50), install, now); err != nil {
 		t.Fatalf("50 recipients after the first payment: %v", err)

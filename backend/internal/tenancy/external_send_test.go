@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -197,6 +198,64 @@ func TestExternalGrant(t *testing.T) {
 	o := stored(fmt.Sprintf(`{"external_send":"ramp","external_send_since":%d,"external_send_until":%d}`, past, end))
 	if allowed, ramp := o.ExternalAllowed(now); !allowed || !ramp || o.External.Until != 0 || o.FilesAllowed(now) || !o.paidExternal(now) {
 		t.Errorf("after the first payment: %+v", o.External)
+	}
+}
+
+// A grant's limit of 0 closes outside mail, from the feed through the store. A missing one is the
+// default, and after a payment 0 still is too.
+func TestExternalGrantZeroLimit(t *testing.T) {
+	db, err := Open(t.TempDir(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	var entry string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"orgs":[`+entry+`]}`)
+	}))
+	defer server.Close()
+	now, g := time.Now(), &Gate{DB: db}
+	granted := fmt.Sprintf(`"external_send":"granted","external_send_until":%d`, now.Add(time.Hour).Unix())
+	ramp := fmt.Sprintf(`"external_send":"ramp","external_send_since":%d`, now.Add(-time.Hour).Unix())
+	plan := fmt.Sprintf(`"external_send":"plan","external_send_since":%d`, now.Add(-8*24*time.Hour).Unix())
+	for i, c := range []struct {
+		state, limits string
+		hour, day     int // both 0: refused
+	}{
+		{granted, ``, 10, 30},
+		{granted, `,"externalSendPerHour":null,"externalRecipientsPerDay":null`, 10, 30},
+		{granted, `,"externalSendPerHour":0`, 0, 0},
+		{granted, `,"externalRecipientsPerDay":0`, 0, 0},
+		{granted, `,"externalSendPerHour":0,"externalRecipientsPerDay":0`, 0, 0},
+		{granted, `,"externalSendPerHour":0,"externalRecipientsPerDay":30`, 0, 0},
+		{granted, `,"externalSendPerHour":3`, 3, 30},
+		{granted, `,"externalRecipientsPerDay":7`, 10, 7},
+		{granted, `,"externalSendPerHour":11`, 10, 30},
+		{granted, `,"externalRecipientsPerDay":31`, 10, 30},
+		{ramp, `,"externalSendPerHour":0,"externalRecipientsPerDay":0`, 10, 50},
+		{plan, `,"externalSendPerHour":0,"externalRecipientsPerDay":0`, 10, 50},
+		{plan, `,"externalSendPerHour":30,"externalRecipientsPerDay":200`, 30, 200},
+		{plan, `,"externalSendPerHour":-1`, 0, 0},
+	} {
+		entry = fmt.Sprintf(`{"id":%q,"status":"active","enabled":true,"revision":%d,"home_region":"a-1","quotas":{},%s%s}`, id, i+1, c.state, c.limits)
+		orgs, _, err := ListOrgs(t.Context(), suitedir.Client{Issuer: server.URL, ClientID: "c", ClientSecret: "s"}, int64(i))
+		if err != nil || len(orgs) != 1 {
+			t.Fatal(entry, orgs, err)
+		}
+		if err := ApplyOrg(t.Context(), db, orgs[0].Org, now, orgs[0].ExternalSend); err != nil {
+			t.Fatal(err)
+		}
+		if o, err := LookupOrg(t.Context(), db, id); err != nil || o.External != orgs[0].ExternalSend {
+			t.Errorf("%s: stored %+v, listed %+v, %v", entry, o.External, orgs[0].ExternalSend, err)
+		}
+		_, ceiling, err := g.CheckExternal(t.Context(), id, []string{"b@outside.test"}, nil, now)
+		if closed := errors.As(err, new(*ExternalSendError)); closed != (c.hour == 0) || !closed && err != nil || ceiling.MessagesPerHour != c.hour || ceiling.RecipientsPerDay != c.day {
+			t.Errorf("%s: %+v %v", entry, ceiling, err)
+		}
+		if _, _, err := g.CheckExternal(t.Context(), id, []string{"a@here.test"}, []string{"here.test"}, now); err != nil {
+			t.Errorf("%s, on Krotri: %v", entry, err)
+		}
 	}
 }
 
