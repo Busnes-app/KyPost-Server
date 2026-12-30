@@ -235,7 +235,9 @@ for name, ip, port in [("receiving-a", hosted["KYPOST_RECEIVING_A_IP"], "2601"),
     assert rx["read_only"] and rx["cap_drop"] == ["ALL"] and rx["user"] == "1000:1000", f"{name} is not read-only, capability-free and unprivileged"
     assert rx["environment"]["KYPOST_TENANCY"] == "multi" and rx["environment"]["KYPOST_RECEIVING_RSPAMD"] == "true"
     assert not any("postgres://" in a for a in rx["entrypoint"] + rx["command"]), f"{name} has the database URL in argv"
-    assert sorted((v["source"], v["target"]) for v in rx["volumes"]) == sorted(shared), f"{name} does not mount exactly the data volumes"
+    tmp = [v for v in rx["volumes"] if v["target"] == "/tmp"]
+    assert [(v["type"], v.get("source")) for v in tmp] == [("volume", None)] and not rx.get("tmpfs"), f"{name} does not keep /tmp on a disk volume of its own"
+    assert sorted((v["source"], v["target"]) for v in rx["volumes"] if v not in tmp) == sorted(shared), f"{name} does not mount exactly the data volumes"
     assert rx["environment"]["KYPOST_RECEIPT_SIGNER_DATABASE_URL"] == hosted["KYPOST_RECEIPT_SIGNER_DATABASE_URL"]
     assert rx["environment"]["KYPOST_DATABASE_URL"] != rx["environment"]["KYPOST_RECEIPT_SIGNER_DATABASE_URL"]
     assert spam["network_mode"] == "service:" + name and spam["image"] == pin, f"rspamd-{name[-1]} is not {name}'s own pinned scanner"

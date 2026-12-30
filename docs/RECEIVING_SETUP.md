@@ -338,6 +338,15 @@ queue drain at the selected values before claiming a supported staff count.
   recipients 100. RAM buffering avoids temporary payload spool files; up to
   four active messages can consume roughly 100 MiB in the receiver, and as
   much again in `receiving-server` (or the helpers) reading them.
+- `receiving-server` takes memory for a message over 1 MiB before it reads it, and
+  sets Go's memory limit to three quarters of its container's. Without memory
+  within 5 seconds, or with eight such messages at work, the answer is a temporary
+  refusal (exit 1), so senders retry; smaller mail goes on. On a multi-tenant server
+  the sealed copies of one delivery above 4 MiB together wait in a file without a
+  name in `TMPDIR` until they are stored: ciphertext only, up to the buffer's
+  payload limit. Give that directory disk space, not a small `tmpfs`: copies it has
+  no room for stay in memory, 64 MiB for the whole process, and a delivery that
+  needs more gets the same temporary refusal.
 - A recipient mailbox without room for one more 25 MiB message under its
   [quota](NATIVE_PROVISIONING.md#mailbox-quotas) (mail waiting in the buffer
   counted) answers `452 4.2.2 Mailbox full` (helper exit 9) at RCPT, for that

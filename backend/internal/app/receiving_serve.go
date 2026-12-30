@@ -18,10 +18,12 @@ import (
 	"syscall"
 	"time"
 
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/directfeedback"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 )
 
 // The SMTP engine starts `receiving bind` per recipient and `receiving
@@ -34,6 +36,7 @@ const (
 	receivingProtocol      = 2
 	receivingServeHandlers = 32
 	receivingHeaderBytes   = 64 << 10
+	receivingLargeHandlers = 8 // of them, for messages that take memory first
 )
 
 type receivingRequest struct {
@@ -110,6 +113,7 @@ func runReceivingServe(args []string) error {
 		return err
 	}
 	defer dbbackend.CheckConnections(nil)
+	mailbox.LimitMemory()
 	if tls {
 		return guard.outcome(runReceivingServeTLS(args[1], guard))
 	}
@@ -275,15 +279,87 @@ func (r *receivingRuntime) answer(conn net.Conn, protocol int) {
 		code = byte(receivingExit(oversizedFeedback(r.gatewayID(), args[1])))
 		return
 	}
+	if args[0] == "accept" && length <= receivingLimits.MessageBytes {
+		admitted, done, err := r.receivingRoom(ctx, args, length)
+		if err != nil {
+			_, _ = io.CopyN(io.Discard, in, length) // a sender that still writes would miss the answer
+			code = byte(receivingExit(err))
+			return
+		}
+		defer done()
+		ctx = admitted
+	}
 	body, ok := readReceivingBody(in, args[0], length)
 	if !ok {
 		return // a short, long or misdeclared message is never committed
 	}
-	err = r.run(withReceivingRBL(ctx, rbl), args, bytes.NewReader(body))
+	if n := mailbox.ManyLines(body); args[0] == "accept" && n > 0 {
+		admitted, done, err := r.receivingRoom(ctx, args, n)
+		if err != nil {
+			code = byte(receivingExit(err))
+			return
+		}
+		defer done()
+		ctx = admitted
+	}
+	err = r.run(withReceivingRBL(ctx, rbl), args, &receivedMessage{raw: body})
 	code = byte(receivingExit(err))
 	if err == nil {
 		code = 0
 	}
+}
+
+// largeReceiving holds the messages that have or wait for their memory. The other handlers stay
+// free for small mail.
+var largeReceiving = make(chan struct{}, receivingLargeHandlers)
+
+// receivingRoom takes the memory for a message of size bytes that args accepts, for the first of
+// the delivery's mailboxes. Without room in time the answer is a temporary refusal.
+func (r *receivingRuntime) receivingRoom(ctx context.Context, args []string, size int64) (_ context.Context, done func(), err error) {
+	if size <= mailbox.SmallMessage {
+		return ctx, func() {}, nil
+	}
+	defer func() {
+		if err != nil {
+			r.logOperation(args, false, err)
+		}
+	}()
+	select {
+	case largeReceiving <- struct{}{}:
+	default:
+		return nil, nil, imapadapter.ErrOpenBusy
+	}
+	leave := func() { <-largeReceiving }
+	d, err := r.holding.GetMetadata(ctx, r.gatewayID(), args[1])
+	if err != nil {
+		leave()
+		return nil, nil, err
+	}
+	var owner mailbox.Owner
+	if len(d.Bindings) > 0 {
+		owner = mailbox.Owner{Issuer: d.Bindings[0].Issuer, Subject: d.Bindings[0].Subject}
+	}
+	ctx, free, err := mailbox.Importing(ctx, owner, size)
+	if err != nil {
+		leave()
+		return nil, nil, err
+	}
+	return ctx, func() { free(); leave() }, nil
+}
+
+// receivedMessage is a message that was read whole already: readReceivingMessage takes it as it is.
+type receivedMessage struct {
+	raw []byte
+	at  int
+}
+
+func (m *receivedMessage) Read(p []byte) (int, error) {
+	if m.at == len(m.raw) {
+		return 0, io.EOF
+	}
+	n := copy(p, m.raw[m.at:])
+	m.at += n
+	return n, nil
 }
 
 // held checks gateway-scoped frozen metadata before the MX sends a body.

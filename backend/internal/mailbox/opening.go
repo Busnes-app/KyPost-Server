@@ -27,6 +27,9 @@ const (
 	accountOpenMax = 120 << 20 // one of them
 )
 
+// SmallMessage is the largest message that takes no memory here and never waits.
+const SmallMessage = largeOpen
+
 // parsing lets one message over largeOpen be parsed at a time for a page, an agent or a search.
 var parsing = semaphore.NewWeighted(1)
 
@@ -124,6 +127,25 @@ func Importing(ctx context.Context, owner Owner, size int64) (_ context.Context,
 		return nil, nil, err
 	}
 	return ctx, done, nil
+}
+
+// ManyLines is the size to ask Importing or ImportingNow for before raw is parsed, if raw is a small
+// message whose lines take as much as a large one does; else 0.
+func ManyLines(raw []byte) int64 {
+	if n := int64(imapadapter.LineRoom(raw)); len(raw) <= largeOpen && n > hugeOpen {
+		return n
+	}
+	return 0
+}
+
+// ImportingNow is Importing for whoever holds locks already: it never waits.
+func ImportingNow(ctx context.Context, owner Owner, size int64) (done func(), err error) {
+	ctx, done = Listing(ctx)
+	if err := admit(ctx, owner, size); err != nil {
+		done()
+		return nil, err
+	}
+	return done, nil
 }
 
 // Opened says that the request holds no more than n bytes from here on, so that a slow reader
