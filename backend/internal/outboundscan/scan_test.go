@@ -739,6 +739,39 @@ func TestEncryptedOuterSubjectIsPlaceholder(t *testing.T) {
 }
 
 // A calendar part can't carry a file: inline binary ATTACH is refused, any ATTACH in warm-up.
+// What HasCalendar doesn't see must be what Check refuses to outside, or can't read.
+func TestHasCalendar(t *testing.T) {
+	const ics = "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nEND:VCALENDAR\r\n"
+	multi := func(kind, head, part string) string {
+		return "Content-Type: multipart/" + kind + "; boundary=" + kind + "\r\n\r\n--" + kind + "\r\nContent-Type: text/plain\r\n\r\ntext/calendar\r\n--" + kind + "\r\n" + head + part + "\r\n--" + kind + "--\r\n"
+	}
+	inner := multi("alternative", "Content-Type: Text/Calendar; method=REQUEST\r\n\r\n", ics)
+	signed := "Content-Type: multipart/signed; protocol=\"application/pgp-signature\"; boundary=s\r\n\r\n--s\r\n" + inner + "\r\n--s\r\nContent-Type: application/pgp-signature\r\n\r\nx\r\n--s--\r\n"
+	for name, c := range map[string]struct {
+		mail string
+		want bool
+	}{
+		"plain":            {"\r\n" + ics, false},
+		"alone":            {"Content-Type: text/calendar\r\n\r\n" + ics, true},
+		"alternative":      {inner, true},
+		"nested":           {multi("mixed", inner, ""), true},
+		"signed":           {signed, true},
+		"base64":           {multi("mixed", "Content-Type: text/calendar\r\nContent-Transfer-Encoding: base64\r\n\r\n", base64.StdEncoding.EncodeToString([]byte(ics))), true},
+		"named only":       {multi("mixed", "Content-Type: text/html\r\n\r\n", "<p>text/calendar</p>"), false},
+		"not a mail":       {"nothing", false},
+		"a file, refused":  {multi("mixed", "Content-Type: text/calendar; name=a.ics\r\n\r\n", ics), false},
+		"another, refused": {multi("mixed", "Content-Type: application/ics\r\n\r\n", ics), false},
+	} {
+		raw := []byte("From: a@example.test\r\n" + c.mail)
+		if got := HasCalendar(raw); got != c.want {
+			t.Error(name, got)
+		}
+		if strings.HasSuffix(name, "refused") && bodyOnly(raw) == nil {
+			t.Error(name, "isn't refused")
+		}
+	}
+}
+
 func TestCalendarAttachRefused(t *testing.T) {
 	c, calls := fixture(t, cleanVerdict)
 	cal := func(attach, cte string) []byte {

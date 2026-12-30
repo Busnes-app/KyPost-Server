@@ -85,20 +85,22 @@ func TestAuthSnapshotSharedReadsOnlyTheSessionsScope(t *testing.T) {
 
 	// The payment date rides with the account: each organisation has its own answer.
 	for _, tc := range []struct {
-		what, token, org, staff string
-		since                   int64
-		warmup                  bool
+		what, token, org, staff, state string
+		date                           int64
+		warmup, granted                bool
 	}{
-		{"paid", "tok1", "orgA", "", now.Add(-8 * 24 * time.Hour).Unix(), false},
-		{"unpaid", "tok2", "orgB", "", 0, true},
-		{"the staff organisation", "tok1", "orgA", "orgA", 1, true},
+		{"paid", "tok1", "orgA", "", "plan", now.Add(-8 * 24 * time.Hour).Unix(), false, false},
+		{"unpaid", "tok2", "orgB", "", "plan", 0, true, false},
+		{"the staff organisation", "tok1", "orgA", "orgA", "plan", 1, true, false},
+		{"a grant", "tok2", "orgB", "", "granted", now.Add(time.Hour).Unix(), false, true},
+		{"a grant that ended", "tok2", "orgB", "", "granted", now.Add(-time.Hour).Unix(), true, true},
 	} {
 		if _, err := e.Super.Exec(ctx, `INSERT INTO kypost_tenancy.orgs (id, status, revision, enabled, quotas_json, polled_at, external_send_revision, external_send, external_send_since)
- VALUES ($1, 'active', 1, 1, '{}', $2, 1, 'plan', $3) ON CONFLICT (id) DO UPDATE SET external_send_revision = 1, external_send = 'plan', external_send_since = $3`, tc.org, now.Unix(), tc.since); err != nil {
+ VALUES ($1, 'active', 1, 1, '{}', $2, 1, $4, $3) ON CONFLICT (id) DO UPDATE SET external_send_revision = 1, external_send = $4, external_send_since = $3`, tc.org, now.Unix(), tc.date, tc.state); err != nil {
 			t.Fatal(err)
 		}
 		s := &Server{configDir: s.configDir, staffOrg: tc.staff}
-		if snap, err := s.readAuthSnapshotShared(ctx, tc.token, true, true); err != nil || snap.me == nil || snap.me.outboundWarmup != tc.warmup {
+		if snap, err := s.readAuthSnapshotShared(ctx, tc.token, true, true); err != nil || snap.me == nil || snap.me.outboundWarmup != tc.warmup || snap.me.outboundGranted != tc.granted {
 			t.Errorf("%s: %+v, err %v", tc.what, snap.me, err)
 		}
 	}

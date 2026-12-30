@@ -105,7 +105,7 @@ through all of them.
 | 202 | `{"outcome":"queued"}` | KyPost keeps it and tries by itself. Section 7 tells what becomes of it |
 | 200 | `{"outcome":"duplicate"}` | KyPost has this message already |
 | 400 | `bad_body` | |
-| 403 | `external_send_blocked` | The organization hasn't paid yet |
+| 403 | `external_send_blocked` | The organization hasn't paid yet. A grant to send mail before the first payment doesn't include calendar mail: only the cancellation of an invitation that reached its guest goes |
 | 409 | `now_outside`, `encryption_required`, `krotri_no_key`, `encryption_failed` | 3a; `encryption_failed` comes with guests in other organizations |
 | 409 | `bad_from`, `bad_recipient`, `sending_off`, `no_invitation` | As version 1 |
 | 409 | `too_many_open`, `too_many_changes`, `address_limit` | 3c |
@@ -498,7 +498,7 @@ While the organizer types guests. Event type `kycalendar.recipients`, a fresh ev
 - 1 to 25 addresses, bare and in small letters, answered in the same order. `class` is `outside`,
   `krotri` or `krotri_no_key`, by the rules of 3a.
 - `left`: how many new outside guests this person can invite now, the smallest of the limits in 3c
-  for person and organization. Not the limit of an address.
+  for person and organization. Not the limit of an address. 0 while only a grant opens outside mail.
 - Counts towards the existing limit for key lookups, and 60 calls for each person and hour.
 - Errors: `400 bad_body`, `401 bad_signature`, `403 external_send_blocked`, `404 kycalendar_off` or
   `no_user`, `409 sending_off`, `429 rate_limited` or `key_lookup_limit`,

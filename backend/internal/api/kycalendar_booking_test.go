@@ -425,6 +425,12 @@ func TestBookingSealedMultiTenant(t *testing.T) {
 	if rec := send(testCell, ""); rec.Code != http.StatusForbidden || answerCode(rec) != "external_send_blocked" {
 		t.Fatalf("trial org outside: %d %s", rec.Code, rec.Body)
 	}
+	if err := tenancy.ApplyOrg(context.Background(), db, suitedir.Org{ID: orgA, Status: "active", Revision: 100, Enabled: true, Quotas: json.RawMessage(`{}`), HomeRegion: testCell}, time.Now(), tenancy.ExternalSend{State: "granted", Until: time.Now().Add(time.Hour).Unix()}); err != nil {
+		t.Fatal(err)
+	}
+	if rec := send(testCell, ""); rec.Code != http.StatusForbidden || answerCode(rec) != "external_send_blocked" {
+		t.Fatalf("granted org outside: %d %s", rec.Code, rec.Body)
+	}
 	noDelivery(t, f.kycalFixture, "multi")
 	setOrg(t, db, orgA, "active", true, `{}`)
 	if rec := send(testCell, ""); rec.Code != http.StatusAccepted {

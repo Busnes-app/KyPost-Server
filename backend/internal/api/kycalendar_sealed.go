@@ -210,7 +210,7 @@ func (s *Server) admitSealed(ctx context.Context, u users.User, recipients []str
 				return refuse(http.StatusBadRequest, "bad_body", "")
 			}
 		}
-		_, _, err := s.orgGate().CheckExternal(ctx, u.OrgID, recipients, s.nativeDomains.InternalSendDomains(), time.Now())
+		_, _, err := s.orgGate().CheckCalendar(ctx, u.OrgID, recipients, s.nativeDomains.InternalSendDomains(), time.Now())
 		var external *tenancy.ExternalSendError
 		switch {
 		case errors.As(err, &external):

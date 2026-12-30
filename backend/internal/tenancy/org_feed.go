@@ -27,6 +27,29 @@ type ListedOrg struct {
 	AccountHolder string `json:"account_holder"`
 }
 
+// feedOrg is an entry as the feed writes it: its two limits tell 0 from a missing field, and
+// hide ExternalSend's own.
+type feedOrg struct {
+	ListedOrg
+	PerHour          *int `json:"externalSendPerHour"`
+	RecipientsPerDay *int `json:"externalRecipientsPerDay"`
+}
+
+// listed is o with its limits in ExternalSend.
+func (o feedOrg) listed() ListedOrg {
+	limit := func(n *int) int {
+		switch {
+		case n == nil:
+			return 0
+		case *n == 0 && o.State == externalGranted:
+			return -1
+		}
+		return *n
+	}
+	o.ExternalSend.PerHour, o.ExternalSend.RecipientsPerDay = limit(o.PerHour), limit(o.RecipientsPerDay)
+	return o.ListedOrg
+}
+
 // ListOrgs preserves suitedir.Orgs' bounded pagination and safe revision replay.
 // No transport interception, second authority feed or editable quota is involved.
 func ListOrgs(ctx context.Context, dir suitedir.Client, since int64) ([]ListedOrg, int64, error) {
@@ -47,8 +70,8 @@ func ListOrgs(ctx context.Context, dir suitedir.Client, since int64) ([]ListedOr
 			return orgs, last - 1, nil
 		}
 		var body struct {
-			Orgs []ListedOrg `json:"orgs"`
-			Next string      `json:"next"`
+			Orgs []feedOrg `json:"orgs"`
+			Next string    `json:"next"`
 		}
 		raw, err := client.get(ctx, "org feed", q, "api", "suite", "orgs")
 		if err != nil {
@@ -65,8 +88,8 @@ func ListOrgs(ctx context.Context, dir suitedir.Client, since int64) ([]ListedOr
 				return nil, since, errors.New("tenancy: malformed org cell")
 			}
 			last = o.Revision
+			orgs = append(orgs, o.listed())
 		}
-		orgs = append(orgs, body.Orgs...)
 		if body.Next == "" || len(body.Orgs) == 0 {
 			return orgs, last, nil
 		}

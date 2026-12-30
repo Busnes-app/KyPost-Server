@@ -77,9 +77,12 @@ func TestSendGrant(t *testing.T) {
 		"restored":      {set: func(f *keeperFixture) { _ = ForgetRestored(f.Context(), f.g.DB) }},
 		"reset":         {set: func(f *keeperFixture) { _ = f.k.Reset(f.Context(), bindID(1)) }},
 		"not paid":      {set: func(f *keeperFixture) { f.exec(`UPDATE orgs SET external_send = ''`) }},
-		"suspended":     {set: func(f *keeperFixture) { f.org("suspended", 5, true) }},
-		"old proof":     {set: func(f *keeperFixture) { f.exec(`UPDATE mail_domain_labels SET proof_ok_at = proof_ok_at - 400`) }},
-		"no proof":      {set: func(f *keeperFixture) { f.exec(`UPDATE mail_domain_labels SET proof_ok_at = 0`) }},
+		"a grant": {set: func(f *keeperFixture) {
+			f.exec(`UPDATE orgs SET external_send = 'granted', external_send_since = ?`, f.now.Add(24*time.Hour).Unix())
+		}},
+		"suspended": {set: func(f *keeperFixture) { f.org("suspended", 5, true) }},
+		"old proof": {set: func(f *keeperFixture) { f.exec(`UPDATE mail_domain_labels SET proof_ok_at = proof_ok_at - 400`) }},
+		"no proof":  {set: func(f *keeperFixture) { f.exec(`UPDATE mail_domain_labels SET proof_ok_at = 0`) }},
 		"old key check": {set: func(f *keeperFixture) {
 			f.exec(`UPDATE mail_domain_keys SET ok_at = ok_at - 400 WHERE state = 'active'`)
 		}},

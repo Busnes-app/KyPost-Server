@@ -476,7 +476,7 @@ func (s NativeOutbound) queue(ctx context.Context, mailboxID, id string, job mai
 		if u.OrgID != "" && s.CheckEncryption == nil && !job.ServerWritten() {
 			return ErrNativeProvisioning
 		}
-		external, err := s.checkExternal(ctx, u.OrgID, allRecipients)
+		external, err := s.checkExternal(ctx, u.OrgID, allRecipients, job)
 		if err != nil {
 			return err
 		}
@@ -580,9 +580,23 @@ func (s NativeOutbound) queue(ctx context.Context, mailboxID, id string, job mai
 	return claim, err
 }
 
+// paidCalendar reports whether job is calendar mail that goes outside only after a payment, not
+// under a grant. The cancellation of an open invitation isn't: its guest must hear of it.
+func paidCalendar(job mailbox.OutboundJob) bool {
+	return job.CalendarPart || job.Calendar != "" && job.CalendarKind != state.CalendarCancel
+}
+
+// readableCalendar reports whether job, mail that its sender's client may have built, carries a
+// readable calendar part to one of the external recipients.
+func readableCalendar(job mailbox.OutboundJob, external []string) bool {
+	return job.Calendar == "" && slices.ContainsFunc(job.Deliveries, func(d mailbox.OutboundDelivery) bool {
+		return slices.ContainsFunc(d.Recipients, func(to string) bool { return slices.Contains(external, to) }) && outboundscan.HasCalendar(d.Raw)
+	})
+}
+
 // checkExternal rechecks payment policy at enqueue and every retry. An org
 // gate lacking recipient admission grants no hosted send, even if it serves.
-func (s NativeOutbound) checkExternal(ctx context.Context, org string, recipients []string) ([]string, error) {
+func (s NativeOutbound) checkExternal(ctx context.Context, org string, recipients []string, job mailbox.OutboundJob) ([]string, error) {
 	if err := config.CheckRecipientCount(len(recipients), org != ""); err != nil {
 		return nil, err
 	}
@@ -590,7 +604,7 @@ func (s NativeOutbound) checkExternal(ctx context.Context, org string, recipient
 		return nil, nil
 	}
 	gate, ok := s.Orgs.(interface {
-		CheckExternal(context.Context, string, []string, []string, time.Time) ([]string, config.SendQuota, error)
+		CheckCalendar(context.Context, string, []string, []string, time.Time) ([]string, config.SendQuota, error)
 	})
 	if !ok {
 		return nil, ErrNativeOutboundHeld
@@ -605,7 +619,11 @@ func (s NativeOutbound) checkExternal(ctx context.Context, org string, recipient
 	if err != nil {
 		return nil, err
 	}
-	external, _, err := gate.CheckExternal(read, org, recipients, local, now)
+	external, _, err := gate.CheckCalendar(read, org, recipients, local, now)
+	var blocked interface{ CalendarOnly() bool }
+	if errors.As(err, &blocked) && blocked.CalendarOnly() && !paidCalendar(job) && !readableCalendar(job, external) {
+		err = nil // only calendar mail is refused, and this is none
+	}
 	if err != nil || len(external) == 0 {
 		return external, err
 	}
@@ -619,8 +637,8 @@ func (s NativeOutbound) checkExternal(ctx context.Context, org string, recipient
 	return external, nil
 }
 
-func (s NativeOutbound) payGate(ctx context.Context, org string, recipients []string, retry bool) error {
-	_, err := s.checkExternal(ctx, org, recipients)
+func (s NativeOutbound) payGate(ctx context.Context, org string, recipients []string, job mailbox.OutboundJob, retry bool) error {
+	_, err := s.checkExternal(ctx, org, recipients, job)
 	if err != nil && retry && !errors.Is(err, state.ErrExternalCellTooLarge) {
 		return ErrNativeOutboundHeld
 	}
@@ -907,7 +925,7 @@ func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequen
 			return mailbox.ErrOutbound
 		}
 		slot := job.Deliveries[sequence]
-		external, err := s.checkExternal(ctx, u.OrgID, slot.Recipients)
+		external, err := s.checkExternal(ctx, u.OrgID, slot.Recipients, job)
 		if err != nil {
 			if errors.Is(err, state.ErrExternalCellTooLarge) {
 				return err
