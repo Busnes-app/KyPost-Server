@@ -916,8 +916,19 @@ func (s *Store) List(ctx context.Context, folder string, before int64, limit int
 		return s.listPageShared(ctx, folder, before, limit)
 	}
 	// Postgres types a bare ?=0 as int4, too small for a cursor past 2^31.
-	rows, err := s.db.QueryContext(ctx, pick(s.postgres, `SELECT id,folder,sender,subject,sent_to,cc,bcc,at_utc,seen,starred,draft,labels,length(raw)+coalesce((SELECT size FROM bodies WHERE message_id=messages.id),0) FROM messages WHERE folder=? AND raw IS NOT NULL AND (?=0 OR id<?) ORDER BY id DESC LIMIT ?`,
-		`SELECT id,folder,sender,subject,sent_to,cc,bcc,at_utc,seen,starred,draft,labels,length(raw)+coalesce((SELECT size FROM bodies WHERE message_id=messages.id),0) FROM messages WHERE folder=? AND raw IS NOT NULL AND (?::bigint=0 OR id<?) ORDER BY id DESC LIMIT ?`), folder, before, before, limit)
+	result, err := s.listed(s.db.QueryContext(ctx, listColumns+pick(s.postgres, ` AND (?=0 OR id<?) ORDER BY id DESC LIMIT ?`,
+		` AND (?::bigint=0 OR id<?) ORDER BY id DESC LIMIT ?`), folder, before, before, limit))
+	if err != nil {
+		return nil, err
+	}
+	s.openSubjects(ctx, result)
+	return result, nil
+}
+
+const listColumns = `SELECT id,folder,sender,subject,sent_to,cc,bcc,at_utc,seen,starred,draft,labels,length(raw)+coalesce((SELECT size FROM bodies WHERE message_id=messages.id),0) FROM messages WHERE folder=? AND raw IS NOT NULL`
+
+// listed reads rows of listColumns and closes them.
+func (s *Store) listed(rows *sql.Rows, err error) ([]Message, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -934,12 +945,7 @@ func (s *Store) List(ctx context.Context, folder string, before int64, limit int
 		}
 		result = append(result, m)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	_ = rows.Close()
-	s.openSubjects(ctx, result)
-	return result, nil
+	return result, rows.Err()
 }
 
 // Changes returns bounded events and a high-water mark from one snapshot.

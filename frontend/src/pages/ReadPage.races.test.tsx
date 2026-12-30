@@ -132,6 +132,27 @@ describe("ReadPage request ordering", () => {
     expect(screen.queryByText(/^Found/)).toBeNull();
   });
 
+  it("leaves a search, its results and its point with the folder", async () => {
+    routes["/api/mail/search"] = async () => ({ results: [{ ...msgA, subject: "Inbox result" }], continue: "point" });
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText("Message A");
+    const input = screen.getByRole<HTMLInputElement>("searchbox", { name: "Search mail" });
+
+    await user.type(input, "q{Enter}");
+    await screen.findByText("Inbox result");
+    await user.click(screen.getByRole("button", { name: "Go to Archive" }));
+    await waitFor(() => expect(screen.queryByText("Inbox result")).toBeNull());
+    expect(screen.queryByText(/^Found/)).toBeNull();
+    expect(input.value).toBe("");
+
+    await user.type(input, "q{Enter}");
+    await screen.findByText("Inbox result");
+    const last = getJSON.mock.calls.map(([url]) => String(url)).filter((url) => url.startsWith("/api/mail/search")).pop();
+    expect(last).toContain("mailbox=Archive");
+    expect(last).not.toContain("continue=");
+  });
+
   it("does not restore old rows or reload the old folder after navigation", async () => {
     const deleting = deferred<unknown>();
     postJSON.mockReturnValue(deleting.promise);
@@ -275,6 +296,49 @@ describe("ReadPage request ordering", () => {
       expect(screen.getByText("Older result")).toBeTruthy();
     });
 
+    it("goes on where the last search stopped, and adds what it finds", async () => {
+      const urls = () => getJSON.mock.calls.map(([url]) => String(url)).filter((url) => url.startsWith("/api/mail/search"));
+      const again = () => act(async () => { fireEvent.click(screen.getByRole("button", { name: "Search again" })); });
+      const point = (url: string) => new URL(url, "http://x").searchParams.get("continue");
+      const mail = (id: string, subject: string, day: string) => ({ ...msgA, messageId: id, subject, atUtc: `2026-01-${day}T00:00:00Z` });
+      const subjects = () => screen.getAllByText(/^Hit /).map((node) => node.textContent);
+      const runs: Record<string, unknown> = {
+        "": { results: [mail("1", "Hit one", "09"), mail("2", "Hit two", "08")], incomplete: true, lost: ["8"], continue: "p 1" },
+        "p 1": { results: [mail("3", "Hit three", "07"), mail("4", "Hit new", "10"), mail("2", "Hit two, changed", "08")], continued: true, gone: ["1"], lost: ["8", "9"], tooLarge: ["10"], continue: "p2" },
+        p2: { results: [mail("5", "Hit five", "01")], continued: true, gone: ["9"] }
+      };
+      let failing = false;
+      routes["/api/mail/search"] = async (url) => {
+        if (failing) throw new Error("busy");
+        return runs[point(url) ?? ""];
+      };
+      await type("old");
+      await enter();
+      expect(subjects()).toEqual(["Hit one", "Hit two"]);
+      await again();
+      expect(subjects()).toEqual(["Hit new", "Hit two, changed", "Hit three"]);
+      expect(screen.getByText(/The text of 2 messages was lost/)).toBeTruthy();
+      expect(screen.getByText(/The text of 1 message is too large to be searched/)).toBeTruthy();
+
+      // A run that fails takes nothing away, and is repeated from the same place.
+      failing = true;
+      await again();
+      expect(screen.getByRole("alert").textContent).toContain("busy");
+      expect(subjects()).toHaveLength(3);
+      failing = false;
+      await again();
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(subjects()).toEqual(["Hit new", "Hit two, changed", "Hit three", "Hit five"]);
+      expect(screen.getByText(/The text of 1 message was lost/)).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Search again" })).toBeNull();
+      expect(urls().map(point)).toEqual([null, "p 1", "p2", "p2"]);
+
+      // Enter begins anew.
+      await enter();
+      expect(subjects()).toEqual(["Hit one", "Hit two"]);
+      expect(point(urls()[4])).toBeNull();
+    });
+
     it("searches again for a second Enter, and keeps the results", async () => {
       await type("old");
       await enter();
@@ -320,6 +384,26 @@ describe("ReadPage request ordering", () => {
     await act(async () => deleting.resolve({ ok: false, failed: [{ messageId: "1", error: "refused" }] }));
     expect(screen.getByText("New result")).toBeTruthy();
     expect(screen.queryByText("Old result")).toBeNull();
+  });
+
+  it.each([true, false])("restores a result after a failed delete unless a search that went on took it away (%s)", async (left) => {
+    const deleting = deferred<unknown>();
+    postJSON.mockReturnValue(deleting.promise);
+    routes["/api/mail/search"] = async (url) => url.includes("continue=")
+      ? { results: [], continued: true, gone: [left ? msgA.messageId : "77"] }
+      : { results: [{ ...msgA, subject: "Hit" }], continue: "point" };
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.type(screen.getByRole("searchbox", { name: "Search mail" }), "old{Enter}");
+    await user.click(await screen.findByText("Hit"));
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    expect(screen.queryByText("Hit")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Search again" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Search again" })).toBeNull());
+
+    await act(async () => deleting.resolve({ ok: false, failed: [{ messageId: msgA.messageId, error: "refused" }] }));
+    expect(screen.queryByText("Hit") === null).toBe(left);
   });
 
   it.each(["before", "after"])("keeps a moved message out of a search that replies %s the move", async (order) => {

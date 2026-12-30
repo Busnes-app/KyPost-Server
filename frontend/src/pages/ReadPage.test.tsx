@@ -261,7 +261,7 @@ describe("opening from search goes through openEmailDetails (run-4 M7)", () => {
     getJSON.mockImplementation((url: string) => Promise.resolve(
       url.startsWith("/api/inbox") ? { tabs: ["Primary"], byTab: { Primary: [newsletter] } }
         : url.startsWith("/api/labels") ? { configured: [], imap: [] }
-          : url.startsWith("/api/mail/search") ? { results: [hostile], incomplete: !url.includes("whole"), ...(url.includes("whole") ? { lostNotSearched: 2 } : {}) }
+          : url.startsWith("/api/mail/search") ? { results: [hostile], incomplete: !url.includes("whole"), ...(url.includes("whole") ? { lost: ["8", "9"], tooLarge: ["10"] } : {}) }
             : {}
     ));
     const user = userEvent.setup();

@@ -1576,11 +1576,6 @@ func (s *Server) handleInboxActions(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// lostCountingSearch is a mail client that knows which messages' text is lost.
-type lostCountingSearch interface {
-	SearchCountingLost(ctx context.Context, folder, field, query string, limit, before int) ([]imapadapter.Overview, int, error)
-}
-
 func (s *Server) handleMailSearch(w http.ResponseWriter, r *http.Request) {
 	mailClient, err := s.mailFor(r)
 	if err != nil {
@@ -1633,9 +1628,35 @@ func (s *Server) handleMailSearch(w http.ResponseWriter, r *http.Request) {
 	allowedKeywords := collectAllowedKeywords(s.userLabels(ac.UserID))
 
 	var results []imapadapter.Overview
-	lost := 0
-	if native, ok := mailClient.(lostCountingSearch); ok {
-		results, lost, err = native.SearchCountingLost(r.Context(), mailbox, field, q, limit, 0)
+	answer := map[string]any{}
+	cut := false // more is left, but there is no key to go on with
+	if native, ok := mailClient.(continuingSearch); ok {
+		points := s.searchPointsFor(ac, mailClient, mailbox, field, q)
+		run, runErr := native.SearchFrom(r.Context(), mailbox, field, q, limit, points.point(r.URL.Query().Get("continue")))
+		results, err = run.Found, runErr
+		refs := func(ids []int64) []string {
+			out := []string{}
+			for _, id := range ids {
+				out = append(out, imapadapter.MessageReference(mailClient, strconv.FormatInt(id, 10)))
+			}
+			return out
+		}
+		if len(run.Lost) > 0 {
+			answer["lostNotSearched"] = len(run.Lost)
+			answer["lost"] = refs(run.Lost)
+		}
+		if len(run.TooLarge) > 0 {
+			answer["tooLarge"] = refs(run.TooLarge)
+		}
+		if next := points.text(run.Next); next != "" {
+			answer["continue"] = next
+		} else {
+			cut = run.Next != nil
+		}
+		if run.Continued {
+			answer["continued"] = true
+			answer["gone"] = refs(run.Gone)
+		}
 	} else {
 		results, err = mailClient.SearchMessages(r.Context(), mailbox, field, q, limit, 0)
 	}
@@ -1644,8 +1665,8 @@ func (s *Server) handleMailSearch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
-	incomplete := errors.Is(err, imapadapter.ErrIncomplete)
-	if err != nil && !incomplete {
+	incomplete := errors.Is(err, imapadapter.ErrIncomplete) || cut
+	if err != nil && !errors.Is(err, imapadapter.ErrIncomplete) {
 		http.Error(w, fmt.Sprintf("search failed: %v", err), http.StatusServiceUnavailable)
 		return
 	}
@@ -1672,12 +1693,9 @@ func (s *Server) handleMailSearch(w http.ResponseWriter, r *http.Request) {
 		}))
 	}
 
-	answer := map[string]any{"results": out}
+	answer["results"] = out
 	if incomplete {
 		answer["incomplete"] = true
-	}
-	if lost > 0 {
-		answer["lostNotSearched"] = lost
 	}
 	writeJSON(w, http.StatusOK, answer)
 }

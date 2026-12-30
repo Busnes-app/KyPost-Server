@@ -1243,7 +1243,8 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
           )
         );
         if (searchView === searchViewRef.current) {
-          setSearchResults((current) => withRestored(current, prior.search, back));
+          const still = new Set([...back].filter((id) => !searchTakenRef.current.has(id)));
+          setSearchResults((current) => withRestored(current, prior.search, still));
         }
         const count = back.size === 1 ? "1 message" : `${back.size} messages`;
         const verb = action === "delete" ? "deleted" : action === "archive" ? "archived" : action === "spam" ? "moved to Spam" : "snoozed";
@@ -1338,20 +1339,29 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   // A new query may be fetching while the previous results still show. A
   // rollback belongs to the displayed results, not to the in-flight query.
   const searchViewRef = useRef(0);
+  // What a run that went on took out of the results shown: a rollback does not bring it back.
+  const searchTakenRef = useRef(new Set<string>());
   function replaceSearchResults(results: InboxEmail[]) {
     searchViewRef.current++;
+    searchTakenRef.current.clear();
     setSearchResults(results);
   }
   const [searchIncomplete, setSearchIncomplete] = useState(false);
-  const [searchLost, setSearchLost] = useState(0);
+  // Messages whose text no search reads, by ID: a later run can name one again.
+  const [searchLost, setSearchLost] = useState<string[]>([]);
+  const [searchTooLarge, setSearchTooLarge] = useState<string[]>([]);
   // Why the latest search has no answer: never shown as one that found nothing.
   const [searchFailed, setSearchFailed] = useState("");
   const searchKey = searchQuery.trim() ? `${searchField}\n${searchQuery}` : "";
   const lastSearchKeyRef = useRef("");
-  async function performSearch() {
+  // Where the server stopped, for a search that goes on from there.
+  const searchPointRef = useRef("");
+  async function performSearch(goOn = false) {
     const searchId = ++searchIdRef.current;
     searchAbortRef.current?.abort();
+    const point = goOn && searchKey === lastSearchKeyRef.current ? searchPointRef.current : "";
     lastSearchKeyRef.current = searchKey;
+    searchPointRef.current = point;
     if (!searchQuery.trim()) {
       searchMovesRef.current = null;
       setSearching(false);
@@ -1365,20 +1375,36 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     setSearching(true);
     setActionError("");
     try {
-      const response = await getJSON<{ results: InboxEmail[]; incomplete?: boolean; lostNotSearched?: number }>(
-        `/api/mail/search?q=${encodeURIComponent(searchQuery)}&field=${encodeURIComponent(searchField)}${mailbox ? `&mailbox=${encodeURIComponent(mailbox)}` : ""}&limit=100`,
+      const response = await getJSON<{ results: InboxEmail[]; incomplete?: boolean; lost?: string[]; tooLarge?: string[]; continue?: string; continued?: boolean; gone?: string[] }>(
+        `/api/mail/search?q=${encodeURIComponent(searchQuery)}&field=${encodeURIComponent(searchField)}${mailbox ? `&mailbox=${encodeURIComponent(mailbox)}` : ""}&limit=100${point ? `&continue=${encodeURIComponent(point)}` : ""}`,
         undefined,
         abort.signal
       );
       if (searchId !== searchIdRef.current) return;
-      replaceSearchResults((response.results ?? []).filter((item) => !movedDuringSearch.has(item.messageId)));
-      setSearchIncomplete(response.incomplete === true);
-      setSearchLost(response.lostNotSearched ?? 0);
+      const found = (response.results ?? []).filter((item) => !movedDuringSearch.has(item.messageId));
+      const lost = response.lost ?? [];
+      const tooLarge = response.tooLarge ?? [];
+      if (response.continued) {
+        // What this run says of a message replaces what an earlier one said.
+        const replaced = new Set([...(response.gone ?? []), ...lost, ...tooLarge, ...(response.results ?? []).map((item) => item.messageId)]);
+        for (const id of replaced) searchTakenRef.current.add(id);
+        for (const item of response.results ?? []) searchTakenRef.current.delete(item.messageId);
+        const kept = (ids: string[]) => ids.filter((id) => !replaced.has(id));
+        setSearchResults((current) => [...current.filter((item) => !replaced.has(item.messageId)), ...found].sort((a, b) => b.atUtc.localeCompare(a.atUtc)));
+        setSearchLost((current) => [...kept(current), ...lost]);
+        setSearchTooLarge((current) => [...kept(current), ...tooLarge]);
+      } else {
+        replaceSearchResults(found);
+        setSearchLost(lost);
+        setSearchTooLarge(tooLarge);
+      }
+      searchPointRef.current = response.continue ?? "";
+      setSearchIncomplete(response.incomplete === true || Boolean(response.continue));
       setSearchFailed("");
       setSearchMode(true);
     } catch (e) {
       if (searchId !== searchIdRef.current) return;
-      replaceSearchResults([]);
+      if (!point) replaceSearchResults([]);
       setSearchFailed(toErrorMessage(e, "search failed"));
       setSearchMode(true);
     } finally {
@@ -2181,24 +2207,30 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
         <div className="inbox-list-region">
           <p className="notice notice-error" role="alert">
             Search didn't finish: {searchFailed}{" "}
-            <button type="button" className="link-button" disabled={searching} onClick={() => void performSearch()}>Search again</button>
+            <button type="button" className="link-button" disabled={searching} onClick={() => void performSearch(true)}>Search again</button>
           </p>
         </div>
-      ) : searchMode ? (
+      ) : null}
+      {searchMode && searchFailed && searchResults.length === 0 ? null : searchMode ? (
         <div className="inbox-list-region">
           <div style={{ marginBottom: 8 }}>
             <p style={{ fontSize: "0.9rem", color: "var(--ink-weaker)" }}>
               Found {searchResults.length} result{searchResults.length === 1 ? "" : "s"}
             </p>
-            {searchIncomplete ? (
+            {searchIncomplete && !searchFailed ? (
               <p className="notice" role="status">
-                Some messages couldn't be searched, so there may be more matches.{" "}
-                <button type="button" className="link-button" disabled={searching} onClick={() => void performSearch()}>Search again</button>
+                Some messages haven't been searched yet, so there may be more matches.{" "}
+                <button type="button" className="link-button" disabled={searching} onClick={() => void performSearch(true)}>Search again</button>
               </p>
             ) : null}
-            {searchLost > 0 ? (
+            {searchLost.length > 0 ? (
               <p className="notice" role="status">
-                The text of {searchLost} message{searchLost === 1 ? "" : "s"} was lost in storage and couldn't be searched.
+                The text of {searchLost.length} message{searchLost.length === 1 ? "" : "s"} was lost in storage and couldn't be searched.
+              </p>
+            ) : null}
+            {searchTooLarge.length > 0 ? (
+              <p className="notice" role="status">
+                The text of {searchTooLarge.length} message{searchTooLarge.length === 1 ? " is" : "s is"} too large to be searched.
               </p>
             ) : null}
           </div>

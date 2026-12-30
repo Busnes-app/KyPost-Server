@@ -101,8 +101,8 @@ func TestLostBody(t *testing.T) {
 			if got, err := c.FetchHeaderFields(ctx, "INBOX", ids, "X-Mark"); err != nil || len(got) != 2 {
 				t.Errorf("headers: %v: %v", got, err)
 			}
-			if got, lost, err := c.SearchCountingLost(ctx, "INBOX", "body", "needle", 50, 0); err != nil || len(got) != 2 || lost != 1 {
-				t.Errorf("search: %d matches, %d lost: %v", len(got), lost, err)
+			if run, err := c.SearchFrom(ctx, "INBOX", "body", "needle", 50, SearchPoint{}); err != nil || len(run.Found) != 2 || len(run.Lost) != 1 || run.Next != nil {
+				t.Errorf("search: %+v: %v", run, err)
 			}
 			if _, err := c.GetRawMessage(ctx, "INBOX", ids[1]); !errors.Is(err, imapadapter.ErrBodyLost) {
 				t.Errorf("raw read of a lost body: %v", err)
@@ -157,7 +157,7 @@ func TestLossIsCountedWithLiveAccess(t *testing.T) {
 		"page":    func() error { _, err := c.GetMessageBodies(ctx, "INBOX", ids); return err },
 		"poll":    func() error { _, _, err := c.ListUnreadInbox(ctx, fmt.Sprint(ids[0])); return err },
 		"headers": func() error { _, err := c.FetchHeaderFields(ctx, "INBOX", ids, "X-Mark"); return err },
-		"search":  func() error { _, _, err := c.SearchCountingLost(ctx, "INBOX", "body", "needle", 50, 0); return err },
+		"search":  func() error { _, err := c.SearchFrom(ctx, "INBOX", "body", "needle", 50, SearchPoint{}); return err },
 		"raw":     func() error { _, err := c.GetRawMessage(ctx, "INBOX", ids[1]); return err },
 	}
 	tries := func() (n int) {
