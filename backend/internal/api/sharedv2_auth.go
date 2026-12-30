@@ -198,6 +198,7 @@ func (s *Server) readAuthSnapshotShared(ctx context.Context, token string, wantM
 						if err != nil {
 							me.settingsErr = err
 						} else {
+							// Without the masked address table: GET /api/me shows none of them.
 							me.settings, me.settingsErr = config.DecodeUserSettings(plain)
 						}
 					}

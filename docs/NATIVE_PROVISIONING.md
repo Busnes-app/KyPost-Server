@@ -595,8 +595,10 @@ domain belongs to; the platform's own domain set above never holds one.
   primary mailbox, made by its owner with `POST /api/addresses/masked` on a
   domain the administrator listed (`masked_address_domains` in root `state.db`
   meta, `PUT /api/admin/masked-domains`; none listed is off). The owner's
-  record (`maskedAddresses` in the user's `config.yaml`: note, state
-  `active|paused|deleted`, `expiresAt` for disposable) and the ledger together
+  record (note, state `active|paused|deleted`, `expiresAt` for disposable) is a
+  row of `kypost_user_state.masked_addresses` on a hosted server with user state
+  in the shared layout, else an entry of `maskedAddresses` in the user's
+  `config.yaml`. The record and the ledger together
   decide: mail flows only while the record is live (active, not expired) and
   the ledger address is `active`. Pause and delete reserve the ledger address
   (the released-alias mechanism, generation + 1); resume reassigns it to the
@@ -610,7 +612,26 @@ domain belongs to; the platform's own domain set above never holds one.
   simply omits it, with no fallback to an earlier route). A deleted address is
   never reissued: the ledger never deletes records, and the administrator
   release and reassign routes answer 409 for any address a user's record
-  holds. Limits: 100 not deleted per user, 20 created in any 24 hours.
+  holds. Limits: 100 not deleted per user, 20 created in any 24 hours; on a
+  multi-tenant server the organization's quotas instead, then an hourly limit for
+  one organization and for all together (`KYPOST_MASKED_CREATIONS_PER_HOUR`,
+  [CONFIGURATION.md](CONFIGURATION.md)).
+- **Moving the records into the table** (shared layout). An account's list moves
+  once, under its settings lock: with the first change to its masked addresses or
+  in the worker's minute pass, whichever comes first. The settings first say that the table
+  counts (`maskedInTable`); then the rows and the mark
+  `masked_addresses_moved` follow in one transaction. Until both are there the list in
+  the settings counts, afterwards only the table, so a stop at any point leaves
+  exactly one of them in force. The old list stays in the settings, unread and
+  unchanged, for [going back](OPERATIONS.md#going-back-past-the-masked-address-table).
+  When an older release has rewritten the settings since, the next change or pass
+  merges its list into the table, here the rows first and the settings last. What the
+  older release changed counts, but an address deleted in either stays deleted, and one
+  paused in the table since the move stays paused; mail follows the same rule before the
+  merge. A process looks once for the mark of an account whose settings don't name the
+  table, so an older release never runs beside this one. Notes are sealed under the
+  organization's key, as in the settings. The rows go with the account; its
+  addresses stay blocked by the ledger and `kypost_tenancy.address_tombstones`.
 - **Keys of masked addresses** (hosted, with user state in the shared layout). Each
   masked address can have a v4 and a v6 certificate of its own, which name nothing but
   the address. The owner's web app calculates them from a secret in the account's ring

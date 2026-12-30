@@ -241,7 +241,8 @@ func encryptMIME(plaintext []byte, recipientArmoredPubKeys []string, signer *Ide
 		return nil, errors.New("pgpmail: at least one recipient key required")
 	}
 	var envelope textproto.MIMEHeader
-	content, err := plaintext, error(nil)
+	var err error
+	content := plaintext
 	if preserveOriginal {
 		envelope, err = readEnvelope(textproto.NewReader(bufio.NewReader(bytes.NewReader(plaintext))))
 	} else {

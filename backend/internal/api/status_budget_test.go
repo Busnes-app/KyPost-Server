@@ -26,5 +26,8 @@ func TestStatusExternalSendBudgetStaffOnly(t *testing.T) {
 		if got := strings.Contains(rec.Body.String(), `"lostMessageBodies":3`); got != want {
 			t.Fatalf("org %s: lost messages shown %v, want %v", org, got, want)
 		}
+		if got := strings.Contains(rec.Body.String(), `"maskedAddressCreations":{"lastHour":0,"perHour":500}`); got != want {
+			t.Fatalf("org %s: masked address use shown %v, want %v: %s", org, got, want, rec.Body)
+		}
 	}
 }

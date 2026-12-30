@@ -401,6 +401,7 @@ func (s *Server) readAuthSnapshotPG(ctx context.Context, r *http.Request, token 
 							me.settingsErr = err
 						} else {
 							me.hasSettings = true
+							// Without the masked address table: GET /api/me shows none of them.
 							me.settings, me.settingsErr = config.DecodeUserSettings(plain)
 						}
 					}

@@ -88,29 +88,29 @@ func fingerprintKey(t *testing.T) string {
 
 func env(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
 
-// Each shared setting that differs is named, alone and without its value; per-host settings
-// may differ; canonical forms agree.
-func TestExternalCellBudgetDefaultIsShared(t *testing.T) {
+// An unset hourly or daily limit of the whole platform compares as its default.
+func TestPlatformLimitDefaultsAreShared(t *testing.T) {
 	key := fingerprintKey(t)
-	const variable = "KYPOST_EXTERNAL_CELL_RECIPIENTS_PER_DAY"
-	single, err := Fingerprint(key, env(nil), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := single[variable]; ok {
-		t.Fatal("single-tenant default record changed")
-	}
-	baseline, err := Fingerprint(key, env(map[string]string{"KYPOST_TENANCY": "multi"}), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	explicit, _ := Fingerprint(key, env(map[string]string{"KYPOST_TENANCY": "multi", variable: "500"}), nil)
-	if names := Diff(baseline, explicit); len(names) != 0 {
-		t.Fatal("effective default differs", names)
-	}
-	lower, _ := Fingerprint(key, env(map[string]string{"KYPOST_TENANCY": "multi", variable: "400"}), nil)
-	if names := Diff(baseline, lower); !slices.Equal(names, []string{variable}) {
-		t.Fatal("replica budget mismatch was accepted", names)
+	for _, variable := range []string{"KYPOST_EXTERNAL_CELL_RECIPIENTS_PER_DAY", "KYPOST_MASKED_CREATIONS_PER_HOUR"} {
+		single, err := Fingerprint(key, env(nil), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := single[variable]; ok {
+			t.Fatal("single-tenant default record changed")
+		}
+		baseline, err := Fingerprint(key, env(map[string]string{"KYPOST_TENANCY": "multi"}), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		explicit, _ := Fingerprint(key, env(map[string]string{"KYPOST_TENANCY": "multi", variable: "500"}), nil)
+		if names := Diff(baseline, explicit); len(names) != 0 {
+			t.Fatal("effective default differs", names)
+		}
+		lower, _ := Fingerprint(key, env(map[string]string{"KYPOST_TENANCY": "multi", variable: "400"}), nil)
+		if names := Diff(baseline, lower); !slices.Equal(names, []string{variable}) {
+			t.Fatal("replica budget mismatch was accepted", names)
+		}
 	}
 }
 
@@ -376,6 +376,8 @@ func TestMaxSchemasPerConnIsSharedAndNormalized(t *testing.T) {
 	}
 }
 
+// Each shared setting that differs is named, alone and without its value; per-host settings
+// may differ; canonical forms agree.
 func TestEverySharedFieldIsCompared(t *testing.T) {
 	key := fingerprintKey(t)
 	base := map[string]string{}

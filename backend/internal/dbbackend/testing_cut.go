@@ -2,6 +2,8 @@ package dbbackend
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"net"
 	"net/url"
 	"strings"
@@ -193,4 +195,10 @@ func answerRelay(t testing.TB, lose func(message []byte) *lostAnswer) {
 	q.Set("default_query_exec_mode", "cache_describe")
 	u.RawQuery = q.Encode()
 	SetURLForTest(t, u.String())
+	// The first use of a new URL also drops the schemas that finished tests left, which takes long
+	// in a full run. Do it here, so that it counts against no limit of the test. The shared layout
+	// has none, and its tests may say only later that they serve it.
+	if _, err := root(context.Background()); err != nil && !errors.Is(err, ErrSharedLayout) {
+		t.Fatal(err)
+	}
 }
