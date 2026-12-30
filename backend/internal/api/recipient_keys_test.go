@@ -78,15 +78,15 @@ func TestAccountKeyVersions(t *testing.T) {
 	v6 := must1(s.users.SetPGPIdentityClientProtected(created.ID, info.Fingerprint, info.KeyID, info.ArmoredPublicKey, `{"v":2}`, "imported", "now", nil))
 	for _, tt := range []struct {
 		u        users.User
-		preferV6 bool
-		want     string
-	}{{v4, true, "v4"}, {v4, false, "v4"}, {v6, true, "pq"}, {v6, false, ""}, {users.User{}, true, ""}} {
-		if got, err := s.accountKey(tt.u, tt.preferV6); err != nil || got.SelectedCapability != tt.want || got.Usable != (tt.want != "") {
-			t.Errorf("%s, v6 %t: %+v, %v", tt.u.Username, tt.preferV6, got, err)
+		best, v4 string
+	}{{v4, "v4", "v4"}, {v6, "pq", ""}, {users.User{}, "", ""}} {
+		best, old, err := s.accountKeys(tt.u)
+		if err != nil || best.SelectedCapability != tt.best || best.Usable != (tt.best != "") || old.SelectedCapability != tt.v4 || old.Usable != (tt.v4 != "") {
+			t.Errorf("%s: %+v, %+v, %v", tt.u.Username, best, old, err)
 		}
 	}
 	v4.PGPPublicKey = "damaged"
-	if _, err := s.accountKey(v4, true); err == nil {
+	if _, _, err := s.accountKeys(v4); err == nil {
 		t.Error("a certificate that doesn't parse counts as no key")
 	}
 }
