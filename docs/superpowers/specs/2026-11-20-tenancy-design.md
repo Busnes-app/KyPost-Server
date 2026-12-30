@@ -1802,6 +1802,13 @@ multi paths as PRs 2 to 4 do (`makeMultiTenant`, which now also caches orgs A an
     per-user generation on PostgreSQL, and the in-memory sessions on SQLite. A failed
     revocation fails the poll before anything is applied, so the next poll retries it.
   - The failure log line names no org: `suitedir`'s error can quote an org ID.
+  - **Erased people** (`api/tenancy_erased.go`). After the org poll it also reads
+    `GET /api/suite/erased`, one call from the last entry it has recorded, and starts the
+    purge of each person listed. That repairs a `user.erased` that was lost for good. The
+    position is only in memory, and `org_purges` keeps what was begun, so a restart, another
+    owner of the role or two readers at once do no harm. If the last entry does not come
+    first again (KyIdentity was restored), the next poll reads from 0. The whole list is
+    read once a day.
 - **Sign-in and credentials.** Each check answers like the dead credential on that path:
   - The session (`currentUser`, `api/server_auth_session.go:1330`) is dropped when not served.
     A cache read error answers `503` and keeps the session.

@@ -722,7 +722,7 @@ func TestARestoreDoesNotEraseASharedMailbox(t *testing.T) {
 			idp := newOrgsIdP(t)
 			pointAtOrgs(t, fx.srv, idp, "suite-secret")
 			idp.mu.Lock()
-			idp.erased = []erasedSubject{{Sub: "member-a2", OrgID: orgA, Revision: 1}}
+			idp.erased = []suitedir.ErasedSubject{{Sub: "member-a2", OrgID: orgA, Revision: 1}}
 			idp.mu.Unlock()
 			idp.set(0, listed(orgA, suitedir.OrgActive, 5), listed(orgB, suitedir.OrgActive, 6))
 			if err := fx.srv.restoreReads(ctx, epoch, time.Now()); !errors.Is(err, errMembersUnconfirmed) {

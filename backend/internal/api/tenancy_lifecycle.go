@@ -183,10 +183,12 @@ func (s *Server) StartOrgPoller(ctx context.Context) {
 	}
 	t := time.NewTicker(orgPollInterval)
 	defer t.Stop()
+	var erased erasedPosition
 	for {
 		// While a restore hold stands, the poll is the full restore read (6c).
 		poll := s.pollOrgs
-		if epoch, held := s.heldEpoch(); held {
+		epoch, held := s.heldEpoch()
+		if held {
 			poll = func(ctx context.Context, now time.Time) error { return s.restoreReads(ctx, epoch, now) }
 		}
 		var stuck *erasedPurgeError
@@ -195,6 +197,12 @@ func (s *Server) StartOrgPoller(ctx context.Context) {
 		} else if err != nil && ctx.Err() == nil {
 			// The error can quote an org ID; the line names none.
 			s.logger.Error("org entitlements not refreshed; members get a 503 once the cache is 24 hours old", "error", "suite directory unavailable or its answer malformed")
+		}
+		// After the org poll, which caches the orgs the list names, but also when it failed.
+		if held {
+			erased = erasedPosition{} // the restore read has the list
+		} else {
+			s.pollErased(ctx, &erased, time.Now())
 		}
 		// Grants expire on their own, so a failed poll does not stop the report. Its errors
 		// can quote an org ID; the line names none.
