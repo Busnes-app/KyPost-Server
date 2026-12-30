@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
@@ -62,6 +63,47 @@ func TestHoldingLimitsRaiseOnly(t *testing.T) {
 	mixed.PayloadBytes--
 	if _, err := OpenExisting(dir, mixed); !errors.Is(err, errLimits) {
 		t.Fatalf("mixed change: %v", err)
+	}
+}
+
+// A caller's deadline ends the reads of an opening, not an upgrade it began: cut off, that one
+// would start again at every opening.
+func TestOpeningFinishesItsUpgrade(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	dir := filepath.Join(t.TempDir(), "holding")
+	s, err := Open(dir, Limits{MessageBytes: 4 << 20, PayloadBytes: 64 << 20, Records: 10000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	busy, err := s.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = busy.Rollback() }()
+	if _, err := busy.Exec("UPDATE limits SET records=records WHERE id=1"); err != nil {
+		t.Fatal(err)
+	}
+	const wait = 500 * time.Millisecond
+	ctx, end := context.WithTimeout(t.Context(), wait)
+	defer end()
+	opened := make(chan error, 1)
+	go func() {
+		again, err := OpenExistingContext(ctx, dir, ReceivingLimits)
+		if err == nil {
+			err = again.Close()
+		}
+		opened <- err
+	}()
+	time.Sleep(2 * wait)
+	if err := busy.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-opened; err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	if got := persistedLimits(t, s); got != ReceivingLimits {
+		t.Fatalf("the upgrade was cut off: %+v", got)
 	}
 }
 

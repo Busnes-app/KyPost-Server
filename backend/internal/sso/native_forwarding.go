@@ -29,21 +29,23 @@ func (s *LifecycleStore) WithNativeForwardingAccess(ctx context.Context, stateDi
 		return err
 	}
 	defer releaseDirectory()
-	if err := RequireNativeRestoreReleased(stateDir); err != nil {
+	read, end := HeldRead(ctx)
+	defer end()
+	if err := requireNativeRestoreReleased(read, stateDir); err != nil {
 		return err
 	}
-	restore, _, err := s.NativeRestoreReleased(stateDir)
+	restore, _, err := s.restoreReleaseRecord(read, stateDir)
 	if err != nil {
 		return err
 	}
-	settings, err := settingsStore.LoadStrict(ctx)
+	settings, err := settingsStore.LoadStrict(read)
 	if Temporary(err) {
 		return err
 	}
 	if err != nil {
 		return ErrNativeProvisioning
 	}
-	domains, err := domainsStore.ReadSet()
+	domains, err := domainsStore.ReadSetContext(read)
 	if Temporary(err) {
 		return err
 	}
@@ -55,12 +57,12 @@ func (s *LifecycleStore) WithNativeForwardingAccess(ctx context.Context, stateDi
 	if destination != "" {
 		// Not to an organisation's own domain, whether or not it has the address: the answer
 		// must not tell. ponytail: a member can't forward inside the organisation there either.
-		if live, err := s.live(ctx, AddressDomain(destination)); err != nil {
+		if live, err := s.live(read, AddressDomain(destination)); err != nil {
 			return err
 		} else if len(live) > 0 {
 			return ingress.ErrForwardDestination
 		}
-		target, _, err = s.NativeAddressFor(strings.ToLower(destination))
+		target, _, err = s.NativeAddressForContext(read, strings.ToLower(destination))
 		if err != nil {
 			return err
 		}

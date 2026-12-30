@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -85,6 +86,20 @@ func TestConnectionErrorHidesURL(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "127.0.0.1/kypost") {
 		t.Fatalf("error %q does not name the server", err)
+	}
+}
+
+// A wait that ran out keeps its kind and loses the URL: what ends work on a refusal asks for it.
+func TestScrubKeepsTheKindOfAWait(t *testing.T) {
+	const raw = "postgres://kypost:hunter2@db.test/kypost"
+	for _, kind := range []error{ErrPoolWait, context.DeadlineExceeded, context.Canceled} {
+		if err := scrub(fmt.Errorf("%s: %w", raw, kind), raw); !errors.Is(err, kind) || strings.Contains(err.Error(), "hunter2") {
+			t.Error(kind, "became", err)
+		}
+	}
+	quoted := errors.New(raw)
+	if err := scrub(fmt.Errorf("refused: %w", quoted), raw); errors.Is(err, quoted) || strings.Contains(err.Error(), "hunter2") {
+		t.Error("the driver's error is still reachable:", err)
 	}
 }
 
@@ -266,6 +281,35 @@ func TestCatalogAndExists(t *testing.T) {
 	}
 	if ok, err := Exists(path); err != nil || ok {
 		t.Fatalf("exists after remove: %v %v", ok, err)
+	}
+}
+
+// A caller's deadline ends Open's reads, not the upgrade it began: one that outlasts the
+// deadline would be rolled back and start again at every open.
+func TestOpenFinishesItsUpgrade(t *testing.T) {
+	RequirePostgres(t)
+	path := filepath.Join(t.TempDir(), "users", "x", "mailbox.db")
+	const ddl = `CREATE TABLE IF NOT EXISTS notes (id TEXT)`
+	db, err := Open(path, Options{Kind: "mailbox", DDL: ddl, Create: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx, end := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer end()
+	again, err := Open(path, Options{Kind: "mailbox", DDL: ddl + `; SELECT pg_sleep(1); CREATE TABLE added (id TEXT)`, Context: ctx})
+	if err != nil {
+		t.Fatal("the upgrade was cut off:", err)
+	}
+	defer again.Close()
+	if ctx.Err() == nil {
+		t.Fatal("the upgrade did not outlast its caller")
+	}
+	if _, err := again.Exec(`INSERT INTO added VALUES ('kept')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(path, Options{Kind: "mailbox", Context: ctx}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("an ended caller still reads the catalog:", err)
 	}
 }
 

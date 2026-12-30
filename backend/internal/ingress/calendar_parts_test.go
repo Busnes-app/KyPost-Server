@@ -465,7 +465,13 @@ func TestCalendarTablesDoNotCountForMail(t *testing.T) {
 	}
 	s.physicalLimit = before + 3<<20 // the calendar alone is over it
 	// Not to the byte: PostgreSQL's own clean-up moves it a little.
-	if used, err := s.physicalBytes(); err != nil || used > before+1<<20 {
+	tx, err := s.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	used, err := s.physicalBytes(t.Context(), tx)
+	_ = tx.Rollback()
+	if err != nil || used > before+1<<20 {
 		t.Fatal(used, before, err)
 	}
 	if err := acceptPart(t, s, "mail", calendarPart("a2x", "p", 10)); err == nil {

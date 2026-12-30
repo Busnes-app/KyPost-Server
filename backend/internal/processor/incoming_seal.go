@@ -146,7 +146,7 @@ func IncomingSeal(accounts *users.Store, stateDir string, global *state.Store, m
 	life := sso.NewLifecycleStore(accounts.ConfigDir())
 	return func(ctx context.Context, owner mailbox.Owner, raw []byte) ([]byte, []string, func(), error) {
 		// The policy is about received mail; an own copy is sealed regardless.
-		if global != nil && global.IncomingEncryptionOff() && !mailbox.IsOwnCopy(ctx) {
+		if global != nil && global.IncomingEncryptionOffContext(ctx) && !mailbox.IsOwnCopy(ctx) {
 			return raw, nil, func() {}, nil
 		}
 		// Inside the users fence the owner comes from its snapshot: calling the Store

@@ -56,6 +56,7 @@ github.com/Busnes-app/kypost-server/backend/internal/mailmsg.SetRelayTransportFo
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.CutCommitForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.OweEveryForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.LockTimeoutForTest
+github.com/Busnes-app/kypost-server/backend/internal/dbbackend.WatchBorrowsForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend.LoseCommitForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect.MarkFreshForTest
 github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect.SettleWaitForTest
@@ -101,6 +102,7 @@ github.com/Busnes-app/kypost-server/backend/internal/backup.SetImportHooksForTes
 
 # Test-only: fences a root's locks while its documents stay files (MH4 fence audit).
 github.com/Busnes-app/kypost-server/backend/internal/vol.FenceRootForTest
+github.com/Busnes-app/kypost-server/backend/internal/vol.WatchFencesForTest
 
 # The single-org forms of the storage report's batch calls; other packages' tests draw one org's sequence and grant with them.
 github.com/Busnes-app/kypost-server/backend/internal/tenancy.NextStorageSeq

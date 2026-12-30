@@ -171,8 +171,7 @@ func ownerTenant(ctx context.Context, owner Owner) (org string, shared bool, err
 
 // openOwnerShared is OpenExisting serving shared_v2; shared is false on
 // today's layout.
-func openOwnerShared(owner Owner, limits Limits, source string) (s *Store, shared bool, err error) {
-	ctx := context.Background()
+func openOwnerShared(ctx context.Context, owner Owner, limits Limits, source string) (s *Store, shared bool, err error) {
 	org, shared, err := ownerTenant(ctx, owner)
 	if err != nil || !shared {
 		return nil, shared, err

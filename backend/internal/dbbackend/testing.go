@@ -508,13 +508,24 @@ func FailBorrowForTest(t testing.TB) (fail func(n int32), failed func() bool) {
 	t.Helper()
 	RequirePostgres(t)
 	var left atomic.Int32
-	t.Cleanup(pgdialect.BorrowFaultForTest(func() error {
+	t.Cleanup(pgdialect.BorrowFaultForTest(func(context.Context, bool) error {
 		if left.Load() > 0 && left.Add(-1) == 0 {
 			return ErrPoolWait
 		}
 		return nil
 	}))
 	return left.Store, func() bool { return left.Swap(0) <= 0 }
+}
+
+// WatchBorrowsForTest calls saw at every borrow until the test ends, with the borrow's context;
+// first is one that goes before those of callers that hold nothing (First).
+func WatchBorrowsForTest(t testing.TB, saw func(ctx context.Context, first bool)) {
+	t.Helper()
+	RequirePostgres(t)
+	t.Cleanup(pgdialect.BorrowFaultForTest(func(ctx context.Context, first bool) error {
+		saw(ctx, first)
+		return nil
+	}))
 }
 
 // FillPoolForTest borrows every free connection of the shared pool but free, until the test ends.

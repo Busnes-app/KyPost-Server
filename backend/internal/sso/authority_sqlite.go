@@ -152,7 +152,7 @@ func (a storeAuthority) backend(ctx context.Context, write bool) (authorityStore
 		}
 		return sqliteAuthority{path: db, offline: true}, nil
 	}
-	format, err := detectAuthority(dir)
+	format, _, err := detectAuthorityDocs(ctx, dir)
 	switch {
 	case err != nil:
 		return nil, err

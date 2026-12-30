@@ -16,7 +16,7 @@ func TestPostgresSchemaBytesCacheHitAndCeilingBypass(t *testing.T) {
 	s.schemaBytesAt.Store(now)
 
 	// 400 + 100 = 500 < 750 (75% of 1000): must serve cached estimate without DB.
-	got, err := s.physicalBytes()
+	got, err := s.physicalBytes(t.Context(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -26,7 +26,7 @@ func TestPostgresSchemaBytesCacheHitAndCeilingBypass(t *testing.T) {
 
 	// Adding 200 more -> 700, still below 750.
 	s.schemaBytesAdded.Add(200)
-	got, err = s.physicalBytes()
+	got, err = s.physicalBytes(t.Context(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

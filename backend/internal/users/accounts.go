@@ -429,8 +429,8 @@ func (s *Store) writeAccounts(f usersFile) error {
 	return nil
 }
 
-func (s *Store) accountLookup(suffix string, args ...any) (User, error) {
-	f, err := readAccounts(context.Background(), s.accounts, suffix, args...)
+func (s *Store) accountLookup(ctx context.Context, suffix string, args ...any) (User, error) {
+	f, err := readAccounts(ctx, s.accounts, suffix, args...)
 	if err != nil {
 		return User{}, err
 	}

@@ -175,7 +175,6 @@ func startDocuments(ctx context.Context, configDir, stateDir, secretDir, mode st
 // documentTableOptionsWithRelease derives ownership from retained identities, never request fields.
 // MH3 replaces file accounts and adds its same-transaction owner-row guard.
 func documentTableOptionsWithRelease(configDir, mode string, master []byte, accounts *users.Store) (vol.TableOptions, func()) {
-	account := accounts.Get
 	var orgCache sync.Map // userID -> write-once orgID (multi mode only)
 	unregister := func() {}
 	if mode == config.TenancyMulti {
@@ -187,13 +186,13 @@ func documentTableOptionsWithRelease(configDir, mode string, master []byte, acco
 	}
 
 	return vol.TableOptions{MasterKey: master,
-		Org: func(_ context.Context, id string) (string, error) {
+		Org: func(ctx context.Context, id string) (string, error) {
 			if mode == config.TenancyMulti {
 				if cached, ok := orgCache.Load(id); ok {
 					return cached.(string), nil
 				}
 			}
-			u, err := account(id)
+			u, err := accounts.GetContext(ctx, id)
 			if err != nil {
 				return "", err
 			}
@@ -205,7 +204,7 @@ func documentTableOptionsWithRelease(configDir, mode string, master []byte, acco
 			}
 			return u.OrgID, nil
 		},
-		Owner: func(_ context.Context, path string, body []byte) (string, error) {
+		Owner: func(ctx context.Context, path string, body []byte) (string, error) {
 			if strings.HasPrefix(path, "pickup/") {
 				var record struct {
 					Sender string `json:"senderUserId"`
@@ -213,7 +212,7 @@ func documentTableOptionsWithRelease(configDir, mode string, master []byte, acco
 				if json.Unmarshal(body, &record) != nil || !fsutil.SafePathComponent(record.Sender) {
 					return "", errors.New("invalid pickup document owner")
 				}
-				_, err := account(record.Sender)
+				_, err := accounts.GetContext(ctx, record.Sender)
 				return record.Sender, err
 			}
 			if strings.HasPrefix(path, "mailboxes/") {
@@ -222,7 +221,7 @@ func documentTableOptionsWithRelease(configDir, mode string, master []byte, acco
 				if !ok || !fsutil.SafePathComponent(id) {
 					return "", vol.ErrPath
 				}
-				a, found, err := sso.NewLifecycleStore(configDir).NativeMailboxAssignment(id)
+				a, found, err := sso.NewLifecycleStore(configDir).NativeMailboxAssignmentContext(ctx, id)
 				if err != nil {
 					return "", err
 				}

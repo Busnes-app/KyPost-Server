@@ -11,7 +11,7 @@ const forwardOutcomeSchema = `CREATE TABLE IF NOT EXISTS forward_receipts (
  CREATE INDEX IF NOT EXISTS forward_receipts_owner ON forward_receipts(owner,arrived);
  CREATE INDEX IF NOT EXISTS forward_receipts_age ON forward_receipts(arrived);`
 
-func migrateForwardOutcomes(db *sql.DB, pg bool) error {
+func migrateForwardOutcomes(db openingDB, pg bool) error {
 	return migrateForwardColumn(db, pg,
 		`SELECT count(*) FROM sqlite_master WHERE type='table' AND name='forward_receipts'`,
 		`SELECT count(*) FROM pg_tables WHERE schemaname=current_schema() AND tablename='forward_receipts'`,
@@ -20,7 +20,7 @@ func migrateForwardOutcomes(db *sql.DB, pg bool) error {
 
 const pgForwardFeedbackOutcomeColumn = `ALTER TABLE forward_attempts ADD COLUMN IF NOT EXISTS feedback_failure BIGINT NOT NULL DEFAULT 0;`
 
-func migrateForwardFeedbackOutcome(db *sql.DB, pg bool) error {
+func migrateForwardFeedbackOutcome(db openingDB, pg bool) error {
 	return migrateForwardColumn(db, pg,
 		`SELECT count(*) FROM pragma_table_info('forward_attempts') WHERE name='feedback_failure'`,
 		`SELECT count(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='forward_attempts' AND column_name='feedback_failure'`,

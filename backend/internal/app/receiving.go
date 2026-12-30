@@ -85,7 +85,9 @@ func (r *receivingRuntime) quotaFence(ctx context.Context, current map[string]ss
 }
 
 func (r *receivingRuntime) mailboxRoom(ctx context.Context, a sso.NativeAssignment, size, copies int64) error {
-	u, err := mailbox.ReadUsage(filepath.Join(a.Dir(r.stateDir), "mailbox"))
+	ctx, end := sso.HeldRead(ctx) // every caller holds the receiving fences
+	defer end()
+	u, err := mailbox.ReadUsageContext(ctx, filepath.Join(a.Dir(r.stateDir), "mailbox"))
 	if err != nil {
 		return err
 	}
@@ -184,7 +186,9 @@ func (r *receivingRuntime) sameOrgCopies(ctx context.Context, current map[string
 		if r.tenancy == nil {
 			continue
 		}
-		org, err := tenancy.SubjectOrg(ctx, r.tenancy, a.Owner.Issuer, a.Owner.Subject)
+		read, end := sso.HeldRead(ctx)
+		org, err := tenancy.SubjectOrg(read, r.tenancy, a.Owner.Issuer, a.Owner.Subject)
+		end()
 		if err != nil {
 			return nil, err
 		}
@@ -803,8 +807,13 @@ func (r *receivingRuntime) withAuthority(ctx context.Context, shared bool, ids, 
 		return err
 	}
 	defer release()
-	domains, err := r.domains.ReadSet()
-	settings := sso.NewStore(r.configDir).Load()
+	read, end := sso.HeldRead(ctx)
+	domains, err := r.domains.ReadSetContext(read)
+	settings, settingsErr := sso.NewStore(r.configDir).LoadStrict(read)
+	end()
+	if err = cmp.Or(err, settingsErr); sso.Temporary(err) {
+		return err
+	}
 	if err != nil || !settings.Enabled || domains.Issuer != settings.IssuerURL {
 		return sso.ErrNativeDomain
 	}
@@ -922,7 +931,7 @@ func (r *receivingRuntime) bindExpected(ctx context.Context, id, sender, recipie
 	// A disabled or reserved address is an unknown recipient (550), decided
 	// before admission: a disabled extra mailbox otherwise fails admission as
 	// an unavailable mailbox, a temporary error senders retry for days.
-	if _, err := r.activeAddress(recipient); err != nil {
+	if _, err := r.activeAddress(ctx, recipient); err != nil {
 		return err
 	}
 	// A paused person's mail waits at its sender like a suspended organisation's, and so does
@@ -945,7 +954,9 @@ func (r *receivingRuntime) bindExpected(ctx context.Context, id, sender, recipie
 	}
 	return r.withAuthority(ctx, true, []string{a.Owner.Mailbox}, []string{recipient}, proofs, func(ctx context.Context, current map[string]sso.NativeAssignment) error {
 		admitted := current[a.Owner.Mailbox]
-		x, err := r.activeAddress(recipient)
+		read, end := sso.HeldRead(ctx)
+		x, err := r.activeAddress(read, recipient)
+		end()
 		if err != nil {
 			return err
 		}
@@ -983,8 +994,8 @@ func (r *receivingRuntime) refusesAddress(userID, address string, tagged bool) (
 
 // activeAddress reads the current ledger record under the caller's directory
 // fence; only an active address routes.
-func (r *receivingRuntime) activeAddress(address string) (sso.NativeAddress, error) {
-	x, err := r.life.NativeAddress(address)
+func (r *receivingRuntime) activeAddress(ctx context.Context, address string) (sso.NativeAddress, error) {
+	x, err := r.life.NativeAddressContext(ctx, address)
 	if err != nil {
 		return sso.NativeAddress{}, err
 	}
@@ -1022,13 +1033,17 @@ func (r *receivingRuntime) frozenAuthority(ctx context.Context, shared bool, d i
 		// Keyed reads, all before any route refresh: the fence holds writers.
 		addresses := make(map[string]sso.NativeAddress, len(d.Bindings))
 		for _, b := range d.Bindings {
-			x, err := r.life.NativeAddress(b.Address)
+			read, end := sso.HeldRead(ctx)
+			x, err := r.life.NativeAddressContext(read, b.Address)
 			if err != nil {
+				end()
 				return err
 			}
 			addresses[b.Address] = x
 			// The domain can have passed to another organisation since RCPT TO.
-			if stands, err := r.life.CustomKeyStands(ctx, b.Address, b.Issuer, b.Subject); err != nil {
+			stands, err := r.life.CustomKeyStands(read, b.Address, b.Issuer, b.Subject)
+			end()
+			if err != nil {
 				return err
 			} else if !stands {
 				return quarantine()
@@ -1184,7 +1199,10 @@ func (r *receivingRuntime) checkAcceptedRecipients(ctx context.Context, d ingres
 	domains := sso.NativeDomainSet{}
 	if r.customDomains != nil {
 		var err error
-		if domains, err = r.domains.ReadSet(); err != nil {
+		read, end := sso.HeldRead(ctx) // accept asks once more under the fences
+		domains, err = r.domains.ReadSetContext(read)
+		end()
+		if err != nil {
 			return err
 		}
 	}
@@ -1198,7 +1216,9 @@ func (r *receivingRuntime) checkAcceptedRecipients(ctx context.Context, d ingres
 		// On a customer's domain the binding holds the ledger's key. An address that ended
 		// since RCPT goes on: the import quarantines it, as on the platform's domains.
 		if tagged || r.customDomains != nil && !platform {
-			x, _, err := r.life.NativeAddressForContext(ctx, addr)
+			read, end := sso.HeldRead(ctx)
+			x, _, err := r.life.NativeAddressForContext(read, addr)
+			end()
 			if err != nil {
 				return err
 			}
@@ -1248,7 +1268,9 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 		}
 		return r.quotaFence(ctx, current, func(ctx context.Context) error {
 			// Another accept may have completed since d was read. Replays never reserve again.
-			latest, err := r.holding.GetMetadata(ctx, r.gatewayID(), d.ID)
+			read, end := sso.HeldRead(ctx)
+			latest, err := r.holding.GetMetadata(read, r.gatewayID(), d.ID)
+			end()
 			if err != nil {
 				return err
 			}
@@ -1264,7 +1286,9 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 				if err != nil {
 					return err
 				}
-				drops, err = r.holding.BlockedMailboxes(ctx, scopes, sender, raw)
+				read, end := sso.HeldRead(ctx)
+				drops, err = r.holding.BlockedMailboxes(read, scopes, sender, raw)
+				end()
 				if err != nil {
 					return err
 				}
@@ -1687,6 +1711,8 @@ func (r *receivingRuntime) junkAtArrival(ctx context.Context, a sso.NativeAssign
 	if sender == "" {
 		return false, nil
 	}
+	ctx, end := sso.HeldRead(ctx) // its caller holds the receiving fences
+	defer end()
 	st := r.policy
 	if r.tenancy != nil {
 		members, err := tenancy.MailboxMembers(ctx, r.tenancy, a.Owner.Mailbox)

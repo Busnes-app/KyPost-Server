@@ -408,14 +408,19 @@ func (r *receivingRuntime) writeMailboxWithBatch(ctx context.Context, holder str
 			return errBindingRetired
 		}
 		for _, b := range mine {
-			x, err := r.life.NativeAddress(b.Address)
+			read, end := sso.HeldRead(ctx)
+			x, err := r.life.NativeAddressContext(read, b.Address)
 			if err != nil {
+				end()
 				return err
 			}
 			if x.Mailbox != b.Mailbox || x.State != "active" || x.Generation != b.Generation {
+				end()
 				return errBindingRetired
 			}
-			if stands, err := r.life.CustomKeyStands(ctx, b.Address, b.Issuer, b.Subject); err != nil {
+			stands, err := r.life.CustomKeyStands(read, b.Address, b.Issuer, b.Subject)
+			end()
+			if err != nil {
 				return err
 			} else if !stands {
 				return errBindingRetired

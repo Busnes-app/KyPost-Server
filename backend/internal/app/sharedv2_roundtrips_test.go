@@ -4,6 +4,7 @@ package app
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -17,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -38,6 +40,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
 // On the shared layout every round trip to the database adds the network's delay to a request,
@@ -191,10 +194,36 @@ func TestRequestRoundTrips(t *testing.T) {
 				}
 			}
 		}
+		// A send that holds the domain fence reads before callers that hold nothing.
+		var fences, beside, behind atomic.Int32
+		vol.WatchFencesForTest(t, func(name string, held bool) {
+			if name == vol.FenceNativeDomains && held {
+				fences.Add(1)
+			} else if name == vol.FenceNativeDomains {
+				fences.Add(-1)
+			}
+		})
+		dbbackend.WatchBorrowsForTest(t, func(_ context.Context, first bool) {
+			if fences.Load() == 0 {
+				return
+			}
+			stack := debug.Stack()
+			if !bytes.Contains(stack, []byte("NativeOutbound.withAuthority")) {
+				return // others may borrow meanwhile
+			}
+			if beside.Add(1); !first && behind.Add(1) == 1 {
+				t.Logf("waits behind others beside the domain fence:\n%s", stack)
+			}
+		})
 		measure("", 0)
 		// A member with masked addresses: their table is one more read wherever the settings are.
 		moveMasked(t, members[0], config.MaskedAddress{Address: "calm.otter.qabcdef@example.test", State: "active", CreatedAt: 1})
 		measure(" with masked addresses", 0)
+		if beside.Load() == 0 || behind.Load() > 0 {
+			t.Errorf("%d of %d reads beside the domain fence wait behind others", behind.Load(), beside.Load())
+		} else {
+			t.Logf("%d reads beside the domain fence", beside.Load())
+		}
 		// The version of a list stands for all of it: whatever the page shows, a change to it
 		// answers with the whole list, once, and a request that never sent one is told of none.
 		if answer := do(http.MethodGet, "/api/inbox?limit=500&bodies=0&preview=1&since=0", ""); strings.Contains(answer, `"version"`) || strings.Contains(answer, `"unchanged"`) {

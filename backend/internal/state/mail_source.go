@@ -1,6 +1,7 @@
 package state
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -43,38 +44,48 @@ func NewNative(baseDir, source string) (*Store, error) {
 			return nil, errors.Join(ErrMailSource, err)
 		}
 	}
-	return newWithMailSource(baseDir, source, false)
+	return newWithMailSource(context.Background(), baseDir, source, false)
 }
 
 // OpenNative opens only an existing source-bound native state database.
 // SQLite mode=rw refuses loss at the open boundary; validate the source before
 // schema migration and never initialize or import legacy state here.
 func OpenNative(baseDir, source string) (*Store, error) {
+	return OpenNativeContext(context.Background(), baseDir, source)
+}
+
+// OpenNativeContext is OpenNative for a caller that holds a fence: on PostgreSQL its reads end
+// with ctx, an upgrade it begins only keeps ctx's turn. The store does not keep ctx.
+func OpenNativeContext(ctx context.Context, baseDir, source string) (*Store, error) {
 	if source == "imap" || !validMailSource(source) {
 		return nil, ErrMailSource
 	}
-	if s, shared, err := openTenant(baseDir, false); err != nil {
+	if s, shared, err := openTenant(ctx, baseDir, false); err != nil {
 		return nil, fmt.Errorf("existing native state unavailable; restore acknowledged storage: %w", err)
 	} else if shared {
-		if err := s.BindMailSource(source); err != nil {
+		if err := s.bindMailSource(ctx, source); err != nil {
 			_ = s.Close()
 			return nil, err
 		}
 		return s, nil
 	}
-	return newWithMailSource(baseDir, source, true)
+	return newWithMailSource(ctx, baseDir, source, true)
 }
 
 // BindMailSource admits only the source initialized at account creation/open.
 // Old and recreated unbound state defaults to IMAP, even when it is empty.
 func (s *Store) BindMailSource(source string) error {
+	return s.bindMailSource(context.Background(), source)
+}
+
+func (s *Store) bindMailSource(ctx context.Context, source string) error {
 	if !validMailSource(source) {
 		return ErrMailSource
 	}
 	var current string
 	if s.shared != nil {
 		var err error
-		if current, err = s.metaGet(metaMailSource); err != nil {
+		if current, err = s.metaGetContext(ctx, metaMailSource); err != nil {
 			return err
 		}
 	} else if err := s.db.QueryRow("SELECT value FROM meta WHERE key='mail_source'").Scan(&current); err != nil {

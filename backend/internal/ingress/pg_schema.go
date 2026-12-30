@@ -1,6 +1,7 @@
 package ingress
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 
@@ -51,7 +52,7 @@ func createSQLite(path string) error {
 			return err
 		}
 	}
-	s, err := openStore(filepath.Dir(path), limits, existing, false)
+	s, err := openStore(context.Background(), filepath.Dir(path), limits, existing, false)
 	if err != nil {
 		return err
 	}

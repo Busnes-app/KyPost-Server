@@ -156,7 +156,9 @@ func (s NativeOutbound) withAuthority(ctx context.Context, mailboxID, from strin
 		return err
 	}
 	defer release()
-	current, err := s.Domains.ReadSet()
+	read, end := HeldRead(ctx)
+	current, err := s.Domains.ReadSetContext(read)
+	end()
 	if err != nil {
 		return err
 	}
@@ -203,7 +205,9 @@ func (s NativeOutbound) withAuthority(ctx context.Context, mailboxID, from strin
 				var grant CustomerGrant
 				if custom {
 					// A read of this server's own store: the network's part is done.
-					grant, err = s.customerGrant(ctx, domain, u.OrgID)
+					read, end := HeldRead(ctx)
+					grant, err = s.customerGrant(read, domain, u.OrgID)
+					end()
 					if errors.Is(err, ErrCustomerDomainWaits) {
 						unproven = err
 					} else if err != nil {
@@ -274,14 +278,19 @@ func (s NativeOutbound) withAuthority(ctx context.Context, mailboxID, from strin
 				})
 				if admit != nil { // a refused sender goes before anything read after it
 					var refused error
-					if a, refused = admit(ctx); refused != nil {
+					if a, refused = admit.run(ctx); refused != nil {
 						return refused
 					}
 				}
 				if err != nil {
 					return err
 				}
-				relay, exists, readErr := mailmsg.ReadDomainRelay(filepath.Join(s.ConfigDir, "native-relay.json"), s.keyPath())
+				read, end := HeldRead(ctx)
+				defer end()
+				relay, exists, readErr := mailmsg.ReadDomainRelayContext(read, filepath.Join(s.ConfigDir, "native-relay.json"), s.keyPath())
+				if Temporary(readErr) {
+					return readErr
+				}
 				if readErr != nil {
 					return mailmsg.ErrDomainRelay
 				}
@@ -311,14 +320,15 @@ func (s NativeOutbound) withAuthority(ctx context.Context, mailboxID, from strin
 				if err != nil {
 					return mailmsg.ErrDomainRelay
 				}
-				box, err := mailbox.OpenExisting(filepath.Join(a.Dir(s.StateRoot), "mailbox"), a.Owner, a.Limits, a.Source)
+				box, err := mailbox.OpenExistingContext(read, filepath.Join(a.Dir(s.StateRoot), "mailbox"), a.Owner, a.Limits, a.Source)
 				if err != nil {
 					return err
 				}
 				defer box.Close()
-				if err := RequireNativeRestoreReleased(s.StateRoot); err != nil {
+				if err := requireNativeRestoreReleased(read, s.StateRoot); err != nil {
 					return err
 				}
+				end()
 				return action(ctx, u, a, fromAddress, d, relay, relayErr, localSet, box, key, unproven)
 			}
 			return ErrNativeProvisioning
@@ -379,7 +389,9 @@ func (s NativeOutbound) withJobAuthority(ctx context.Context, u users.User, a Na
 		return commit()
 	}
 	// Devices live only in the owner's primary state, under its source.
-	devices, err := state.OpenNative(filepath.Join(s.StateRoot, "users", u.ID), u.NativeMailboxSource)
+	read, end := HeldRead(ctx)
+	devices, err := state.OpenNativeContext(read, filepath.Join(s.StateRoot, "users", u.ID), u.NativeMailboxSource)
+	end()
 	if err != nil {
 		return err
 	}
@@ -584,7 +596,13 @@ func (s NativeOutbound) checkExternal(ctx context.Context, org string, recipient
 	if s.Now != nil {
 		now = s.Now()
 	}
-	external, _, err := gate.CheckExternal(ctx, org, recipients, s.Domains.InternalSendDomains(), now)
+	read, end := HeldRead(ctx)
+	defer end()
+	local, err := s.Domains.InternalSendDomainsContext(read)
+	if err != nil {
+		return nil, err
+	}
+	external, _, err := gate.CheckExternal(read, org, recipients, local, now)
 	if err != nil || len(external) == 0 {
 		return external, err
 	}
@@ -619,7 +637,10 @@ func (s NativeOutbound) admitHostedJob(ctx context.Context, u users.User, id, ca
 	if s.Now != nil {
 		now = s.Now()
 	}
-	if err := s.SendLedger.EnsureExternalCellBudget(ctx, now); err != nil {
+	read, end := HeldRead(ctx) // it writes once in a cell's life, all or nothing
+	err := s.SendLedger.EnsureExternalCellBudget(read, now)
+	end()
+	if err != nil {
 		return &state.SendAdmissionError{Cause: err}
 	}
 	prefix := "native:"
@@ -651,7 +672,13 @@ func (s NativeOutbound) spendCellBudget(ctx context.Context, org, id string, seq
 	if s.Now != nil {
 		now = s.Now()
 	}
-	external, _, err := gate.CheckExternal(ctx, org, recipients, s.Domains.InternalSendDomains(), now)
+	read, end := HeldRead(ctx)
+	defer end()
+	local, err := s.Domains.InternalSendDomainsContext(read)
+	if err != nil {
+		return err
+	}
+	external, _, err := gate.CheckExternal(read, org, recipients, local, now)
 	if err != nil {
 		return err
 	}

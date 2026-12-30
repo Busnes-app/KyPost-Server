@@ -126,7 +126,9 @@ func (s NativeOutbound) storeLocal(ctx context.Context, c nativeOutboundClaim, r
 		return nil, &textproto.Error{Code: 451, Msg: "domain lock unavailable"}
 	}
 	defer releaseDomains()
-	current, err := s.Domains.ReadSet()
+	read, end := HeldRead(deliverCtx)
+	current, err := s.Domains.ReadSetContext(read)
+	end()
 	if err != nil {
 		return nil, &textproto.Error{Code: 451, Msg: "domain configuration unavailable"}
 	}
@@ -255,7 +257,7 @@ func (s NativeOutbound) storeLocal(ctx context.Context, c nativeOutboundClaim, r
 			if result != nil {
 				return nil
 			}
-			if ra, err = admit(ctx); err != nil {
+			if ra, err = admit.run(ctx); err != nil {
 				refuse(err)
 				return nil
 			}
@@ -263,7 +265,9 @@ func (s NativeOutbound) storeLocal(ctx context.Context, c nativeOutboundClaim, r
 			if s.Now != nil {
 				now = s.Now()
 			}
-			userSettings, err := config.LoadUserSettings(config.UserSettingsPath(s.ConfigDir, ru.ID))
+			read, end := HeldRead(ctx)
+			userSettings, err := config.LoadUserSettingsContext(read, config.UserSettingsPath(s.ConfigDir, ru.ID))
+			end()
 			if err != nil {
 				result = &textproto.Error{Code: 451, Msg: "recipient settings unavailable"}
 				return nil
@@ -289,11 +293,13 @@ func (s NativeOutbound) storeLocal(ctx context.Context, c nativeOutboundClaim, r
 			if blocked {
 				return nil // silently accepted without storing, matching receiving.go
 			}
-			if err := RequireNativeRestoreReleased(s.StateRoot); err != nil {
+			read, end = HeldRead(ctx)
+			defer end()
+			if err := requireNativeRestoreReleased(read, s.StateRoot); err != nil {
 				result = &textproto.Error{Code: 451, Msg: "local delivery temporarily held"}
 				return nil
 			}
-			rcptBox, err := mailbox.OpenExisting(filepath.Join(ra.Dir(s.StateRoot), "mailbox"), ra.Owner, ra.Limits, ra.Source)
+			rcptBox, err := mailbox.OpenExistingContext(read, filepath.Join(ra.Dir(s.StateRoot), "mailbox"), ra.Owner, ra.Limits, ra.Source)
 			if err != nil {
 				result = &textproto.Error{Code: 451, Msg: "recipient mailbox unavailable"}
 				return nil
@@ -382,16 +388,18 @@ func (s NativeOutbound) checkLocalMailBlock(ctx context.Context, recipient Nativ
 	if resolve == nil && orgID != "" {
 		return false, ErrNativeProvisioning
 	}
+	read, end := HeldRead(ctx)
+	defer end()
 	// Before the store is looked for: on a hosted server a recipient without an organisation is
 	// refused, as mail from outside is.
-	scopes, err := MailBlockScopes(ctx, map[string]NativeAssignment{recipient.Owner.Mailbox: recipient}, resolve)
+	scopes, err := MailBlockScopes(read, map[string]NativeAssignment{recipient.Owner.Mailbox: recipient}, resolve)
 	if err != nil {
 		return false, err
 	}
 	dir := filepath.Join(s.StateRoot, "receiving")
 	if dbbackend.Postgres() {
 		// Replica state is ephemeral: blocks live in Postgres, so ask the catalog.
-		held, err := dbbackend.Exists(filepath.Join(dir, "ingress.db"))
+		held, err := dbbackend.ExistsContext(read, filepath.Join(dir, "ingress.db"))
 		if err != nil || !held {
 			return false, err
 		}
@@ -403,7 +411,7 @@ func (s NativeOutbound) checkLocalMailBlock(ctx context.Context, recipient Nativ
 	} else if err != nil {
 		return false, err
 	}
-	holding, err := ingress.OpenExisting(dir, ingress.ReceivingLimits)
+	holding, err := ingress.OpenExistingContext(read, dir, ingress.ReceivingLimits)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
@@ -411,7 +419,7 @@ func (s NativeOutbound) checkLocalMailBlock(ctx context.Context, recipient Nativ
 		return false, err
 	}
 	defer holding.Close()
-	blocked, err := holding.BlockedMailboxes(ctx, scopes, from, raw)
+	blocked, err := holding.BlockedMailboxes(read, scopes, from, raw)
 	if err != nil {
 		return false, err
 	}

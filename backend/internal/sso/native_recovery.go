@@ -75,12 +75,12 @@ func nativeRecoveryIdentifier(s string) bool { return recoveryIdentifierPattern.
 func NativeRestoreHoldEpoch(root string) (string, error) { return nativeRecoveryEpoch(root) }
 
 func nativeRecoveryEpoch(root string) (string, error) {
-	return readRestoreEpoch(filepath.Join(root, NativeRestoreHoldFile))
+	return readRestoreEpoch(context.Background(), filepath.Join(root, NativeRestoreHoldFile))
 }
 
 // readRestoreEpoch reads a hold or released marker; both share one format.
-func readRestoreEpoch(path string) (string, error) {
-	hold, err := readRestoreHold(path)
+func readRestoreEpoch(ctx context.Context, path string) (string, error) {
+	hold, err := readRestoreHold(ctx, path)
 	return hold.epoch, err
 }
 
@@ -92,7 +92,7 @@ type restoreHold struct {
 	epoch string
 }
 
-func readRestoreHold(path string) (restoreHold, error) {
+func readRestoreHold(ctx context.Context, path string) (restoreHold, error) {
 	doc := vol.OpenDocument(path)
 	if !doc.IsTable() {
 		info, err := os.Lstat(path)
@@ -100,7 +100,10 @@ func readRestoreHold(path string) (restoreHold, error) {
 			return restoreHold{}, ErrNativeRecovery
 		}
 	}
-	body, err := doc.Read()
+	body, err := doc.ReadContext(ctx)
+	if Temporary(err) {
+		return restoreHold{}, fmt.Errorf("%w: %w", ErrNativeRecovery, err) // the cause tells that it can be tried again
+	}
 	if len(body) > 4096 {
 		return restoreHold{}, ErrNativeRecovery
 	}
@@ -291,7 +294,7 @@ func recoverySubjects(epoch string, settings SSOSettings, key []byte, accounts [
 // invalidates the receipt but never weakens revision barriers or removes the hold. No release
 // that began before it can take the hold any more.
 func (s *LifecycleStore) BeginNativeRecoveryHeld(ctx context.Context, root string, settings SSOSettings, key []byte, accounts []users.User, systemID, fingerprint string) (NativeRecoveryChallenge, error) {
-	hold, err := readRestoreHold(filepath.Join(root, NativeRestoreHoldFile))
+	hold, err := readRestoreHold(context.Background(), filepath.Join(root, NativeRestoreHoldFile))
 	if err != nil {
 		return NativeRecoveryChallenge{}, err
 	}

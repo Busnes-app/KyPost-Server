@@ -481,7 +481,7 @@ CREATE INDEX IF NOT EXISTS revoked_native_devices_user ON revoked_native_devices
 CREATE INDEX IF NOT EXISTS revoked_native_devices_expiry ON revoked_native_devices(expires_at);
 ` + sqliteExternalCellSchema + newDomainSchema + directFeedbackSchema + domainMessagesSchema + reportsSchema
 
-func openDB(path, existingSource string) (*sql.DB, error) {
+func openDB(ctx context.Context, path, existingSource string) (*sql.DB, error) {
 	pg := dbbackend.Postgres()
 	if existingSource != "" {
 		var err error
@@ -492,7 +492,7 @@ func openDB(path, existingSource string) (*sql.DB, error) {
 	if !pg {
 		return openSQLiteDB(path, existingSource)
 	}
-	db, err := dbbackend.Open(path, dbbackend.Options{Kind: Kind, DDL: pgSchema, Create: existingSource == ""})
+	db, err := dbbackend.Open(path, dbbackend.Options{Kind: Kind, DDL: pgSchema, Create: existingSource == "", Context: ctx})
 	if err != nil {
 		if errors.Is(err, dbbackend.ErrNotFound) {
 			return nil, fmt.Errorf("existing native state unavailable; restore acknowledged storage: %w", err)
@@ -501,7 +501,7 @@ func openDB(path, existingSource string) (*sql.DB, error) {
 	}
 	if existingSource != "" {
 		var source string
-		if err := db.QueryRow("SELECT value FROM meta WHERE key='mail_source'").Scan(&source); err != nil {
+		if err := db.QueryRowContext(ctx, "SELECT value FROM meta WHERE key='mail_source'").Scan(&source); err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("existing native state unavailable; restore acknowledged storage: %w", err)
 		}
@@ -707,6 +707,20 @@ func setMeta(e execer, key, value string) error {
 	return err
 }
 
+// within is a database whose statements belong to ctx, for the helpers above.
+type within struct {
+	ctx context.Context
+	db  *sql.DB
+}
+
+func (w within) QueryRow(query string, args ...any) *sql.Row {
+	return w.db.QueryRowContext(w.ctx, query, args...)
+}
+
+func (w within) Exec(query string, args ...any) (sql.Result, error) {
+	return w.db.ExecContext(w.ctx, query, args...)
+}
+
 // queryer/execer let the helpers above run against either the *sql.DB or an
 // open *sql.Tx, so a mutation and its reads stay in one transaction.
 type queryer interface {
@@ -757,8 +771,23 @@ func OpenReadOnly(baseDir string, holder ...context.Context) (*Store, error) {
 	if len(holder) > 0 {
 		ctx = dbbackend.SameTurn(holder[0])
 	}
-	if s, shared, err := openTenant(baseDir, false); err != nil {
-		return nil, errors.New("existing instance state unavailable")
+	return OpenReadOnlyContext(ctx, baseDir)
+}
+
+// unread keeps why a read didn't answer when the wait ran out, which says nothing about the state.
+func unread(text string, err error) error {
+	for _, cause := range []error{dbbackend.ErrPoolWait, context.DeadlineExceeded, context.Canceled} {
+		if errors.Is(err, cause) {
+			return fmt.Errorf("%s: %w", text, cause)
+		}
+	}
+	return errors.New(text)
+}
+
+// OpenReadOnlyContext is OpenReadOnly whose reads end with ctx, for a caller that others wait for.
+func OpenReadOnlyContext(ctx context.Context, baseDir string) (*Store, error) {
+	if s, shared, err := openTenant(ctx, baseDir, false); err != nil {
+		return nil, unread("existing instance state unavailable", err)
 	} else if shared {
 		return s, nil
 	}
@@ -767,11 +796,11 @@ func OpenReadOnly(baseDir string, holder ...context.Context) (*Store, error) {
 	var err error
 	pg, err := dbbackend.Held(path)
 	if err != nil {
-		return nil, errors.New("existing instance state unavailable")
+		return nil, unread("existing instance state unavailable", err)
 	}
 	if pg {
 		if db, err = dbbackend.Open(path, dbbackend.Options{Kind: Kind, ReadOnly: true, Context: ctx}); err != nil {
-			return nil, errors.New("existing instance state unavailable")
+			return nil, unread("existing instance state unavailable", err)
 		}
 	} else {
 		info, err := os.Lstat(path)
@@ -794,7 +823,7 @@ func OpenReadOnly(baseDir string, holder ...context.Context) (*Store, error) {
 	}
 	if err != nil || source == "" {
 		_ = db.Close()
-		return nil, errors.New("existing bootstrapped state schema unavailable")
+		return nil, unread("existing bootstrapped state schema unavailable", err)
 	}
 	return &Store{baseDir: baseDir, db: db}, nil
 }

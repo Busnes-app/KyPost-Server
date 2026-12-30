@@ -10,6 +10,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
 // AdmitNativeMailbox reads current authority before an operation, never
@@ -142,14 +143,14 @@ func readAdmissionSnapshot(r authorityReader, issuer string, u users.User, mailb
 }
 
 func (s *LifecycleStore) validateAdmissionSnapshot(ctx context.Context, stateRoot, issuer string, u users.User, mailboxID string, held *mailbox.Prepared, snap admissionSnapshot) (NativeAssignment, error) {
-	if err := RequireNativeRestoreReleased(stateRoot); err != nil {
+	if err := requireNativeRestoreReleased(ctx, stateRoot); err != nil {
 		return NativeAssignment{}, err
 	}
 	root, err := nativeUserRoot(stateRoot, u)
 	if err != nil {
 		return NativeAssignment{}, err
 	}
-	a, err := validateNativeUserAssignment(root, u, snap.acct, snap.acctOK, held)
+	a, err := validateNativeUserAssignment(ctx, root, u, snap.acct, snap.acctOK, held)
 	if err != nil {
 		return NativeAssignment{}, err
 	}
@@ -160,7 +161,8 @@ func (s *LifecycleStore) validateAdmissionSnapshot(ctx context.Context, stateRoo
 	// The primary address may sit on any configured, non-retired domain.
 	// storeAuthority.backend already checked the native format before viewSubject;
 	// read the current domain set without decoding the same ledger header again.
-	domains, err := NewNativeDomainStore(filepath.Dir(s.path)).readSet()
+	stored := NewNativeDomainStore(filepath.Dir(s.path))
+	domains, err := stored.readSetDocument(ctx, vol.OpenDocument(stored.path))
 	if err != nil {
 		return NativeAssignment{}, fmt.Errorf("%w: %w", ErrNativeUnavailable, err)
 	}
@@ -179,7 +181,7 @@ func (s *LifecycleStore) validateAdmissionSnapshot(ctx context.Context, stateRoo
 	if !ok || record.State != "active" || m.Owner.Issuer != issuer || m.UserID() != u.ID || m.Source == "" || m.StateRoot != a.StateRoot {
 		return NativeAssignment{}, ErrNativeMailboxUnknown
 	}
-	source, err := held.ValidatePreparedMailbox(filepath.Join(m.StateRoot, nativeMailboxesDir), m.Owner, m.Address, m.Limits)
+	source, err := held.ValidatePreparedMailbox(ctx, filepath.Join(m.StateRoot, nativeMailboxesDir), m.Owner, m.Address, m.Limits)
 	if err != nil {
 		return NativeAssignment{}, err
 	}
@@ -267,7 +269,7 @@ func (s *LifecycleStore) withNativeMailAccessHeld(ctx context.Context, stateRoot
 			return nil
 		})
 		for i, check := range checks { // a mailbox's own refusal goes before a later one's
-			a, err := check(ctx)
+			a, err := check.run(ctx)
 			if err != nil {
 				return err
 			}
@@ -285,6 +287,13 @@ func (s *LifecycleStore) withNativeMailAccessHeld(ctx context.Context, stateRoot
 // of its reads needs a connection, and inside the View it would wait for one while it holds
 // another, with everybody who waits for the fences behind it.
 type admissionCheck func(context.Context) (NativeAssignment, error)
+
+// run bounds the check by HeldReadWait.
+func (c admissionCheck) run(ctx context.Context) (NativeAssignment, error) {
+	ctx, end := HeldRead(ctx)
+	defer end()
+	return c(ctx)
+}
 
 // admitNativeMailbox admits the owner, then the mailbox: the primary when
 // mailboxID is the user's ID, else an extra one owned by the same subject,
@@ -318,11 +327,11 @@ func (s *LifecycleStore) admitForMembers(r authorityReader, stateRoot, issuer st
 		return nil, ErrNativeMailboxUnknown
 	}
 	return func(ctx context.Context) (NativeAssignment, error) {
-		if err := RequireNativeRestoreReleased(stateRoot); err != nil {
+		if err := requireNativeRestoreReleased(ctx, stateRoot); err != nil {
 			return NativeAssignment{}, err
 		}
 		var held *mailbox.Prepared
-		source, err := held.ValidatePreparedMailbox(filepath.Join(m.StateRoot, nativeMailboxesDir), m.Owner, m.Address, m.Limits)
+		source, err := held.ValidatePreparedMailbox(ctx, filepath.Join(m.StateRoot, nativeMailboxesDir), m.Owner, m.Address, m.Limits)
 		if err != nil {
 			return NativeAssignment{}, err
 		}

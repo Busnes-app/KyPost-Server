@@ -97,10 +97,11 @@ var ErrPoolWait = errors.New("database: no connection free in the pool")
 var PoolWait = 10 * time.Second
 
 // borrowFault, set by tests only, can fail a borrow.
-var borrowFault atomic.Pointer[func() error]
+var borrowFault atomic.Pointer[func(ctx context.Context, first bool) error]
 
-// BorrowFaultForTest asks fault at every borrow until the returned func is called.
-func BorrowFaultForTest(fault func() error) (restore func()) {
+// BorrowFaultForTest asks fault at every borrow, first when it goes before others (First), until
+// the returned func is called.
+func BorrowFaultForTest(fault func(ctx context.Context, first bool) error) (restore func()) {
 	if !testing.Testing() {
 		panic("borrow fault set outside tests")
 	}
@@ -327,9 +328,9 @@ func NewPool(rawURL string, opts PoolOptions) (*pgxpool.Pool, error) {
 	}
 	// One opened before LimitSessions, or while it was being switched on, is closed here and
 	// the borrow takes another.
-	pc.PrepareConn = func(_ context.Context, c *pgx.Conn) (bool, error) {
+	pc.PrepareConn = func(ctx context.Context, c *pgx.Conn) (bool, error) {
 		if fault := borrowFault.Load(); fault != nil {
-			if err := (*fault)(); err != nil {
+			if err := (*fault)(ctx, isFirst(ctx)); err != nil {
 				return true, err
 			}
 		}

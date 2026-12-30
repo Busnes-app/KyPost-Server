@@ -370,11 +370,11 @@ func SealDomainRelay(c DomainRelay, key []byte) ([]byte, error) {
 
 // ReadDomainRelayAnyVersion returns version 0 when the file is absent.
 func ReadDomainRelayAnyVersion(path, keyPath string) (DomainRelay, int, error) {
-	return readDomainRelayDocument(vol.OpenDocument(path), keyPath)
+	return readDomainRelayDocument(context.Background(), vol.OpenDocument(path), keyPath)
 }
 
-func readDomainRelayDocument(doc *vol.Document, keyPath string) (DomainRelay, int, error) {
-	raw, err := doc.Read()
+func readDomainRelayDocument(ctx context.Context, doc *vol.Document, keyPath string) (DomainRelay, int, error) {
+	raw, err := doc.ReadContext(ctx)
 	if errors.Is(err, os.ErrNotExist) {
 		return DomainRelay{}, 0, nil
 	}
@@ -392,7 +392,7 @@ func readDomainRelayDocument(doc *vol.Document, keyPath string) (DomainRelay, in
 }
 
 func currentDomainRelayDocument(doc *vol.Document, keyPath string) (DomainRelay, bool, error) {
-	c, version, err := readDomainRelayDocument(doc, keyPath)
+	c, version, err := readDomainRelayDocument(context.Background(), doc, keyPath)
 	if version == 1 {
 		return DomainRelay{}, false, ErrDomainRelay
 	}
@@ -402,7 +402,12 @@ func currentDomainRelayDocument(doc *vol.Document, keyPath string) (DomainRelay,
 // ReadDomainRelay is the runtime reader: versions 2 and 3. A version-1 file
 // means migrate-native has not run, and is refused like any invalid profile.
 func ReadDomainRelay(path, keyPath string) (DomainRelay, bool, error) {
-	c, version, err := ReadDomainRelayAnyVersion(path, keyPath)
+	return ReadDomainRelayContext(context.Background(), path, keyPath)
+}
+
+// ReadDomainRelayContext is ReadDomainRelay within ctx, for a caller that holds a fence.
+func ReadDomainRelayContext(ctx context.Context, path, keyPath string) (DomainRelay, bool, error) {
+	c, version, err := readDomainRelayDocument(ctx, vol.OpenDocument(path), keyPath)
 	if err == nil && version == 1 {
 		return DomainRelay{}, false, ErrDomainRelay
 	}

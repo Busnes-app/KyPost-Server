@@ -159,7 +159,7 @@ func (p *forwardProfile) feedback(d runDeps) func(context.Context, *ingress.Stor
 				}
 				return holding.RecordForwardFeedbackOutcome(ctx, owner, to)
 			})
-		if errors.Is(err, sso.ErrNativeProvisioning) || errors.Is(err, ingress.ErrForwardDestination) {
+		if !sso.Temporary(err) && (errors.Is(err, sso.ErrNativeProvisioning) || errors.Is(err, ingress.ErrForwardDestination)) {
 			return nil
 		}
 		return err
@@ -377,7 +377,9 @@ func (r *receivingRuntime) dispatchForward(ctx context.Context, k ingress.Forwar
 			if forwardBeginHook != nil {
 				forwardBeginHook()
 			}
-			a, found, err := r.life.NativeMailboxAssignment(k.Mailbox)
+			read, end := sso.HeldRead(ctx)
+			a, found, err := r.life.NativeMailboxAssignmentContext(read, k.Mailbox)
+			end()
 			if err != nil {
 				return err
 			}
@@ -388,7 +390,9 @@ func (r *receivingRuntime) dispatchForward(ctx context.Context, k ingress.Forwar
 				if b.Mailbox != k.Mailbox {
 					continue
 				}
-				x, err := r.life.NativeAddress(b.Address)
+				read, end := sso.HeldRead(ctx)
+				x, err := r.life.NativeAddressContext(read, b.Address)
+				end()
 				if err != nil {
 					return err
 				}
@@ -420,6 +424,9 @@ func (r *receivingRuntime) dispatchForward(ctx context.Context, k ingress.Forwar
 		// The attempt is stored, or may be, and then its answer or the authority around it was
 		// lost. Nothing was sent: it waits for its next attempt, which checks the authority again.
 		dbbackend.Owe(func(ctx context.Context) error { return r.holding.ReleaseForwardAttempt(ctx, from) })
+		return err
+	}
+	if sso.Temporary(err) { // whatever it refused: nobody could check it now, so the job waits
 		return err
 	}
 	var suppressed *state.SuppressedError

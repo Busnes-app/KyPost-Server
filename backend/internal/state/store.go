@@ -298,13 +298,13 @@ type stateFile struct {
 // Serving shared_v2 an account's store is its user-state scope, which a first
 // open without a mailbox creates (openTenant).
 func New(baseDir string) (*Store, error) {
-	if s, shared, err := openTenant(baseDir, true); shared || err != nil {
+	if s, shared, err := openTenant(context.Background(), baseDir, true); shared || err != nil {
 		return s, err
 	}
-	return newWithMailSource(baseDir, "imap", false)
+	return newWithMailSource(context.Background(), baseDir, "imap", false)
 }
 
-func newWithMailSource(baseDir, source string, existing bool) (*Store, error) {
+func newWithMailSource(ctx context.Context, baseDir, source string, existing bool) (*Store, error) {
 	expected := ""
 	if existing {
 		expected = source
@@ -313,12 +313,12 @@ func newWithMailSource(baseDir, source string, existing bool) (*Store, error) {
 			return nil, err
 		}
 	}
-	db, err := openDB(filepath.Join(baseDir, "state.db"), expected)
+	db, err := openDB(ctx, filepath.Join(baseDir, "state.db"), expected)
 	if err != nil {
 		return nil, err
 	}
 	s := &Store{baseDir: baseDir, db: db}
-	if err := preflightPushAuthKeyStore(db, s.path()); err != nil {
+	if err := preflightPushAuthKeyStore(ctx, db, s.path()); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -341,7 +341,7 @@ func newWithMailSource(baseDir, source string, existing bool) (*Store, error) {
 		}
 	}
 
-	if err := sealStoredPushAuth(db); err != nil {
+	if err := sealStoredPushAuth(ctx, db); err != nil {
 		_ = db.Close()
 		return nil, err
 	}

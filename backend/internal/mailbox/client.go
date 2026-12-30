@@ -74,7 +74,7 @@ func OpenClient(dir string, owner Owner, limits Limits, from, source string, adm
 		return nil, err
 	}
 	held, _ := useHeld(account)
-	if s, e := held.check(owner, from, limits); e != nil || s != source {
+	if s, e := held.check(context.Background(), owner, from, limits); e != nil || s != source {
 		dropHeld(held)
 		return nil, cmp.Or(e, ErrPreparation)
 	}

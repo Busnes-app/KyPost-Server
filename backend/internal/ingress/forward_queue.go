@@ -22,7 +22,7 @@ CREATE INDEX IF NOT EXISTS forward_jobs_expiry ON forward_jobs(expires);`
 const forwardQueueSchema = forwardQueueDDL + "BLOB" + forwardQueueDDLFinish
 const pgForwardQueueSchema = forwardQueueDDL + "BYTEA" + forwardQueueDDLFinish
 
-func migrateForwardQueue(db *sql.DB, pg bool) error {
+func migrateForwardQueue(db openingDB, pg bool) error {
 	query := pick(pg, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('forward_jobs','forward_audit','forward_attempts')",
 		"SELECT count(*) FROM pg_tables WHERE schemaname=current_schema() AND tablename IN ('forward_jobs','forward_audit','forward_attempts')")
 	var n int
@@ -202,14 +202,14 @@ func (s *Store) saveForwardJobs(ctx context.Context, tx *sql.Tx, gateway, delive
 
 const pgForwardFallbackVerdict = `ALTER TABLE sealed ADD COLUMN IF NOT EXISTS forward_verdict TEXT NOT NULL DEFAULT 'null';`
 
-func migrateForwardFallback(db *sql.DB, pg bool) error {
+func migrateForwardFallback(db openingDB, pg bool) error {
 	return migrateForwardColumn(db, pg,
 		`SELECT count(*) FROM pragma_table_info('sealed') WHERE name='forward_verdict'`,
 		`SELECT count(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='sealed' AND column_name='forward_verdict'`,
 		`ALTER TABLE sealed ADD COLUMN forward_verdict TEXT NOT NULL DEFAULT 'null';`, pgForwardFallbackVerdict)
 }
 
-func migrateForwardColumn(db *sql.DB, pg bool, sqliteCheck, pgCheck, sqliteAdd, pgAdd string) error {
+func migrateForwardColumn(db openingDB, pg bool, sqliteCheck, pgCheck, sqliteAdd, pgAdd string) error {
 	query := pick(pg, sqliteCheck, pgCheck)
 	var n int
 	if err := db.QueryRow(query).Scan(&n); err != nil || n == 1 {
