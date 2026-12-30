@@ -1119,7 +1119,7 @@ another account](#import-from-another-mail-account) adds its own below.
   job before its next message; 409 when none runs.
 - One import uploads or runs per user and two server-wide (`maxImports`).
   A job runs in the process that took its upload: a restart or shutdown cancels
-  it; every other path removes the temp file when the job or upload ends. The
+  it and waits up to 10 seconds for its last message and final status; every other path removes the temp file when the job or upload ends. The
   user re-imports, and duplicates make that safe. On SQLite links and jobs live
   in memory and the startup removes `$STATE_DIR/imports/`.
 - On PostgreSQL replicas the link is an `auth_challenges` row (keyed by a hash

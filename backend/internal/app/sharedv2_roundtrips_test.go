@@ -187,10 +187,10 @@ func TestRequestRoundTrips(t *testing.T) {
 					took = append(took, quiet()-before)
 				}
 				t.Logf("%s: %d round trips", c.name, took)
-				// The median: some of the five may meet a connection that has yet to prepare a statement.
-				slices.Sort(took)
-				if took[2] > c.budget {
-					t.Errorf("%s takes %d round trips, more than %d", c.name, took[2], c.budget)
+				// The least: the first use of a statement on a connection only ever adds trips, and on a
+				// slow machine most of the five may meet one that is new or has yet to prepare some.
+				if least := slices.Min(took); least > c.budget {
+					t.Errorf("%s takes %d round trips, more than %d", c.name, least, c.budget)
 				}
 			}
 		}

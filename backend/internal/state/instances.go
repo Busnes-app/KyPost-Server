@@ -30,8 +30,9 @@ func liveSQL(expr string) string {
 }
 
 // RegisterInstance records in and holds its liveness lock on a dedicated connection until
-// ctx ends or release is called. A lost connection is re-locked in the background: until
-// then other processes read this instance as dead.
+// release is called. ctx bounds only the registration: at the stop signal it ends, and the
+// process still serves and finishes its work. A lost connection is re-locked in the
+// background: until then other processes read this instance as dead.
 func (s *Store) RegisterInstance(ctx context.Context, in Instance) (release func(), err error) {
 	conn, won, err := s.tryLock(ctx, spaceInstance, in.ID)
 	if err != nil {
@@ -56,18 +57,17 @@ ON CONFLICT (instance_id) DO UPDATE SET boot_id = excluded.boot_id, volume_id = 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		defer func() { discard(conn) }()
+		defer func() { s.unlockAndDiscard(conn, spaceInstance, in.ID) }()
 		t := time.NewTicker(instanceRelock)
 		defer t.Stop()
 		for {
 			select {
 			case <-held.Done():
 				return
-			case <-ctx.Done():
-				return
 			case <-t.C:
 			}
-			ping, cancel := context.WithTimeout(held, lockProbeTimeout)
+			// Not ended with held: a cancelled ping closes conn before the unlock (see probe).
+			ping, cancel := context.WithTimeout(context.WithoutCancel(held), lockProbeTimeout)
 			err := conn.PingContext(ping)
 			if err == nil && !recorded {
 				recorded = record(ping) == nil
@@ -98,7 +98,10 @@ ON CONFLICT (instance_id) DO UPDATE SET boot_id = excluded.boot_id, volume_id = 
 	return func() {
 		stop()
 		<-done
-		_, _ = s.db.ExecContext(context.WithoutCancel(ctx), `DELETE FROM replica_instances WHERE instance_id = ?`, in.ID)
+		// Bounded: a row that stays is pruned by the next LiveInstances.
+		end, cancel := context.WithTimeout(context.WithoutCancel(ctx), lockAcquireTimeout)
+		defer cancel()
+		_, _ = s.db.ExecContext(end, `DELETE FROM replica_instances WHERE instance_id = ?`, in.ID)
 	}, nil
 }
 

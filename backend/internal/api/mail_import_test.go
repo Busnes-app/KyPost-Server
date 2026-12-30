@@ -417,6 +417,11 @@ func TestMailImport(t *testing.T) {
 		t.Fatal("upload into a new folder", w.Code, w.Body)
 	}
 
+	// Shutdown waits for an accepted upload's job, through to its final status.
+	if w = upload(me, grant(me, ``), mbox); w.Code != 202 || !srv.waitForImports(ctx) || status(me).State != "finished" {
+		t.Fatal("wait for the running import", w.Code, status(me).State)
+	}
+
 	// An upload finishing after shutdown began starts no job.
 	req = httptest.NewRequest("POST", grant(me, ``), &onRead{Reader: bytes.NewReader(mbox), fn: srv.cancelImports})
 	req.AddCookie(&http.Cookie{Name: "kypost_session", Value: me.token})
