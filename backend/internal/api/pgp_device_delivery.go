@@ -169,7 +169,7 @@ func (s *Server) requireCurrentGeneration(w http.ResponseWriter, ac AuthContext,
 	}
 	store, err := s.userStore(ac.UserID)
 	if err != nil {
-		http.Error(w, "state unavailable", http.StatusInternalServerError)
+		http.Error(w, "state unavailable", failed(w, err))
 		return false
 	}
 	device, ok, err := store.GetNativeDevice(ac.DeviceID)

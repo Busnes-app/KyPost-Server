@@ -46,7 +46,7 @@ func (s *Server) handleAdminUserIMAPConfig(w http.ResponseWriter, r *http.Reques
 	case http.MethodGet:
 		payload, exists, err := mailmsg.ReadIMAPConfigPayload(path, s.imapConfigKeyPath)
 		if err != nil {
-			http.Error(w, "failed to read imap configuration", http.StatusInternalServerError)
+			http.Error(w, "failed to read imap configuration", failed(w, err))
 			return
 		}
 		if !exists {
@@ -63,7 +63,7 @@ func (s *Server) handleAdminUserIMAPConfig(w http.ResponseWriter, r *http.Reques
 		payload = mailmsg.NormalizeIMAPPayload(payload)
 		stored, exists, err := mailmsg.ReadIMAPConfigPayload(path, s.imapConfigKeyPath)
 		if err != nil {
-			http.Error(w, "failed to read imap configuration", http.StatusInternalServerError)
+			http.Error(w, "failed to read imap configuration", failed(w, err))
 			return
 		}
 		// Blank password means "keep what is stored", so an admin can flip the
@@ -86,11 +86,11 @@ func (s *Server) handleAdminUserIMAPConfig(w http.ResponseWriter, r *http.Reques
 		}
 		payload.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			http.Error(w, "failed to prepare config directory", http.StatusInternalServerError)
+			http.Error(w, "failed to prepare config directory", failed(w, err))
 			return
 		}
 		if err := writeIMAPConfigPayload(path, s.imapConfigKeyPath, payload); err != nil {
-			http.Error(w, "failed to save imap configuration", http.StatusInternalServerError)
+			http.Error(w, "failed to save imap configuration", failed(w, err))
 			return
 		}
 		s.invalidateUserMail(target.ID)
@@ -100,7 +100,7 @@ func (s *Server) handleAdminUserIMAPConfig(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusOK, status)
 	case http.MethodDelete:
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			http.Error(w, "failed to remove imap configuration", http.StatusInternalServerError)
+			http.Error(w, "failed to remove imap configuration", failed(w, err))
 			return
 		}
 		s.invalidateUserMail(target.ID)

@@ -30,7 +30,7 @@ func (s *Server) handleMFAStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	u, err := s.users.Get(ac.UserID)
 	if err != nil {
-		http.Error(w, "user unavailable", http.StatusInternalServerError)
+		http.Error(w, "user unavailable", failed(w, err))
 		return
 	}
 	// Deliberately not named approverDevices: that identifier is a

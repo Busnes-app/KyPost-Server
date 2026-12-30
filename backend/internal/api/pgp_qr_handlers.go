@@ -31,7 +31,7 @@ func (s *Server) handlePGPQRToken(w http.ResponseWriter, r *http.Request) {
 	}
 	token, expiresAt, err := s.createPairingToken(ac.UserID, pairingPurposePGPQRKey, 2*time.Minute)
 	if err != nil {
-		http.Error(w, "failed to create qr token", http.StatusInternalServerError)
+		http.Error(w, "failed to create qr token", failed(w, err))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

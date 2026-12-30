@@ -122,7 +122,7 @@ func (s *Server) handlePGPDeviceEnvelope(w http.ResponseWriter, r *http.Request)
 	}
 	u, err := s.users.Get(userID)
 	if err != nil {
-		http.Error(w, "user unavailable", http.StatusInternalServerError)
+		http.Error(w, "user unavailable", failed(w, err))
 		return
 	}
 	slot := users.EnvelopeSlotDevicePrefix + device.DeviceID

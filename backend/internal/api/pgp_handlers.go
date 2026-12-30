@@ -62,7 +62,7 @@ func (s *Server) handlePGPIdentity(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		u, err := s.users.Get(ac.UserID)
 		if err != nil {
-			http.Error(w, "failed to load user", http.StatusInternalServerError)
+			http.Error(w, "failed to load user", failed(w, err))
 			return
 		}
 		if u.PGPFingerprint == "" {

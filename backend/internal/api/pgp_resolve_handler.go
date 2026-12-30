@@ -39,7 +39,7 @@ func (s *Server) handlePGPRecipientsResolve(w http.ResponseWriter, r *http.Reque
 	}
 	u, err := s.users.Get(ac.UserID)
 	if err != nil {
-		http.Error(w, "user unavailable", http.StatusInternalServerError)
+		http.Error(w, "user unavailable", failed(w, err))
 		return
 	}
 	if u.PGPProtection() != users.PGPProtectionClient {
@@ -84,12 +84,12 @@ func (s *Server) handlePGPRecipientsResolve(w http.ResponseWriter, r *http.Reque
 	}
 	settings, err := pgpdiscovery.Load(s.userStateDir(ac.UserID))
 	if err != nil {
-		http.Error(w, "failed to load pgp discovery settings", http.StatusInternalServerError)
+		http.Error(w, "failed to load pgp discovery settings", failed(w, err))
 		return
 	}
 	suppressed, err := pgpdiscovery.SuppressedSet(s.userStateDir(ac.UserID))
 	if err != nil {
-		http.Error(w, "failed to load pgp discovery suppressions", http.StatusInternalServerError)
+		http.Error(w, "failed to load pgp discovery suppressions", failed(w, err))
 		return
 	}
 	useV6 := req.AcceptsV6 && preferV6(u, req.Sign)
