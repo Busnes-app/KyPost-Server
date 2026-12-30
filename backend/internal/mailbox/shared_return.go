@@ -104,7 +104,7 @@ func (r returnShared) finishRow(id string, claimed int64) (*finishRow, int64, er
 	return &row, size, err
 }
 
-func (r returnShared) reclaim(id, from, to string) error {
-	_, err := r.tx.Exec(r.ctx, `UPDATE kypost_mail.outbox_deliveries SET claim = $5 WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND claim = $4`, r.s.org(), r.s.mbx(), id, from, to)
+func (r returnShared) reclaim(id string, sequence int, from, to string) error {
+	_, err := r.tx.Exec(r.ctx, `UPDATE kypost_mail.outbox_deliveries SET claim = $6 WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND sequence = $4 AND claim = $5`, r.s.org(), r.s.mbx(), id, sequence, from, to)
 	return err
 }

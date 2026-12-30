@@ -274,7 +274,8 @@ Once an hour the recovery loop ends what no attempt will end, and tells the send
 - The pass takes memory for a large message before it reads it, and handles large ones one at a time,
   after the others. Without memory a message waits for the next pass.
 - Before it reads a message it notes that in the delivery's `claim` (`StartFinish`, `StopFinish`), as
-  [the recovery loop does](#delivery-and-sent-states). After the third stop (`stopsToReturn`) the message is left
+  [the recovery loop does](#delivery-and-sent-states), but only in the first one it has to end: the
+  others, some of which may still be waiting to be sent, stay as they are. After the third stop (`stopsToReturn`) the message is left
   where it is and never read again, with a notice to the sender. An attempt that may still be under
   way at that time ends in the same way, 24 hours after it began.
 - Small messages are noted one by one, each when its own work begins. Only when more than three

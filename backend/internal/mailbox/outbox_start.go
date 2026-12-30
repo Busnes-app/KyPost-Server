@@ -311,7 +311,7 @@ func (s *Store) StartFinish(ctx context.Context, id string, now time.Time, alone
 		if claim == "" {
 			return nil, errNothingToReturn
 		}
-		return nil, tx.reclaim(id, row.claim, claim)
+		return nil, tx.reclaim(id, row.sequence, row.claim, claim)
 	})
 	return start, err
 }
@@ -331,7 +331,12 @@ func (s *Store) StopFinish(ctx context.Context, id string, start OutboundStart, 
 		return err
 	}
 	return s.returnTx(ctx, nil, func(tx returnTx) (*pendingBody, error) {
-		return nil, tx.reclaim(id, finishMark+stops(start.Stops+1)+start.tail, claim)
+		for sequence := range start.Due { // one
+			if err := tx.reclaim(id, sequence, finishMark+stops(start.Stops+1)+start.tail, claim); err != nil {
+				return nil, err
+			}
+		}
+		return nil, nil
 	})
 }
 
@@ -345,7 +350,8 @@ func (r returnFile) finishRow(id string, claimed int64) (*finishRow, int64, erro
 	return &row, size, err
 }
 
-func (r returnFile) reclaim(id, from, to string) error {
-	_, err := r.tx.ExecContext(r.ctx, "UPDATE outbox_deliveries SET claim=? WHERE job=? AND claim=?", to, id, from)
+// reclaim replaces the claim of one delivery: others that nobody tried have the same, none.
+func (r returnFile) reclaim(id string, sequence int, from, to string) error {
+	_, err := r.tx.ExecContext(r.ctx, "UPDATE outbox_deliveries SET claim=? WHERE job=? AND sequence=? AND claim=?", to, id, sequence, from)
 	return err
 }

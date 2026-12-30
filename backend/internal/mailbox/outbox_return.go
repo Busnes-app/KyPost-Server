@@ -59,7 +59,7 @@ type returnTx interface {
 	used() (int64, error)
 	abandon(id, tail, claim string, claimed int64) (unsent, unfiled, mine bool, err error)
 	finishRow(id string, claimed int64) (*finishRow, int64, error)
-	reclaim(id, from, to string) error
+	reclaim(id string, sequence int, from, to string) error
 }
 
 // ReturnOutbound ends the deliveries of a message that won't be sent and tells the account, in

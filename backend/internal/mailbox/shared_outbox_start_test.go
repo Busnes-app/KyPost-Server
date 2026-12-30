@@ -430,6 +430,41 @@ func TestFinishStartAndStop(t *testing.T) {
 	})
 }
 
+// The finishing pass notes its work on one delivery: another that still waits stays as it is.
+func TestFinishLeavesQueuedDeliveries(t *testing.T) {
+	for _, survived := range []bool{true, false} {
+		t.Run(fmt.Sprint("survived ", survived), func(t *testing.T) {
+			eachStartBox(t, func(t *testing.T, b startBox) {
+				id := mailbox.OutboxTestID
+				if err := b.QueueOutbound(t.Context(), mailbox.OutboxMaster, id, mailbox.IndependentJob()); err != nil {
+					t.Fatal(err)
+				}
+				if err := b.QuarantineOutbound(t.Context(), id, 0); err != nil {
+					t.Fatal(err)
+				}
+				readable := func(what, note string) {
+					t.Helper()
+					b.want(t, what, `quarantined "`+note+`" 0 due`, `queued "" 0 due`)
+					if _, _, _, err := b.ReadOutbound(t.Context(), mailbox.OutboxMaster, id); err != nil {
+						t.Fatal(what, err)
+					}
+				}
+				start, err := b.StartFinish(t.Context(), id, time.Now(), false)
+				if err != nil || len(start.Due) != 1 {
+					t.Fatalf("%+v %v", start, err)
+				}
+				readable("noted", "final-f1")
+				if err := b.StopFinish(t.Context(), id, start, survived); err != nil {
+					t.Fatal(err)
+				}
+				readable("ended", "final-f0")
+				b.pending(t, true)
+				b.send(t.Context(), t, 1, nil)
+			})
+		})
+	}
+}
+
 // A job that an older version ended after the note isn't ended again, nor told about again.
 func TestAbandonEndedMeanwhile(t *testing.T) {
 	for _, finishing := range []bool{true, false} {
