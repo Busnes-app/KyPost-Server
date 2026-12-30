@@ -121,13 +121,12 @@ func onPostgres(path string) (bool, error) { return dbbackend.Held(path) }
 // authorityExists is os.Lstat of the database: a catalogued schema where Held says
 // Postgres, else a file. Serving shared_v2 the schema is provisioned empty, so what
 // exists is its rows: without a format it is a fresh install's.
-func authorityExists(path string) (bool, error) {
+func authorityExists(ctx context.Context, path string) (bool, error) {
 	if pg, err := onPostgres(path); err != nil {
 		return false, err
 	} else if pg {
-		ctx := context.Background()
 		if shared, err := dbbackend.ServesShared(ctx); err != nil || !shared {
-			held, existsErr := dbbackend.Exists(path)
+			held, existsErr := dbbackend.ExistsContext(ctx, path)
 			return held && err == nil, cmp.Or(err, existsErr)
 		}
 		db, err := pgAuthorityPool(ctx, path)

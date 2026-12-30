@@ -44,6 +44,10 @@ const nativeProofMargin = time.Minute
 // exclusive waiter queue behind it.
 const nativeRenewalWait = 3 * time.Second
 
+// nativeRenewalHold bounds how long a renewal holds the fence in table mode, where its reads and
+// its save need a connection beside the fence's: every send of the cell waits behind it.
+const nativeRenewalHold = 2 * time.Second
+
 // proofRenewal lets one caller per process renew a domain's proof early. due is how much of the
 // proof is left when the next early renewal starts; it differs between processes, so whichever
 // comes first renews for all of them.
@@ -211,13 +215,13 @@ func judgeLegacyDomain(raw []byte, err error) (tombstone, data bool, _ error) {
 
 // checkNativeFormat is the runtime refusal for unmigrated or half-migrated
 // storage: v3 (or a fresh install) only, with the domain tombstone rule.
-func checkNativeFormat(configDir string) error {
-	_, err := nativeFormatDocs(configDir)
+func checkNativeFormat(ctx context.Context, configDir string) error {
+	_, err := nativeFormatDocs(ctx, configDir)
 	return err
 }
 
-func nativeFormatDocs(configDir string) (*vol.PlatformSet, error) {
-	format, docs, err := detectAuthorityDocs(configDir)
+func nativeFormatDocs(ctx context.Context, configDir string) (*vol.PlatformSet, error) {
+	format, docs, err := detectAuthorityDocs(ctx, configDir)
 	if err == nil && format == authorityV2 {
 		err = ErrNativeMigration
 	}
@@ -322,7 +326,7 @@ func (s *NativeDomainStore) SetLookupForTest(lookup func(context.Context, string
 // ReadSet is the choke point every native path passes: it refuses unmigrated
 // or half-migrated storage before returning the domain set.
 func (s *NativeDomainStore) ReadSet() (NativeDomainSet, error) {
-	docs, err := nativeFormatDocs(filepath.Dir(s.path))
+	docs, err := nativeFormatDocs(context.Background(), filepath.Dir(s.path))
 	if err != nil {
 		return NativeDomainSet{}, err
 	}
@@ -351,14 +355,14 @@ func (s *NativeDomainStore) Read() (NativeDomain, error) {
 }
 
 func (s *NativeDomainStore) readSet() (NativeDomainSet, error) {
-	return s.readSetDocument(vol.OpenDocument(s.path))
+	return s.readSetDocument(context.Background(), vol.OpenDocument(s.path))
 }
 
-func (s *NativeDomainStore) readSetDocument(doc *vol.Document) (NativeDomainSet, error) {
+func (s *NativeDomainStore) readSetDocument(ctx context.Context, doc *vol.Document) (NativeDomainSet, error) {
 	set := NativeDomainSet{Domains: map[string]NativeDomain{}, Retired: []string{}}
 	var raw nativeDomainSet
 	present := false
-	if err := vol.LoadJSON(doc, func(v nativeDomainSet) { raw = v; present = true }, func() error { return nil }); err != nil || !present {
+	if err := vol.LoadJSONContext(ctx, doc, func(v nativeDomainSet) { raw = v; present = true }, func() error { return nil }); err != nil || !present {
 		return set, err
 	}
 	return parseNativeDomainSet(raw)
@@ -412,7 +416,7 @@ func parseNativeDomainSet(raw nativeDomainSet) (NativeDomainSet, error) {
 // persistSet writes the set, then the tombstone if it is not already there, so
 // a v1 binary can never configure a domain behind a v2 one. A retired founding
 // domain hands the single-domain API to the smallest remaining domain.
-func (s *NativeDomainStore) persistSetDocument(set NativeDomainSet, doc *vol.Document) error {
+func (s *NativeDomainStore) persistSetDocument(ctx context.Context, set NativeDomainSet, doc *vol.Document) error {
 	raw := nativeDomainSet{Version: 1, Issuer: set.Issuer, Generation: set.Generation, Domains: map[string]nativeDomainProof{}, Retired: append([]string{}, set.Retired...)}
 	for domain, d := range set.Domains {
 		raw.Domains[domain] = nativeDomainProof{d.Token, d.ExpiresAt, d.Established, d.VerifiedUntil}
@@ -422,18 +426,21 @@ func (s *NativeDomainStore) persistSetDocument(set NativeDomainSet, doc *vol.Doc
 	} else if len(set.Domains) > 0 {
 		raw.Founding = slices.Sorted(maps.Keys(set.Domains))[0]
 	}
-	if err := vol.PersistJSON(doc, raw); err != nil {
+	if err := vol.PersistJSONContext(ctx, doc, raw); err != nil {
 		return err
 	}
-	return writeNativeDomainTombstone(filepath.Dir(s.path))
+	return writeNativeDomainTombstone(ctx, filepath.Dir(s.path))
 }
 
-func writeNativeDomainTombstone(configDir string) error {
-	if tombstone, _, err := legacyNativeDomain(configDir); err != nil || tombstone {
-		return err
-	}
-	body, _ := json.MarshalIndent(map[string]string{"migratedTo": NativeDomainsFile}, "", "  ")
-	return vol.OpenDocument(filepath.Join(configDir, legacyNativeDomainFile)).Replace(body)
+func writeNativeDomainTombstone(ctx context.Context, configDir string) error {
+	doc := vol.OpenDocument(filepath.Join(configDir, legacyNativeDomainFile))
+	return vol.Retry(func() error {
+		if tombstone, _, err := judgeLegacyDomain(doc.ReadContext(ctx)); err != nil || tombstone {
+			return err
+		}
+		body, _ := json.MarshalIndent(map[string]string{"migratedTo": NativeDomainsFile}, "", "  ")
+		return doc.WriteContext(ctx, body)
+	})
 }
 
 // Configure is the single-domain API: it claims the founding domain or
@@ -474,7 +481,7 @@ func (s *NativeDomainStore) configure(ctx context.Context, domain, issuer string
 		return NativeDomain{}, err
 	}
 	defer release()
-	if err := checkNativeFormat(filepath.Dir(s.path)); err != nil {
+	if err := checkNativeFormat(context.Background(), filepath.Dir(s.path)); err != nil {
 		return NativeDomain{}, err
 	}
 	doc := vol.OpenDocument(s.path)
@@ -482,7 +489,7 @@ func (s *NativeDomainStore) configure(ctx context.Context, domain, issuer string
 	err = vol.Retry(func() error {
 		var attemptErr error
 		result, attemptErr = func() (NativeDomain, error) {
-			set, err := s.readSetDocument(doc)
+			set, err := s.readSetDocument(context.Background(), doc)
 			if err != nil {
 				return NativeDomain{}, err
 			}
@@ -518,7 +525,7 @@ func (s *NativeDomainStore) configure(ctx context.Context, domain, issuer string
 			}
 			set.Domains[domain] = d
 			set.Generation++
-			return d, s.persistSetDocument(set, doc)
+			return d, s.persistSetDocument(context.Background(), set, doc)
 
 		}()
 		return attemptErr
@@ -602,14 +609,19 @@ func (s *NativeDomainStore) VerifyDomain(ctx context.Context, domain string) (re
 		return d, err
 	}
 	defer release()
-	if err := checkNativeFormat(filepath.Dir(s.path)); err != nil {
+	doc := vol.OpenDocument(s.path)
+	if doc.IsTable() {
+		var end context.CancelFunc
+		ctx, end = context.WithTimeout(ctx, nativeRenewalHold)
+		defer end()
+	}
+	if err := checkNativeFormat(ctx, filepath.Dir(s.path)); err != nil {
 		return NativeDomain{}, err
 	}
-	doc := vol.OpenDocument(s.path)
 	err = vol.Retry(func() error {
 		var attemptErr error
 		result, attemptErr = func() (NativeDomain, error) {
-			current, err := s.readSetDocument(doc)
+			current, err := s.readSetDocument(ctx, doc)
 			if err != nil {
 				return d, err
 			}
@@ -645,7 +657,7 @@ func (s *NativeDomainStore) VerifyDomain(ctx context.Context, domain string) (re
 				return d, err
 			}
 			current.Domains[domain] = d
-			if err = s.persistSetDocument(current, doc); err != nil {
+			if err = s.persistSetDocument(ctx, current, doc); err != nil {
 				return d, err
 			}
 			if lookupErr != nil {
@@ -681,12 +693,12 @@ func (s *NativeDomainStore) AdvanceGeneration(ctx context.Context, after int64) 
 		return err
 	}
 	defer release()
-	if err := checkNativeFormat(filepath.Dir(s.path)); err != nil {
+	if err := checkNativeFormat(context.Background(), filepath.Dir(s.path)); err != nil {
 		return err
 	}
 	doc := vol.OpenDocument(s.path)
 	return vol.Retry(func() error {
-		current, err := s.readSetDocument(doc)
+		current, err := s.readSetDocument(context.Background(), doc)
 		if err != nil {
 			return err
 		}
@@ -697,7 +709,7 @@ func (s *NativeDomainStore) AdvanceGeneration(ctx context.Context, after int64) 
 			return err
 		}
 		current.Generation++
-		return s.persistSetDocument(current, doc)
+		return s.persistSetDocument(context.Background(), current, doc)
 	})
 }
 
@@ -727,12 +739,12 @@ func (s *NativeDomainStore) RetireDomain(ctx context.Context, domain, stateRoot,
 		return err
 	}
 	defer release()
-	if err := checkNativeFormat(filepath.Dir(s.path)); err != nil {
+	if err := checkNativeFormat(context.Background(), filepath.Dir(s.path)); err != nil {
 		return err
 	}
 	doc := vol.OpenDocument(s.path)
 	return vol.Retry(func() error {
-		set, err := s.readSetDocument(doc)
+		set, err := s.readSetDocument(context.Background(), doc)
 		if err != nil {
 			return err
 		}
@@ -777,7 +789,7 @@ func (s *NativeDomainStore) RetireDomain(ctx context.Context, domain, stateRoot,
 		}
 		delete(set.Domains, domain)
 		set.Retired = append(set.Retired, domain)
-		return s.persistSetDocument(set, doc)
+		return s.persistSetDocument(context.Background(), set, doc)
 
 	})
 }
