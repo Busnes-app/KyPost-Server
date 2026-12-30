@@ -541,7 +541,7 @@ func TestOpeningAsksForAccessAfterItsParseTurn(t *testing.T) {
 		must(t, err)
 		opened := make(chan error, 1)
 		go func() { opened <- open(ctx) }()
-		time.Sleep(50 * time.Millisecond)
+		parseWaits(t)
 		ended.Store(true)
 		turn()
 		if err := <-opened; !errors.Is(err, ErrOwner) {
@@ -668,15 +668,21 @@ func TestUnreadMailAsksForAccessAfterItsParseTurn(t *testing.T) {
 		}
 		listed <- err
 	}()
-	select {
-	case err := <-listed:
-		t.Fatalf("parsed beside another large message: %v", err)
-	case <-time.After(50 * time.Millisecond):
-	}
+	parseWaits(t)
 	ended.Store(true)
 	turn()
 	if err := <-listed; !errors.Is(err, ErrOwner) {
 		t.Fatalf("access that ended: %v", err)
+	}
+}
+
+// parseWaits returns once somebody waits for a parse turn: only then does nothing more fit in.
+func parseWaits(t *testing.T) {
+	t.Helper()
+	for end := time.Now().Add(30 * time.Second); parsing.TryAcquire(0); time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("nobody waits for a parse turn")
+		}
 	}
 }
 
