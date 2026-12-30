@@ -166,7 +166,28 @@ cell; a release that rewrites a large table says so in the changelog. It is one 
 It changes no password.
 
 To go back, start the release before again. The database still lists it, and nothing has to be undone. Provisioning with an older image is refused.
+"The release before" is one that this database was provisioned with. An update may skip a release, but the one it skipped does not start on the database.
 A release that moves data has its own rules for going back:
+
+##### Going back from release 21
+
+Release 21 (`backend/internal/dbbackend/sharedv2/release.txt`) shortens how long some records are kept. No dump and no step
+down is needed: stop every KyPost process, then start the image the database came from.
+
+| The database was provisioned with | Goes back to |
+|---|---|
+| 19, then 21 | 19. An image of 20 refuses to start: the database was never provisioned for it. |
+| 20, then 21 | 20 |
+| 19, then 20, then 21 | 20 or 19 |
+
+To keep 20 as a way back from an update that starts at 19, provision with the image of 20 and then with that of 21, in the same
+stop. How many parts the mail tables have makes no difference. To go forward again, stop every process, provision with the
+image of 21 and start it.
+
+While the older release runs, records that 21 deleted stay gone, and two things are different:
+
+- a message that has been retried for more than 24 hours can be reported as failed a second time;
+- the erasure of a person or an organization stops after their access has ended, and finishes once 21 runs again.
 
 ##### Going back past the masked address table
 
