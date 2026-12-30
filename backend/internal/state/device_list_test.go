@@ -220,6 +220,7 @@ func unlist(change func(string, ...any), schemas ...string) {
 	for _, schema := range schemas {
 		change(`DROP TRIGGER IF EXISTS native_devices_owner ON ` + schema + `.native_devices`)
 		change(`DELETE FROM kypost_catalog.devices WHERE schema=?`, schema)
+		change(`DELETE FROM kypost_catalog.devices_unlisted WHERE schema=?`, schema) // with the mark of a failed try
 		change(`UPDATE kypost_catalog.stores SET path=path WHERE schema=?`, schema)
 	}
 }
@@ -341,6 +342,23 @@ func TestDeviceListWaitEndsByItself(t *testing.T) {
 	}
 }
 
+// listAnew takes the accounts off the list and lists them in their order. One try waits half a
+// second for a lock at most, and a test server that starts on the same database can hold the
+// catalog for longer: then all of it again, since the order says who keeps an ID.
+func listAnew(t *testing.T, usersDir string, change func(string, ...any), schemas ...string) {
+	t.Helper()
+	for try := 1; ; try++ {
+		unlist(change, schemas...)
+		left, err := dbbackend.TrackDevices(t.Context(), usersDir, true)
+		if left == 0 && err == nil {
+			return
+		}
+		if err != nil || try == 10 {
+			t.Fatal(left, err)
+		}
+	}
+}
+
 // Pairing the same phone again counts as the later pairing, and so does any other change of
 // its row.
 func TestDeviceListFollowsAChangedRow(t *testing.T) {
@@ -355,9 +373,7 @@ func TestDeviceListFollowsAChangedRow(t *testing.T) {
 	pair("a", "same", "2026-01-01T00:00:00Z")
 	pair("b", "same", "2026-01-02T00:00:00Z")
 	change(`UPDATE `+schema("a")+`.native_devices SET registered_at=? WHERE device_id='same'`, "2026-01-03T00:00:00Z")
-	if left, err := dbbackend.TrackDevices(t.Context(), filepath.Dir(stores["a"].baseDir), true); left != 0 || err != nil {
-		t.Fatal(left, err)
-	}
+	listAnew(t, filepath.Dir(stores["a"].baseDir), change, schema("b"))
 	if got := holder("same"); got != "a" {
 		t.Fatalf("paired again last, but %q holds it", got)
 	}
@@ -397,9 +413,7 @@ func TestDeviceListComparesInstants(t *testing.T) {
 			}
 			change(`UPDATE `+schema(id)+`.native_devices SET registered_at=? WHERE device_id=?`, at, device)
 		}
-		if left, err := dbbackend.TrackDevices(t.Context(), filepath.Dir(stores["a"].baseDir), true); left != 0 || err != nil {
-			t.Fatal(left, err)
-		}
+		listAnew(t, filepath.Dir(stores["a"].baseDir), change, schema("a"), schema("b"))
 		if got := holder(device); got != c.want {
 			t.Errorf("a at %q, b at %q: %q holds it, want %q", c.a, c.b, got, c.want)
 		}
