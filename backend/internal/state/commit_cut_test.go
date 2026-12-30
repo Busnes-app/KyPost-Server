@@ -68,7 +68,7 @@ func TestScheduledAndClaimedMeanwhile(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = s.Close() })
 	interrupt(true, func() {
-		if row, ok, err := s.ClaimScheduledSend(t.Context(), 200, "worker"); err != nil || !ok || row.ID != "one" {
+		if row, ok, err := s.ClaimScheduledSend(t.Context(), 200, "worker", 0, 1<<30); err != nil || !ok || row.ID != "one" {
 			t.Error(row, ok, err)
 		}
 	})
@@ -85,8 +85,8 @@ func TestScheduledClaimsWithoutAnAnswer(t *testing.T) {
 	s := newScheduledStore(t)
 	addScheduled(t, s, "one", "u", 100)
 	arm(1)
-	row, ok, err := s.ClaimScheduledSend(t.Context(), 200, "me")
-	if err != nil || !ok || row.ID != "one" || string(row.Sealed) != "job" {
+	row, ok, err := s.ClaimScheduledSend(t.Context(), 200, "me", 0, 1<<30)
+	if err != nil || !ok || row.ID != "one" || row.Size != 3 {
 		t.Fatalf("claimed, and answered %+v %v %v", row, ok, err)
 	}
 	if ok, err := s.DelayScheduledSend(t.Context(), "one", ScheduledSending, ScheduledReturning, "late", 0, time.Unix(200, 0)); err != nil || !ok {
@@ -102,7 +102,7 @@ func TestScheduledClaimsWithoutAnAnswer(t *testing.T) {
 	if ok, err := s.ClaimScheduledReturn(t.Context(), "one", "other"); err != nil || ok {
 		t.Fatal("claimed twice", ok, err)
 	}
-	if _, ok, err := s.ClaimScheduledSend(t.Context(), 200, "other"); err != nil || ok {
+	if _, ok, err := s.ClaimScheduledSend(t.Context(), 200, "other", 0, 1<<30); err != nil || ok {
 		t.Fatal("claimed twice", ok, err)
 	}
 }
@@ -125,7 +125,7 @@ func TestUnsettledScheduledClaimsAreGivenBack(t *testing.T) {
 		return got
 	}
 	send := func() error {
-		_, ok, err := s.ClaimScheduledSend(t.Context(), 200, "me")
+		_, ok, err := s.ClaimScheduledSend(t.Context(), 200, "me", 0, 1<<30)
 		if err == nil && !ok {
 			t.Fatal("no row to claim")
 		}

@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
@@ -334,7 +335,8 @@ func drainOutbox(ctx context.Context, d runDeps, sender sso.NativeOutbound, mail
 		if ctx.Err() != nil {
 			return
 		}
-		if err := sender.Recover(ctx, mailboxID, id); err != nil && ctx.Err() == nil {
+		// What waits for memory or its turn is due again in the next pass.
+		if err := sender.Recover(ctx, mailboxID, id); err != nil && ctx.Err() == nil && !errors.Is(err, imapadapter.ErrOpenBusy) {
 			d.logger.Error("native outbox recovery deferred; inspect delivery evidence before resubmitting", "correlation_id", id, "error", "storage, sender authority or relay unavailable")
 		}
 	}

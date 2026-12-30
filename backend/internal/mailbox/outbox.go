@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
@@ -131,6 +132,9 @@ type OutboundStatus struct {
 
 const maxOutboundBytes = 128 << 20
 
+// MaxOutbound is how many bytes the messages of one job may have together.
+const MaxOutbound = 64 << 20
+
 func outboundID(id string) bool { return len(id) == 36 && fsutil.SafePathComponent(id) }
 
 func (s *Store) outboundKey(master []byte, id string) ([]byte, error) {
@@ -200,7 +204,7 @@ func (s *Store) validateOutbound(job OutboundJob) error {
 		}
 		total += len(delivery.Raw)
 	}
-	if total > 64<<20 {
+	if total > MaxOutbound {
 		return mailmsg.ErrMessageTooLarge
 	}
 	return nil
@@ -210,13 +214,34 @@ func (s *Store) validateOutbound(job OutboundJob) error {
 // every delivery and reserves Sent capacity before any network I/O. Exact
 // idempotent replay retains all states; differing intent is never adopted.
 func (s *Store) QueueOutbound(ctx context.Context, master []byte, id string, job OutboundJob) error {
-	plain, sealed, err := s.sealOutbound(master, id, job)
+	return SendingPass(ctx, func(ctx context.Context) error { return s.queueOutbound(ctx, master, id, job) })
+}
+
+func (s *Store) queueOutbound(ctx context.Context, master []byte, id string, job OutboundJob) error {
+	if err := s.validateOutbound(job); err != nil {
+		return err
+	}
+	if size, err := OutboundSize(job); err != nil {
+		return err
+	} else if err := roomToRead(ctx, size); err != nil {
+		return err
+	}
+	sealed, err := s.sealOutbound(master, id, job)
 	if err != nil {
 		return err
 	}
 	if s.shared != nil {
-		return s.queueOutboundShared(ctx, master, id, job, plain, sealed)
+		err = s.queueOutboundShared(ctx, master, id, job, sealed)
+	} else {
+		err = s.queueOutboundFile(ctx, master, id, job, sealed)
 	}
+	if err == nil {
+		s.holdJob(ctx, id, sealed, int64(len(sealed)), job)
+	}
+	return err
+}
+
+func (s *Store) queueOutboundFile(ctx context.Context, master []byte, id string, job OutboundJob, sealed []byte) error {
 	release, err := s.clearOutboundIdle()
 	if err != nil {
 		return err
@@ -236,7 +261,7 @@ func (s *Store) QueueOutbound(ctx context.Context, master []byte, id string, job
 		if err != nil {
 			return err
 		}
-		if !sameOutbound(prior, plain) {
+		if !sameOutbound(prior, job) {
 			return ErrConflict
 		}
 		return tx.Commit()
@@ -275,43 +300,38 @@ func (s *Store) QueueOutbound(ctx context.Context, master []byte, id string, job
 	return nil
 }
 
-// sealOutbound validates job and seals it for id: the plain JSON (for exact
-// replay) and the stored ciphertext.
-func (s *Store) sealOutbound(master []byte, id string, job OutboundJob) (plain, sealed []byte, err error) {
+// sealOutbound validates job and seals it for id, as it is stored.
+func (s *Store) sealOutbound(master []byte, id string, job OutboundJob) ([]byte, error) {
 	if err := s.validateOutbound(job); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	key, err := s.outboundKey(master, id)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	if plain, err = json.Marshal(job); err != nil {
-		return nil, nil, err
-	}
-	envelope, err := cryptutil.Seal(plain, key)
-	if err != nil {
-		return nil, nil, ErrOutbound
-	}
-	sealed, err = json.Marshal(envelope)
-	if err != nil || len(sealed) > maxOutboundBytes {
-		return nil, nil, ErrOutbound
-	}
-	return plain, sealed, nil
+	return sealJob(key, job)
 }
 
-// sameOutbound reports whether a replayed QueueOutbound carries prior's exact
-// intent; a compacted prior keeps only its digest.
-func sameOutbound(prior OutboundJob, plain []byte) bool {
-	old, _ := json.Marshal(prior.asQueued())
-	digest := prior.intent
-	if digest == nil && prior.Ended != nil {
-		digest = prior.Ended.Intent
+// queuedIntent is the digest of what QueueOutbound was given for j, which a job keeps when it
+// gives up its content.
+func (j OutboundJob) queuedIntent() ([]byte, error) {
+	if j.intent != nil {
+		return j.intent, nil
 	}
-	if digest != nil {
-		sum := sha256.Sum256(plain)
-		old, plain = digest, sum[:]
+	if j.Ended != nil {
+		return j.Ended.Intent, nil
 	}
-	return bytes.Equal(old, plain)
+	return intentDigest(j)
+}
+
+// sameOutbound reports whether a replayed QueueOutbound carries prior's exact intent.
+func sameOutbound(prior, job OutboundJob) bool {
+	old, err := prior.queuedIntent()
+	if err != nil {
+		return false
+	}
+	digest, err := intentDigest(job)
+	return err == nil && bytes.Equal(old, digest)
 }
 
 // outboundFits checks a new job against the mailbox's usage and the drive and
@@ -374,7 +394,7 @@ func (s *Store) copyRoom(ctx context.Context, n int, held, used int64) int64 {
 }
 
 // outboxRow is one job as checkOutbound reads it, loaded by either layout:
-// the row (ciphertext NULL past maxOutboundBytes), its filed Sent copy's
+// the row (of a ciphertext over largeOpen only its head), its filed Sent copy's
 // digest (nil without one), its independence marker count and its deliveries
 // in sequence order.
 type outboxRow struct {
@@ -392,13 +412,65 @@ type outboxDelivery struct {
 }
 
 func (s *Store) readOutbound(ctx context.Context, tx *sql.Tx, master []byte, id string) (OutboundJob, []OutboundStatus, int64, error) {
+	return s.loadOutbound(ctx, master, id, func() (outboxRow, error) { return readOutboxRow(ctx, tx, id) }, func(size int64, yield func([]byte) error) error {
+		for at := int64(1); at <= size; at += outboxPiece {
+			var p []byte
+			if err := tx.QueryRowContext(ctx, "SELECT substr(ciphertext,CAST(? AS integer),CAST(? AS integer)) FROM outbox WHERE id=?", at, outboxPiece, id).Scan(&p); err != nil {
+				return err
+			}
+			if err := yield(p); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// outboxPiece is how much of a large job is read at once.
+const outboxPiece = 1 << 20
+
+// loadOutbound opens and checks the job that row reads, a large one piece by piece and once in a
+// pass (Sending). A job that is sealed again between the two queries is read once more.
+func (s *Store) loadOutbound(ctx context.Context, master []byte, id string, row func() (outboxRow, error), pieces func(size int64, yield func([]byte) error) error) (OutboundJob, []OutboundStatus, int64, error) {
 	key, err := s.outboundKey(master, id)
 	if err != nil {
 		return OutboundJob{}, nil, 0, err
 	}
-	var r outboxRow
-	if tx.QueryRowContext(ctx, "SELECT CASE WHEN length(ciphertext)<=? THEN ciphertext ELSE NULL END,length(ciphertext),sent_bytes,sent_reserved,sent_id FROM outbox WHERE id=?", maxOutboundBytes, id).Scan(&r.raw, &r.size, &r.sentBytes, &r.sentReserved, &r.sentID) != nil {
-		return OutboundJob{}, nil, 0, ErrOutbound
+	var before []byte
+	for {
+		r, err := row()
+		if err != nil {
+			return OutboundJob{}, nil, 0, err
+		}
+		if held := s.heldJob(ctx, id, r.raw, r.size); held != nil {
+			return checkOutbound(*held, r)
+		}
+		var plain []byte
+		if r.size <= largeOpen {
+			plain, err = OpenLargeJSON(key, r.size, func(yield func([]byte) error) error { return yield(r.raw) })
+		} else if err = roomToRead(ctx, r.size); err == nil {
+			plain, err = OpenLargeJSON(key, r.size, func(yield func([]byte) error) error { return pieces(r.size, yield) })
+		}
+		if errors.Is(err, ErrOutbound) && r.size > largeOpen && !bytes.Equal(r.raw, before) {
+			before = r.raw
+			continue
+		}
+		if err != nil {
+			return OutboundJob{}, nil, 0, err
+		}
+		job, err := s.openOutbound(plain, r)
+		if err != nil {
+			return OutboundJob{}, nil, 0, err
+		}
+		s.holdJob(ctx, id, r.raw, r.size, job)
+		return checkOutbound(job, r)
+	}
+}
+
+// readOutboxRow is the row of job id and its deliveries.
+func readOutboxRow(ctx context.Context, tx *sql.Tx, id string) (r outboxRow, err error) {
+	if tx.QueryRowContext(ctx, "SELECT CASE WHEN length(ciphertext)<=? THEN ciphertext ELSE substr(ciphertext,1,?) END,length(ciphertext),sent_bytes,sent_reserved,sent_id FROM outbox WHERE id=?", largeOpen, envelopeHead, id).Scan(&r.raw, &r.size, &r.sentBytes, &r.sentReserved, &r.sentID) != nil {
+		return r, ErrOutbound
 	}
 	if r.sentID.Valid {
 		var digest string
@@ -407,56 +479,60 @@ func (s *Store) readOutbound(ctx context.Context, tx *sql.Tx, master []byte, id 
 		}
 	}
 	if tx.QueryRowContext(ctx, "SELECT count(*) FROM outbox_independent WHERE job=?", id).Scan(&r.independent) != nil {
-		return OutboundJob{}, nil, 0, ErrOutbound
+		return r, ErrOutbound
 	}
 	rows, err := tx.QueryContext(ctx, "SELECT sequence,state,attempts,next_attempt,claim FROM outbox_deliveries WHERE job=? ORDER BY sequence", id)
 	if err != nil {
-		return OutboundJob{}, nil, 0, err
+		return r, err
 	}
 	defer rows.Close()
 	for rows.Next() && len(r.deliveries) <= 100 {
 		var d outboxDelivery
 		if err = rows.Scan(&d.Sequence, &d.State, &d.Attempts, &d.NextAttempt, &d.claim); err != nil {
-			return OutboundJob{}, nil, 0, err
+			return r, err
 		}
 		r.deliveries = append(r.deliveries, d)
 	}
 	if rows.Err() != nil {
-		return OutboundJob{}, nil, 0, ErrOutbound
+		return r, ErrOutbound
 	}
-	return s.checkOutbound(key, r)
+	return r, nil
 }
 
-// checkOutbound opens and checks a loaded job: whole or compacted, its
-// reservation, its filed Sent copy and every delivery's state.
-func (s *Store) checkOutbound(key []byte, r outboxRow) (OutboundJob, []OutboundStatus, int64, error) {
-	envelope, ok := cryptutil.ParseEnvelope(r.raw)
-	if !ok || r.size > maxOutboundBytes {
-		return OutboundJob{}, nil, 0, ErrOutbound
-	}
-	plain, err := cryptutil.Open(envelope, key)
-	if err != nil {
-		return OutboundJob{}, nil, 0, ErrOutbound
-	}
-	var job OutboundJob
-	sentBytes, sentReserved, sentID := r.sentBytes, r.sentReserved, r.sentID
-	filed := func(digest string) bool { return r.sentDigest != nil && *r.sentDigest == digest }
+// openOutbound is the job in plain, whole or compacted; r is the row it was in.
+func (s *Store) openOutbound(plain []byte, r outboxRow) (OutboundJob, error) {
 	if bytes.HasPrefix(plain, outboundReceiptPrefix) {
+		sentBytes, sentReserved, sentID := r.sentBytes, r.sentReserved, r.sentID
+		filed := r.filed
 		var r outboundReceipt
 		if json.Unmarshal(plain, &r) != nil {
-			return OutboundJob{}, nil, 0, ErrOutbound
+			return OutboundJob{}, ErrOutbound
 		}
 		from, err := mail.ParseAddress(r.From)
 		// A receipt has no reservation left but an owed notice's record; it names its
 		// filed Sent copy, if any.
 		if r.Receipt != 1 || err != nil || from.Address != r.From || !strings.Contains(r.From, "@") || !outboundID(r.RelayGeneration) || r.Deliveries < 1 || r.Deliveries > 100 || len(r.Intent) != sha256.Size || sentBytes != 0 || sentReserved != r.Ended.reserves() || sentID.Valid != (r.Sent != "") || (sentID.Valid && !filed(r.Sent)) {
-			return OutboundJob{}, nil, 0, ErrOutbound
+			return OutboundJob{}, ErrOutbound
 		}
-		job = OutboundJob{Independent: r.Independent, From: r.From, RelayGeneration: r.RelayGeneration, Deliveries: make([]OutboundDelivery, r.Deliveries), Ended: r.Ended, intent: r.Intent}
-	} else if json.Unmarshal(plain, &job) != nil || s.validateOutbound(job) != nil {
-		return OutboundJob{}, nil, 0, ErrOutbound
+		return OutboundJob{Independent: r.Independent, From: r.From, RelayGeneration: r.RelayGeneration, Deliveries: make([]OutboundDelivery, r.Deliveries), Ended: r.Ended, intent: r.Intent}, nil
+	}
+	job, err := parseJob(plain)
+	if err != nil || s.validateOutbound(job) != nil {
+		return OutboundJob{}, ErrOutbound
+	}
+	return job, nil
+}
+
+// filed reports whether the Sent copy that r names is the one with digest.
+func (r outboxRow) filed(digest string) bool { return r.sentDigest != nil && *r.sentDigest == digest }
+
+// checkOutbound checks job against its row: its reservation, its filed Sent copy and every
+// delivery's state.
+func checkOutbound(job OutboundJob, r outboxRow) (OutboundJob, []OutboundStatus, int64, error) {
+	sentBytes, sentReserved, sentID := r.sentBytes, r.sentReserved, r.sentID
+	if job.intent != nil { // openOutbound checked the rest of a receipt
 	} else if sentID.Valid {
-		if sentBytes != 0 || sentReserved != 0 || len(job.Sent) == 0 || !filed(hashIncoming(job.Sent)) {
+		if sentBytes != 0 || sentReserved != 0 || len(job.Sent) == 0 || !r.filed(hashIncoming(job.Sent)) {
 			return OutboundJob{}, nil, 0, ErrOutbound
 		}
 	} else if !heldForSent(sentBytes, len(job.Sent)) || (len(job.Sent) > 0 && sentReserved != 1) || (len(job.Sent) == 0 && sentReserved != job.Ended.reserves()) {
@@ -490,7 +566,15 @@ func (s *Store) checkOutbound(key []byte, r outboxRow) (OutboundJob, []OutboundS
 
 // ReadOutbound reads a whole or compacted job. A compacted job carries only
 // From, RelayGeneration and one empty OutboundDelivery per delivery.
-func (s *Store) ReadOutbound(ctx context.Context, master []byte, id string) (OutboundJob, []OutboundStatus, int64, error) {
+func (s *Store) ReadOutbound(ctx context.Context, master []byte, id string) (job OutboundJob, statuses []OutboundStatus, sent int64, err error) {
+	err = SendingPass(ctx, func(ctx context.Context) error {
+		job, statuses, sent, err = s.readOutboundOnce(ctx, master, id)
+		return err
+	})
+	return job, statuses, sent, err
+}
+
+func (s *Store) readOutboundOnce(ctx context.Context, master []byte, id string) (OutboundJob, []OutboundStatus, int64, error) {
 	if s.shared != nil {
 		return s.readOutboundShared(ctx, master, id)
 	}
@@ -536,7 +620,15 @@ func outboundProgress(now string) string {
 // authority locks before network I/O. A submitting/crashed job is never reclaimed
 // on lease expiry. Historical backup evidence is not authority to call this. A claim that comes
 // back with an error may be stored: nothing was sent, so give it back (ReleaseOutbound).
-func (s *Store) ClaimOutbound(ctx context.Context, master []byte, id string, sequence int, generation string) (OutboundDelivery, string, error) {
+func (s *Store) ClaimOutbound(ctx context.Context, master []byte, id string, sequence int, generation string) (delivery OutboundDelivery, claim string, err error) {
+	err = SendingPass(ctx, func(ctx context.Context) error {
+		delivery, claim, err = s.claimOutbound(ctx, master, id, sequence, generation)
+		return err
+	})
+	return delivery, claim, err
+}
+
+func (s *Store) claimOutbound(ctx context.Context, master []byte, id string, sequence int, generation string) (OutboundDelivery, string, error) {
 	if s.shared != nil {
 		return s.claimOutboundShared(ctx, master, id, sequence, generation)
 	}
@@ -547,33 +639,29 @@ func (s *Store) ClaimOutbound(ctx context.Context, master []byte, id string, seq
 	}
 	defer func() { _ = tx.Rollback() }()
 	job, statuses, _, err := s.readOutbound(ctx, tx, master, id)
+	if errors.Is(err, imapadapter.ErrOpenBusy) {
+		return OutboundDelivery{}, "", err
+	}
 	if err != nil || sequence < 0 || sequence >= len(statuses) || job.RelayGeneration != generation || job.intent != nil {
 		return OutboundDelivery{}, "", ErrOutbound
 	}
 	status := statuses[sequence]
-	if (status.State != "queued" && status.State != "retryable") || (!s.table && status.NextAttempt > time.Now().Unix()) || status.Attempts >= 6 {
+	if (status.State != "queued" && status.State != "retryable") || status.Attempts >= 6 {
 		return OutboundDelivery{}, "", ErrOutbound
 	}
-	claim, err := fsutil.NewUUIDv4()
+	claim, own, err := newClaim(ctx)
 	if err != nil {
 		return OutboundDelivery{}, "", err
 	}
-	query := "UPDATE outbox_deliveries SET state='submitting',claim=?,attempts=attempts+1,next_attempt=unixepoch() WHERE job=? AND sequence=?" // see outboundProgress
-	if s.table {
-		query += " AND next_attempt<=unixepoch()"
-	}
-	result, err := tx.ExecContext(ctx, query, claim, id, sequence)
+	// next_attempt: see outboundProgress
+	result, err := tx.ExecContext(ctx, "UPDATE outbox_deliveries SET state='submitting',claim=?,"+claimAttempts+",next_attempt=unixepoch() WHERE job=? AND sequence=? AND (next_attempt<=unixepoch() OR substr(claim,9)=?)", claim, id, sequence, own)
 	if err != nil {
 		return OutboundDelivery{}, "", err
 	}
-	if s.table {
-		changed, err := result.RowsAffected()
-		if err != nil {
-			return OutboundDelivery{}, "", err
-		}
-		if changed != 1 {
-			return OutboundDelivery{}, "", ErrOutbound
-		}
+	if changed, err := result.RowsAffected(); err != nil {
+		return OutboundDelivery{}, "", err
+	} else if changed != 1 {
+		return OutboundDelivery{}, "", ErrOutbound
 	}
 	return job.Deliveries[sequence], claim, tx.Commit() // with an error, claim may be stored
 }
@@ -640,8 +728,9 @@ func (s *Store) DeferOutbound(ctx context.Context, id string, pause time.Duratio
 }
 
 // releaseSet restores the state before the claim. A delivery tried before keeps a claim: any but
-// a queued one needs it (checkOutbound), and only a submitting one is held by it.
-const releaseSet = "state=CASE WHEN attempts=1 THEN 'queued' ELSE 'retryable' END,claim=CASE WHEN attempts=1 THEN '' ELSE claim END,attempts=attempts-1"
+// a queued one needs it (checkOutbound), and only a submitting one is held by it. One that the
+// server stopped on before keeps that count (newClaim).
+const releaseSet = "state=CASE WHEN attempts=1 AND claim NOT LIKE 'taken-%' THEN 'queued' ELSE 'retryable' END,claim=CASE WHEN claim LIKE 'taken-%' THEN 'start-'||substr(claim,7) WHEN attempts=1 THEN '' ELSE claim END,attempts=CASE WHEN attempts=1 AND claim LIKE 'taken-%' THEN 1 ELSE attempts-1 END"
 
 // CompleteOutbound fences late/duplicate completions by the immutable attempt
 // token. Generic failures are conservatively uncertain. Only definite 4xx can
@@ -656,6 +745,9 @@ func (s *Store) completeOutbound(ctx context.Context, master []byte, id string, 
 	if !outboundID(id) || !outboundID(claim) {
 		return ErrOutbound
 	}
+	// The outcome is recorded in any case; without memory to read the job it stays whole.
+	ctx, done := Sending(ctx)
+	defer done()
 	if s.shared != nil {
 		return s.completeOutboundShared(ctx, master, id, sequence, claim, submission, feedbackID)
 	}
@@ -764,25 +856,18 @@ func (s *Store) outboundReceipt(master []byte, id string, job OutboundJob, statu
 			return nil
 		}
 	}
-	receipt := outboundReceipt{Receipt: 1, Independent: job.Independent, From: job.From, RelayGeneration: job.RelayGeneration, Deliveries: len(job.Deliveries), Intent: job.intent}
-	if receipt.Intent == nil && job.Ended != nil {
-		receipt.Intent = job.Ended.Intent
-	}
-	if job.Ended.reserves() == 1 {
-		receipt.Ended = job.Ended
-	}
-	plain, err := json.Marshal(job.asQueued())
+	intent, err := job.queuedIntent()
 	if err != nil {
 		return nil
 	}
-	if receipt.Intent == nil {
-		intent := sha256.Sum256(plain)
-		receipt.Intent = intent[:]
+	receipt := outboundReceipt{Receipt: 1, Independent: job.Independent, From: job.From, RelayGeneration: job.RelayGeneration, Deliveries: len(job.Deliveries), Intent: intent}
+	if job.Ended.reserves() == 1 {
+		receipt.Ended = job.Ended
 	}
 	if sent > 0 {
 		receipt.Sent = hashIncoming(job.Sent)
 	}
-	plain, err = json.Marshal(receipt)
+	plain, err := json.Marshal(receipt)
 	key, keyErr := s.outboundKey(master, id)
 	if err != nil || keyErr != nil {
 		return nil
@@ -801,19 +886,28 @@ func (s *Store) outboundReceipt(master []byte, id string, job OutboundJob, statu
 // FileOutboundSent commits the reserved exact copy and receipt together. Retry
 // returns the original ID even after move/deletion and never submits SMTP. A copy
 // that cannot be kept sealed is retried for ownCopyKeepFor, then ends (endOwnCopy).
-func (s *Store) FileOutboundSent(ctx context.Context, master []byte, id string) (int64, error) {
+func (s *Store) FileOutboundSent(ctx context.Context, master []byte, id string) (sent int64, err error) {
 	if !ownCopyDue(s.namespace, id) {
 		return 0, ErrOwnCopyUnsealable
+	}
+	ctx, done := Sending(ctx)
+	defer done()
+	if err := SendingBack(ctx); err != nil { // sealing the copy takes as much as sending it did
+		return 0, err
 	}
 	file := s.fileOutboundSent
 	if s.shared != nil {
 		file = s.fileOutboundSentShared
 	}
-	sent, err := file(ctx, master, id)
+	try := func(ctx context.Context) error {
+		sent, err = file(ctx, master, id)
+		return err
+	}
+	_ = SendingPass(ctx, try)
 	if errors.Is(err, errOwnCopyEnds) {
 		// The content goes now; the notice it leaves owed is tried at once.
 		if err = s.endOwnCopy(ctx, master, id, errors.Is(err, ErrSealTooLarge)); err == nil {
-			sent, err = file(ctx, master, id)
+			_ = SendingPass(ctx, try)
 		}
 	}
 	switch {
@@ -927,9 +1021,15 @@ func (s *Store) fileCopyNotice(ctx context.Context, tx *sql.Tx, master []byte, i
 // and with them everything else readable once the deliveries are done
 // (compactOutbound). What stays is the notice owed to the account.
 func (s *Store) endOwnCopy(ctx context.Context, master []byte, id string, noRoom bool) error {
-	if s.shared != nil {
-		return s.endOwnCopyShared(ctx, master, id, noRoom)
-	}
+	return SendingPass(ctx, func(ctx context.Context) error {
+		if s.shared != nil {
+			return s.endOwnCopyShared(ctx, master, id, noRoom)
+		}
+		return s.endOwnCopyFile(ctx, master, id, noRoom)
+	})
+}
+
+func (s *Store) endOwnCopyFile(ctx context.Context, master []byte, id string, noRoom bool) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -959,6 +1059,7 @@ type readySent struct {
 	held        int64 // what the job held for it
 	releaseKey  func()
 	cut         bool // its largest files were left out, for want of room
+	never       bool // and no room in the mailbox would be enough
 }
 
 // prepareSent seals job id's Sent copy and uploads it if it belongs in object storage,
@@ -984,8 +1085,13 @@ func (s *Store) prepareCopy(ctx context.Context, id string, job OutboundJob) (*r
 	if err != nil {
 		return nil, err
 	}
-	sealed, raw, releaseKey, dropped, err := s.sealOwnCopy(ctx, job.Sent, s.copyRoom(ctx, len(job.Sent), held, used))
+	room := s.copyRoom(ctx, len(job.Sent), held, used)
+	never := room == s.sealedBound(len(job.Sent)) // more room in the mailbox changes nothing
+	sealed, raw, releaseKey, dropped, err := s.sealOwnCopy(ctx, job.Sent, room)
 	if err != nil {
+		if never && errors.Is(err, ErrSealTooLarge) {
+			err = errors.Join(errNeverWhole, err)
+		}
 		return nil, ownCopyFailed(created, err)
 	}
 	stored, pending, err := s.stash(ctx, raw, false)
@@ -993,7 +1099,7 @@ func (s *Store) prepareCopy(ctx context.Context, id string, job OutboundJob) (*r
 		releaseKey()
 		return nil, err
 	}
-	return &readySent{plain: sha256.Sum256(job.Sent), raw: raw, stored: stored, sealed: sealed, pending: pending, held: held, releaseKey: releaseKey, cut: len(dropped) > 0}, nil
+	return &readySent{plain: sha256.Sum256(job.Sent), raw: raw, stored: stored, sealed: sealed, pending: pending, held: held, releaseKey: releaseKey, cut: len(dropped) > 0, never: never && len(dropped) > 0}, nil
 }
 
 // OutboundQueuedAt is when job id was queued.
@@ -1227,7 +1333,7 @@ func (s *Store) QuarantineOutbound(ctx context.Context, id string, sequence int)
 	if s.shared != nil {
 		return s.quarantineOutboundShared(ctx, id, sequence)
 	}
-	result, err := s.db.ExecContext(ctx, "UPDATE outbox_deliveries SET state='quarantined',next_attempt=0 WHERE job=? AND sequence=? AND state IN ('queued','retryable','quarantined')", id, sequence)
+	result, err := s.db.ExecContext(ctx, "UPDATE outbox_deliveries SET "+quarantineSet+" WHERE job=? AND sequence=? AND state IN ('queued','retryable','quarantined')", id, sequence)
 	if err != nil {
 		return err
 	}
@@ -1254,9 +1360,18 @@ func (s *Store) ExpireOutbound(ctx context.Context, master []byte, id string, no
 	if !outboundID(id) {
 		return "", false, ErrOutbound
 	}
-	if s.shared != nil {
-		return s.expireOutboundShared(ctx, master, id, now)
-	}
+	err = SendingPass(ctx, func(ctx context.Context) error {
+		if s.shared != nil {
+			end, done, err = s.expireOutboundShared(ctx, master, id, now)
+		} else {
+			end, done, err = s.expireOutboundFile(ctx, master, id, now)
+		}
+		return err
+	})
+	return end, done, err
+}
+
+func (s *Store) expireOutboundFile(ctx context.Context, master []byte, id string, now time.Time) (end string, done bool, err error) {
 	release, err := s.clearOutboundIdle()
 	if err != nil {
 		return "", false, err
@@ -1535,13 +1650,13 @@ func HasPendingOutboundMany(ctx context.Context, dirs []string) (map[string]Outb
 				b.WriteString(q)
 				b.WriteString(".outbox_deliveries d ON d.job=o.id WHERE (d.state IN ('queued','retryable') AND d.next_attempt<=")
 				b.WriteString(nowExpr)
-				b.WriteString(") OR (d.state='accepted' AND (o.sent_reserved=1 OR EXISTS (SELECT 1 FROM ")
+				b.WriteString(") OR (d.state='accepted' AND d.claim NOT LIKE " + endedMarks + " AND (o.sent_reserved=1 OR EXISTS (SELECT 1 FROM ")
 				b.WriteString(q)
 				b.WriteString(".outbox_feedback f WHERE f.job=d.job AND f.sequence=d.sequence)))), EXISTS (SELECT 1 FROM ")
 				b.WriteString(q)
 				b.WriteString(".outbox o JOIN ")
 				b.WriteString(q)
-				b.WriteString(".outbox_deliveries d ON d.job=o.id WHERE d.state IN ('queued','retryable','submitting') OR (d.state='accepted' AND (o.sent_reserved=1 OR EXISTS (SELECT 1 FROM ")
+				b.WriteString(".outbox_deliveries d ON d.job=o.id WHERE d.state IN ('queued','retryable','submitting') OR (d.state='accepted' AND d.claim NOT LIKE " + endedMarks + " AND (o.sent_reserved=1 OR EXISTS (SELECT 1 FROM ")
 				b.WriteString(q)
 				b.WriteString(".outbox_feedback f WHERE f.job=d.job AND f.sequence=d.sequence)))), EXISTS (SELECT 1 FROM ")
 				b.WriteString(q)
@@ -1577,7 +1692,7 @@ func HasPendingOutboundMany(ctx context.Context, dirs []string) (map[string]Outb
 
 const pendingOutboundSelect = `SELECT DISTINCT o.id,o.created_at FROM outbox o JOIN outbox_deliveries d ON d.job=o.id
  WHERE (d.state IN ('queued','retryable') AND d.next_attempt<=`
-const pendingOutboundRest = ` AND (EXISTS (SELECT 1 FROM outbox_independent i WHERE i.job=o.id) OR d.sequence=0 OR EXISTS (SELECT 1 FROM outbox_deliveries p WHERE p.job=o.id AND p.sequence=0 AND p.state='accepted'))) OR (d.state='accepted' AND (o.sent_reserved=1 OR EXISTS(SELECT 1 FROM outbox_feedback f WHERE f.job=d.job AND f.sequence=d.sequence)))
+const pendingOutboundRest = ` AND (EXISTS (SELECT 1 FROM outbox_independent i WHERE i.job=o.id) OR d.sequence=0 OR EXISTS (SELECT 1 FROM outbox_deliveries p WHERE p.job=o.id AND p.sequence=0 AND p.state='accepted'))) OR (d.state='accepted' AND d.claim NOT LIKE ` + endedMarks + ` AND (o.sent_reserved=1 OR EXISTS(SELECT 1 FROM outbox_feedback f WHERE f.job=d.job AND f.sequence=d.sequence)))
  ORDER BY o.created_at,o.id LIMIT ?`
 const pendingOutboundSQL = pendingOutboundSelect + "?" + pendingOutboundRest
 const tablePendingOutboundSQL = pendingOutboundSelect + "unixepoch()" + pendingOutboundRest

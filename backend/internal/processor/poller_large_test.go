@@ -302,19 +302,29 @@ func TestTickGoesOnBehindBusyMessages(t *testing.T) {
 		*to = append(*to, strconv.FormatInt(id, 10))
 	}
 	var labelled []string
-	p, u := newTickTestPoller(t, labelling{Client: client, then: func(id string) { labelled = append(labelled, id) }})
+	var waits time.Duration // of 5 s each; what is between two messages counts, so a slow machine doesn't
+	var last time.Time
+	labels := func() {
+		waits += time.Since(last) / (5 * time.Second)
+		last = time.Now()
+	}
+	p, u := newTickTestPoller(t, labelling{Client: client, then: func(id string) {
+		labelled = append(labelled, id)
+		labels()
+	}})
 
 	_, release, err := mailbox.Importing(t.Context(), owner, 25<<20) // all that this person may have
 	if err != nil {
 		t.Fatal(err)
 	}
-	begun := time.Now()
+	last = time.Now()
 	left, err := p.passMailbox(u, "", time.Now())
+	labels()
 	if err != nil || left != passWaiting {
 		t.Fatalf("busy: %v, %v", left, err)
 	}
-	if took := time.Since(begun); took > 9*time.Second {
-		t.Errorf("waited for memory more than once: %s", took)
+	if waits > 1 {
+		t.Errorf("waited for memory %d times, want once", waits)
 	}
 	if !slices.Equal(labelled, smalls) {
 		t.Fatalf("busy: labelled %v, want %v", labelled, smalls)

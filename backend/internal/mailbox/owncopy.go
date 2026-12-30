@@ -3,9 +3,7 @@ package mailbox
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -46,6 +44,9 @@ var errNoticeOwed = errors.New("the notice about a Sent copy that was not kept h
 // errOwnCopyEnds tells FileOutboundSent that a failing copy is past ownCopyKeepFor;
 // the failure it is joined with says why.
 var errOwnCopyEnds = errors.New("the Sent copy is past its last retry")
+
+// errNeverWhole says that a copy which can't be sealed couldn't be in an empty mailbox either.
+var errNeverWhole = errors.New("the account's message limit is too small for the copy")
 
 // ownCopyKeepFor is how long after queueing a Sent copy that cannot be kept sealed
 // (no usable key, or no room even for a note) is retried before it ends.
@@ -109,11 +110,10 @@ func (j OutboundJob) NoticeOwed() bool { return j.Ended.reserves() == 1 }
 
 // endedJob is job sealed again without its Sent copy, the notice owed.
 func (s *Store) endedJob(master []byte, id string, job OutboundJob, noRoom bool) ([]byte, error) {
-	queued, err := json.Marshal(job.asQueued())
+	intent, err := intentDigest(job)
 	if err != nil {
 		return nil, err
 	}
-	intent := sha256.Sum256(queued)
 	msg, err := mail.ReadMessage(bytes.NewReader(job.Sent))
 	if err != nil {
 		return nil, ErrOutbound
@@ -123,9 +123,8 @@ func (s *Store) endedJob(master []byte, id string, job OutboundJob, noRoom bool)
 		to = plain
 	}
 	job.Sent = nil
-	job.Ended = &endedCopy{Intent: intent[:], Own: job.From, To: to, Date: msg.Header.Get("Date"), NoRoom: noRoom}
-	_, sealed, err := s.sealOutbound(master, id, job)
-	return sealed, err
+	job.Ended = &endedCopy{Intent: intent, Own: job.From, To: to, Date: msg.Header.Get("Date"), NoRoom: noRoom}
+	return s.sealOutbound(master, id, job)
 }
 
 // settledJob is job sealed again once its account was told: its receipt when the
@@ -133,8 +132,7 @@ func (s *Store) endedJob(master []byte, id string, job OutboundJob, noRoom bool)
 func (s *Store) settledJob(master []byte, id string, job OutboundJob, statuses []OutboundStatus) ([]byte, error) {
 	job.Ended = &endedCopy{Intent: job.Ended.Intent, Told: true}
 	if job.intent == nil {
-		_, sealed, err := s.sealOutbound(master, id, job)
-		return sealed, err
+		return s.sealOutbound(master, id, job)
 	}
 	if sealed := s.outboundReceipt(master, id, job, statuses, 0); sealed != nil {
 		return sealed, nil
@@ -194,6 +192,30 @@ func sealGrowth(n int) int64 { return int64(n)*14/10 + 64<<10 }
 // ownCopyProbe is a tiny message that asks the seal whether it would encrypt an
 // own copy for this owner at all, before anything is left out of a large one.
 var ownCopyProbe = []byte("Subject: probe\r\n\r\nprobe\r\n")
+
+// SealedFits is how many bytes a message may have for its sealed form to fit limit: armor
+// makes 65 bytes, with the line break, of 48, and nothing is compressed before
+// (pgpmail.TestEncryptedMailIsNotCompressed).
+func SealedFits(limit int64) int64 { return limit / 65 * 48 }
+
+// SealedSize is about how many bytes the sealed form of a message of size bytes has.
+func SealedSize(size int64) int64 { return size / 48 * 65 }
+
+// NeverFits reports whether owner's mailbox, with room for messages of limit bytes, is sure to
+// refuse raw for its size. It asks the seal only about a message whose sealed form is too large;
+// one nobody can tell about now isn't sure to be refused.
+func NeverFits(ctx context.Context, owner Owner, raw []byte, limit int64) bool {
+	n := int64(len(raw))
+	if n > limit {
+		return true
+	}
+	if n <= SealedFits(limit) || pgpBody(raw) {
+		return false
+	}
+	sealed, _, _, release, err := SealFor(ctx, owner, ownCopyProbe)
+	release()
+	return err == nil && sealed
+}
 
 // sealOwnCopy seals raw as the account's own copy so it fits limit. Whether it is
 // sealed at all is decided first: a copy already encrypted (PGP/MIME, as a client
@@ -387,7 +409,7 @@ func (p *mimePart) drop() {
 	if name == "" {
 		name = "An attachment"
 	}
-	p.note = fmt.Sprintf("%s (%s) was sent, but isn't kept in this copy.", name, approxSize(decodedSize(p)))
+	p.note = fmt.Sprintf("%s (%s) isn't kept in this copy.", name, approxSize(decodedSize(p)))
 	p.header = textproto.MIMEHeader{"Content-Type": {"text/plain; charset=utf-8"}, "Content-Transfer-Encoding": {"quoted-printable"}}
 	p.body = []byte(qpEncode(p.note) + "\r\n")
 }
@@ -494,7 +516,7 @@ func routingHeaders(raw []byte) []byte {
 func bodyNotice(raw []byte, dropped []string) []byte {
 	var keep bytes.Buffer
 	keep.Write(routingHeaders(raw))
-	text := "This message was sent, but it was too large to keep in this copy."
+	text := "This message was too large to keep in this copy."
 	if len(dropped) > 0 {
 		text += "\r\n\r\n" + strings.Join(dropped, "\r\n")
 	}

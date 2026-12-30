@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
@@ -29,10 +30,11 @@ const (
 	returnedUnconfirmed                     // nobody confirmed it: it may have arrived
 	returnedDomain                          // the organisation's own domain couldn't send for too long
 	returnedDomainGone                      // that domain isn't the organisation's any more
+	returnedCrashed                         // the server stopped too often while it worked on it
 )
 
 // logged names each reason in the log.
-var logged = [...]string{returnedUnsealed: "encryption_required", returnedUnread: "keys_unreadable", returnedStopped: "stopped", returnedRefused: "refused", returnedUnconfirmed: "unconfirmed", returnedDomain: "domain_waited", returnedDomainGone: "domain_gone"}
+var logged = [...]string{returnedUnsealed: "encryption_required", returnedUnread: "keys_unreadable", returnedStopped: "stopped", returnedRefused: "refused", returnedUnconfirmed: "unconfirmed", returnedDomain: "domain_waited", returnedDomainGone: "domain_gone", returnedCrashed: "server_stopped"}
 
 // Mail whose recipients' keys can't be read ends keysUnreadLimit after it was queued: the
 // owner's rule is that an outage of a day costs nobody a message, and nothing waits for ever
@@ -198,21 +200,128 @@ func (s NativeOutbound) Finish(ctx context.Context, mailboxID string) error {
 	if err != nil {
 		return err
 	}
-	for more := len(ids) > aFew; more; {
-		if more, err = box.TellUnsent(ctx, key, ids, s.now(), func(jobs []mailbox.OutboundJob, r []mailbox.Returned) []byte {
-			return returnList(jobs, r, s.now())
-		}); err != nil {
+	// Large messages, and those the server stopped on, come last, one at a time.
+	list := false
+	for group := range slices.Chunk(ids, mailbox.MaxListed) {
+		if list, err = s.tellFinished(ctx, box, key, mailboxID, group, list); err != nil {
 			return err
 		}
 	}
+	var alone []string
 	var failed error
 	for _, id := range ids {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return errors.Join(failed, ctx.Err())
 		}
-		failed = errors.Join(failed, s.returnJob(ctx, box, key, id, nil))
+		large, err := s.finishSmall(ctx, box, key, mailboxID, id)
+		if large {
+			alone = append(alone, id)
+		}
+		failed = errors.Join(failed, err)
+	}
+	for _, id := range alone {
+		if ctx.Err() != nil {
+			return errors.Join(failed, ctx.Err())
+		}
+		failed = errors.Join(failed, s.finishAlone(ctx, box, key, mailboxID, id))
 	}
 	return failed
+}
+
+// tellFinished tells the sender about the small messages of ids with one notice, if they are more
+// than aFew, or if list says that such a notice came before. Only these are noted as started: they
+// are read together.
+func (s NativeOutbound) tellFinished(ctx context.Context, box *mailbox.Store, key []byte, mailboxID string, ids []string, list bool) (bool, error) {
+	if !list && len(ids) <= aFew {
+		return false, nil
+	}
+	var small []string
+	started := map[string]mailbox.OutboundStart{}
+	read := false
+	defer func() {
+		for id, start := range started {
+			s.stopFinish(mailboxID, id, start, read)
+		}
+	}()
+	for _, id := range ids {
+		start, err := box.StartFinish(ctx, id, s.now(), false)
+		started[id] = start // even after an error the note may be stored
+		if err != nil {
+			return list, err
+		}
+		if len(start.Due) > 0 {
+			small = append(small, id)
+		}
+	}
+	list = list || len(small) > aFew
+	for more := list && len(small) > 0; more; {
+		var err error
+		if more, err = box.TellUnsent(ctx, key, small, s.now(), func(jobs []mailbox.OutboundJob, r []mailbox.Returned) []byte {
+			return returnList(jobs, r, s.now())
+		}); err != nil {
+			return list, err
+		}
+	}
+	read = true
+	return list, nil
+}
+
+// finishSmall is Finish for one message. alone says that it is for finishAlone.
+func (s NativeOutbound) finishSmall(ctx context.Context, box *mailbox.Store, key []byte, mailboxID, id string) (alone bool, err error) {
+	start, err := box.StartFinish(ctx, id, s.now(), false)
+	survived := false
+	defer func() { s.stopFinish(mailboxID, id, start, survived) }()
+	if err != nil || len(start.Due) == 0 {
+		return start.Alone, err
+	}
+	err = s.returnJob(ctx, box, key, id, nil)
+	survived = err == nil
+	return false, err
+}
+
+// finishAlone is Finish for a message that is large or that the server stopped on: it waits for
+// its turn and its memory first, like Recover, and after stopsToReturn stops it ends unread.
+func (s NativeOutbound) finishAlone(ctx context.Context, box *mailbox.Store, key []byte, mailboxID, id string) error {
+	ctx, done := mailbox.Sending(ctx)
+	defer done()
+	start, err := box.StartFinish(ctx, id, s.now(), false)
+	survived := false
+	defer func() { s.stopFinish(mailboxID, id, start, survived) }()
+	if err != nil || !start.Alone {
+		return err // another process works on it, or did: the next pass looks again
+	}
+	unread := start.Stops >= stopsToReturn
+	if !unread {
+		leave, err := aloneWithRoom(ctx, start.Size)
+		if err != nil {
+			return err
+		}
+		defer leave()
+	}
+	start, err = box.StartFinish(ctx, id, s.now(), true)
+	if err != nil || len(start.Due) == 0 {
+		return err
+	}
+	if start.Stops > 0 && s.Logger != nil {
+		s.Logger.Warn("the server stopped while it finished this message", "correlation_id", id, "count", strconv.Itoa(start.Stops))
+	}
+	if start.Stops >= stopsToReturn {
+		return s.abandon(ctx, box, mailboxID, id, start)
+	}
+	if unread {
+		return imapadapter.ErrOpenBusy // somebody got through it meanwhile: next time with memory
+	}
+	err = s.returnJob(ctx, box, key, id, nil)
+	survived = err == nil
+	return err
+}
+
+// stopFinish ends start, as stopRecovery does.
+func (s NativeOutbound) stopFinish(mailboxID, id string, start mailbox.OutboundStart, survived bool) {
+	if len(start.Due) == 0 {
+		return
+	}
+	s.oweOutbox(mailboxID, func(ctx context.Context, box *mailbox.Store) error { return box.StopFinish(ctx, id, start, survived) })
 }
 
 // held reports whether u's mail waits: the account is paused, or its organisation isn't served.
@@ -236,6 +345,7 @@ var reasons = [...]string{
 	returnedUnconfirmed: "Nobody confirmed in time that these people got the message. It may have arrived. Ask them before you send it again:",
 	returnedDomain:      "Your organisation's own mail domain couldn't send for five days, so the message didn't go to these people. Ask who manages the domain, or send it from your other address:",
 	returnedDomainGone:  "The address you sent this from is on a mail domain that isn't your organisation's any more, so the message didn't go to these people:",
+	returnedCrashed:     "This server stopped working several times while it handled the message, so it doesn't try again. These people didn't get it:",
 }
 
 // sentAt is the date of the sender's own copy, as " of 2 January 2006, 15:04 -0700", or "".
@@ -265,12 +375,16 @@ func returnNotice(job mailbox.OutboundJob, missed map[returnReason][]string, r m
 		next = "This changes nothing for the other recipients. Your mailbox has no copy of it."
 	case r.Others:
 		next = "This changes nothing for the other recipients. Once one of them has it, your copy is in Sent: open it there to send it to the people above again."
+	case r.Cut && r.TooLarge:
+		next = nobody + "It's too large to be kept encrypted in your mailbox as a whole. What fits is in Drafts, and what is missing is named there. Send it in smaller parts."
 	case r.Cut:
 		next = nobody + "It's back in Drafts, but your mailbox had no room for all of it: what is missing is named there."
 	case r.Draft:
 		next = nobody + "It's back in Drafts: open it and send it again. Compose says so if someone can't be written to yet."
 	case !r.Kept.IsZero():
 		next = nobody + "It can't be put in Drafts yet. " + notDraft + " It's kept at least until " + r.Kept.Format("2 January 2006") + " and then deleted."
+	case r.Gone && r.TooLarge:
+		next = nobody + "It's too large to be kept encrypted in your mailbox, so it's deleted now. Send it again in smaller parts."
 	case r.Gone:
 		next = nobody + "It couldn't be put in Drafts for thirty days, so it's deleted now."
 	}

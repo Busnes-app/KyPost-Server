@@ -2,6 +2,7 @@ package mailbox
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"io/fs"
 	"sync"
@@ -160,4 +161,15 @@ const BodiesCounted = bodiesCounted
 func ReadAhead(s *Store, ctx context.Context, folder string, ids []int64) func(int) ([]byte, error) {
 	read := s.readAhead(ctx, folder, ids, 1<<30, nil)
 	return func(i int) ([]byte, error) { return read(i, 1<<30) }
+}
+
+// ExecForTest runs query on the account's own database (today's layout).
+func (s *Store) ExecForTest(query string, args ...any) error {
+	_, err := s.db.Exec(query, args...)
+	return err
+}
+
+// QueryForTest reads from the account's own database (today's layout).
+func (s *Store) QueryForTest(query string, args ...any) (*sql.Rows, error) {
+	return s.db.Query(query, args...)
 }

@@ -82,7 +82,9 @@ owners and a 30-second cadence. Each pass uses a read-only, uncached SQLite
 hint to skip mailboxes without due work, avoiding full authority reloads for empty
 queues. Positive hints and read errors take the existing validated discovery and
 recovery path. The hint grants no permission; a concurrent enqueue after a negative
-hint waits until the next pass, as with ordinary discovery. Relay follow-ons wait for accepted primary evidence; explicit direct recipients have independent claims and progress separately;
+hint waits until the next pass, as with ordinary discovery. A message there is no memory for
+([below](#memory-for-large-messages)) is given back and tried again in a later pass; the rest of
+the pass goes on. Relay follow-ons wait for accepted primary evidence; explicit direct recipients have independent claims and progress separately;
 blocked/uncertain primary groups cannot starve unrelated work discovery. Definite
 authority changes quarantine unclaimed work; transient DNS/storage failures retain
 it. Sent failure cannot suppress an eligible delivery or authorize SMTP again.
@@ -142,6 +144,34 @@ confidentiality. A host/backup compromise exposing both database and master key
 can decrypt queued intent. Preserve client key custody and the independently
 encrypted PGP Sent copy; never invent a plaintext Sent fallback.
 
+## Memory for large messages
+
+A message of more than 1 MiB takes its memory before it is read, from the limits that opening and
+receiving large mail use too (`mailbox/opening.go`), so all of them together stay within what a server
+has. It is always taken before a lock, a transaction or a database connection. Code that already holds
+one never waits for memory: it takes what is free or gives up, and the caller tries again
+outside.
+
+| Path | Takes | Without room |
+|---|---|---|
+| Request with a message: send, `send-pgp`, draft, re-encryption, pickup (`Server.takesMail`) | 15 times the body, once it is completely received into a file encrypted under a key that only the request has | waits 30 s, then 503 with `Retry-After`; nothing was sent or saved |
+| Encrypting one copy per recipient (`handleMailSend`) | 3 times all copies and the one for Sent, before the first is made and before the send is charged | as a request; more than one job may hold (64 MiB) is refused with 413 on a mailbox of this server |
+| Queue, claim, complete, file in Sent, return, notices (`mailbox.Sending`) | 3 times the stored job | a request waits 30 s, then as above; the worker gives the message back, no attempt used |
+| Submission to a relay (`SendingOut`) | 1.5 times the stored job while the network works | keeps what it has |
+| Delivery to a mailbox of this server | as received mail; also a small message with very many lines | given back, no attempt used |
+| Forwards (`prepareForwards`, `dispatchForward`) | large ones are kept in the encrypted file of the arrival until they are stored; sending takes 3 times the message | the arrival is tried again as a whole; a due forward stays as it is, no attempt used, and the ones behind it go on |
+| Delayed and scheduled mail (`scheduled_send.go`) | as queueing, before the row is written or read | on send as above; when due, tried again every few seconds for an hour, then it returns to Drafts. Only the first large one waits for memory; smaller ones behind it go on with what is free |
+
+No message takes more than 240 MiB of these limits, however large the factor makes it.
+
+Small messages take nothing and wait for nobody. Large ones that are due are worked on by one worker
+of their own, beside those for small ones.
+
+A message that a recipient's mailbox on this server can never store is refused when it is sent, with
+413 and a text that names the recipient and the size that fits (`NativeOutbound.CheckSize`). That is
+the limit for one message, less what encryption adds. It is only refused when that is certain: if the recipient's key or
+mailbox can't be read, the delivery decides. These answers are plain text.
+
 ## Delivery and Sent states
 
 `queued` or due `retryable` work may receive one durable `submitting` claim with
@@ -172,6 +202,23 @@ the durable claim (`UPDATE ... state='submitting'` under the schema's writer loc
 fenced by its claim token) is what keeps two replicas from submitting one recipient twice.
 Scheduled sends record their claimant replica instead (`scheduled_sends.claimant`): only a
 row whose replica is no longer live is marked uncertain.
+
+Before a worker reads a due message, it notes in the delivery's `claim` that it starts on it, and
+takes the note away again when it stops in order (`StartOutbound`, `StopOutbound`). The delivery stays
+`queued` or `retryable`, its attempts are unchanged, and no other worker takes it for the 15 minutes
+of `startHold`. A note that is still there afterwards is a server that stopped while it
+worked on the message, and it counts:
+
+- After the first such stop, and always for a large message, a process works on one of them at a
+  time, so that one message isn't counted for what another did.
+- After the third (`stopsToReturn`) the message isn't tried again. It ends as `quarantined`, and the
+  sender finds it in Drafts with a notice in the Inbox, as [below](#messages-that-nobody-confirms). If
+  somebody has it already, the notice names only the others.
+- If the server stops twice more while it does that (`stopsToAbandon`), the message is left where it
+  is and never read again, and a notice that needs none of it tells the sender. This waits for neither
+  memory nor the turn of a large message. The content stays in the outbox and in the mailbox's quota.
+  Before that, accepted deliveries are counted (`outbox_feedback`); if that fails, the message stays due.
+  One that everybody was sent and that is in Sent ends without a notice.
 
 If the database can't record an attempt's outcome, the process keeps the outcome in memory and
 records it once the database answers, for up to a day; nothing is sent again meanwhile. A killed
@@ -209,7 +256,11 @@ Once an hour the recovery loop ends what no attempt will end, and tells the send
   message, for a server restored from a backup.
 - Draft, notice and the smaller job are one transaction. The job then holds no text and no
   recipients.
-- If the copy can't be in Drafts whole, or not encrypted although the account's mail is, the outbox
+- If even an empty mailbox couldn't keep the whole copy encrypted, because the account's message limit
+  is too small for that, the message ends at the first pass: what fits of it goes to Drafts, a note
+  there names what is missing, and the notice says why. This also ends messages that an older
+  version kept.
+- If the copy can't be in Drafts whole for another reason, or not encrypted although the account's mail is, the outbox
   keeps it for at least 30 days and each pass tries again, at most every six hours. The notice names
   the earliest last day and what helps. The days are counted in the sealed job: one pass adds one at
   most, and only 24 hours after the last, so a clock that jumps or a long stop ends nothing early.
@@ -220,6 +271,19 @@ Once an hour the recovery loop ends what no attempt will end, and tells the send
 - A restored server does none of this before the hold is released. While an account is disabled or
   paused, or its organisation isn't served, its messages wait: nothing ends, nothing is told and no
   day is counted.
+- The pass takes memory for a large message before it reads it, and handles large ones one at a time,
+  after the others. Without memory a message waits for the next pass.
+- Before it reads a message it notes that in the delivery's `claim` (`StartFinish`, `StopFinish`), as
+  [the recovery loop does](#delivery-and-sent-states), but only in the first one it has to end: the
+  others, some of which may still be waiting to be sent, stay as they are. After the third stop (`stopsToReturn`) the message is left
+  where it is and never read again, with a notice to the sender. An attempt that may still be under
+  way at that time ends in the same way, 24 hours after it began.
+- Small messages are noted one by one, each when its own work begins. Only when more than three
+  (`aFew`) are told in one notice, which reads them together, are they noted together, at most 50 at a
+  time (`MaxListed`), and only while that notice is written.
+- The age of a note is measured with the database's clock, so servers whose clocks differ agree on it.
+- A message that somebody else ended meanwhile, for example a server with an older version, isn't
+  told a second time.
 - One mailbox gets five minutes of a pass; what is left waits for the next one.
 - Automatic replies and system mail end without a word. Mail with an end of its own (`ExpiresAt`,
   KyCalendar) keeps it.

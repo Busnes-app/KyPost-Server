@@ -36,6 +36,12 @@ func returnNoticeForTest(job OutboundJob, r Returned) []byte {
 	if r.Gone {
 		what += " gone"
 	}
+	if r.Cut {
+		what += " cut"
+	}
+	if r.TooLarge {
+		what += " too large"
+	}
 	return fmt.Appendf(nil, "From: alice@example.test\r\nTo: alice@example.test\r\nSubject: %s\r\nDate: Tue, 22 Dec 2026 11:00:00 +0000\r\n\r\nx\r\n", what)
 }
 
@@ -64,7 +70,7 @@ func CheckReturnedMail(t *testing.T, open func(t *testing.T) (a, b *Store, usage
 					mark := ""
 					if folder == "INBOX" {
 						mark = "$KyPostNotice"
-						if strings.HasSuffix(messages[i].Subject, "draft true") {
+						if strings.Contains(messages[i].Subject, "draft true") {
 							mark = fmt.Sprintf("$KyPostReturned.%d", draftID)
 						}
 					} else {
@@ -214,7 +220,57 @@ func CheckReturnedMail(t *testing.T, open func(t *testing.T) (a, b *Store, usage
 		must(t, a.ReturnOutbound(ctx, outboxMaster, outboxTestID, all, now, returnNoticeForTest))
 		state("failed", "failed", "failed", draft, "INBOX: ended [0 1 2] others false draft true")
 	})
-	for name, refusal := range map[string]error{"the own key can't be used": ErrOwnCopyUnsealable, "too large once sealed": ErrSealTooLarge} {
+	// A copy that never fits ends at once, also one that an older version kept and tried again
+	// each hour: that left the same rows as a key that can't be used.
+	for name, fits := range map[string]int{"never fits": 0, "never fits whole": 2000} {
+		for _, kept := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, kept before %v", name, kept), func(t *testing.T) {
+				usable, limit := !kept, int64(0)
+				t.Cleanup(InstallSeal(func(ctx context.Context, _ Owner, raw []byte) ([]byte, []string, func(), error) {
+					if IsOwnCopy(ctx) && !usable {
+						return nil, nil, nil, ErrOwnCopyUnsealable
+					}
+					if IsOwnCopy(ctx) && fits == 0 {
+						return nil, nil, nil, ErrSealTooLarge
+					}
+					if IsOwnCopy(ctx) && len(raw) > fits {
+						return make([]byte, limit+1), nil, func() {}, nil
+					}
+					return raw, nil, func() {}, nil
+				}))
+				a, b, state := start(t, returnJob(strings.Repeat("a line of the message\r\n", 400)))
+				limit = a.limits.MessageBytes
+				for sequence := range 3 {
+					_, claim, err := a.ClaimOutbound(ctx, outboxMaster, outboxTestID, sequence, outboxGeneration)
+					must(t, err)
+					must(t, a.CompleteOutbound(ctx, outboxMaster, outboxTestID, sequence, claim, &textproto.Error{Code: 552, Msg: "too large"}))
+				}
+				want, notices := []string{"failed", "failed", "failed"}, []string(nil)
+				if kept {
+					must(t, a.ReturnOutbound(ctx, outboxMaster, outboxTestID, nil, now, returnNoticeForTest))
+					notices = append(notices, "INBOX: ended [0 1 2] others false draft false kept")
+					state(append(want, notices...)...)
+					usable = true
+				}
+				if fits > 0 {
+					want, notices = append(want, draft), append(notices, "INBOX: ended [0 1 2] others false draft true cut too large")
+				} else {
+					notices = append(notices, "INBOX: ended [0 1 2] others false draft false gone too large")
+				}
+				for range 2 {
+					must(t, a.ReturnOutbound(ctx, outboxMaster, outboxTestID, nil, now.Add(time.Hour), returnNoticeForTest))
+					state(append(want, notices...)...)
+				}
+				if job, _, _, err := b.ReadOutbound(ctx, outboxMaster, outboxTestID); err != nil || len(job.Sent) != 0 || len(job.Deliveries[0].Raw) != 0 {
+					t.Errorf("kept %d and %d bytes, %v", len(job.Sent), len(job.Deliveries[0].Raw), err)
+				}
+				if ids, err := b.UnfinishedOutbound(ctx, now.Add(365*oneDay)); err != nil || len(ids) != 0 {
+					t.Errorf("a pass reads it again: %v %v", ids, err)
+				}
+			})
+		}
+	}
+	for name, refusal := range map[string]error{"the own key can't be used": ErrOwnCopyUnsealable, "the own key is never usable again": ErrOwnCopyUnsealable} {
 		t.Run(name, func(t *testing.T) {
 			usable := false
 			t.Cleanup(InstallSeal(func(ctx context.Context, _ Owner, raw []byte) ([]byte, []string, func(), error) {
@@ -237,7 +293,7 @@ func CheckReturnedMail(t *testing.T, open func(t *testing.T) (a, b *Store, usage
 			if ids, err := a.UnfinishedOutbound(ctx, now); err != nil || len(ids) != 1 {
 				t.Errorf("never tried again: %v %v", ids, err)
 			}
-			if name == "too large once sealed" {
+			if name == "the own key is never usable again" {
 				for day := range unsentKeepDays {
 					state(kept...)
 					must(t, a.ReturnOutbound(ctx, outboxMaster, outboxTestID, nil, now.Add(time.Duration(day+1)*oneDay), returnNoticeForTest))

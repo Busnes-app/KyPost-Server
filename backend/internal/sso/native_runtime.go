@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
@@ -33,9 +34,10 @@ func undecided(err error) error {
 }
 
 // Temporary reports an error that says nothing about the account or the message: the database,
-// its pool or a lock didn't answer in time. The same work can succeed later.
+// its pool or a lock didn't answer in time, or there was no memory for a large message just
+// then. The same work can succeed later.
 func Temporary(err error) bool {
-	for _, target := range []error{ErrNativeUnavailable, dbbackend.ErrPoolWait, state.ErrFenceWait, vol.ErrLockWait, context.DeadlineExceeded, context.Canceled} {
+	for _, target := range []error{ErrNativeUnavailable, dbbackend.ErrPoolWait, state.ErrFenceWait, vol.ErrLockWait, imapadapter.ErrOpenBusy, context.DeadlineExceeded, context.Canceled} {
 		if errors.Is(err, target) {
 			return true
 		}

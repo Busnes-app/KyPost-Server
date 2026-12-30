@@ -30,11 +30,13 @@ const (
 
 var ErrScheduledFull = errors.New("too many scheduled messages, or too much scheduled data; send or cancel one first")
 
-// ScheduledSend is one row; Sealed is empty in listings and final rows.
+// ScheduledSend is one row. Sealed is the job to add; a row that is read says only how long it is,
+// 0 once it is final, and GetScheduledSend reads it.
 type ScheduledSend struct {
 	ID, UserID, Mailbox, Status, Reason string
 	SendAt, CreatedAt, ReturningSince   int64
 	NextAttempt                         int64 // set by ClaimScheduledSend only; 0 before the first retry
+	Size                                int64
 	Sealed, Summary                     []byte
 }
 
@@ -51,7 +53,11 @@ func (s *Store) AddScheduledSend(ctx context.Context, r ScheduledSend, limit int
 		return err
 	}
 	r.CreatedAt = created.Unix()
-	res, err := s.db.ExecContext(pgdialect.Settled(pgdialect.ScopedWrite(ctx, pgdialect.ScheduledUser.Key(r.UserID))), dbbackend.SQL(`INSERT INTO scheduled_sends(id,user_id,mailbox,send_at,status,sealed,summary,created_at)
+	ctx = pgdialect.Settled(pgdialect.ScopedWrite(ctx, pgdialect.ScheduledUser.Key(r.UserID)))
+	if len(r.Sealed) > 1<<20 {
+		ctx = pgdialect.LargeArgs(ctx)
+	}
+	res, err := s.db.ExecContext(ctx, dbbackend.SQL(`INSERT INTO scheduled_sends(id,user_id,mailbox,send_at,status,sealed,summary,created_at)
 		SELECT ?1,?2,?3,?4,'scheduled',?5,?6,?7 FROM (SELECT count(*) AS n, coalesce(sum(length(sealed)),0) AS bytes
 			FROM scheduled_sends WHERE user_id=?2 AND status IN ('scheduled','sending','returning'))
 		WHERE n < ?8 AND bytes + coalesce(length(?5),0) <= ?9`,
@@ -87,26 +93,26 @@ func (s *Store) ScheduledNow(ctx context.Context, ordinary time.Time) (time.Time
 	return time.Unix(now, 0), nil
 }
 
-// ClaimScheduledSend moves one due waiting row to sending. The single UPDATE is
-// the exclusivity: across goroutines and processes only one caller gets a row.
-// A user with a row already sending is skipped, so one account's slow relay
+// ClaimScheduledSend moves one due waiting row, whose sealed job is from..to bytes long, to
+// sending. The single UPDATE is the exclusivity: across goroutines and processes only one caller
+// gets a row. A user with such a row already sending is skipped, so one account's slow relay
 // holds at most one worker; fresh rows go before retries.
-func (s *Store) ClaimScheduledSend(ctx context.Context, now int64, claimant string) (ScheduledSend, bool, error) {
+func (s *Store) ClaimScheduledSend(ctx context.Context, now int64, claimant string, from, to int64) (ScheduledSend, bool, error) {
 	r := ScheduledSend{Status: ScheduledSending}
 	query := `UPDATE scheduled_sends SET status='sending', claimant=?2
 		WHERE id=(SELECT id FROM scheduled_sends WHERE status='scheduled' AND send_at<=?1 AND next_attempt<=?1
-			AND user_id NOT IN (SELECT user_id FROM scheduled_sends WHERE status='sending') ORDER BY next_attempt, send_at LIMIT 1) AND status='scheduled'
-		RETURNING id,user_id,mailbox,send_at,reason,sealed,summary,created_at,next_attempt`
-	args := []any{now, claimant}
+			AND CAST(coalesce(length(sealed),0) AS bigint) BETWEEN ?3 AND ?4
+			AND user_id NOT IN (SELECT user_id FROM scheduled_sends WHERE status='sending' AND CAST(coalesce(length(sealed),0) AS bigint) BETWEEN ?3 AND ?4) ORDER BY next_attempt, send_at LIMIT 1) AND status='scheduled'
+		RETURNING id,user_id,mailbox,send_at,reason,coalesce(length(sealed),0),summary,created_at,next_attempt`
+	args := []any{now, claimant, from, to}
 	if s.scheduledTableMode() {
-		query = strings.ReplaceAll(query, "<=?1", "<=unixepoch()")
-		query = strings.ReplaceAll(query, "claimant=?2", "claimant=?1")
-		args = []any{claimant}
+		query = strings.NewReplacer("<=?1", "<=unixepoch()", "?2", "?1", "?3", "?2", "?4", "?3").Replace(query)
+		args = args[1:]
 	}
 	// Nothing is sent yet: a claim that is stored and looks failed would stay "sending", and hold
 	// up the user's other rows, until this process ends.
 	err := s.db.QueryRowContext(pgdialect.Settled(ctx), query, args...).
-		Scan(&r.ID, &r.UserID, &r.Mailbox, &r.SendAt, &r.Reason, &r.Sealed, &r.Summary, &r.CreatedAt, &r.NextAttempt)
+		Scan(&r.ID, &r.UserID, &r.Mailbox, &r.SendAt, &r.Reason, &r.Size, &r.Summary, &r.CreatedAt, &r.NextAttempt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ScheduledSend{}, false, nil
 	}
@@ -167,10 +173,14 @@ func (s *Store) moveScheduledSend(ctx context.Context, id, from, to, reason, nex
 }
 
 // ClaimScheduledReturn takes a returning row for claimant before its draft is saved: of two
-// sweepers racing one row, one saves the draft.
+// sweepers racing one row, one saves the draft. A large one is also put off, for 15 minutes and
+// then for as long as it has been returning: a server that dies while it saves the draft doesn't
+// begin with the same one at once, and does so ever more rarely.
 func (s *Store) ClaimScheduledReturn(ctx context.Context, id, claimant string) (bool, error) {
 	var claimed string
-	err := s.db.QueryRowContext(pgdialect.Settled(ctx), `UPDATE scheduled_sends SET status='drafting', claimant=? WHERE id=? AND status='returning' RETURNING id`, claimant, id).Scan(&claimed)
+	err := s.db.QueryRowContext(pgdialect.Settled(ctx), `UPDATE scheduled_sends SET status='drafting', claimant=?, next_attempt=CASE WHEN length(sealed)>1048576 THEN unixepoch()+
+			CASE WHEN returning_since>0 AND unixepoch()-returning_since>900 THEN unixepoch()-returning_since ELSE 900 END ELSE next_attempt END
+		WHERE id=? AND status='returning' RETURNING id`, claimant, id).Scan(&claimed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -251,30 +261,42 @@ func (s *Store) HasScheduledWork(ctx context.Context) (bool, error) {
 	return pending, err
 }
 
-// ScheduledReturns lists returning rows whose draft is due to be saved, the
-// earliest per user, so one account's unreachable mailbox cannot fill a sweep.
-func (s *Store) ScheduledReturns(ctx context.Context, now int64) ([]ScheduledSend, error) {
-	query := dbbackend.SQL(`SELECT id,user_id,mailbox,min(send_at),status,reason,sealed,summary,created_at,returning_since
-		FROM scheduled_sends WHERE status='returning' AND next_attempt<=? GROUP BY user_id LIMIT 100`,
+// ScheduledReturns lists returning rows of from..to stored bytes whose draft is due to be saved,
+// the earliest per user, so one account's unreachable mailbox cannot fill a sweep.
+func (s *Store) ScheduledReturns(ctx context.Context, now, from, to int64) ([]ScheduledSend, error) {
+	query := dbbackend.SQL(`SELECT id,user_id,mailbox,min(send_at),status,reason,coalesce(length(sealed),0),summary,created_at,returning_since
+		FROM scheduled_sends WHERE status='returning' AND next_attempt<=? AND coalesce(length(sealed),0) BETWEEN ? AND ? GROUP BY user_id LIMIT 100`,
 		// SQLite's min() with bare columns reads the earliest row of each group; DISTINCT ON is that.
-		`SELECT DISTINCT ON (user_id) id,user_id,mailbox,send_at,status,reason,sealed,summary,created_at,returning_since
-		FROM scheduled_sends WHERE status='returning' AND next_attempt<=? ORDER BY user_id, send_at, id LIMIT 100`)
+		`SELECT DISTINCT ON (user_id) id,user_id,mailbox,send_at,status,reason,coalesce(length(sealed),0),summary,created_at,returning_since
+		FROM scheduled_sends WHERE status='returning' AND next_attempt<=? AND CAST(coalesce(length(sealed),0) AS bigint) BETWEEN ? AND ? ORDER BY user_id, send_at, id LIMIT 100`)
 	if s.scheduledTableMode() {
-		return s.scheduledRows(ctx, strings.ReplaceAll(query, "next_attempt<=?", "next_attempt<=unixepoch()"))
+		return s.scheduledRows(ctx, strings.ReplaceAll(query, "next_attempt<=?", "next_attempt<=unixepoch()"), from, to)
 	}
-	return s.scheduledRows(ctx, query, now)
+	return s.scheduledRows(ctx, query, now, from, to)
 }
 
-// ListScheduledSends returns one mailbox's rows, newest send time first, without the sealed job.
+// ListScheduledSends returns one mailbox's rows, newest send time first.
 func (s *Store) ListScheduledSends(ctx context.Context, userID, mailbox string) ([]ScheduledSend, error) {
-	return s.scheduledRows(ctx, `SELECT id,user_id,mailbox,send_at,status,reason,NULL,summary,created_at,returning_since FROM scheduled_sends WHERE user_id=? AND mailbox=? ORDER BY send_at DESC LIMIT 200`, userID, mailbox)
+	return s.scheduledRows(ctx, `SELECT id,user_id,mailbox,send_at,status,reason,coalesce(length(sealed),0),summary,created_at,returning_since FROM scheduled_sends WHERE user_id=? AND mailbox=? ORDER BY send_at DESC LIMIT 200`, userID, mailbox)
 }
 
-// GetScheduledSend reads one row, sealed job included.
-func (s *Store) GetScheduledSend(ctx context.Context, id string) (ScheduledSend, bool, error) {
-	rows, err := s.scheduledRows(ctx, `SELECT id,user_id,mailbox,send_at,status,reason,sealed,summary,created_at,returning_since FROM scheduled_sends WHERE id=?`, id)
+// GetScheduledSend reads one row, and then its sealed job in pieces, in order, for each of sealed.
+func (s *Store) GetScheduledSend(ctx context.Context, id string, sealed ...func([]byte) error) (ScheduledSend, bool, error) {
+	rows, err := s.scheduledRows(ctx, `SELECT id,user_id,mailbox,send_at,status,reason,coalesce(length(sealed),0),summary,created_at,returning_since FROM scheduled_sends WHERE id=?`, id)
 	if err != nil || len(rows) == 0 {
 		return ScheduledSend{}, false, err
+	}
+	const piece = 1 << 20
+	for _, yield := range sealed {
+		for at := int64(1); at <= rows[0].Size; at += piece {
+			var p []byte
+			if err := s.db.QueryRowContext(ctx, `SELECT substr(sealed,CAST(? AS integer),CAST(? AS integer)) FROM scheduled_sends WHERE id=?`, at, piece, id).Scan(&p); err != nil {
+				return ScheduledSend{}, false, err
+			}
+			if err := yield(p); err != nil {
+				return ScheduledSend{}, false, err
+			}
+		}
 	}
 	return rows[0], true, nil
 }
@@ -294,7 +316,7 @@ func (s *Store) scheduledRows(ctx context.Context, query string, args ...any) ([
 	var out []ScheduledSend
 	for rows.Next() {
 		var r ScheduledSend
-		if err := rows.Scan(&r.ID, &r.UserID, &r.Mailbox, &r.SendAt, &r.Status, &r.Reason, &r.Sealed, &r.Summary, &r.CreatedAt, &r.ReturningSince); err != nil {
+		if err := rows.Scan(&r.ID, &r.UserID, &r.Mailbox, &r.SendAt, &r.Status, &r.Reason, &r.Size, &r.Summary, &r.CreatedAt, &r.ReturningSince); err != nil {
 			return nil, err
 		}
 		out = append(out, r)

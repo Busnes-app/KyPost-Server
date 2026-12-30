@@ -7,6 +7,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
+	"os"
 )
 
 const LocalSMTPGateway = "maddy-local"
@@ -72,6 +74,26 @@ func (s ForwardScope) associated() ([]byte, error) {
 type ForwardJob struct {
 	scope   ForwardScope
 	payload []byte
+	spilled io.ReaderAt // holds payload from at on
+	at      int64
+	size    int64
+}
+
+// Spill is Copy.Spill for j's payload.
+func (j *ForwardJob) Spill(file *os.File) error {
+	at, err := spill(file, j.payload)
+	if err != nil {
+		return err
+	}
+	j.spilled, j.at, j.payload = file, at, nil
+	return nil
+}
+
+// Size is the length of j's payload, spilled or not.
+func (j ForwardJob) Size() int64 { return j.size }
+
+func (j ForwardJob) bytes() ([]byte, error) {
+	return Copy{Raw: j.payload, spilled: j.spilled, at: j.at, size: j.size}.bytes()
 }
 
 func SealForwardJob(scope ForwardScope, key, raw []byte) (ForwardJob, error) {
@@ -86,7 +108,8 @@ func SealForwardJob(scope ForwardScope, key, raw []byte) (ForwardJob, error) {
 	if err != nil {
 		return ForwardJob{}, err
 	}
-	return ForwardJob{scope: scope, payload: gcm.Seal(nil, nil, raw, aad)}, nil
+	payload := gcm.Seal(nil, nil, raw, aad)
+	return ForwardJob{scope: scope, payload: payload, size: int64(len(payload))}, nil
 }
 
 func forwardGCM(key []byte) (cipher.AEAD, error) {
@@ -162,7 +185,7 @@ func (s *Store) saveForwardJobs(ctx context.Context, tx *sql.Tx, gateway, delive
 			continue
 		}
 		for _, job := range group {
-			k, size := job.scope, int64(len(job.payload))
+			k, size := job.scope, job.size
 			if size < 29 || size > s.limits.MessageBytes+28 {
 				continue
 			}
@@ -191,8 +214,12 @@ func (s *Store) saveForwardJobs(ctx context.Context, tx *sql.Tx, gateway, delive
 			} else if err != nil {
 				return err
 			}
+			payload, err := job.bytes()
+			if err != nil {
+				return err
+			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO forward_jobs(gateway,delivery,mailbox,destination,cell,org,owner,revision,expires,payload)
-		  VALUES (?,?,?,?,?,?,?,?,?,?)`, k.Gateway, k.Delivery, k.Mailbox, k.Destination, k.Cell, k.Org, k.Owner, k.Revision, expires, job.payload); err != nil {
+		  VALUES (?,?,?,?,?,?,?,?,?,?)`, k.Gateway, k.Delivery, k.Mailbox, k.Destination, k.Cell, k.Org, k.Owner, k.Revision, expires, payload); err != nil {
 				return err
 			}
 		}

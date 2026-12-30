@@ -311,7 +311,8 @@ func admit(request context.Context, owner Owner, size int64) error {
 		accountOpensMu.Unlock()
 	}
 	takes := []take{{o.account.bytes, more}, {openBytes, more}}
-	if size > hugeOpen {
+	huge := size > hugeOpen && !loadedHuge(request)
+	if huge {
 		takes = []take{takes[0], {hugeBytes, o.held + more - o.huge}, takes[1]}
 	}
 	if !o.list {
@@ -340,7 +341,7 @@ func admit(request context.Context, owner Owner, size int64) error {
 	}
 	o.held += more
 	o.largest = max(o.largest, size)
-	if size > hugeOpen {
+	if huge {
 		o.huge = o.held
 	}
 	return nil

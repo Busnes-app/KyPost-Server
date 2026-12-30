@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"time"
 
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
@@ -183,24 +184,29 @@ func (r *receivingRuntime) forwardLocalCopy(ctx context.Context, a sso.NativeAss
 	return copy, true
 }
 
-func (r *receivingRuntime) prepareForwards(ctx context.Context, d ingress.Delivery, raw []byte, scan ingress.ScanVerdict) []stagedForward {
+// prepareForwards makes the forwards of an arriving message. What several hold together over
+// spillAbove goes to spill. An error is that there is no room for them: the arrival waits, since
+// a forward left out now would never be sent.
+func (r *receivingRuntime) prepareForwards(ctx context.Context, d ingress.Delivery, raw []byte, scan ingress.ScanVerdict, spill *copySpill) ([]stagedForward, error) {
 	p := r.forwarding
 	if p == nil || r.forwardSort == nil || r.tenancy != nil || d.Gateway != receivingGateway || d.State != "staged" || d.Sender == "" || scan != ingress.ScanClean {
-		return nil
+		return nil, nil
 	}
 	possible, err := r.holding.ForwardArrivals(ctx, d.ID)
 	if err != nil || len(possible) == 0 {
-		return nil
+		return nil, nil
 	}
 	payloadKey, traceKey, srsKey := p.key("payload"), p.key("trace"), p.key("srs")
 	if _, err := mailmsg.ForwardSRS(d.Sender, p.ReturnDomain, srsKey[:], time.Now()); err != nil {
-		return nil
+		return nil, nil
 	}
 	byOwner := map[string][]ingress.ForwardArrival{}
 	for _, arrival := range possible {
 		byOwner[arrival.Scope.Owner] = append(byOwner[arrival.Scope.Owner], arrival)
 	}
 	var jobs []stagedForward
+	var kept int64
+	var full error
 	for owner, arrivals := range byOwner {
 		a, found, err := r.life.NativeMailboxAssignment(owner)
 		if err != nil || !found || !forwardSource(d, a) {
@@ -240,15 +246,24 @@ func (r *receivingRuntime) prepareForwards(ctx context.Context, d ingress.Delive
 				k.Policy = policy
 				job, err := ingress.SealForwardJob(k, payloadKey[:], wire)
 				clear(wire)
-				if err == nil {
-					jobs = append(jobs, stagedForward{ForwardArrival: arrival, job: job, verdict: verdict})
+				if err != nil {
+					continue
 				}
+				if n := job.Size(); kept+n <= spillAbove {
+					kept += n
+				} else if full = spill.take(&job, n); full != nil {
+					return full
+				}
+				jobs = append(jobs, stagedForward{ForwardArrival: arrival, job: job, verdict: verdict})
 			}
 			return nil
 		})
 		unlock()
+		if full != nil {
+			return nil, full
+		}
 	}
-	return jobs
+	return jobs, nil
 }
 
 func (r *receivingRuntime) withForwardRules(ctx context.Context, owner string, prepare func() bool, run func(string, string) error) error {
@@ -317,13 +332,21 @@ func (r *receivingRuntime) dispatchForwards(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// One without memory now doesn't keep the others waiting; the first of them waits at the end.
+	var waiting []ingress.ForwardScope
 	for _, k := range jobs {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if err := r.dispatchForward(ctx, k); err != nil {
+		err := r.dispatchForward(mailbox.SendingNow(ctx), k)
+		if errors.Is(err, imapadapter.ErrOpenBusy) {
+			waiting = append(waiting, k)
+		} else if err != nil {
 			return err
 		}
+	}
+	if len(waiting) > 0 {
+		return r.dispatchForward(ctx, waiting[0])
 	}
 	return nil
 }
@@ -337,7 +360,16 @@ var forwardBeginHook func()
 
 func (r *receivingRuntime) dispatchForward(ctx context.Context, k ingress.ForwardScope) error {
 	p := r.forwarding
-	d, err := r.holding.Get(ctx, k.Gateway, k.Delivery)
+	size, err := r.holding.SizeFor(ctx, k.Gateway, k.Delivery, k.Mailbox)
+	if err != nil {
+		return err
+	}
+	ctx, done := mailbox.Sending(ctx)
+	defer done()
+	if err := mailbox.SendingRoom(ctx, size); err != nil {
+		return err
+	}
+	d, err := r.holding.GetFor(ctx, k.Gateway, k.Delivery, k.Mailbox)
 	if err != nil {
 		return err
 	}

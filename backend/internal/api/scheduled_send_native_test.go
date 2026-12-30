@@ -272,8 +272,8 @@ func TestScheduledNativeSendReturnsToDraftsWhenSecurityChanges(t *testing.T) {
 				t.Fatal("outbox holds work after a security change", pending, err)
 			}
 			row, _, _ := f.s.globalStore.GetScheduledSend(ctx, id)
-			if row.Status != "returned" || row.Reason != tc.reason || row.Sealed != nil {
-				t.Fatalf("row %s %q (sealed %t), want returned with %q", row.Status, row.Reason, row.Sealed != nil, tc.reason)
+			if row.Status != "returned" || row.Reason != tc.reason || row.Size != 0 {
+				t.Fatalf("row %s %q (sealed %t), want returned with %q", row.Status, row.Reason, row.Size != 0, tc.reason)
 			}
 			if drafts, err := f.box.List(ctx, "Drafts", 0, 10); err != nil || len(drafts) != 1 {
 				t.Fatal("returned native mail not in Drafts", drafts, err)

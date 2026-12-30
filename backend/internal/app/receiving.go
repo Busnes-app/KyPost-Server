@@ -1241,18 +1241,25 @@ func (r *receivingRuntime) checkAcceptedRecipients(ctx context.Context, d ingres
 	return nil
 }
 
+// forwardPrepareFor bounds the preparing of an arrival's forwards; a variable for the tests.
+var forwardPrepareFor = 2 * time.Second
+
 // commitAccept stores scanned bytes for a staged delivery under its frozen
 // owners' current authority and their per-message limits. recipients is the envelope's, "" where
 // the gateway does not name them again.
 func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery, sender, recipients string, raw []byte, proofs []sso.NativeDomain, scan ingress.ScanVerdict, provenance receipt.Payload) error {
 	// Optional classification has its own short deadline. It must not use the
 	// time reserved for acknowledging the ordinary receiving transaction.
-	forwardCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	forwardCtx, cancel := context.WithTimeout(ctx, forwardPrepareFor)
 	clean := receipt.Strip(raw)
-	prepared := r.prepareForwards(forwardCtx, d, clean, scan)
-	var forwards []ingress.ForwardJob
-
+	var spill copySpill
+	defer spill.close()
+	prepared, err := r.prepareForwards(forwardCtx, d, clean, scan, &spill)
 	cancel()
+	if err != nil {
+		return err
+	}
+	var forwards []ingress.ForwardJob
 	calendar := r.calendarParts(ctx, d, clean, scan)
 	verdicts, err := r.hostedVerdicts(ctx, d, clean, scan)
 	if err != nil {
@@ -1335,8 +1342,6 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 			}
 			var sealed map[string]ingress.Copy
 			if r.tenancy != nil {
-				var spill copySpill
-				defer spill.close()
 				if sealed, err = r.sealCopies(ctx, d.ID, clean, current, stamps, &spill); err != nil {
 					return err
 				}
@@ -1440,7 +1445,7 @@ func (r *receivingRuntime) sealCopies(ctx context.Context, id string, raw []byte
 		}
 		if n := int64(len(c.Raw)); len(current) == 1 || kept+n <= spillAbove {
 			kept += n
-		} else if err := spill.take(&c); err != nil {
+		} else if err := spill.take(&c, n); err != nil {
 			return nil, err
 		}
 		copies[m] = c
@@ -1448,15 +1453,16 @@ func (r *receivingRuntime) sealCopies(ctx context.Context, id string, raw []byte
 	return copies, nil
 }
 
-// spillAbove is how much the sealed copies of one delivery may hold in memory together.
-const spillAbove = 4 << 20
+// spillAbove is how much the sealed copies of one delivery may hold in memory together. A test
+// lowers it.
+var spillAbove int64 = 4 << 20
 
 // unspilledMax is what the copies of all deliveries that found no room in a file may hold together.
 const unspilledMax = 64 << 20
 
 var unspilled = semaphore.NewWeighted(unspilledMax)
 
-// copySpill is a file without a name for sealed copies: ciphertext only, gone when it is closed
+// copySpill is a file without a name for sealed copies and forwards: ciphertext only, gone when it is closed
 // or the process ends.
 type copySpill struct {
 	file *os.File
@@ -1464,9 +1470,9 @@ type copySpill struct {
 	held int64 // of unspilled
 }
 
-// take moves c to the file. Without room there c stays as it is, as long as unspilled has some:
+// take moves c, n bytes, to the file. Without room there c stays as it is, as long as unspilled has some:
 // else the delivery is refused for now.
-func (s *copySpill) take(c *ingress.Copy) error {
+func (s *copySpill) take(c interface{ Spill(*os.File) error }, n int64) error {
 	if s.file == nil && !s.full {
 		file, err := os.CreateTemp("", "kypost-sealed-")
 		if err == nil {
@@ -1479,7 +1485,6 @@ func (s *copySpill) take(c *ingress.Copy) error {
 	if !s.full {
 		return nil
 	}
-	n := int64(len(c.Raw))
 	if !unspilled.TryAcquire(n) {
 		return imapadapter.ErrOpenBusy
 	}

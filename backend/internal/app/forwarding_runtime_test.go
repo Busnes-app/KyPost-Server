@@ -7,14 +7,18 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"net"
 	"net/textproto"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
@@ -30,9 +34,12 @@ import (
 )
 
 func TestForwardRuntimeDelivery(t *testing.T) {
+	defer func(d time.Duration) { forwardPrepareFor = d }(forwardPrepareFor)
+	forwardPrepareFor = time.Minute // a slow machine must not leave a forward out
 	const sender, source, target = "one@origin.test", "one@example.test", "dest@recipient.test"
 	const subject = "private forward runtime marker"
 	const busyForward = "busy-pool-keeps-the-forward"
+	const largeForward = "large-waits-for-memory"
 	raw := []byte("From: " + sender + "\r\nTo: " + source + "\r\nSubject: " + subject + "\r\n\r\nbody\r\n")
 	for _, tc := range []struct {
 		name       string
@@ -57,6 +64,7 @@ func TestForwardRuntimeDelivery(t *testing.T) {
 		{"final-junk-prevents-redirect", 0, ingress.ScanClean, false, false, false, 0, true, "junk"},
 		{"attempt-without-an-answer-is-sent", 1, ingress.ScanClean, true, true, false, 250, true, ""},
 		{busyForward, 0, ingress.ScanClean, true, true, false, 250, true, ""},
+		{largeForward, 0, ingress.ScanClean, true, true, false, 250, true, ""},
 		{"unsettled-attempt-is-given-back", 2, ingress.ScanClean, true, false, false, 0, true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -72,7 +80,7 @@ func TestForwardRuntimeDelivery(t *testing.T) {
 			}
 			r, owners := receivingFixture(t)
 			u := owners[0]
-			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 			defer cancel()
 			key, err := pgpmailtest.GenerateIdentity("One", source)
 			if err != nil {
@@ -164,6 +172,23 @@ func TestForwardRuntimeDelivery(t *testing.T) {
 			proofs, err := r.verifyDomains(ctx, []string{source})
 			if err != nil {
 				t.Fatal(err)
+			}
+			raw := raw
+			if tc.name == largeForward {
+				raw = append(slices.Clone(raw), bytes.Repeat([]byte("a line of a large message\r\n"), 50<<10)...)
+				defer func(n int64) { spillAbove = n }(spillAbove)
+				spillAbove = 1 << 20
+				temp := t.TempDir()
+				t.Setenv("TMPDIR", filepath.Join(temp, "none"))
+				if !unspilled.TryAcquire(unspilledMax) {
+					t.Fatal("something is in memory already")
+				}
+				err := r.commitAccept(ctx, d, sender, "", raw, proofs, tc.scan, r.receiptProvenance(ctx, raw, ingress.Authentication{}, ""))
+				unspilled.Release(unspilledMax)
+				t.Setenv("TMPDIR", temp)
+				if now, getErr := r.holding.Get(ctx, receivingGateway, d.ID); !errors.Is(err, imapadapter.ErrOpenBusy) || getErr != nil || now.State != "staged" {
+					t.Fatalf("no room for the forward: %v, delivery %s (%v)", err, now.State, getErr)
+				}
 			}
 			if err := r.commitAccept(ctx, d, sender, "", raw, proofs, tc.scan, r.receiptProvenance(ctx, raw, ingress.Authentication{}, "")); err != nil {
 				t.Fatal(err)
@@ -264,6 +289,39 @@ func TestForwardRuntimeDelivery(t *testing.T) {
 					t.Fatal("too few reads failed", tries)
 				}
 			}
+			if tc.name == largeForward { // the small one behind it goes out meanwhile
+				if err := r.bind(ctx, "small", sender, source); err != nil {
+					t.Fatal(err)
+				}
+				small, err := r.holding.Get(ctx, receivingGateway, "small")
+				if err != nil {
+					t.Fatal(err)
+				}
+				text := []byte("From: " + sender + "\r\nTo: " + source + "\r\nSubject: small\r\n\r\nbody\r\n")
+				if err := r.commitAccept(ctx, small, sender, "", text, proofs, tc.scan, r.receiptProvenance(ctx, text, ingress.Authentication{}, "")); err != nil {
+					t.Fatal(err)
+				}
+				free := sync.OnceFunc(mailbox.SendBusyForTest())
+				defer free()
+				for range 5 { // more often than a job has attempts
+					if err := r.dispatchForwards(ctx); !errors.Is(err, imapadapter.ErrOpenBusy) {
+						t.Fatal(err)
+					}
+				}
+				free()
+				if jobs, err := r.holding.ReadyForwardAttempts(ctx); err != nil || len(jobs) != 1 || jobs[0].Delivery != d.ID {
+					t.Fatalf("without memory: %+v left (%v)", jobs, err)
+				}
+				select {
+				case got := <-observed:
+					if !bytes.Contains(got.raw, []byte("Subject: small")) {
+						t.Fatal("not the small one")
+					}
+				case <-ctx.Done():
+					t.Fatal("the small one didn't go out")
+				}
+				r.forwarding, observed = forwardRuntimeRelay(t, tc.result)
+			}
 			if tc.cuts > 0 {
 				after("INSERT INTO forward_attempts", tc.cuts)
 			}
@@ -320,7 +378,7 @@ func TestForwardRuntimeDelivery(t *testing.T) {
 				t.Fatalf("receipt was not settled: %s, %v", d.State, err)
 			}
 			outcomes, err := r.holding.ForwardOutcomes(ctx, u.ID)
-			if err != nil || outcomes.Relayed != boolCount(tc.send && tc.result == 250) || outcomes.Uncertain != boolCount(tc.send && tc.result == 0) || outcomes.NoScan != boolCount(tc.scan == ingress.ScanUnknown) {
+			if err != nil || outcomes.Relayed != boolCount(tc.send && tc.result == 250)+boolCount(tc.name == largeForward) || outcomes.Uncertain != boolCount(tc.send && tc.result == 0) || outcomes.NoScan != boolCount(tc.scan == ingress.ScanUnknown) {
 				t.Fatal("unexpected forwarding totals", outcomes, err)
 			}
 			if other, err := r.holding.ForwardOutcomes(ctx, owners[1].ID); err != nil || other != (ingress.ForwardOutcomes{}) {
@@ -396,7 +454,7 @@ func forwardRuntimeRelay(t *testing.T, result int) (*forwardProfile, <-chan forw
 			return
 		}
 		defer conn.Close()
-		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
 		p := textproto.NewConn(conn)
 		if p.PrintfLine("220 relay.test") != nil {
 			return

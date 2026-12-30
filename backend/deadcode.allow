@@ -120,3 +120,6 @@ github.com/Busnes-app/kypost-server/backend/internal/ingress.pruneShared
 github.com/Busnes-app/kypost-server/backend/internal/sso.NativeAddressOwnerShared
 github.com/Busnes-app/kypost-server/backend/internal/state.SESMessageAccountShared
 github.com/Busnes-app/kypost-server/backend/internal/mailbox.PrepareAccount
+
+# Test-only: has api's and sso's tests meet a server without memory for large messages.
+github.com/Busnes-app/kypost-server/backend/internal/mailbox.SendBusyForTest

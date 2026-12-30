@@ -137,6 +137,8 @@ export function mailSendErrorMessage(error: unknown): string {
       "outboxId" in error.body && "error" in error.body && typeof error.body.error === "string" && error.body.error.trim()) {
     return error.body.error;
   }
+  // Too large, or no room for it now: plain text that says what to do.
+  if (error instanceof HttpError && (error.status === 413 || error.status === 503)) return error.message.replace(/^request failed: \d+ - /, "");
   return toErrorMessage(error, "failed to send email");
 }
 

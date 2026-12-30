@@ -984,6 +984,23 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	// Each copy below is as large as the message, and they are all in memory at once.
+	if copies := min(len(plan.toCCEmails), 1) + len(plan.bccEmails); copies > 0 {
+		size := mailbox.SealedSize(int64(len(msg))) * int64(copies+1) // and Sent
+		if native && size > mailbox.MaxOutbound {
+			http.Error(w, tooLargeText, http.StatusRequestEntityTooLarge)
+			return
+		}
+		ctx, done := mailbox.Sending(r.Context())
+		defer done()
+		if err := mailbox.SendingRoom(ctx, size); err != nil {
+			if !writeSendBusy(w, err) {
+				http.Error(w, notStoredText, http.StatusServiceUnavailable)
+			}
+			return
+		}
+		r = r.WithContext(ctx)
+	}
 	// Charged after every refusal above, which a client answers by sending
 	// again; a scheduled send is charged when it goes out.
 	if req.SendAt.IsZero() && !s.admitSend(w, r.Context(), ac.UserID, recipients) {
@@ -1273,6 +1290,16 @@ func (s *Server) handleMailDraft(w http.ResponseWriter, r *http.Request) {
 	s.serveDraftSave(w, r, mailClient)
 }
 
+func writeDraftNotSaved(w http.ResponseWriter, err error) {
+	switch {
+	case writeSendBusy(w, err):
+	case errors.Is(err, mailmsg.ErrMessageTooLarge):
+		http.Error(w, "the message is too large to save", http.StatusRequestEntityTooLarge)
+	default:
+		http.Error(w, "failed to save draft", http.StatusBadGateway)
+	}
+}
+
 // serveDraftSave is handleMailDraft after the mail client is resolved, so a
 // test can hand it a fake.
 func (s *Server) serveDraftSave(w http.ResponseWriter, r *http.Request, mailClient imapadapter.Client) {
@@ -1299,7 +1326,7 @@ func (s *Server) serveDraftSave(w http.ResponseWriter, r *http.Request, mailClie
 			Subject: pgpmail.OuterPlaceholderSubject,
 			Raw:     raw,
 		}); err != nil {
-			http.Error(w, "failed to save draft", http.StatusBadGateway)
+			writeDraftNotSaved(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -1340,7 +1367,7 @@ func (s *Server) serveDraftSave(w http.ResponseWriter, r *http.Request, mailClie
 		return
 	}
 	if err := mailClient.SaveDraft(r.Context(), readableDraft(req, from)); err != nil {
-		http.Error(w, "failed to save draft", http.StatusBadGateway)
+		writeDraftNotSaved(w, err)
 		return
 	}
 

@@ -1058,14 +1058,14 @@ func (s *Server) routesMail(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/imap/config", s.withAuth(s.offInMulti(s.handleIMAPConfig)))
 	mux.HandleFunc("DELETE /api/imap/config", s.withAuth(s.offInMulti(s.handleIMAPConfig)))
 	mux.HandleFunc("POST /api/imap/test", s.withAuth(s.offInMulti(s.handleIMAPTest)))
-	mux.HandleFunc("POST /api/mail/draft", withUploadDeadline(s.withMailAuth(s.withMailbox(s.handleMailDraft))))
+	mux.HandleFunc("POST /api/mail/draft", withUploadDeadline(s.withMailAuth(s.withMailbox(s.takesMail(maxMailRequestBytes, s.handleMailDraft)))))
 	mux.HandleFunc("GET /api/mail/outbox/{id}", s.withMailAuth(s.withMailbox(s.handleNativeOutboxStatus)))
 	mux.HandleFunc("GET /api/scheduled", s.withMailAuth(s.withMailbox(s.handleScheduledList)))
 	mux.HandleFunc("POST /api/scheduled/{id}/cancel", s.withMailAuth(s.withMailbox(s.handleScheduledCancel)))
-	mux.HandleFunc("POST /api/mail/send", withUploadDeadline(s.withMailAuth(s.withMailbox(s.handleMailSend))))
+	mux.HandleFunc("POST /api/mail/send", withUploadDeadline(s.withMailAuth(s.withMailbox(s.takesMail(maxMailRequestBytes, s.handleMailSend)))))
 	// Send path for end-to-end keys: the browser has already encrypted and
 	// signed, the server only relays over SMTP. See pgp_send_client.go.
-	mux.HandleFunc("POST /api/mail/send-pgp", withUploadDeadline(s.withMailAuth(s.withMailbox(s.handleMailSendPGP))))
+	mux.HandleFunc("POST /api/mail/send-pgp", withUploadDeadline(s.withMailAuth(s.withMailbox(s.takesMail(maxClientCiphertextBytes, s.handleMailSendPGP)))))
 	// Read path for end-to-end keys: lazy per-message ciphertext fetch, since
 	// the inbox DTO cannot carry it. See pgp_client_read.go.
 	mux.HandleFunc("GET /api/mail/body", s.withMailAuth(admittedOnce(s.withMailboxRead(opensMail(s.handleMailBody)))))
@@ -1073,7 +1073,7 @@ func (s *Server) routesMail(mux *http.ServeMux) {
 	// Archive re-encryption (Spec A P6): client-driven v4 -> v6 ciphertext replacement.
 	mux.HandleFunc("GET /api/mail/pgp-reencrypt/candidates", s.withMailAuth(s.withMailbox(opensMail(s.handlePGPReencryptCandidates))))
 	mux.HandleFunc("GET /api/mail/pgp-reencrypt/raw", s.withMailAuth(s.withMailbox(opensMail(s.handlePGPReencryptRaw))))
-	mux.HandleFunc("POST /api/mail/pgp-reencrypt/replace", withUploadDeadline(s.withMailAuth(s.withMailbox(opensMail(s.handlePGPReencryptReplace)))))
+	mux.HandleFunc("POST /api/mail/pgp-reencrypt/replace", withUploadDeadline(s.withMailAuth(s.withMailbox(s.takesMail(maxClientCiphertextBytes, opensMail(s.handlePGPReencryptReplace))))))
 	mux.HandleFunc("GET /api/mail/send-as", s.withAuth(s.handleSendAs))
 	mux.HandleFunc("POST /api/mail/send-as", s.withAuth(s.handleSendAs))
 	mux.HandleFunc("DELETE /api/mail/send-as/{id}", s.withAuth(s.handleSendAsByID))
@@ -1246,7 +1246,7 @@ func (s *Server) routesPGP(mux *http.ServeMux) {
 	// burns the message, so it must not be reachable by a crawler, a prefetch,
 	// a link-preview fetch, or a HEAD probe.
 	mux.HandleFunc("POST /pickup/{id}/blob", withTokenAuth(s.handlePickupBlob))
-	mux.HandleFunc("POST /api/pgp/pickup", withUploadDeadline(s.withMailAuth(s.handlePickupCreate)))
+	mux.HandleFunc("POST /api/pgp/pickup", withUploadDeadline(s.withMailAuth(s.takesMail(maxSealedPickupBytes, s.handlePickupCreate))))
 }
 
 // routesNotifications registers web push, native device pairing, and the
@@ -1915,11 +1915,14 @@ const (
 // hardcoded string while the constant it described was a separate literal —
 // so changing one silently made the other a lie to the user's face.
 var (
-	mailTooLargeMessage = fmt.Sprintf(
-		"message too large (max %d MB including attachments)", maxMailRequestBytes>>20)
+	mailTooLargeMessage        = mailTooLarge(maxMailRequestBytes)
 	attachmentsTooLargeMessage = fmt.Sprintf(
 		"attachments too large (max %d MB total)", maxMailAttachmentBytes>>20)
 )
+
+func mailTooLarge(limit int64) string {
+	return fmt.Sprintf("message too large (max %d MB including attachments)", limit>>20)
+}
 
 // pgpRecipientPlan splits an encrypted send's To/CC/BCC recipients by PGP key
 // availability and status. To/CC recipients with a usable key share one
