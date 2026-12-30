@@ -547,7 +547,7 @@ func (s *Server) handleMaskedCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var created config.MaskedAddress
-	err = s.withMaskedSettings(r.Context(), userID, func(ctx context.Context, st *config.UserSettings, save func() error) error {
+	err = s.withMaskedSettings(r.Context(), ac.UserID, func(ctx context.Context, st *config.UserSettings, save func() error) error {
 		now := time.Now()
 		live, recent := 0, 0
 		for _, m := range st.MaskedAddresses {
@@ -650,7 +650,8 @@ func (s *Server) handleMaskedUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	address := strings.ToLower(r.PathValue("address"))
 	var updated config.MaskedAddress
-	err := s.withMaskedSettings(r.Context(), userID, func(ctx context.Context, st *config.UserSettings, save func() error) error {
+	ac, _ := authFromContext(r)
+	err := s.withMaskedSettings(r.Context(), ac.UserID, func(ctx context.Context, st *config.UserSettings, save func() error) error {
 		i := slices.IndexFunc(st.MaskedAddresses, func(m config.MaskedAddress) bool { return m.Address == address })
 		if i < 0 {
 			return errMaskedUnknown
