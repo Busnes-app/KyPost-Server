@@ -329,7 +329,7 @@ func TestFenceRestoredDatabase(t *testing.T) {
 		t.Fatal("release before KyIdentity:", got)
 	}
 	idp.set(0, listed(orgA, suitedir.OrgDeleted, 5), listed(orgB, suitedir.OrgActive, 6))
-	if err := srv.restoreReads(ctx, q.Epoch, time.Now()); err != nil {
+	if err := srv.restoreReads(ctx, q.Epoch, new(erasedPosition), time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	exec(member, "state", `INSERT INTO native_devices(device_id,registered_at,user_id,seq) VALUES('unfenced','2020-01-01T00:00:00Z',?,1)`, b.ID)
@@ -588,7 +588,7 @@ func TestHostedRestoreToMailAgain(t *testing.T) {
 	}
 	settings := srv.ssoStore.Load()
 	pointAtOrgs(t, srv, idp, "suite-secret")
-	if err := errors.Join(srv.restoreReads(ctx, q.Epoch, time.Now()), srv.ssoStore.Save(settings)); err != nil {
+	if err := errors.Join(srv.restoreReads(ctx, q.Epoch, new(erasedPosition), time.Now()), srv.ssoStore.Save(settings)); err != nil {
 		t.Fatal(err)
 	}
 	fingerprint := sha256.Sum256([]byte(testSyncKey))

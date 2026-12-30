@@ -55,6 +55,7 @@ var orgAdmitExempt = map[string]string{
 	"deviceAuthOnce":                   orgExemptAuthN + " (the paired device's owner; refuses an org-less account in multi mode)",
 	"checkRevokedNativeDevice":         orgExemptAuthN + " (the removed device's owner, once its secret was verified; it admits nothing, only names the reason)",
 	"purgeBlock":                       orgExemptWorker + " (the purge of the org or member itself)",
+	"bindErased":                       orgExemptWorker + " (the listed person whose purge starts; an account of another org is refused)",
 	"recordPurgedDevices":              orgExemptWorker + " (the purge of the org or member itself)",
 	"removedDeviceRowThere":            orgExemptWorker + " (the hourly clean-up of removed devices' tombstones)",
 	"orgStoppedOrPaused":               orgExemptAuthN + " (the verified logout token's account, org-checked by logoutOrgStatus)",
