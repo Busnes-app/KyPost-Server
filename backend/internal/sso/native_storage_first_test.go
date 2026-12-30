@@ -137,8 +137,8 @@ func tableAllocator(t *testing.T) allocator {
 	if err != nil {
 		t.Fatal(err)
 	}
-	org := func(_ context.Context, owner string) (string, error) {
-		u, err := accounts.Get(owner)
+	org := func(ctx context.Context, owner string) (string, error) {
+		u, err := accounts.GetContext(ctx, owner)
 		return u.OrgID, err
 	}
 	for dir, name := range map[string]string{config: "config", root: "state"} {

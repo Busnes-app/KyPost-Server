@@ -24,13 +24,13 @@ import (
 
 // IncomingPublicKey is the key new incoming mail for u is encrypted to: the v6 key only
 // once every enrolled device can read v6 (PQC v6 design), the v4 key until then.
-func IncomingPublicKey(u users.User, devices func() (*state.Store, error)) (string, error) {
+func IncomingPublicKey(ctx context.Context, u users.User, devices func(context.Context) (*state.Store, error)) (string, error) {
 	if u.PGPPublicKeyV6 != "" && u.PGPKeyring != nil && u.PGPKeyring.Version == 2 && pgpmail.EncryptsNow(u.PGPPublicKeyV6) {
-		st, err := devices()
+		st, err := devices(ctx)
 		if err != nil {
 			return "", err
 		}
-		ready, err := st.PGPV6Ready(u.PGPKeyring.MaterialGeneration, u.PGPFingerprint, u.OrgID != "")
+		ready, err := st.PGPV6ReadyContext(ctx, u.PGPKeyring.MaterialGeneration, u.PGPFingerprint, u.OrgID != "")
 		if err != nil {
 			return "", err
 		}
@@ -61,7 +61,7 @@ func (e sealError) Unwrap() []error { return []error{errSealFailed, e.cause} }
 // differ, each recipient uses whichever of its keys has the version of the first
 // recipient's stored key (the owner's, when the owner can read), and a member with neither
 // is left out, so no member's key can block the others' mail.
-func sealTo(ctx context.Context, u users.User, raw []byte, devices func(id string) func() (*state.Store, error), members []users.User) ([]byte, []string, error) {
+func sealTo(ctx context.Context, u users.User, raw []byte, devices func(id string) func(context.Context) (*state.Store, error), members []users.User) ([]byte, []string, error) {
 	if mailbox.IsOwnCopy(ctx) {
 		// What the account wrote is for the account: without its own key nobody
 		// else's stands in, or it would hold a copy it can never read. Members are
@@ -96,7 +96,10 @@ func sealTo(ctx context.Context, u users.User, raw []byte, devices func(id strin
 	}
 	versions := map[int]bool{}
 	for _, r := range recipients {
-		key, err := IncomingPublicKey(r, devices(r.ID))
+		// Mail that arrives is sealed under a fence the cell's sends share.
+		read, end := sso.HeldRead(ctx)
+		key, err := IncomingPublicKey(read, r, devices(r.ID))
+		end()
 		if err != nil {
 			return nil, nil, err
 		}
@@ -146,8 +149,13 @@ func IncomingSeal(accounts *users.Store, stateDir string, global *state.Store, m
 	life := sso.NewLifecycleStore(accounts.ConfigDir())
 	return func(ctx context.Context, owner mailbox.Owner, raw []byte) ([]byte, []string, func(), error) {
 		// The policy is about received mail; an own copy is sealed regardless.
-		if global != nil && global.IncomingEncryptionOff() && !mailbox.IsOwnCopy(ctx) {
-			return raw, nil, func() {}, nil
+		if global != nil && !mailbox.IsOwnCopy(ctx) {
+			read, end := sso.HeldRead(ctx)
+			off := global.IncomingEncryptionOffContext(read)
+			end()
+			if off {
+				return raw, nil, func() {}, nil
+			}
 		}
 		// Inside the users fence the owner comes from its snapshot: calling the Store
 		// there deadlocks. An unreadable owner refuses: the mail stays in the buffer.
@@ -174,9 +182,9 @@ func IncomingSeal(accounts *users.Store, stateDir string, global *state.Store, m
 			return nil, nil, nil, fmt.Errorf("incoming encryption cannot hold the owner's key: %w", err)
 		}
 		var opened []*state.Store
-		devices := func(id string) func() (*state.Store, error) {
-			return func() (*state.Store, error) {
-				st, err := state.OpenReadOnly(config.UserDir(stateDir, id))
+		devices := func(id string) func(context.Context) (*state.Store, error) {
+			return func(ctx context.Context) (*state.Store, error) {
+				st, err := state.OpenReadOnly(config.UserDir(stateDir, id), ctx)
 				if st != nil {
 					opened = append(opened, st)
 				}
@@ -359,8 +367,8 @@ func (p *Poller) sealBacklog(ctx context.Context, uc userCtx, cache backlogCache
 	if len(refs) == 0 {
 		return left(), nil
 	}
-	devices := func(string) func() (*state.Store, error) {
-		return func() (*state.Store, error) { return uc.primary, nil }
+	devices := func(string) func(context.Context) (*state.Store, error) {
+		return func(context.Context) (*state.Store, error) { return uc.primary, nil }
 	}
 	cleared := false
 	for _, ref := range refs {

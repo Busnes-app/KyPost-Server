@@ -76,8 +76,7 @@ func SharedScopeExists(ctx context.Context, org, scopeID string) (exists bool, e
 // adds the scope of an account that has none yet, on the "imap" source, as
 // New does on a new database: only an account without a mailbox can be
 // without one (mailbox.PrepareShared inserts the others').
-func openTenant(baseDir string, create bool) (s *Store, shared bool, err error) {
-	ctx := context.Background()
+func openTenant(ctx context.Context, baseDir string, create bool) (s *Store, shared bool, err error) {
 	org, id, shared, err := dbbackend.Tenant(ctx, filepath.Join(baseDir, "state.db"))
 	if err != nil || !shared {
 		return nil, shared, err
@@ -217,9 +216,14 @@ func (s *Store) metaTx(write bool, fn func(metaRW) error) error {
 }
 
 // metaGet reads one meta key on either layout.
-func (s *Store) metaGet(key string) (v string, err error) {
+func (s *Store) metaGet(key string) (string, error) {
+	return s.metaGetContext(context.Background(), key)
+}
+
+// metaGetContext reads within ctx on shared_v2; on today's layout ctx is not used.
+func (s *Store) metaGetContext(ctx context.Context, key string) (v string, err error) {
 	if s.shared != nil {
-		err = s.readOne(context.Background(), func(ctx context.Context, r dbbackend.Reader) error {
+		err = s.readOne(ctx, func(ctx context.Context, r dbbackend.Reader) error {
 			v, err = s.sharedMeta(ctx, r, key)
 			return err
 		})

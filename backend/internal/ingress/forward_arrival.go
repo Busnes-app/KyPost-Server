@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS forward_arrivals (
   FOREIGN KEY(gateway,id,address) REFERENCES bindings(gateway,id,address) ON DELETE CASCADE);
 CREATE INDEX IF NOT EXISTS forward_arrivals_owner ON forward_arrivals(owner);`
 
-func migrateForwardArrivals(db *sql.DB, pg bool) error {
+func migrateForwardArrivals(db openingDB, pg bool) error {
 	var present bool
 	if err := db.QueryRow(pick(pg,
 		`SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='forward_arrivals')`,

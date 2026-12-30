@@ -145,7 +145,7 @@ func TestHoldingPinnedWALRefusesAndRecovers(t *testing.T) {
 	if err := s.SetRoute(ctx, route); err != nil {
 		t.Fatalf("released reader stranded admission: %v", err)
 	}
-	used, err := s.physicalBytes()
+	used, err := s.physicalBytes(t.Context(), nil)
 	if err != nil || used >= s.physicalLimit {
 		t.Fatalf("checkpoint failed to reclaim WAL: bytes=%d error=%v", used, err)
 	}

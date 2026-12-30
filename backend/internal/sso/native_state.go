@@ -58,7 +58,7 @@ func (s *LifecycleStore) nativeUserOwnership(stateRoot string, u users.User) (Na
 	if err != nil {
 		return NativeAssignment{}, err
 	}
-	return validateNativeUserAssignment(root, u, a, ok, nil)
+	return validateNativeUserAssignment(context.Background(), root, u, a, ok, nil)
 }
 
 func nativeUserRoot(stateRoot string, u users.User) (string, error) {
@@ -91,11 +91,11 @@ func (a NativeAssignment) refused() bool {
 }
 
 // held, when non-nil, is an open client's storage; see mailbox.Prepared.
-func validateNativeUserAssignment(root string, u users.User, a NativeAssignment, ok bool, held *mailbox.Prepared) (NativeAssignment, error) {
+func validateNativeUserAssignment(ctx context.Context, root string, u users.User, a NativeAssignment, ok bool, held *mailbox.Prepared) (NativeAssignment, error) {
 	if err := matchNativeAssignment(root, u, a, ok); err != nil {
 		return NativeAssignment{}, err
 	}
-	source, err := held.ValidatePreparedMailbox(filepath.Join(root, "users"), a.Owner, a.Address, a.Limits)
+	source, err := held.ValidatePreparedMailbox(ctx, filepath.Join(root, "users"), a.Owner, a.Address, a.Limits)
 	if err != nil {
 		return NativeAssignment{}, err
 	}

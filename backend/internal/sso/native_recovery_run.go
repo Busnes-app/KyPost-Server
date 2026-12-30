@@ -211,7 +211,7 @@ type NativeRecoveryRunRequest struct {
 // version. It returns what KyIdentity has to sign. Caller holds the fences of
 // BeginNativeRecoveryHeld, which stays the way for up to 256 people.
 func (s *LifecycleStore) BeginNativeRecoverySetHeld(ctx context.Context, root string, settings SSOSettings, key []byte, accounts []users.User, systemID, fingerprint string, hosted bool) (*NativeRecoveryRunRequest, error) {
-	hold, err := readRestoreHold(filepath.Join(root, NativeRestoreHoldFile))
+	hold, err := readRestoreHold(context.Background(), filepath.Join(root, NativeRestoreHoldFile))
 	if err != nil || !settings.Enabled || settings.IssuerURL == "" || settings.ClientID == "" || len(key) < syncauth.MinKeyBytes || !nativeRecoveryIdentifier(systemID) {
 		return nil, ErrNativeRecovery
 	}

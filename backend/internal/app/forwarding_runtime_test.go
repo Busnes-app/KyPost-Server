@@ -32,6 +32,7 @@ import (
 func TestForwardRuntimeDelivery(t *testing.T) {
 	const sender, source, target = "one@origin.test", "one@example.test", "dest@recipient.test"
 	const subject = "private forward runtime marker"
+	const busyForward = "busy-pool-keeps-the-forward"
 	raw := []byte("From: " + sender + "\r\nTo: " + source + "\r\nSubject: " + subject + "\r\n\r\nbody\r\n")
 	for _, tc := range []struct {
 		name       string
@@ -55,11 +56,17 @@ func TestForwardRuntimeDelivery(t *testing.T) {
 		{"redirect-edit-cancels-before-dispatch", 0, ingress.ScanClean, false, false, true, 0, true, "only"},
 		{"final-junk-prevents-redirect", 0, ingress.ScanClean, false, false, false, 0, true, "junk"},
 		{"attempt-without-an-answer-is-sent", 1, ingress.ScanClean, true, true, false, 250, true, ""},
+		{busyForward, 0, ingress.ScanClean, true, true, false, 250, true, ""},
 		{"unsettled-attempt-is-given-back", 2, ingress.ScanClean, true, false, false, 0, true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var after func(string, int32)
 			var cut func() int32
+			var fail func(int32)
+			var failed func() bool
+			if tc.name == busyForward {
+				fail, failed = dbbackend.FailBorrowForTest(t)
+			}
 			if tc.cuts > 0 {
 				after, cut = dbbackend.CutAfterForTest(t)
 			}
@@ -233,6 +240,30 @@ func TestForwardRuntimeDelivery(t *testing.T) {
 					}
 				})
 			}
+			if tc.name == busyForward { // without a connection nobody can check the forward: it waits, none is lost
+				checked := false
+				t.Cleanup(func() { forwardBeginHook = nil })
+				forwardBeginHook = func() {
+					checked = !failed()
+					fail(1) // the next read; so no try gets as far as the relay
+				}
+				tries := int32(0)
+				for !checked {
+					tries++
+					fail(tries)
+					if err := r.dispatchForwards(ctx); err == nil || len(observed) != 0 {
+						t.Fatalf("read %d failed: sent %d, %v", tries, len(observed), err)
+					}
+					fail(0)
+					if jobs, err := r.holding.ReadyForwardAttempts(ctx); err != nil || len(jobs) != 1 {
+						t.Fatalf("read %d failed: %d jobs left, %v", tries, len(jobs), err)
+					}
+				}
+				forwardBeginHook = nil
+				if tries < 3 {
+					t.Fatal("too few reads failed", tries)
+				}
+			}
 			if tc.cuts > 0 {
 				after("INSERT INTO forward_attempts", tc.cuts)
 			}
@@ -295,13 +326,26 @@ func TestForwardRuntimeDelivery(t *testing.T) {
 			if other, err := r.holding.ForwardOutcomes(ctx, owners[1].ID); err != nil || other != (ingress.ForwardOutcomes{}) {
 				t.Fatal("another owner saw the forwarding totals", other, err)
 			}
+			if tc.name == busyForward { // a bounce report nobody could check is asked for again too
+				feedback := profile.feedback(runDeps{store: st, users: r.accounts, configDir: r.configDir, stateDir: r.stateDir})
+				for n, again := int32(1), true; again; n++ {
+					fail(n)
+					err := feedback(ctx, r.holding, "", delivered.sender, target, bounceReport(target))
+					if again = failed(); again == (err == nil) {
+						t.Fatalf("read %d failed: %t, %v", n, again, err)
+					}
+				}
+				if got, err := r.holding.ForwardOutcomes(ctx, u.ID); err != nil || got.Failed != 1 {
+					t.Fatal("the bounce was not recorded once", got, err)
+				}
+			}
 			if tc.name == "no-copy-only-on-acceptance" {
 				if err := r.holding.RemoveForwardDestination(ctx, u.ID, jobs[0].Destination); err != nil {
 					t.Fatal(err)
 				}
 				feedback := profile.feedback(runDeps{store: st, users: r.accounts, configDir: r.configDir, stateDir: r.stateDir})
 				for _, recipient := range []string{"other@recipient.test", target, target} {
-					report := []byte(fmt.Sprintf("From: feedback@recipient.test\r\nContent-Type: multipart/report; report-type=delivery-status; boundary=proof\r\n\r\n--proof\r\nContent-Type: text/plain\r\n\r\nSynthetic local report\r\n--proof\r\nContent-Type: message/delivery-status\r\n\r\nReporting-MTA: dns; recipient.test\r\n\r\nFinal-Recipient: rfc822; %s\r\nAction: failed\r\nStatus: 5.1.1\r\n--proof--\r\n", recipient))
+					report := bounceReport(recipient)
 					if err := feedback(ctx, r.holding, "", delivered.sender, recipient, report); err != nil {
 						t.Fatal(err)
 					}
@@ -319,6 +363,10 @@ func TestForwardRuntimeDelivery(t *testing.T) {
 			}
 		})
 	}
+}
+
+func bounceReport(recipient string) []byte {
+	return []byte(fmt.Sprintf("From: feedback@recipient.test\r\nContent-Type: multipart/report; report-type=delivery-status; boundary=proof\r\n\r\n--proof\r\nContent-Type: text/plain\r\n\r\nSynthetic local report\r\n--proof\r\nContent-Type: message/delivery-status\r\n\r\nReporting-MTA: dns; recipient.test\r\n\r\nFinal-Recipient: rfc822; %s\r\nAction: failed\r\nStatus: 5.1.1\r\n--proof--\r\n", recipient))
 }
 
 func boolCount(v bool) int64 {

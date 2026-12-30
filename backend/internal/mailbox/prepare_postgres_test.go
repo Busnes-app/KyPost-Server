@@ -178,10 +178,10 @@ func TestPreparedCheckTableModeVerifiesAndDetectsMutation(t *testing.T) {
 	defer p.Close()
 
 	// First and repeat checks verify required tables + content.
-	if got, err := p.check(owner, "one@example.test", limits); err != nil || got != source {
+	if got, err := p.check(t.Context(), owner, "one@example.test", limits); err != nil || got != source {
 		t.Fatalf("first check: got=%q err=%v", got, err)
 	}
-	if got, err := p.check(owner, "one@example.test", limits); err != nil || got != source {
+	if got, err := p.check(t.Context(), owner, "one@example.test", limits); err != nil || got != source {
 		t.Fatalf("repeat check: got=%q err=%v", got, err)
 	}
 
@@ -200,13 +200,13 @@ func TestPreparedCheckTableModeVerifiesAndDetectsMutation(t *testing.T) {
 	if _, err := mailRW.Exec(`UPDATE identity SET subject='subject-other' WHERE id=1`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.check(owner, "one@example.test", limits); !errors.Is(err, ErrPreparation) {
+	if _, err := p.check(t.Context(), owner, "one@example.test", limits); !errors.Is(err, ErrPreparation) {
 		t.Fatalf("mutated identity accepted: %v", err)
 	}
 	if _, err := mailRW.Exec(`UPDATE identity SET subject=? WHERE id=1`, owner.Subject); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.check(owner, "one@example.test", limits); err != nil {
+	if _, err := p.check(t.Context(), owner, "one@example.test", limits); err != nil {
 		t.Fatalf("restored identity refused: %v", err)
 	}
 
@@ -221,13 +221,13 @@ func TestPreparedCheckTableModeVerifiesAndDetectsMutation(t *testing.T) {
 	if _, err := mailRW.Exec(`UPDATE reference_generation SET token='not-a-uuid' WHERE id=1`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.check(owner, "one@example.test", limits); !errors.Is(err, ErrPreparation) {
+	if _, err := p.check(t.Context(), owner, "one@example.test", limits); !errors.Is(err, ErrPreparation) {
 		t.Fatalf("corrupt reference_generation accepted: %v", err)
 	}
 	if _, err := mailRW.Exec(`UPDATE reference_generation SET token=? WHERE id=1`, origRef); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.check(owner, "one@example.test", limits); err != nil {
+	if _, err := p.check(t.Context(), owner, "one@example.test", limits); err != nil {
 		t.Fatalf("restored reference_generation refused: %v", err)
 	}
 
@@ -237,7 +237,7 @@ func TestPreparedCheckTableModeVerifiesAndDetectsMutation(t *testing.T) {
 	if _, err := mailRW.Exec(`DELETE FROM reference_generation`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.check(owner, "one@example.test", limits); !errors.Is(err, ErrPreparation) {
+	if _, err := p.check(t.Context(), owner, "one@example.test", limits); !errors.Is(err, ErrPreparation) {
 		t.Fatalf("Prepared.check accepted missing reference_generation row: %v", err)
 	}
 	if _, err := validatePreparedDatabases(dir, owner, limits); !errors.Is(err, ErrPreparation) {
@@ -270,7 +270,7 @@ func TestPreparedCheckTableModeVerifiesAndDetectsMutation(t *testing.T) {
 	if _, err := mailRW.Exec(`INSERT INTO reference_generation(id, token) VALUES (1, ?)`, origRef); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := p.check(owner, "one@example.test", limits); err != nil || got != source {
+	if got, err := p.check(t.Context(), owner, "one@example.test", limits); err != nil || got != source {
 		t.Fatalf("Prepared.check refused restored reference_generation row: got=%q err=%v", got, err)
 	}
 	if got, err := validatePreparedDatabases(dir, owner, limits); err != nil || got != source {
@@ -281,13 +281,13 @@ func TestPreparedCheckTableModeVerifiesAndDetectsMutation(t *testing.T) {
 	if _, err := stateRW.Exec(`UPDATE meta SET value='native:tampered' WHERE key='mail_source'`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.check(owner, "one@example.test", limits); !errors.Is(err, ErrPreparation) {
+	if _, err := p.check(t.Context(), owner, "one@example.test", limits); !errors.Is(err, ErrPreparation) {
 		t.Fatalf("mutated mail_source accepted: %v", err)
 	}
 	if _, err := stateRW.Exec(`UPDATE meta SET value=? WHERE key='mail_source'`, source); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := p.check(owner, "one@example.test", limits); err != nil || got != source {
+	if got, err := p.check(t.Context(), owner, "one@example.test", limits); err != nil || got != source {
 		t.Fatalf("restored state refused: got=%q err=%v", got, err)
 	}
 
@@ -295,13 +295,13 @@ func TestPreparedCheckTableModeVerifiesAndDetectsMutation(t *testing.T) {
 	if _, err := stateRW.Exec(`DROP TABLE processed`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.check(owner, "one@example.test", limits); !errors.Is(err, ErrPreparation) {
+	if _, err := p.check(t.Context(), owner, "one@example.test", limits); !errors.Is(err, ErrPreparation) {
 		t.Fatalf("dropped state.db required table (processed) accepted: %v", err)
 	}
 	if _, err := stateRW.Exec(`CREATE TABLE processed (uid TEXT PRIMARY KEY)`); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := p.check(owner, "one@example.test", limits); err != nil || got != source {
+	if got, err := p.check(t.Context(), owner, "one@example.test", limits); err != nil || got != source {
 		t.Fatalf("restored state.db processed table refused: got=%q err=%v", got, err)
 	}
 
@@ -309,7 +309,7 @@ func TestPreparedCheckTableModeVerifiesAndDetectsMutation(t *testing.T) {
 	if _, err := mailRW.Exec(`DROP TABLE messages CASCADE`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.check(owner, "one@example.test", limits); !errors.Is(err, ErrPreparation) {
+	if _, err := p.check(t.Context(), owner, "one@example.test", limits); !errors.Is(err, ErrPreparation) {
 		t.Fatalf("dropped mailbox.db required table (messages) accepted: %v", err)
 	}
 }
@@ -383,11 +383,13 @@ func TestOpenExistingMigratesPrePRIndexesAndStampTrigger(t *testing.T) {
 
 	var initCalls atomic.Int64
 	prevInitHook := initializeHook
-	initializeHook = func() { initCalls.Add(1) }
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	initializeHook = func() { initCalls.Add(1); cancel() } // an upgrade outlives its caller's limit
 	t.Cleanup(func() { initializeHook = prevInitHook })
 
 	// First OpenExisting on pre-PR schema must fall through to initialize().
-	s1, err := OpenExisting(dir, owner, limits, source)
+	s1, err := OpenExistingContext(ctx, dir, owner, limits, source)
 	if err != nil {
 		t.Fatalf("OpenExisting(pre-PR): %v", err)
 	}
@@ -550,7 +552,7 @@ func TestInitializeNoMessagesAccessExclusiveLock(t *testing.T) {
 		// Connection B: initialize() must complete promptly without blocking on Connection A.
 		initDone := make(chan error, 1)
 		go func() {
-			initDone <- s.initialize()
+			initDone <- s.initialize(t.Context())
 		}()
 		select {
 		case err := <-initDone:

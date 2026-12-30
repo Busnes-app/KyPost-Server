@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
@@ -35,7 +36,16 @@ func (s *Store) withCurrentSettings(ctx context.Context, shared bool, action fun
 		return s.withSettingsFence(ctx, shared, func(owned context.Context) error {
 			s.loads.Add(1)
 			var settings SSOSettings
-			raw, err := vol.OpenDocument(s.path).Read()
+			doc := vol.OpenDocument(s.path)
+			read := doc.Read
+			if shared {
+				read = func() ([]byte, error) {
+					ctx, end := HeldRead(owned)
+					defer end()
+					return doc.ReadContext(ctx)
+				}
+			}
+			raw, err := read()
 			if errors.Is(err, os.ErrNotExist) {
 				settings.AutoProvision = true
 			} else if err == nil {
@@ -59,7 +69,15 @@ func (s *Store) withCurrentSettings(ctx context.Context, shared bool, action fun
 // The instance store already exists in table mode. Opening it read-only gives
 // the fence its logical namespace without creating state or changing authority.
 func (s *Store) withSettingsFence(ctx context.Context, shared bool, action func(context.Context) error) error {
-	root, err := state.OpenReadOnly(s.stateDir, ctx)
+	open := func() (*state.Store, error) { return state.OpenReadOnly(s.stateDir, dbbackend.SameTurn(ctx)) }
+	if shared {
+		open = func() (*state.Store, error) {
+			read, end := HeldRead(ctx)
+			defer end()
+			return state.OpenReadOnly(s.stateDir, read)
+		}
+	}
+	root, err := open()
 	if err != nil {
 		return err
 	}

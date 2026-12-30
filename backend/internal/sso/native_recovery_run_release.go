@@ -122,7 +122,7 @@ func (r recoveryRunDoc) lists(id string) bool {
 // no directory entry; the repair has done that. Caller holds the same fences.
 func (s *LifecycleStore) PlanNativeRecoveryRunReleaseHeld(ctx context.Context, root string, settings SSOSettings, key []byte, accounts []users.User, attempt *NativeRestoreReleaseAttempt, statement []byte, headers syncauth.Headers, actor string, now time.Time) (*NativeRestoreReleasePlan, error) {
 	var refused *NativeRecoveryRefusedError
-	hold, err := readRestoreHold(filepath.Join(root, NativeRestoreHoldFile))
+	hold, err := readRestoreHold(context.Background(), filepath.Join(root, NativeRestoreHoldFile))
 	if err != nil {
 		return nil, err
 	}
@@ -208,7 +208,7 @@ func interruptedRunRelease(root string, run recoveryRun, earlier NativeRestoreRe
 		return "", err
 	}
 	// One of another epoch belongs to a release before the restore.
-	if epoch, err := readRestoreEpoch(path); err != nil {
+	if epoch, err := readRestoreEpoch(context.Background(), path); err != nil {
 		return "", err
 	} else if epoch == run.Epoch {
 		return "both the hold and its released marker exist; preserve the state and investigate", nil

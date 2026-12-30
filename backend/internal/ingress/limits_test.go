@@ -65,6 +65,32 @@ func TestHoldingLimitsRaiseOnly(t *testing.T) {
 	}
 }
 
+// The end of a caller ends the reads of an opening, not an upgrade it began: cut off, that one
+// would start again at every opening.
+func TestOpeningFinishesItsUpgrade(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	dir := filepath.Join(t.TempDir(), "holding")
+	s, err := Open(dir, Limits{MessageBytes: 4 << 20, PayloadBytes: 64 << 20, Records: 10000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := dbbackend.EndsAtBorrowForTest(t, ".openingDB.Begin(")
+	again, err := OpenExistingContext(ctx, dir, ReceivingLimits)
+	if err == nil {
+		err = again.Close()
+	}
+	if err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if ctx.Err() == nil {
+		t.Fatal("the upgrade never began")
+	}
+	if got := persistedLimits(t, s); got != ReceivingLimits {
+		t.Fatalf("the upgrade was cut off: %+v", got)
+	}
+}
+
 // Growth that would leave less than the drive reserve free is a temporary
 // capacity refusal; exact replays still answer.
 func TestDriveReserveRefusesGrowth(t *testing.T) {
