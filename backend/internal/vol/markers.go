@@ -11,7 +11,10 @@ import (
 
 // Exists retains existence-only marker refusal on files, including symlinks and
 // unreadable markers. Table read errors also refuse callers rather than imply absence.
-func Exists(path string) (bool, error) {
+func Exists(path string) (bool, error) { return ExistsContext(context.Background(), path) }
+
+// ExistsContext is Exists within ctx, for a caller that holds a fence.
+func ExistsContext(ctx context.Context, path string) (bool, error) {
 	d := OpenDocument(path)
 	if d.file != "" {
 		_, err := os.Lstat(path)
@@ -20,7 +23,7 @@ func Exists(path string) (bool, error) {
 		}
 		return err == nil, err
 	}
-	_, err := d.Read()
+	_, err := d.ReadContext(ctx)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}

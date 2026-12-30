@@ -74,10 +74,11 @@ func (s *LifecycleStore) NativeAddresses() (map[string]NativeAddress, error) {
 // people see or a key: callers with an outsider's address use NativeAddressFor.
 // Callers that act on the answer hold the directory lock.
 func (s *LifecycleStore) NativeAddress(address string) (NativeAddress, error) {
-	return s.nativeAddress(context.Background(), address)
+	return s.NativeAddressContext(context.Background(), address)
 }
 
-func (s *LifecycleStore) nativeAddress(ctx context.Context, address string) (NativeAddress, error) {
+// NativeAddressContext is NativeAddress within ctx, for a caller that holds a fence.
+func (s *LifecycleStore) NativeAddressContext(ctx context.Context, address string) (NativeAddress, error) {
 	a, err := s.ledgerAddress(ctx, address)
 	if err != nil || a.Address != "" {
 		return a, err

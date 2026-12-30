@@ -379,7 +379,7 @@ func (p *Poller) sealedToOwner(uc userCtx, u users.User, out []byte) bool {
 	if pgpmail.AddressedTo(out, u.PGPPublicKey) {
 		return true
 	}
-	preferred, err := IncomingPublicKey(u, func() (*state.Store, error) { return uc.primary, nil })
+	preferred, err := IncomingPublicKey(context.Background(), u, func(context.Context) (*state.Store, error) { return uc.primary, nil })
 	return err == nil && pgpmail.AddressedTo(out, preferred)
 }
 

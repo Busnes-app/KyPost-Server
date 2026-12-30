@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -121,7 +122,7 @@ func TestPushAuthMigrationUpgradesAndIsIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 2 {
-		if err := sealStoredPushAuth(s.db); err != nil {
+		if err := sealStoredPushAuth(t.Context(), s.db); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -138,6 +139,27 @@ func TestPushAuthMigrationUpgradesAndIsIdempotent(t *testing.T) {
 	devs, err := s.ListNativeDevicesStrict()
 	if err != nil || devs[0].Auth != "plain-d" || strings.Contains(rawAuth(t, s, "native_devices", "device_id", "d1"), "plain-d") {
 		t.Fatalf("%+v %v", devs, err)
+	}
+}
+
+func TestPushAuthUpgradeOutlivesItsCaller(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	s := newPushStore(t)
+	if _, err := s.db.Exec(`INSERT INTO notifications(endpoint, auth, p256dh, seq) VALUES('e1','plain-1','p',0)`); err != nil {
+		t.Fatal(err)
+	}
+	ctx := dbbackend.EndsAtBorrowForTest(t, ".sealStoredPushAuthDB(")
+	if err := sealStoredPushAuth(ctx, s.db); err != nil {
+		t.Fatalf("the upgrade was cut off: %v", err)
+	}
+	if ctx.Err() == nil {
+		t.Fatal("the upgrade never began")
+	}
+	if got := rawAuth(t, s, "notifications", "endpoint", "e1"); !strings.HasPrefix(got, pushAuthPrefix) {
+		t.Fatalf("auth is %q", got)
+	}
+	if err := sealStoredPushAuth(ctx, s.db); !errors.Is(err, context.Canceled) {
+		t.Fatalf("the question outlived its caller: %v", err)
 	}
 }
 

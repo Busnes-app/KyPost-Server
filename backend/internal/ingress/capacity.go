@@ -25,7 +25,8 @@ const schemaBytesCacheTTL = 5 * time.Second
 // their own (calendar_parts.go) and never refuse a mail; the database's disk is the server's.
 // Cache the catalog scan briefly while well below physicalLimit, conservatively
 // adding admitted growth between refreshes and bypassing the cache near the ceiling.
-func (s *Store) physicalBytes() (int64, error) {
+// The scan runs on tx: a second connection would be waited for with the first one held.
+func (s *Store) physicalBytes(ctx context.Context, tx *sql.Tx) (int64, error) {
 	if s.postgres {
 		now := time.Now().UnixNano()
 		if at := s.schemaBytesAt.Load(); at > 0 && now-at < int64(schemaBytesCacheTTL) {
@@ -34,7 +35,10 @@ func (s *Store) physicalBytes() (int64, error) {
 				return est, nil
 			}
 		}
-		measured := dbbackend.SchemaBytes(s.db, calendarOwnerTables[:]...)
+		measured, err := dbbackend.ReadSchemaBytes(ctx, tx, calendarOwnerTables[:]...)
+		if err != nil {
+			return 0, err
+		}
 		s.schemaBytesVal.Store(measured)
 		s.schemaBytesAdded.Store(0)
 		s.schemaBytesAt.Store(now)
@@ -59,7 +63,7 @@ func (s *Store) physicalBytes() (int64, error) {
 // result, and admission still checks actual bytes under the writer transaction.
 func (s *Store) admissionTx(ctx context.Context) (*sql.Tx, error) {
 	if !s.postgres {
-		used, err := s.physicalBytes()
+		used, err := s.physicalBytes(ctx, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -94,7 +98,7 @@ func (s *Store) checkAdmission(ctx context.Context, tx *sql.Tx, payload int64) e
 		return errors.New("invalid receiving storage geometry; preserve mail and repair storage")
 	}
 	growth := 32*pageSize + 2*payload
-	used, err := s.physicalBytes()
+	used, err := s.physicalBytes(ctx, tx)
 	if err != nil {
 		return err
 	}

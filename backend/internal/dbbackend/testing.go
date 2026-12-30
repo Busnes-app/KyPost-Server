@@ -1,6 +1,7 @@
 package dbbackend
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -508,13 +510,38 @@ func FailBorrowForTest(t testing.TB) (fail func(n int32), failed func() bool) {
 	t.Helper()
 	RequirePostgres(t)
 	var left atomic.Int32
-	t.Cleanup(pgdialect.BorrowFaultForTest(func() error {
+	t.Cleanup(pgdialect.BorrowFaultForTest(func(context.Context, bool) error {
 		if left.Load() > 0 && left.Add(-1) == 0 {
 			return ErrPoolWait
 		}
 		return nil
 	}))
 	return left.Store, func() bool { return left.Swap(0) <= 0 }
+}
+
+// WatchBorrowsForTest calls saw at every borrow until the test ends, with the borrow's context;
+// first is one that goes before those of callers that hold nothing (First).
+func WatchBorrowsForTest(t testing.TB, saw func(ctx context.Context, first bool)) {
+	t.Helper()
+	RequirePostgres(t)
+	t.Cleanup(pgdialect.BorrowFaultForTest(func(ctx context.Context, first bool) error {
+		saw(ctx, first)
+		return nil
+	}))
+}
+
+// EndsAtBorrowForTest is a context that is cancelled when the function frame names in a stack
+// trace asks for a connection, such as an upgrade that its caller doesn't wait for.
+func EndsAtBorrowForTest(t testing.TB, frame string) context.Context {
+	t.Helper()
+	ctx, end := context.WithCancel(t.Context())
+	t.Cleanup(end)
+	WatchBorrowsForTest(t, func(context.Context, bool) {
+		if bytes.Contains(debug.Stack(), []byte(frame)) {
+			end()
+		}
+	})
+	return ctx
 }
 
 // FillPoolForTest borrows every free connection of the shared pool but free, until the test ends.

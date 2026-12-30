@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS org_block_audit (
   org TEXT NOT NULL, account TEXT NOT NULL, operation_id TEXT NOT NULL, action TEXT NOT NULL, block_id TEXT NOT NULL, at BIGINT NOT NULL,
   PRIMARY KEY(org,account,operation_id));`
 
-func migrateOrgMailBlocks(db *sql.DB, pg bool) error {
+func migrateOrgMailBlocks(db openingDB, pg bool) error {
 	var n int
 	if err := db.QueryRow(pick(pg,
 		"SELECT count(*) FROM sqlite_master WHERE type='table' AND name='org_block_audit'",

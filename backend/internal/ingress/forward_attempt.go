@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS forward_attempts (
   CONSTRAINT forward_attempt_return UNIQUE(return_tag));
 CREATE INDEX IF NOT EXISTS forward_attempt_clock ON forward_attempts(began);`
 
-func migrateForwardAttemptRetries(db *sql.DB, pg bool) error {
+func migrateForwardAttemptRetries(db openingDB, pg bool) error {
 	query := pick(pg, `SELECT count(*) FROM pragma_table_info('forward_attempts') WHERE name='attempt'`,
 		`SELECT count(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='forward_attempts' AND column_name='attempt'`)
 	var n int
@@ -239,7 +239,7 @@ func (s *Store) ForwardFeedbackAttempt(ctx context.Context, returnPath, recipien
 
 const pgForwardAttemptRecipient = `ALTER TABLE forward_attempts ADD COLUMN IF NOT EXISTS recipient_tag TEXT NOT NULL DEFAULT '';`
 
-func migrateForwardAttemptRecipient(db *sql.DB, pg bool) error {
+func migrateForwardAttemptRecipient(db openingDB, pg bool) error {
 	return migrateForwardColumn(db, pg,
 		`SELECT count(*) FROM pragma_table_info('forward_attempts') WHERE name='recipient_tag'`,
 		`SELECT count(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='forward_attempts' AND column_name='recipient_tag'`,

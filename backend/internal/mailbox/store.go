@@ -170,7 +170,7 @@ CREATE TRIGGER IF NOT EXISTS body_delete AFTER DELETE ON bodies BEGIN UPDATE usa
 ` + outboxFeedbackSchema + junkSchema
 
 func Open(dir string, owner Owner, limits Limits) (*Store, error) {
-	return placed(open(dir, owner, limits, "", dbbackend.Postgres()))
+	return placed(open(context.Background(), dir, owner, limits, "", dbbackend.Postgres()))
 }
 
 // placed attaches the multi start's object storage to a runtime store.
@@ -186,13 +186,19 @@ func placed(s *Store, err error) (*Store, error) {
 
 // openSQLiteStore is Open on SQLite whatever the backend: the copies' SQLite form.
 func openSQLiteStore(dir string, owner Owner, limits Limits, source string) (*Store, error) {
-	return open(dir, owner, limits, source, false)
+	return open(context.Background(), dir, owner, limits, source, false)
 }
 
 // OpenExisting refuses missing or differently bound databases before migrations.
 // Runtime callers supply the acknowledged source, never a guessed namespace.
 // Serving shared_v2 it opens the owner's rows; dir then names nothing.
 func OpenExisting(dir string, owner Owner, limits Limits, source string) (*Store, error) {
+	return OpenExistingContext(context.Background(), dir, owner, limits, source)
+}
+
+// OpenExistingContext is OpenExisting for a caller that holds a fence: it reads
+// a table-backed mailbox within ctx, and an upgrade it finds missing keeps ctx's turn. The store does not keep ctx.
+func OpenExistingContext(ctx context.Context, dir string, owner Owner, limits Limits, source string) (*Store, error) {
 	if !strings.HasPrefix(source, "native:") {
 		return nil, ErrPreparation
 	}
@@ -201,14 +207,14 @@ func OpenExisting(dir string, owner Owner, limits Limits, source string) (*Store
 		return nil, err
 	}
 	if pg {
-		if s, shared, err := openOwnerShared(owner, limits, source); shared || err != nil {
+		if s, shared, err := openOwnerShared(ctx, owner, limits, source); shared || err != nil {
 			return s, err
 		}
 	}
-	return placed(open(dir, owner, limits, source, pg))
+	return placed(open(ctx, dir, owner, limits, source, pg))
 }
 
-func open(dir string, owner Owner, limits Limits, source string, pg bool) (*Store, error) {
+func open(ctx context.Context, dir string, owner Owner, limits Limits, source string, pg bool) (*Store, error) {
 	if !validText(owner.Issuer, 2048) || !validText(owner.Subject, 512) || !fsutil.SafePathComponent(owner.Mailbox) || !limits.valid() {
 		return nil, errors.New("invalid mailbox identity or limits")
 	}
@@ -233,7 +239,7 @@ func open(dir string, owner Owner, limits Limits, source string, pg bool) (*Stor
 	}
 	var db *sql.DB
 	if pg {
-		if db, err = dbbackend.Open(path, dbbackend.Options{Kind: Kind, DDL: pgSchema, Create: source == ""}); err != nil {
+		if db, err = dbbackend.Open(path, dbbackend.Options{Kind: Kind, DDL: pgSchema, Create: source == "", Context: ctx}); err != nil {
 			if errors.Is(err, dbbackend.ErrNotFound) {
 				return nil, ErrPreparation
 			}
@@ -260,7 +266,7 @@ func open(dir string, owner Owner, limits Limits, source string, pg bool) (*Stor
 		if pg {
 			var refCount, refID, usageCount, folderCount, idxCount int
 			var refToken, stampTriggerDef string
-			err = db.QueryRow(`SELECT i.issuer,i.subject,i.mailbox,i.message_bytes,i.payload_bytes,i.records,
+			err = db.QueryRowContext(ctx, `SELECT i.issuer,i.subject,i.mailbox,i.message_bytes,i.payload_bytes,i.records,
  n.token,
  (SELECT count(*) FROM reference_generation),
  coalesce((SELECT min(token) FROM reference_generation),''),
@@ -286,7 +292,11 @@ FROM identity i JOIN namespace n ON n.id=i.id WHERE i.id=1`).Scan(
 				&s.namespace, &refCount, &refToken, &refID, &usageCount, &folderCount,
 				&idxCount, &stampTriggerDef,
 			)
-			if err != nil || storedOwner != owner || storedLimits != limits || s.namespace == "" || (&Client{store: s}).MailSourceIdentity() != source {
+			if err != nil {
+				_ = db.Close()
+				return nil, preparationUnread(err)
+			}
+			if storedOwner != owner || storedLimits != limits || s.namespace == "" || (&Client{store: s}).MailSourceIdentity() != source {
 				_ = db.Close()
 				return nil, ErrPreparation
 			}
@@ -316,7 +326,7 @@ FROM identity i JOIN namespace n ON n.id=i.id WHERE i.id=1`).Scan(
 		}
 	}
 	if !initialized {
-		if err := s.initialize(); err != nil {
+		if err := s.initialize(ctx); err != nil {
 			_ = db.Close()
 			return nil, err
 		}
@@ -380,11 +390,13 @@ func ensurePGSchemaPatch(tx *sql.Tx) error {
 	return nil
 }
 
-func (s *Store) initialize() error {
+// initialize keeps ctx's turn for a connection but not its end: cut off, a longer upgrade would
+// start again at every open.
+func (s *Store) initialize(ctx context.Context) error {
 	if initializeHook != nil {
 		initializeHook()
 	}
-	tx, err := s.db.Begin()
+	tx, err := s.db.BeginTx(dbbackend.SameTurn(ctx), nil)
 	if err != nil {
 		return err
 	}

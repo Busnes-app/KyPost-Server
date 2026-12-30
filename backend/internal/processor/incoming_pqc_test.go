@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 	"github.com/ProtonMail/go-crypto/openpgp/packet"
@@ -24,7 +28,7 @@ func TestIncomingPQCWaitsForEveryDevice(t *testing.T) {
 	}{{"Linux still classical", false, false}, {"all confirmed", true, false}, {"expired v6 falls back to v4", true, true}} {
 		capable := tc.capable
 		t.Run(tc.name, func(t *testing.T) {
-			p, uc, mailbox := incomingPollerForTest(t)
+			p, uc, mail := incomingPollerForTest(t)
 			uc.autoLabelEnabled = false
 			u, _ := p.users.Get(uc.id)
 			u, err := p.users.SetDerivedAuth(context.Background(), u.ID, strings.Repeat("a", 64), base64.StdEncoding.EncodeToString([]byte("0123456789abcdef")), 600000, false)
@@ -84,23 +88,26 @@ func TestIncomingPQCWaitsForEveryDevice(t *testing.T) {
 					u    users.User
 					want string
 				}{{u, u.PGPPublicKey}, {hosted, u.PGPPublicKeyV6}} {
-					if got, err := IncomingPublicKey(c.u, func() (*state.Store, error) { return uc.store, nil }); err != nil || got != c.want {
+					if got, err := IncomingPublicKey(t.Context(), c.u, func(context.Context) (*state.Store, error) { return uc.store, nil }); err != nil || got != c.want {
 						t.Fatalf("org %q: wrong incoming key (%v)", c.u.OrgID, err)
 					}
 				}
 				if ok, err := uc.store.RemoveNativeDevice("gone"); err != nil || !ok {
 					t.Fatal(ok, err)
 				}
+				if dbbackend.Postgres() {
+					sealReadsKeepTheirTurn(t, p, u)
+				}
 			}
 			if err := p.encryptIncomingMessage(context.Background(), uc, imapadapter.Message{ID: "7", Sender: "bob@example.com", SentTo: "alice@example.com", Subject: "secret subject", Body: "secret body"}); err != nil {
 				t.Fatal(err)
 			}
-			start := bytes.Index(mailbox.cipher, []byte("-----BEGIN PGP MESSAGE-----"))
+			start := bytes.Index(mail.cipher, []byte("-----BEGIN PGP MESSAGE-----"))
 			if start < 0 {
 				t.Fatal("no ciphertext")
 			}
-			end := bytes.Index(mailbox.cipher[start:], []byte("-----END PGP MESSAGE-----")) + len("-----END PGP MESSAGE-----")
-			raw, err := armor.Unarmor(string(mailbox.cipher[start : start+end]))
+			end := bytes.Index(mail.cipher[start:], []byte("-----END PGP MESSAGE-----")) + len("-----END PGP MESSAGE-----")
+			raw, err := armor.Unarmor(string(mail.cipher[start : start+end]))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -130,5 +137,49 @@ func TestIncomingPQCWaitsForEveryDevice(t *testing.T) {
 				t.Fatalf("data = %#v", data)
 			}
 		})
+	}
+}
+
+// Mail is sealed under a fence the cell's sends share: what decides on the key is read before
+// callers that hold nothing, and not for longer than that fence allows.
+func sealReadsKeepTheirTurn(t *testing.T, p *Poller, u users.User) {
+	t.Helper()
+	const issuer = "https://identity.example.test"
+	if err := p.users.LinkSSOIssuer(issuer, u.ID, "alice-sub", "alice", "alice@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]int{".IncomingEncryptionOffContext(": 0, "state.OpenReadOnly(": 0, ".PGPV6ReadyContext(": 0}
+	watching := true
+	dbbackend.WatchBorrowsForTest(t, func(ctx context.Context, first bool) {
+		if !watching {
+			return
+		}
+		stack := debug.Stack()
+		if bytes.Contains(stack, []byte("dbbackend.Held(")) {
+			return // asks only for a test's paths, not for those of an installation
+		}
+		for frame := range seen {
+			if !bytes.Contains(stack, []byte(frame)) {
+				continue
+			}
+			seen[frame]++
+			if end, ok := ctx.Deadline(); !first || !ok || time.Until(end) > sso.HeldReadWait {
+				t.Errorf("%s first %v, bounded %v until %v", frame, first, ok, end)
+			}
+		}
+	})
+	sealed, _, release, err := IncomingSeal(p.users, p.stateDir, p.globalStore, nil)(dbbackend.First(t.Context()), mailbox.Owner{Issuer: issuer, Subject: "alice-sub", Mailbox: u.ID}, sealRaw)
+	watching = false
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if !pgpmail.AddressedTo(sealed, u.PGPPublicKeyV6) {
+		t.Error("not sealed to the v6 key")
+	}
+	for frame, n := range seen {
+		if n == 0 {
+			t.Error(frame, "asked for no connection")
+		}
 	}
 }

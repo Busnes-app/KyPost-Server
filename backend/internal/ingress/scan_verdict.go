@@ -1,7 +1,5 @@
 package ingress
 
-import "database/sql"
-
 // ScanVerdict records what the trusted SMTP scanner decided, not a mailbox's
 // final disposition. The zero value is also the result for legacy mail.
 type ScanVerdict uint8
@@ -15,7 +13,7 @@ const (
 const scanColumn = `scan_verdict BIGINT NOT NULL DEFAULT 0 CHECK (scan_verdict BETWEEN 0 AND 2);`
 const pgScanMigration = `ALTER TABLE deliveries ADD COLUMN IF NOT EXISTS ` + scanColumn
 
-func migrateScanVerdict(db *sql.DB, pg bool) error {
+func migrateScanVerdict(db openingDB, pg bool) error {
 	query := pick(pg, "SELECT count(*) FROM pragma_table_info('deliveries') WHERE name='scan_verdict'",
 		"SELECT count(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='deliveries' AND column_name='scan_verdict'")
 	var n int

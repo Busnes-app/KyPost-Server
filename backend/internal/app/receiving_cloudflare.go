@@ -212,7 +212,7 @@ func (r *receivingRuntime) cloudflareRoute(ctx context.Context, recipient string
 	}
 	err = r.withAuthority(ctx, false, []string{a.Owner.Mailbox}, []string{recipient}, proofs, func(ctx context.Context, current map[string]sso.NativeAssignment) error {
 		admitted := current[a.Owner.Mailbox]
-		x, err := r.activeAddress(recipient)
+		x, err := r.activeAddress(ctx, recipient)
 		if err != nil {
 			return err
 		}

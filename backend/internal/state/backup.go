@@ -197,10 +197,15 @@ const EncryptionPolicySetting = "encryption_policy"
 // off. A missing or unreadable policy is the default, required: never off. Multi-tenant
 // mode is never off, whatever is stored: one install-wide policy serves every org.
 func (s *Store) IncomingEncryptionOff() bool {
+	return s.IncomingEncryptionOffContext(context.Background())
+}
+
+// IncomingEncryptionOffContext is IncomingEncryptionOff within ctx, for a caller that holds a fence.
+func (s *Store) IncomingEncryptionOffContext(ctx context.Context) bool {
 	if mode, _, err := config.Tenancy(); err != nil || mode == config.TenancyMulti {
 		return false
 	}
-	raw, err := s.Setting(EncryptionPolicySetting)
+	raw, err := metaString(within{ctx, s.db}, EncryptionPolicySetting)
 	var p struct{ Key, Incoming string }
 	return err == nil && json.Unmarshal([]byte(raw), &p) == nil && p.Incoming == "off" && (p.Key == "required" || p.Key == "optional")
 }

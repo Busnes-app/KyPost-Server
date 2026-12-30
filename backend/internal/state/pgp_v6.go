@@ -1,6 +1,7 @@
 package state
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"time"
@@ -20,7 +21,12 @@ const expiredPhoneMargin = time.Hour
 // used: every request of theirs is refused until they sign in again, and an expired row stays
 // until its slot is needed, so it would otherwise hold the account on the older key.
 func (s *Store) PGPV6Ready(generation uint64, fingerprint string, hosted bool) (bool, error) {
-	devices, err := s.ListNativeDevicesStrict()
+	return s.PGPV6ReadyContext(context.Background(), generation, fingerprint, hosted)
+}
+
+// PGPV6ReadyContext is PGPV6Ready within ctx, for a caller that may hold a fence.
+func (s *Store) PGPV6ReadyContext(ctx context.Context, generation uint64, fingerprint string, hosted bool) (bool, error) {
+	devices, err := s.listNativeDevices(ctx)
 	if err != nil {
 		return false, err
 	}

@@ -49,6 +49,21 @@ const nativeRenewalWait = 3 * time.Second
 // release can add one running ping of the fence's session, at most about a second.
 const nativeRenewalHold = 2 * time.Second
 
+// HeldReadWait bounds the reads a caller makes, one group after the other, under a fence that
+// the cell's sends and arrivals share: in table mode they need a connection beside the fence's,
+// and whoever waits for the fence waits for them. They read with the context the fence returned,
+// so that connection comes before other callers'; at the end the error is temporary (Temporary).
+const HeldReadWait = 2 * time.Second
+
+// HeldRead is the context of one such group. File mode has no connection to wait for, and its
+// stores have their own time limits.
+func HeldRead(ctx context.Context) (context.Context, context.CancelFunc) {
+	if !dbbackend.Postgres() {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, HeldReadWait)
+}
+
 // proofRenewal lets one caller per process renew a domain's proof early. due is how much of the
 // proof is left when the next early renewal starts; it differs between processes, so whichever
 // comes first renews for all of them.
@@ -143,12 +158,22 @@ type NativeDomainSet struct {
 // InternalSendDomains names established domains served by this cell. Read
 // failures confer no exemption; unknown destinations still need paid authority.
 func (s *NativeDomainStore) InternalSendDomains() []string {
+	domains, _ := s.InternalSendDomainsContext(context.Background())
+	return domains
+}
+
+// InternalSendDomainsContext is InternalSendDomains within ctx, for a caller that holds a fence.
+// Its only errors are temporary: without the exemption they would read as "not paid for".
+func (s *NativeDomainStore) InternalSendDomainsContext(ctx context.Context) ([]string, error) {
 	if s == nil {
-		return nil
+		return nil, nil
 	}
-	set, err := s.ReadSet()
+	set, err := s.ReadSetContext(ctx)
+	if Temporary(err) {
+		return nil, err
+	}
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	var domains []string
 	for name, domain := range set.Domains {
@@ -156,7 +181,7 @@ func (s *NativeDomainStore) InternalSendDomains() []string {
 			domains = append(domains, name)
 		}
 	}
-	return domains
+	return domains, nil
 }
 
 // Known reports a configured or retired domain.
@@ -327,12 +352,17 @@ func (s *NativeDomainStore) SetLookupForTest(lookup func(context.Context, string
 // ReadSet is the choke point every native path passes: it refuses unmigrated
 // or half-migrated storage before returning the domain set.
 func (s *NativeDomainStore) ReadSet() (NativeDomainSet, error) {
-	docs, err := nativeFormatDocs(context.Background(), filepath.Dir(s.path))
+	return s.ReadSetContext(context.Background())
+}
+
+// ReadSetContext is ReadSet within ctx, for a caller that holds a fence.
+func (s *NativeDomainStore) ReadSetContext(ctx context.Context) (NativeDomainSet, error) {
+	docs, err := nativeFormatDocs(ctx, filepath.Dir(s.path))
 	if err != nil {
 		return NativeDomainSet{}, err
 	}
-	if !vol.OpenDocument(s.path).IsTable() {
-		return s.readSet()
+	if doc := vol.OpenDocument(s.path); !doc.IsTable() {
+		return s.readSetDocument(ctx, doc)
 	}
 	raw, err := docs.Read(NativeDomainsFile)
 	switch {

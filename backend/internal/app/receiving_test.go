@@ -46,13 +46,18 @@ func receivingFixtureIn(t *testing.T, orgs ...string) (*receivingRuntime, []user
 
 func receivingFixtureWithLimit(t *testing.T, limit int64, orgs ...string) (*receivingRuntime, []users.User) {
 	t.Helper()
-	ctx := context.Background()
 	configDir, stateDir := t.TempDir(), t.TempDir()
 	for _, dir := range []string{configDir, stateDir} {
 		if err := os.Chmod(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
+	return receivingFixtureAt(t, configDir, stateDir, limit, orgs...)
+}
+
+func receivingFixtureAt(t *testing.T, configDir, stateDir string, limit int64, orgs ...string) (*receivingRuntime, []users.User) {
+	t.Helper()
+	ctx := context.Background()
 	accounts, err := users.LoadOrMigrate(ctx, configDir, filepath.Join(configDir, "admin.env"))
 	if err != nil {
 		t.Fatal(err)

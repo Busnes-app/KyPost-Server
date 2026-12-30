@@ -1,6 +1,7 @@
 package sso
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -27,7 +28,11 @@ var ErrNativeRestoreHold = errors.New("native mail is held after restore; preser
 // RequireNativeRestoreReleased refuses even an unreadable or malformed hold.
 // There is no automatic release: restored evidence cannot authorize live mail.
 func RequireNativeRestoreReleased(stateRoot string) error {
-	exists, err := vol.Exists(filepath.Join(stateRoot, NativeRestoreHoldFile))
+	return requireNativeRestoreReleased(context.Background(), stateRoot)
+}
+
+func requireNativeRestoreReleased(ctx context.Context, stateRoot string) error {
+	exists, err := vol.ExistsContext(ctx, filepath.Join(stateRoot, NativeRestoreHoldFile))
 	if err != nil {
 		return fmt.Errorf("native restore marker check failed: %w", err)
 	}
