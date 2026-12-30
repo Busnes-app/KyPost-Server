@@ -59,12 +59,17 @@ func hungUp(r *http.Request) bool { return errors.Is(r.Context().Err(), context.
 var lateAnswer = 5 * time.Second
 
 // stillLetIn is stillServed for an opening that may have waited for storage since began: after
-// lateAnswer the session or device and the mailbox must still be good too. It writes the refusal.
+// lateAnswer the session or device it was let in with, and no other that the request also carries,
+// and the mailbox must still be good too. It writes the refusal.
 func (s *Server) stillLetIn(w http.ResponseWriter, r *http.Request, began time.Time) bool {
 	if time.Since(began) > lateAnswer {
 		// Without the request's admission cache: the mailbox may have been withdrawn since.
 		r := r.WithContext(context.WithValue(r.Context(), requestAdmissionKey{}, nil))
-		if ac, err := s.resolveMailAuthContext(r); err != nil {
+		ac, err := s.resolveMailAuthContext(r)
+		if was, _ := authFromContext(r); err == nil && (ac.UserID != was.UserID || ac.DeviceID != was.DeviceID) {
+			err = errMailUnauthorized
+		}
+		if err != nil {
 			s.refuseMailAuth(w, r, ac, err)
 			return false
 		}

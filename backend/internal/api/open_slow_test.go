@@ -235,3 +235,54 @@ func TestLateOpeningAsksForTheMailboxAgain(t *testing.T) {
 		}
 	}
 }
+
+// A sign-in that ended meanwhile is not replaced by another one that the request also carries.
+func TestLateOpeningKeepsItsSignIn(t *testing.T) {
+	_, _, onGet := silentBucket(t)
+	fx, _ := newOrgFixture(t)
+	s := fx.srv
+	a, _, err := s.nativeMailAssignment(t.Context(), fx.a.ID)
+	check(fx, err)
+	st, err := mailbox.OpenExisting(filepath.Join(a.Dir(s.stateDir), "mailbox"), a.Owner, a.Limits, a.Source)
+	check(fx, err)
+	t.Cleanup(func() { _ = st.Close() })
+	id, err := st.Import(t.Context(), mailbox.Receipt{Gateway: "late", Delivery: newID(fx), Sender: "a@example.test", Recipients: []mailbox.Recipient{{Address: a.Address, Generation: 1}}},
+		strings.NewReader("From: a@example.test\r\nTo: "+a.Address+"\r\nSubject: s\r\n\r\n"+strings.Repeat("a line of text\r\n", 1000)))
+	check(fx, err)
+	path := "/api/mail/body?messageId=" + url.QueryEscape("n1:"+st.MessageReferenceGeneration()+":"+strconv.FormatInt(id, 10))
+	late := lateAnswer
+	t.Cleanup(func() { lateAnswer = late })
+	lateAnswer = 0
+	own, ownSecret := pairNativeDevice(t, s, fx.a.ID, "late-own")
+	other, otherSecret := pairNativeDevice(t, s, fx.b.ID, "late-other")
+	for _, c := range []struct {
+		name, device, secret string
+		end                  bool
+		want                 int
+	}{
+		{"session stays", other, otherSecret, false, http.StatusOK},
+		{"another account's device", other, otherSecret, true, http.StatusUnauthorized},
+		{"the account's own device", own, ownSecret, true, http.StatusUnauthorized},
+	} {
+		during := func() {
+			if c.end {
+				_ = s.dropSession(context.Background(), "session-token-"+fx.a.ID)
+			}
+		}
+		onGet.Store(&during)
+		w := fx.call(fx.a, http.MethodGet, path, "", map[string]string{headerDeviceID: c.device, headerDeviceSecret: c.secret})
+		onGet.Store(nil)
+		if w.Code != c.want || strings.Contains(w.Body.String(), "a line of text") != (c.want == http.StatusOK) {
+			t.Errorf("%s: %d %.200s", c.name, w.Code, w.Body)
+		}
+	}
+	// Signed in with the device from the start, it is still the same sign-in.
+	r := httptest.NewRequest(http.MethodGet, path, nil)
+	r.Header.Set(headerDeviceID, own)
+	r.Header.Set(headerDeviceSecret, ownSecret)
+	w := httptest.NewRecorder()
+	s.routes().ServeHTTP(w, r)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "a line of text") {
+		t.Errorf("device: %d %.200s", w.Code, w.Body)
+	}
+}
