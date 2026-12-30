@@ -481,7 +481,7 @@ CREATE INDEX IF NOT EXISTS revoked_native_devices_user ON revoked_native_devices
 CREATE INDEX IF NOT EXISTS revoked_native_devices_expiry ON revoked_native_devices(expires_at);
 ` + sqliteExternalCellSchema + newDomainSchema + directFeedbackSchema + domainMessagesSchema + reportsSchema
 
-func openDB(path, existingSource string) (*sql.DB, error) {
+func openDB(ctx context.Context, path, existingSource string) (*sql.DB, error) {
 	pg := dbbackend.Postgres()
 	if existingSource != "" {
 		var err error
@@ -492,7 +492,7 @@ func openDB(path, existingSource string) (*sql.DB, error) {
 	if !pg {
 		return openSQLiteDB(path, existingSource)
 	}
-	db, err := dbbackend.Open(path, dbbackend.Options{Kind: Kind, DDL: pgSchema, Create: existingSource == ""})
+	db, err := dbbackend.Open(path, dbbackend.Options{Kind: Kind, DDL: pgSchema, Create: existingSource == "", Context: ctx})
 	if err != nil {
 		if errors.Is(err, dbbackend.ErrNotFound) {
 			return nil, fmt.Errorf("existing native state unavailable; restore acknowledged storage: %w", err)
@@ -501,7 +501,7 @@ func openDB(path, existingSource string) (*sql.DB, error) {
 	}
 	if existingSource != "" {
 		var source string
-		if err := db.QueryRow("SELECT value FROM meta WHERE key='mail_source'").Scan(&source); err != nil {
+		if err := db.QueryRowContext(ctx, "SELECT value FROM meta WHERE key='mail_source'").Scan(&source); err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("existing native state unavailable; restore acknowledged storage: %w", err)
 		}
@@ -705,6 +705,20 @@ func setMeta(e execer, key, value string) error {
 		`INSERT INTO meta(key, value) VALUES(?, ?)
 		 ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value)
 	return err
+}
+
+// within is a database whose statements belong to ctx, for the helpers above.
+type within struct {
+	ctx context.Context
+	db  *sql.DB
+}
+
+func (w within) QueryRow(query string, args ...any) *sql.Row {
+	return w.db.QueryRowContext(w.ctx, query, args...)
+}
+
+func (w within) Exec(query string, args ...any) (sql.Result, error) {
+	return w.db.ExecContext(w.ctx, query, args...)
 }
 
 // queryer/execer let the helpers above run against either the *sql.DB or an

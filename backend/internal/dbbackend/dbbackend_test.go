@@ -284,6 +284,35 @@ func TestCatalogAndExists(t *testing.T) {
 	}
 }
 
+// A caller's deadline ends Open's reads, not the upgrade it began: one that outlasts the
+// deadline would be rolled back and start again at every open.
+func TestOpenFinishesItsUpgrade(t *testing.T) {
+	RequirePostgres(t)
+	path := filepath.Join(t.TempDir(), "users", "x", "mailbox.db")
+	const ddl = `CREATE TABLE IF NOT EXISTS notes (id TEXT)`
+	db, err := Open(path, Options{Kind: "mailbox", DDL: ddl, Create: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx, end := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer end()
+	again, err := Open(path, Options{Kind: "mailbox", DDL: ddl + `; SELECT pg_sleep(1); CREATE TABLE added (id TEXT)`, Context: ctx})
+	if err != nil {
+		t.Fatal("the upgrade was cut off:", err)
+	}
+	defer again.Close()
+	if ctx.Err() == nil {
+		t.Fatal("the upgrade did not outlast its caller")
+	}
+	if _, err := again.Exec(`INSERT INTO added VALUES ('kept')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(path, Options{Kind: "mailbox", Context: ctx}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("an ended caller still reads the catalog:", err)
+	}
+}
+
 func TestLocaleRefusedBeforeWrite(t *testing.T) {
 	RequirePostgres(t)
 	base := current().url

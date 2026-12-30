@@ -617,7 +617,7 @@ type Options struct {
 	ReadOnly  bool   // a read-only pool: REPEATABLE READ snapshots, no writer lock
 	RowWrites bool   // volumes accounts only: explicit row locks and SERIALIZABLE invariants
 
-	Context context.Context // for Open's own reads of the catalog; nil is Background
+	Context context.Context // ends Open's reads of the catalog, not an upgrade it began; nil is Background
 }
 
 // Open returns a handle on the schema for path. Each schema has its own writer lock, which
@@ -657,7 +657,8 @@ func Open(path string, o Options) (*sql.DB, error) {
 	case errors.Is(err, sql.ErrNoRows) && !o.Create:
 		return nil, fmt.Errorf("%w: %s", ErrNotFound, rel)
 	case errors.Is(err, sql.ErrNoRows), err == nil && kind == o.Kind && o.DDL != "" && stored != digest && !o.ReadOnly:
-		if err = ensureSchema(ctx, cat, schema, rel, o); err != nil {
+		// Cut off by a caller's bound, it would start again at every open.
+		if err = ensureSchema(SameTurn(ctx), cat, schema, rel, o); err != nil {
 			return nil, err
 		}
 	case err != nil:

@@ -183,16 +183,16 @@ func openPushAuth(scope, table, rowID, stored string) (string, error) {
 	return string(plain), nil
 }
 
-func hasSealedPushAuthDB(db *sql.DB) (bool, error) {
-	if shared, err := dbbackend.ServesShared(context.Background()); err != nil || shared {
+func hasSealedPushAuthDB(ctx context.Context, db *sql.DB) (bool, error) {
+	if shared, err := dbbackend.ServesShared(ctx); err != nil || shared {
 		if err != nil {
 			return false, err
 		}
-		return sealedPushAuthShared(context.Background()) // every account's at once
+		return sealedPushAuthShared(ctx) // every account's at once
 	}
 	for _, table := range []string{"notifications", "native_devices"} {
 		var one int
-		err := db.QueryRow(`SELECT 1 FROM ` + table + ` WHERE auth LIKE '` + pushAuthPrefix + `%' LIMIT 1`).Scan(&one)
+		err := db.QueryRowContext(ctx, `SELECT 1 FROM `+table+` WHERE auth LIKE '`+pushAuthPrefix+`%' LIMIT 1`).Scan(&one)
 		if err == nil {
 			return true, nil
 		}
@@ -225,7 +225,7 @@ func hasSealedPushAuthExistingDB(dbPath string, pg bool) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("open %s for push auth preflight: %w", dbPath, err)
 	}
-	sealed, queryErr := hasSealedPushAuthDB(db)
+	sealed, queryErr := hasSealedPushAuthDB(context.Background(), db)
 	closeErr := db.Close()
 	return sealed, errors.Join(queryErr, closeErr)
 }
@@ -235,12 +235,12 @@ func hasSealedPushAuthFile(path string) (bool, error) {
 	return hasSealed, err
 }
 
-func preflightPushAuthKeyStore(db *sql.DB, stateJSONPath string) error {
+func preflightPushAuthKeyStore(ctx context.Context, db *sql.DB, stateJSONPath string) error {
 	_, keyErr := loadPushAuthKey()
 	if keyErr == nil {
 		return nil
 	}
-	if sealed, err := hasSealedPushAuthDB(db); err != nil {
+	if sealed, err := hasSealedPushAuthDB(ctx, db); err != nil {
 		return err
 	} else if sealed {
 		return fmt.Errorf("sealed webpush auth exists in state store: %w", keyErr)
@@ -357,8 +357,24 @@ func PreflightPushAuthKey(ctx context.Context, baseDir string) error {
 // sealStoredPushAuth upgrades every plaintext row. Each row is its own guarded
 // UPDATE (it matches only the plaintext it read), so a rerun after a crash seals
 // what is left and never double-seals, and a concurrent re-registration wins.
-func sealStoredPushAuth(db *sql.DB) error {
-	_, err := sealStoredPushAuthDB(context.Background(), db, dbbackend.Postgres(), false, 1)
+//
+// Nearly always there is nothing to do, and that question ends with ctx. An upgrade only keeps
+// ctx's turn: cut off, it would start again at every open.
+func sealStoredPushAuth(ctx context.Context, db *sql.DB) error {
+	if shared, err := dbbackend.ServesShared(ctx); err != nil || shared {
+		return err
+	}
+	const plain = ` WHERE auth <> '' AND auth NOT LIKE '` + pushAuthPrefix + `%')`
+	var todo bool
+	err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM meta WHERE key = ? AND value <> '')
+ OR EXISTS (SELECT 1 FROM notifications`+plain+` OR EXISTS (SELECT 1 FROM native_devices`+plain, metaPushAuthScrubPending).Scan(&todo)
+	if dbbackend.IsLockWait(err) || err == nil && !todo {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = sealStoredPushAuthDB(dbbackend.SameTurn(ctx), db, dbbackend.Postgres(), false, 1)
 	if errors.Is(err, errPushAuthHeld) {
 		return nil // a later open or sweep goes on
 	}
@@ -379,7 +395,7 @@ func sealStoredPushAuthDB(ctx context.Context, db *sql.DB, pg, recheck bool, tri
 		return err == nil, err // subscriptions live in user-state scopes there, which only ever store sealed secrets
 	}
 	if _, keyErr := loadPushAuthKey(); keyErr != nil {
-		if sealed, err := hasSealedPushAuthDB(db); err != nil {
+		if sealed, err := hasSealedPushAuthDB(ctx, db); err != nil {
 			return false, err
 		} else if sealed {
 			return false, fmt.Errorf("sealed webpush auth exists in state store: %w", keyErr)
@@ -390,7 +406,7 @@ func sealStoredPushAuthDB(ctx context.Context, db *sql.DB, pg, recheck bool, tri
 			clean, err = false, errPushAuthHeld
 		}
 	}()
-	scrubPending, err := metaString(db, metaPushAuthScrubPending)
+	scrubPending, err := metaString(within{ctx, db}, metaPushAuthScrubPending)
 	if err != nil {
 		return false, err
 	}
@@ -417,7 +433,7 @@ func sealStoredPushAuthDB(ctx context.Context, db *sql.DB, pg, recheck bool, tri
 			return false, err
 		}
 		if len(todo) > 0 && scope == "" {
-			scope, err = ensurePushAuthScope(db)
+			scope, err = ensurePushAuthScope(within{ctx, db})
 			if err != nil {
 				return false, err
 			}
@@ -427,7 +443,7 @@ func sealStoredPushAuthDB(ctx context.Context, db *sql.DB, pg, recheck bool, tri
 			// interrupted scrub, failed PostgreSQL table rewrite, or blocked
 			// SQLite WAL checkpoint is still retried after every row is
 			// already sealed (updated == 0).
-			if err := setMeta(db, metaPushAuthScrubPending, "1"); err != nil {
+			if err := setMeta(within{ctx, db}, metaPushAuthScrubPending, "1"); err != nil {
 				return false, err
 			}
 			scrubPending = "1"
@@ -448,7 +464,7 @@ func sealStoredPushAuthDB(ctx context.Context, db *sql.DB, pg, recheck bool, tri
 	}
 	recheck = recheck && pg
 	if recheck {
-		rewritten, err := metaString(db, metaPushAuthRewrittenAt)
+		rewritten, err := metaString(within{ctx, db}, metaPushAuthRewrittenAt)
 		if err != nil {
 			return false, err
 		}
@@ -462,7 +478,7 @@ func sealStoredPushAuthDB(ctx context.Context, db *sql.DB, pg, recheck bool, tri
 			if clean, err := scrubPostgresPushAuthTables(ctx, db, tries); err != nil || !clean {
 				return false, err
 			}
-			if err := setMeta(db, metaPushAuthRewrittenAt, time.Now().UTC().Format(time.RFC3339)); err != nil {
+			if err := setMeta(within{ctx, db}, metaPushAuthRewrittenAt, time.Now().UTC().Format(time.RFC3339)); err != nil {
 				return false, err
 			}
 		} else {

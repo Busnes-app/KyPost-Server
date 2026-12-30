@@ -19,6 +19,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
@@ -115,6 +116,18 @@ func TestReadsBesideTheDomainFenceComeFirst(t *testing.T) {
 	}
 	id := ""
 	watch(t, "queue", func() error { id = queueSend(t, sender, u, job); return nil })
+	devices, err := state.OpenNative(filepath.Join(sender.StateRoot, "users", u.ID), u.NativeMailboxSource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer devices.Close()
+	device := state.NativeDevice{DeviceID: "phone", SecretHash: "credential", Platform: "android", PushToken: "push"}
+	if err := devices.UpsertNativeDevice(device); err != nil {
+		t.Fatal(err)
+	}
+	phone := job
+	phone.DeviceID, phone.DeviceWitness = device.DeviceID, state.NativeDeviceWitness(device)
+	watch(t, "queue from a phone", func() error { queueSend(t, sender, u, phone); return nil })
 	watch(t, "local delivery", func() error { _, err := sender.Submit(t.Context(), u.ID, id, 0); return err })
 	watch(t, "forwarding", func() error {
 		return forwardingAccess(t.Context(), sender, u, func(context.Context, string) error { return nil })
