@@ -157,6 +157,9 @@ func (s *Server) serveSharedMailbox(w http.ResponseWriter, r *http.Request, a ss
 			http.Error(w, "message not found", http.StatusNotFound)
 			return
 		}
+		if mailbox.StorageSilent(err) {
+			w.Header().Set(storageHeader, "slow")
+		}
 		if err != nil {
 			writeSharedMailboxReadError(w, err)
 			return

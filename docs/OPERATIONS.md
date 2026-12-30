@@ -166,7 +166,28 @@ cell; a release that rewrites a large table says so in the changelog. It is one 
 It changes no password.
 
 To go back, start the release before again. The database still lists it, and nothing has to be undone. Provisioning with an older image is refused.
+"The release before" is one that this database was provisioned with. An update may skip a release, but the one it skipped does not start on the database.
 A release that moves data has its own rules for going back:
+
+##### Going back from release 21
+
+Release 21 (`backend/internal/dbbackend/sharedv2/release.txt`) shortens how long some records are kept. No dump and no step
+down is needed: stop every KyPost process, then start the image the database came from.
+
+| The database was provisioned with | Goes back to |
+|---|---|
+| 19, then 21 | 19. An image of 20 refuses to start: the database was never provisioned for it. |
+| 20, then 21 | 20 |
+| 19, then 20, then 21 | 20 or 19 |
+
+To keep 20 as a way back from an update that starts at 19, provision with the image of 20 and then with that of 21, in the same
+stop. How many parts the mail tables have makes no difference. To go forward again, stop every process, provision with the
+image of 21 and start it.
+
+While the older release runs, records that 21 deleted stay gone, and two things are different:
+
+- a message that has been retried for more than 24 hours can be reported as failed a second time;
+- the erasure of a person or an organization stops after their access has ended, and finishes once 21 runs again.
 
 ##### Going back past the masked address table
 
@@ -569,6 +590,19 @@ A search says how many messages' text it could not look at because it is lost.
 Stored mail that is encrypted later, once the person has a key, is stepped over in
 the same way: a lost message is logged once, the rest is encrypted, and the lost
 one is encrypted when the hourly check has found it again.
+
+#### Slow object storage
+
+When a message body doesn't arrive from the bucket, the server logs `object storage did not
+give a message body`, at most once every 10 seconds. `skipped` is how many more there were
+since the line before. The mail itself is not lost, and the person who opened it is told so.
+
+| Field | Meaning |
+|---|---|
+| `phase` | Where the last try stopped: `connect`, `first_byte`, `body`, or `error_answer` (the storage answered with an error) |
+| `status` | The storage's HTTP status, 0 if there was none |
+| `duration_ms`, `attempts` | The time all tries took together, and how many there were |
+| `storage_request_id` | The storage's own number for the last request, for its support; empty if it never answered |
 
 ### PostgreSQL failover
 

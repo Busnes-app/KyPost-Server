@@ -49,6 +49,7 @@ func (s *Store) bodyLost(ctx context.Context, id int64, readErr error, access fu
 	if !bodyGone(readErr) {
 		return false
 	}
+	ctx = context.WithValue(ctx, patientKey{}, false) // it reads others too
 	r, err := s.lossRow(ctx, id)
 	if err != nil {
 		return false

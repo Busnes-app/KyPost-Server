@@ -52,6 +52,7 @@ var (
 	// ErrDamaged is an object that was read whole and does not open.
 	ErrDamaged = fmt.Errorf("%w: damaged", errObject)
 	errObject  = errors.New("vol: object authentication failed")
+	errKey     = errors.New("vol: organisation key not available") // the bucket is not to blame
 )
 
 // DefaultAppPrefix is KyPost's first object-key segment (KYPOST_S3_PREFIX).
@@ -243,7 +244,7 @@ func (o *Object) Read(ctx context.Context, path string) ([]byte, int64, error) {
 	}
 	aead, err := o.aead(ctx, org)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, fmt.Errorf("%w: %w", errKey, err)
 	}
 	if len(sealed) < 1 || sealed[0] != objectVersion {
 		return nil, 0, ErrDamaged
@@ -255,23 +256,37 @@ func (o *Object) Read(ctx context.Context, path string) ([]byte, int64, error) {
 	return body, 1, nil
 }
 
-// readTries are ReadBody's two attempts: base plus the body's size at rate bytes a second.
+// readTries are ReadBody's attempts: base plus the body's size at rate bytes a second.
 // From a hosted cell a read takes under 0.1 s at the 95th percentile, but one in a few
 // hundred stalls for seconds, so the first try is cut short and a second one asked; that
-// one waits long enough for a bucket that is only slow. Variables for tests.
-var readTries = [2]struct {
+// one waits long enough for a bucket that is only slow. The third is for a patient caller:
+// single objects have been seen to answer after more than eight seconds. Variables for tests.
+var readTries = [3]struct {
 	base time.Duration
 	rate int64
-}{{time.Second, 4 << 20}, {5 * time.Second, 1 << 20}}
+}{{time.Second, 4 << 20}, {5 * time.Second, 1 << 20}, {15 * time.Second, 1 << 20}}
+
+// thirdTries bounds the third tries of a process: each keeps a request and a connection to the
+// bucket for up to 16 seconds. Without a free place a read ends after its second.
+var thirdTries = make(chan struct{}, 32)
 
 // ReadBody is Read for a body of size bytes under a time limit, asked once more if the
 // first try ran out of time, whatever it reported, or broke off. An answer (missing,
 // refused, not authentic) is final: the client has already repeated those that are worth it.
-func (o *Object) ReadBody(ctx context.Context, path string, size int64) ([]byte, error) {
+// patient asks a silent bucket a third time, within thirdTries, for a person who waits for this
+// one body: only from a caller that holds nothing others need, as it can take 23 seconds in all
+// for a body of 1 MiB.
+func (o *Object) ReadBody(ctx context.Context, path string, size int64, patient bool) ([]byte, error) {
 	var body []byte
 	var err error
-	for _, try := range readTries {
-		tctx, cancel := context.WithTimeout(ctx, try.base+time.Duration(size)*time.Second/time.Duration(try.rate))
+	tries := readTries[:2]
+	if patient {
+		tries = readTries[:]
+	}
+	began := time.Now()
+	for i, try := range tries {
+		p := &readProgress{phase: phaseConnect}
+		tctx, cancel := context.WithTimeout(context.WithValue(ctx, progressKey{}, p), try.base+time.Duration(size)*time.Second/time.Duration(try.rate))
 		body, _, err = o.Read(tctx, path)
 		ranOut := tctx.Err() != nil
 		cancel()
@@ -281,7 +296,24 @@ func (o *Object) ReadBody(ctx context.Context, path string, size int64) ([]byte,
 		if ranOut && !final && !errors.Is(err, context.DeadlineExceeded) {
 			err = fmt.Errorf("%w: %w", context.DeadlineExceeded, err)
 		}
-		if final || !ranOut && !fromS3 || ctx.Err() != nil {
+		if ctx.Err() != nil {
+			break
+		}
+		last := final || !ranOut && !fromS3 || i == len(tries)-1
+		if i == 1 && !last {
+			if last = !Silent(err); !last {
+				select {
+				case thirdTries <- struct{}{}:
+					defer func() { <-thirdTries }()
+				default:
+					last = true
+				}
+			}
+		}
+		if last {
+			if Silent(err) {
+				logSilent(p, i+1, time.Since(began))
+			}
 			break
 		}
 	}
@@ -297,6 +329,9 @@ func NoAnswer(err error) bool {
 	}
 	return errors.Is(err, context.DeadlineExceeded)
 }
+
+// Silent is NoAnswer without a key service that did not answer: the bucket itself is slow.
+func Silent(err error) bool { return NoAnswer(err) && !errors.Is(err, errKey) }
 
 // Write stores path at revision 0 with a plain PUT. Callers write only fresh NewObjectID keys;
 // on the versioned bucket a hosted cell requires, a write over an existing key keeps the old

@@ -678,13 +678,6 @@ func (p *Poller) cleanupAllUsers() {
 		runtime.KeepAlive(store)
 	}
 	p.cleanupExtraMailboxes()
-	if w, err := p.wakeLoop(); err != nil {
-		p.log.Error("sorting decisions not cleaned", "error", err.Error())
-	} else if w != nil {
-		if _, err := state.ExpireSharedDecisions(p.lifetimeCtx(), time.Now()); err != nil && p.lifetimeCtx().Err() == nil {
-			p.log.Error("sorting decisions not cleaned", "error", err.Error())
-		}
-	}
 }
 
 // cleanupExtraMailboxes trims the state of every admitted extra mailbox.
@@ -2055,7 +2048,7 @@ func (p *Poller) recordMessageFailure(store *state.Store, userID string, uc user
 		// know" counts as reported: duplicating on an unreadable audit log is
 		// the unbounded direction, and the failure is logged at Error above
 		// regardless.
-		reported, readErr := store.HasDecisionWithStatus(msg.ID, "failed")
+		reported, readErr := store.FailureReported(msg.ID)
 		if readErr != nil {
 			p.log.Error("cannot determine whether this failure was already recorded; not repeating it",
 				"user_id", userID, "message_id", msg.ID, "error", readErr.Error())

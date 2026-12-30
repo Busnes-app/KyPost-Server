@@ -41,6 +41,7 @@ import { ReaderMoreActions } from "./read/ReaderMoreActions";
 import { listMailBlocks, mailUserHeaders } from "../api/mailBlocks";
 import { useAuth } from "../auth";
 import { sortTime } from "../lib/snooze";
+import { isStorageSlow, STORAGE_SLOW, whileStorageSlow } from "../lib/slowStorage";
 import { ConversationCards } from "./read/ConversationCards";
 import { conversationOf, groupRows, openTarget, rowCount, rowIds, rowNewest, rowSenders, type Conversation, type ListRow, type SentMember } from "./read/conversations";
 
@@ -209,6 +210,15 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   const [bodyStatus, setBodyStatus] = useState("");
   // The failure shown is one another try can clear.
   const [bodyRetry, setBodyRetry] = useState(false);
+  // Storage is slow: the open message's body or ciphertext is being asked for again, or the
+  // ciphertext was given up. slowSince is when that began for this message, 0 for not yet.
+  const [bodySlow, setBodySlow] = useState(false);
+  const [payloadSlow, setPayloadSlow] = useState<"" | "trying" | "stopped">("");
+  const [signatureSlow, setSignatureSlow] = useState(false); // the check of a signature was given up
+  const slowSince = useRef(0);
+  const opened = useRef(new AbortController()); // ends the open message's requests when it is left
+  const [askedAgain, setAskedAgain] = useState(0); // presses of "Try again"
+  const preloading = useRef(new AbortController()); // ends the preload's request when the folder is left
   const bodyCacheRef = useRef(new Map<string, Promise<MessageBody>>());
   const [attachments, setAttachments] = useState<AttachmentInfo[]>([]);
   const [attachmentsLoading, setAttachmentsLoading] = useState(false);
@@ -312,6 +322,18 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
 
   useEffect(() => subscribePGPSession(setPgpSession), []);
 
+  // Another message, or none, is open: before the effects below, which start over with it.
+  useEffect(() => {
+    const requests = new AbortController();
+    opened.current = requests;
+    slowSince.current = 0;
+    setBodySlow(false);
+    setPayloadSlow("");
+    setSignatureSlow(false);
+    return () => requests.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected && decryptedKey(selected)]);
+
   // Fetch and decrypt a client-protected message when it is opened.
   //
   // The server no longer decrypts for these accounts — it cannot — so an
@@ -327,6 +349,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
       return;
     }
     if (needsUnlock()) {
+      setPayloadSlow("");
       setPgpUnlockOpen(true);
       return;
     }
@@ -336,7 +359,10 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     const listGen = listGeneration();
     (async () => {
       try {
-        const payload = await getPGPMessagePayload(listedMailbox, message.messageId);
+        const payload = await whileStorageSlow(() => getPGPMessagePayload(listedMailbox, message.messageId, opened.current.signal),
+          slowSince, () => cancelled, () => setPayloadSlow("trying"));
+        if (cancelled) return;
+        setPayloadSlow("");
         const result = await decryptMessage(
           payload.encryptedPayload,
           payload.signerKeys ?? [],
@@ -374,6 +400,9 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
         }));
       } catch (e) {
         if (cancelled) return;
+        // Not a failed decryption: nothing is noted, so that "Try again" runs this once more.
+        setPayloadSlow(isStorageSlow(e) ? "stopped" : "");
+        if (isStorageSlow(e)) return;
         setDecrypted((prev) => ({
           ...prev,
           [decryptedKey(message)]: {
@@ -430,8 +459,10 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     let conflictHint = false;
     (async () => {
       try {
-        const payload = await getPGPMessagePayload(listedMailbox, message.messageId);
+        const payload = await whileStorageSlow(() => getPGPMessagePayload(listedMailbox, message.messageId, opened.current.signal),
+          slowSince, () => cancelled, () => undefined);
         if (cancelled) return;
+        setSignatureSlow(false);
         conflictHint = (payload.signerKeys ?? []).some((k) => k?.conflict === true);
         if (!payload.signedPartBase64 || !payload.signaturePayload) {
           // Nothing usable came back: the raw fetch failed, or the message is
@@ -466,8 +497,11 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
             attachmentsOmitted: result.attachmentsOmitted
           }
         }));
-      } catch {
+      } catch (e) {
         if (cancelled) return;
+        // Slow storage is no verdict: the next opening or "Try again" checks.
+        setSignatureSlow(isStorageSlow(e));
+        if (isStorageSlow(e)) return;
         // No body here on purpose: an unverifiable signature must not cost the
         // reader the message. bodyFromVerifiedPart:false is what lets
         // displayBody fall through to the server's copy, which is what the pane
@@ -498,7 +532,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     // guard reads the latest value through the closure on each selection change.
     // The two flags are: a row from search learns them only with its body.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selected && decryptedKey(selected), selected?.pgpSigned === true, selected?.pgpEncrypted === true, listedMailbox]);
+  }, [selected && decryptedKey(selected), selected?.pgpSigned === true, selected?.pgpEncrypted === true, listedMailbox, askedAgain]);
 
   const swipeSessionRef = useRef<{
     messageId: string;
@@ -1562,19 +1596,25 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     }, 260);
   }
 
-  const emptyBodyText =
-    bodyStatus === "loading" ? "Loading message…" : bodyStatus || "No message body available.";
+  const emptyBodyText = bodySlow || payloadSlow === "trying" ? `${STORAGE_SLOW} Trying again…`
+    : payloadSlow ? STORAGE_SLOW
+    : bodyStatus === "loading" ? "Loading message…" : bodyStatus || "No message body available.";
 
   // fetchMessageBody pulls one message's body, which the list no longer
   // carries. Shares attachmentQuery with the attachment endpoints because
   // /api/mail/body takes the identical messageId+mailbox pair.
-  async function fetchMessageBody(item: InboxEmail): Promise<MessageBody> {
+  // signal ends a request made for it, not one shared with another caller.
+  async function fetchMessageBody(item: InboxEmail, signal?: AbortSignal): Promise<MessageBody> {
     const key = decryptedKey(item);
     const cached = bodyCacheRef.current.get(key);
-    if (cached) return cached;
+    // One that its own caller ended says nothing: ask anew.
+    if (cached) return cached.catch((e: unknown) => {
+      if ((e as Error | null)?.name === "AbortError" && !signal?.aborted) return fetchMessageBody(item, signal);
+      throw e;
+    });
 
     const request = getJSON<Partial<Omit<MessageBody, "deliveredTo">> & { deliveredTo?: unknown }>(
-      `/api/mail/body?${attachmentQuery(item)}`
+      `/api/mail/body?${attachmentQuery(item)}`, undefined, signal
     )
       .then((data) => ({
         body: data.body ?? "",
@@ -1601,12 +1641,16 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   // current request or starts its own behind that one.
   useEffect(() => {
     let cancelled = false;
+    const { signal } = preloading.current;
     void (async () => {
       for (const message of pageRows.map(openTarget)) {
-        if (cancelled) return;
+        if (cancelled || signal.aborted) return;
         // Encrypted rows have no server-side body; the payload is fetched on open.
         if (message.body === undefined && !message.pgpEncrypted) {
-          await fetchMessageBody(message).catch(() => undefined);
+          // Storage that is slow is not asked for the rest of the page too.
+          // One the reader asked for is waited for, and not asked for again if the reader ends it.
+          await (bodyCacheRef.current.get(decryptedKey(message)) ?? fetchMessageBody(message, signal))
+            .catch((e: unknown) => { cancelled ||= isStorageSlow(e); });
         }
       }
     })();
@@ -1617,6 +1661,14 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     // fully represented by the page rows and mailbox.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pageRows, listedMailbox]);
+
+  // Below the preload, which still has the old folder's rows when the folder changes and must
+  // find its requests ended then.
+  useEffect(() => {
+    const requests = new AbortController();
+    preloading.current = requests;
+    return () => requests.abort();
+  }, [mailbox]);
 
   // Fetch the opened message's body.
   //
@@ -1637,8 +1689,10 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     setBodyRetry(false);
     (async () => {
       try {
-        const fetched = await fetchMessageBody(message);
+        const fetched = await whileStorageSlow(() => fetchMessageBody(message, opened.current.signal),
+          slowSince, () => cancelled, () => setBodySlow(true));
         if (cancelled) return;
+        setBodySlow(false);
         setBodyStatus("");
         setSelected((current) =>
           current && current.messageId === message.messageId ? { ...current, ...fetched } : current
@@ -1648,9 +1702,11 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
         if (cancelled) return;
         // 410: gone for good. Other refusals say why; the rest may work next time.
         const code = (e as { status?: number } | null)?.status ?? 500;
+        setBodySlow(false);
         setBodyRetry(code >= 500);
         setBodyStatus(
           code === 410 ? "The content of this message was lost. Only its sender, subject and date are left."
+            : isStorageSlow(e) ? STORAGE_SLOW
             : code >= 500 ? "This message couldn't be loaded."
               : toErrorMessage(e, "could not load this message")
         );
@@ -1934,8 +1990,11 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     && encryptionState(item, decryptedView(item), pgpCustody() !== "other") !== "encrypted";
   // The open message while its text is still on its way. One that failed can still be answered.
   const opening = selected !== null && (selected.body === undefined || decryptingId === selected.messageId);
+  // Nor may an answer quote nothing because storage is slow: the text is there and comes later.
+  const heldUp = opening || (selected !== null && !decryptedView(selected)?.bodyFromVerifiedPart
+    && (payloadSlow !== "" || bodyStatus === STORAGE_SLOW));
   const nothingToPassOn = selected !== null && !decryptedView(selected)?.bodyFromVerifiedPart
-    && (opening || bodyStatus !== "" || notOpen(selected));
+    && (opening || bodyStatus !== "" || payloadSlow !== "" || notOpen(selected));
 
   function printEmails(items: InboxEmail[]) {
     if (items.length === 0) return;
@@ -2425,8 +2484,8 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
             </div>
             <div className="email-reader-actions">
               <div className="email-reader-reply">
-                <button type="button" onClick={() => void replyToSelectedEmail()} disabled={actionLoading || opening}>Reply</button>
-                <button type="button" onClick={() => void replyAllToSelectedEmail()} disabled={actionLoading || opening}>Reply All</button>
+                <button type="button" onClick={() => void replyToSelectedEmail()} disabled={actionLoading || heldUp}>Reply</button>
+                <button type="button" onClick={() => void replyAllToSelectedEmail()} disabled={actionLoading || heldUp}>Reply All</button>
                 <button type="button" onClick={() => void forwardSelectedEmail()} disabled={actionLoading || nothingToPassOn}>Forward</button>
                 {calendarOrigin && mayMeet(selected) ? <button type="button" onClick={replyWithMeeting}>Reply with meeting</button> : null}
               </div>
@@ -2791,8 +2850,17 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                     );
                   }
                 })() : null}
-                {bodyRetry ? (
-                  <button type="button" className="btn-ghost" onClick={() => setSelected((current) => current && { ...current, body: undefined })}>
+                {signatureSlow && !bodyRetry ? (
+                  <p className="contacts-muted">The signature couldn&apos;t be checked. {STORAGE_SLOW}</p>
+                ) : null}
+                {bodyRetry || payloadSlow === "stopped" || signatureSlow ? (
+                  <button type="button" onClick={() => {
+                    slowSince.current = 0;
+                    setPayloadSlow("");
+                    setSignatureSlow(false);
+                    setAskedAgain((n) => n + 1);
+                    setSelected((current) => current && { ...current, body: undefined });
+                  }}>
                     Try again
                   </button>
                 ) : null}

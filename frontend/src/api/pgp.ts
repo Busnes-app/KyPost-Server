@@ -418,9 +418,9 @@ export type PGPMessagePayload = {
 };
 
 /** Fetches one message's ciphertext for local decryption. */
-export function getPGPMessagePayload(mailbox: string, messageId: string | number): Promise<PGPMessagePayload> {
+export function getPGPMessagePayload(mailbox: string, messageId: string | number, signal?: AbortSignal): Promise<PGPMessagePayload> {
   const params = new URLSearchParams({ mailbox, messageId: String(messageId) });
-  return getJSON<PGPMessagePayload>(`/api/mail/pgp-payload?${params.toString()}`).then(async payload =>
+  return getJSON<PGPMessagePayload>(`/api/mail/pgp-payload?${params.toString()}`, undefined, signal).then(async payload =>
     // The server parses the From mailbox. Never let a display-name address
     // select a different contact. An unavailable book cannot verify a signer.
     privateContacts() ? { ...payload, signerKeys: await localSigners(payload.resolvedSender ?? "").catch(() => []) } : payload);
