@@ -214,12 +214,15 @@ func (s *Store) AbandonOutbound(ctx context.Context, id string, start OutboundSt
 	}
 	claim = "ended-r0" + claim[startTail:]
 	return s.returnTx(ctx, nil, func(tx returnTx) (*pendingBody, error) {
-		unsent, mine, err := tx.abandon(id, start.tail, claim, now.Add(-unconfirmedLimit).Unix())
+		unsent, unfiled, mine, err := tx.abandon(id, start.tail, claim, now.Add(-unconfirmedLimit).Unix())
 		if err != nil {
 			return nil, err
 		}
 		if !mine {
 			return nil, errNothingToReturn
+		}
+		if !unsent && !unfiled {
+			return nil, nil // it was sent and is in Sent: nothing to tell
 		}
 		raw := notice(unsent)
 		_, err = tx.insert("INBOX", raw, raw, nil, hashIncoming(raw), false, false, noticeLabels(0))
@@ -231,6 +234,10 @@ func (s *Store) AbandonOutbound(ctx context.Context, id string, start OutboundSt
 // finishing pass would look at. An attempt that may be under way keeps its claim.
 const abandonSet = "state=CASE WHEN state='accepted' THEN state ELSE 'failed' END,attempts=CASE WHEN attempts=0 THEN 1 ELSE attempts END"
 
+// owedWhere is a delivery d of job o that a start holds and that nobody has ended since: an older
+// version ends a job without looking at the note, and leaves it.
+const owedWhere = "(d.claim LIKE " + startMarks + " AND (d.state='retryable' OR d.state='accepted' AND o.sent_reserved=1) OR d.claim LIKE '" + finishMark + "%' AND (" + unfinishedWhere + "))"
+
 // startStates are the states of a delivery that a start holds; abandonStates what it can end, with
 // attempts from before the parameter.
 const (
@@ -238,12 +245,12 @@ const (
 	abandonStates = "(state IN ('queued','retryable','uncertain','quarantined','accepted','failed') OR state='submitting' AND next_attempt BETWEEN 1 AND "
 )
 
-func (r returnFile) abandon(id, tail, claim string, claimed int64) (unsent, mine bool, err error) {
-	if err := r.tx.QueryRowContext(r.ctx, "SELECT EXISTS(SELECT 1 FROM outbox_deliveries WHERE job=? AND substr(claim,9)=?),EXISTS(SELECT 1 FROM outbox_deliveries WHERE job=? AND state<>'accepted')", id, tail, id).Scan(&mine, &unsent); err != nil || !mine {
-		return false, false, err
+func (r returnFile) abandon(id, tail, claim string, claimed int64) (unsent, unfiled, mine bool, err error) {
+	if err := r.tx.QueryRowContext(r.ctx, "SELECT EXISTS(SELECT 1 FROM outbox_deliveries d JOIN outbox o ON o.id=d.job WHERE d.job=? AND substr(d.claim,9)=? AND ("+owedWhere+" OR d.claim LIKE "+startMarks+" AND EXISTS(SELECT 1 FROM outbox_feedback f WHERE f.job=d.job AND f.sequence=d.sequence))),EXISTS(SELECT 1 FROM outbox_deliveries WHERE job=? AND state<>'accepted'),EXISTS(SELECT 1 FROM outbox WHERE id=? AND sent_reserved=1)", id, tail, claimed, id, id).Scan(&mine, &unsent, &unfiled); err != nil || !mine {
+		return false, false, false, err
 	}
 	_, err = r.tx.ExecContext(r.ctx, "UPDATE outbox_deliveries SET claim=?,next_attempt=CASE WHEN state='accepted' THEN 0 ELSE ? END,"+abandonSet+" WHERE job=? AND "+abandonStates+"?)", claim, toldFailed, id, claimed)
-	return unsent, mine, err
+	return unsent, unfiled, mine, err
 }
 
 // finishClaim is a claim that notes the n-th stop on a job at the time at.
@@ -256,25 +263,26 @@ func finishClaim(n int, at int64) (string, error) {
 type finishRow struct {
 	sequence int
 	claim    string
+	now      int64 // by the database's clock, which all processes share
 }
 
 // note reads row into start and answers the claim that replaces its own; "" when nobody may
 // start: there is no such row, another process works on the job, or alone is needed.
-func (o *OutboundStart) note(row *finishRow, now time.Time, alone bool) (string, error) {
+func (o *OutboundStart) note(row *finishRow, alone bool) (string, error) {
 	if row == nil {
 		return "", nil
 	}
 	if rest, ok := strings.CutPrefix(row.claim, finishMark); ok && len(row.claim) == 36 {
 		o.Stops = int(rest[0] - '0')
 		at, err := strconv.ParseInt(row.claim[24:], 10, 64)
-		if err == nil && at > 0 && now.Sub(time.Unix(at, 0)).Abs() < startHold {
+		if err == nil && at > 0 && row.now-at < int64(startHold/time.Second) {
 			return "", nil
 		}
 	}
 	if o.Alone = !alone && (o.Size > largeOpen || o.Stops > 0); o.Alone {
 		return "", nil
 	}
-	claim, err := finishClaim(o.Stops+1, now.Unix())
+	claim, err := finishClaim(o.Stops+1, row.now)
 	if err != nil {
 		return "", err
 	}
@@ -296,7 +304,7 @@ func (s *Store) StartFinish(ctx context.Context, id string, now time.Time, alone
 			return nil, err
 		}
 		start.Size = size
-		claim, err := start.note(row, now, alone)
+		claim, err := start.note(row, alone)
 		if err != nil {
 			return nil, err
 		}
@@ -330,7 +338,7 @@ func (s *Store) StopFinish(ctx context.Context, id string, start OutboundStart, 
 func (r returnFile) finishRow(id string, claimed int64) (*finishRow, int64, error) {
 	var row finishRow
 	var size int64
-	err := r.tx.QueryRowContext(r.ctx, "SELECT d.sequence,d.claim,length(o.ciphertext) FROM outbox o JOIN outbox_deliveries d ON d.job=o.id WHERE o.id=? AND ("+unfinishedWhere+") ORDER BY d.sequence LIMIT 1", id, claimed).Scan(&row.sequence, &row.claim, &size)
+	err := r.tx.QueryRowContext(r.ctx, "SELECT d.sequence,d.claim,unixepoch(),length(o.ciphertext) FROM outbox o JOIN outbox_deliveries d ON d.job=o.id WHERE o.id=? AND ("+unfinishedWhere+") ORDER BY d.sequence LIMIT 1", id, claimed).Scan(&row.sequence, &row.claim, &row.now, &size)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, 0, nil
 	}

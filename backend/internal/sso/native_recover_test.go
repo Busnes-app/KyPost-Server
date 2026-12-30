@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -256,10 +257,13 @@ func TestRecoverWithoutMemoryWaits(t *testing.T) {
 func (fx crashFixture) dies(times int) {
 	fx.t.Helper()
 	box := openBox(fx.t, fx.stateRoot, fx.aliceBox)
-	for i := range times {
-		start, err := box.StartFinish(fx.t.Context(), fx.id, time.Now().Add(time.Duration(i-times)*time.Hour), true)
+	for range times {
+		start, err := box.StartFinish(fx.t.Context(), fx.id, time.Now(), true)
 		if err != nil || len(start.Due) != 1 {
 			fx.t.Fatalf("%+v %v", start, err)
+		}
+		if _, err := fx.db.Exec("UPDATE outbox_deliveries SET claim=substr(claim,1,24)||substr(CAST(1000000000000+unixepoch()-3600 AS text),2) WHERE job=?", fx.id); err != nil {
+			fx.t.Fatal(err)
 		}
 	}
 }
@@ -300,6 +304,70 @@ func TestFinishAfterStops(t *testing.T) {
 				t.Fatalf("%d drafts, want %d", len(got), drafts)
 			}
 		})
+	}
+}
+
+// Ending a message unread needs no memory and no turn, so it doesn't wait for them.
+func TestAbandonWithoutMemory(t *testing.T) {
+	for _, finishing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("finishing %v", finishing), func(t *testing.T) {
+			fx := newCrashFixture(t, 2<<20, crashSent)
+			run := func() error { return fx.sender.Recover(t.Context(), fx.alice.ID, fx.id) }
+			if finishing {
+				fx.ends()
+				fx.dies(stopsToReturn)
+				run = fx.finish
+			} else {
+				for range stopsToAbandon {
+					fx.crash()
+				}
+			}
+			defer mailbox.SendBusyForTest()()
+			leave, err := largeRecovery(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer leave()
+			for range 2 {
+				if err := run(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := folderTexts(t, fx.sender, fx.alice.ID, "INBOX"); len(got) != 1 || !strings.Contains(got[0], fx.id) {
+				t.Fatalf("%d notices: %s", len(got), strings.Join(got, "\n---\n"))
+			}
+		})
+	}
+}
+
+// The finishing pass notes a message only while it works on it, so a stop doesn't count for the others.
+func TestFinishNotesOneAtATime(t *testing.T) {
+	fx := newCrashFixture(t, 0, crashSent)
+	fx.ends()
+	for range aFew - 1 {
+		id := queueSend(t, fx.sender, fx.alice, mailbox.OutboundJob{From: "alice@example.test", NativeSendEpoch: fx.alice.NativeSendEpoch, PGPRevision: fx.alice.PGPRevision,
+			Sent: crashSent, Deliveries: []mailbox.OutboundDelivery{{Recipients: []string{"bob@example.test"}, Raw: crashSent}}})
+		if err := fx.sender.Quarantine(t.Context(), fx.alice.ID, id, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	most := 0
+	fx.sender.Now = func() time.Time {
+		var noted int
+		if err := fx.db.QueryRow("SELECT count(*) FROM outbox_deliveries WHERE claim LIKE 'final-f%' AND substr(claim,25)<>'000000000000'").Scan(&noted); err != nil {
+			t.Error(err)
+		}
+		most = max(most, noted)
+		return time.Now()
+	}
+	if err := fx.finish(); err != nil {
+		t.Fatal(err)
+	}
+	if most != 1 {
+		t.Fatalf("%d messages noted at once, want 1", most)
+	}
+	if got := folderTexts(t, fx.sender, fx.alice.ID, "Drafts"); len(got) != aFew {
+		t.Fatalf("%d drafts", len(got))
 	}
 }
 

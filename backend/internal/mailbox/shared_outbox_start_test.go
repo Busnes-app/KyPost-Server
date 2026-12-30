@@ -24,6 +24,10 @@ type startBox struct {
 	rows func(job string) []string
 	// lapse makes everything of job due, as time does.
 	lapse func(job string)
+	// noted moves the time in job's finishing notes, by the database's clock.
+	noted func(job string, by time.Duration)
+	// ends has an older version end job: it returns it to its sender and leaves the claims.
+	ends func(job string)
 }
 
 func eachStartBox(t *testing.T, test func(t *testing.T, b startBox)) {
@@ -66,6 +70,20 @@ func eachStartBox(t *testing.T, test func(t *testing.T, b startBox)) {
 				t.Fatal(err)
 			}
 		}
+		b.noted = func(job string, by time.Duration) {
+			t.Helper()
+			// 1000000000000 keeps the leading zeros on both databases.
+			if err := b.ExecForTest("UPDATE outbox_deliveries SET claim=substr(claim,1,24)||substr(CAST(1000000000000+unixepoch()+? AS text),2) WHERE job=? AND claim LIKE 'final-f%'", int64(by/time.Second), job); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b.ends = func(job string) {
+			t.Helper()
+			if err := errors.Join(b.ExecForTest("UPDATE outbox_deliveries SET state='failed',next_attempt=1 WHERE job=? AND state<>'accepted'", job),
+				b.ExecForTest("UPDATE outbox SET sent_reserved=0 WHERE id=?", job)); err != nil {
+				t.Fatal(err)
+			}
+		}
 		test(t, b)
 	})
 	t.Run("shared", func(t *testing.T) {
@@ -94,6 +112,22 @@ func eachStartBox(t *testing.T, test func(t *testing.T, b startBox)) {
 			t.Helper()
 			if _, err := e.Super.Exec(context.Background(), "UPDATE kypost_mail.outbox_deliveries SET next_attempt = 0 WHERE job = $1", job); err != nil {
 				t.Fatal(err)
+			}
+		}
+		b.noted = func(job string, by time.Duration) {
+			t.Helper()
+			if _, err := e.Super.Exec(context.Background(), `UPDATE kypost_mail.outbox_deliveries SET claim = left(claim, 24) || lpad((extract(epoch FROM now())::bigint + $2)::text, 12, '0')
+ WHERE job = $1 AND claim LIKE 'final-f%'`, job, int64(by/time.Second)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b.ends = func(job string) {
+			t.Helper()
+			for _, query := range []string{"UPDATE kypost_mail.outbox_deliveries SET state = 'failed', next_attempt = 1 WHERE job = $1 AND state <> 'accepted'",
+				"UPDATE kypost_mail.outbox SET sent_reserved = 0 WHERE id = $1"} {
+				if _, err := e.Super.Exec(context.Background(), query, job); err != nil {
+					t.Fatal(err)
+				}
 			}
 		}
 		test(t, b)
@@ -353,10 +387,16 @@ func TestFinishStartAndStop(t *testing.T) {
 		if none := start(true); len(none.Due) != 0 || none.Alone {
 			t.Fatalf("two at once: %+v", none)
 		}
+		// Another server's clock doesn't end a note early.
+		for _, ahead := range []time.Duration{-time.Hour, time.Hour} {
+			if none, err := b.StartFinish(t.Context(), id, now.Add(ahead), true); err != nil || len(none.Due) != 0 {
+				t.Fatalf("a clock off by %v: %+v %v", ahead, none, err)
+			}
+		}
 		stop(first, false)
 
 		for stops := range 12 {
-			now = now.Add(time.Hour)
+			b.noted(id, -time.Hour)
 			if again := start(false); again.Alone != (stops > 0) || again.Stops != min(stops, 9) {
 				t.Fatalf("after %d stops: %+v", stops, again)
 			} else if stops > 0 {
@@ -371,7 +411,11 @@ func TestFinishStartAndStop(t *testing.T) {
 		if _, _, _, err := b.ReadOutbound(t.Context(), mailbox.OutboxMaster, id); err != nil {
 			t.Fatal(err)
 		}
-		now = now.Add(time.Hour)
+		b.noted(id, time.Hour)
+		if none := start(true); len(none.Due) != 0 {
+			t.Fatalf("noted ahead of the clock: %+v", none)
+		}
+		b.noted(id, -time.Hour)
 		last := start(true)
 		stop(first, true) // of long ago
 		stop(last, false)
@@ -384,6 +428,50 @@ func TestFinishStartAndStop(t *testing.T) {
 			t.Fatalf("survived: %+v", again)
 		}
 	})
+}
+
+// A job that an older version ended after the note isn't ended again, nor told about again.
+func TestAbandonEndedMeanwhile(t *testing.T) {
+	for _, finishing := range []bool{true, false} {
+		for _, ended := range []bool{true, false} {
+			t.Run(fmt.Sprintf("finishing %v ended %v", finishing, ended), func(t *testing.T) {
+				eachStartBox(t, func(t *testing.T, b startBox) {
+					id := mailbox.OutboxTestID
+					b.three(t)
+					var start mailbox.OutboundStart
+					if finishing {
+						if err := b.QuarantineOutbound(t.Context(), id, 2); err != nil {
+							t.Fatal(err)
+						}
+						var err error
+						if start, err = b.StartFinish(t.Context(), id, time.Now(), true); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						start = b.start(t, true)
+					}
+					if len(start.Due) == 0 {
+						t.Fatalf("%+v", start)
+					}
+					notices := 1
+					if ended {
+						b.ends(id)
+						notices = 0
+					}
+					rows := b.rows(id)
+					if err := b.AbandonOutbound(t.Context(), id, start, time.Now(), func(bool) []byte { return msg("ended", "body") }); err != nil {
+						t.Fatal(err)
+					}
+					if list, err := b.List(t.Context(), "INBOX", 0, 10); err != nil || len(list) != notices {
+						t.Fatalf("%d notices, want %d: %v", len(list), notices, err)
+					}
+					if ended {
+						b.want(t, "ended before", rows...)
+					}
+				})
+			})
+		}
+	}
 }
 
 // If nothing that is left can be read, an ended delivery and an attempt nobody ended end with it;

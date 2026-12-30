@@ -57,7 +57,7 @@ type returnTx interface {
 	insert(folder string, raw, stored []byte, pending *pendingBody, digest string, sealed, draft bool, labels string) (message int64, err error)
 	compact(id string) error
 	used() (int64, error)
-	abandon(id, tail, claim string, claimed int64) (unsent, mine bool, err error)
+	abandon(id, tail, claim string, claimed int64) (unsent, unfiled, mine bool, err error)
 	finishRow(id string, claimed int64) (*finishRow, int64, error)
 	reclaim(id, from, to string) error
 }
@@ -152,9 +152,9 @@ func (s *Store) returnOutbound(ctx context.Context, master []byte, id string, re
 // UnsentList writes the one message about several jobs; r[i] belongs to jobs[i].
 type UnsentList func(jobs []OutboundJob, r []Returned) []byte
 
-// maxListed and maxListedBytes bound what one TellUnsent ends and seals again.
+// MaxListed and maxListedBytes bound what one TellUnsent ends and seals again.
 const (
-	maxListed      = 50
+	MaxListed      = 50
 	maxListedBytes = 64 << 20
 )
 
@@ -187,7 +187,7 @@ func (s *Store) tellUnsent(ctx context.Context, master []byte, ids []string, now
 			if job.unwritten() || job.Told > 0 || !leaves && len(ending) == 0 {
 				continue
 			}
-			if size += len(job.Sent); len(jobs) == maxListed || len(jobs) > 0 && size > maxListedBytes {
+			if size += len(job.Sent); len(jobs) == MaxListed || len(jobs) > 0 && size > maxListedBytes {
 				more = true
 				break
 			}

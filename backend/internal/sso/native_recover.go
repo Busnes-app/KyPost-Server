@@ -42,6 +42,19 @@ func largeRecovery(ctx context.Context) (done func(), err error) {
 	}
 }
 
+// aloneWithRoom waits for the turn and the memory of a job of this stored size. A job that ends
+// unread needs neither.
+func aloneWithRoom(ctx context.Context, size int64) (leave func(), err error) {
+	if leave, err = largeRecovery(ctx); err != nil {
+		return nil, err
+	}
+	if err = mailbox.SendingRoom(ctx, size); err != nil {
+		leave()
+		return nil, err
+	}
+	return leave, nil
+}
+
 // Recover attempts only due, definitely unsent work. A primary must be accepted
 // before follow-ons; ambiguous/crashed attempts never authorize an automatic retry.
 // imapadapter.ErrOpenBusy says that the message waits for its turn or for memory; it is still due.
@@ -54,15 +67,15 @@ func (s NativeOutbound) Recover(ctx context.Context, mailboxID, id string) error
 	}
 	defer box.Close()
 	start, err := box.StartOutbound(ctx, id, false)
+	unread := false
 	if err == nil && start.Alone {
-		leave, busy := largeRecovery(ctx)
-		if busy != nil {
-			return busy
-		}
-		defer leave()
 		// Before the note: a server that stops while the message waits says nothing about it.
-		if err := mailbox.SendingRoom(ctx, start.Size); err != nil {
-			return err
+		if unread = start.Stops >= stopsToAbandon; !unread {
+			leave, busy := aloneWithRoom(ctx, start.Size)
+			if busy != nil {
+				return busy
+			}
+			defer leave()
 		}
 		start, err = box.StartOutbound(ctx, id, true)
 	}
@@ -76,6 +89,9 @@ func (s NativeOutbound) Recover(ctx context.Context, mailboxID, id string) error
 	}
 	if start.Stops >= stopsToAbandon {
 		return s.abandon(ctx, box, mailboxID, id, start)
+	}
+	if unread {
+		return imapadapter.ErrOpenBusy // somebody got through it meanwhile: next time with memory
 	}
 	return s.recoverStarted(mailbox.InStart(ctx, start), mailboxID, id, recovery{start, stop})
 }

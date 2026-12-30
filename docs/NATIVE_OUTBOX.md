@@ -215,8 +215,8 @@ worked on the message, and it counts:
   sender finds it in Drafts with a notice in the Inbox, as [below](#messages-that-nobody-confirms). If
   somebody has it already, the notice names only the others.
 - If the server stops twice more while it does that (`stopsToAbandon`), the message is left where it
-  is and never read again, and a notice that needs none of it tells the sender. Its content stays in
-  the outbox and in the mailbox's quota.
+  is and never read again, and a notice that needs none of it tells the sender. This waits for neither
+  memory nor the turn of a large message. The content stays in the outbox and in the mailbox's quota.
 
 If the database can't record an attempt's outcome, the process keeps the outcome in memory and
 records it once the database answers, for up to a day; nothing is sent again meanwhile. A killed
@@ -275,6 +275,12 @@ Once an hour the recovery loop ends what no attempt will end, and tells the send
   [the recovery loop does](#delivery-and-sent-states). After the third stop (`stopsToReturn`) the message is left
   where it is and never read again, with a notice to the sender. An attempt that may still be under
   way at that time ends in the same way, 24 hours after it began.
+- Small messages are noted one by one, each when its own work begins. Only when more than three
+  (`aFew`) are told in one notice, which reads them together, are they noted together, at most 50 at a
+  time (`MaxListed`), and only while that notice is written.
+- The age of a note is measured with the database's clock, so servers whose clocks differ agree on it.
+- A message that somebody else ended meanwhile, for example a server with an older version, isn't
+  told a second time.
 - One mailbox gets five minutes of a pass; what is left waits for the next one.
 - Automatic replies and system mail end without a word. Mail with an end of its own (`ExpiresAt`,
   KyCalendar) keeps it.

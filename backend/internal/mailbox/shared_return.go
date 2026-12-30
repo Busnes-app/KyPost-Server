@@ -79,23 +79,26 @@ func (s *Store) unfinishedShared(ctx context.Context, now, claimed int64) (ids [
 	return ids, err
 }
 
-func (r returnShared) abandon(id, tail, claim string, claimed int64) (unsent, mine bool, err error) {
-	if err := r.tx.QueryRow(r.ctx, `SELECT EXISTS (SELECT 1 FROM kypost_mail.outbox_deliveries WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND substr(claim, 9) = $4),
- EXISTS (SELECT 1 FROM kypost_mail.outbox_deliveries WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND state <> 'accepted')`, r.s.org(), r.s.mbx(), id, tail).Scan(&mine, &unsent); err != nil || !mine {
-		return false, false, err
+func (r returnShared) abandon(id, tail, claim string, claimed int64) (unsent, unfiled, mine bool, err error) {
+	if err := r.tx.QueryRow(r.ctx, `SELECT EXISTS (SELECT 1 FROM kypost_mail.outbox_deliveries AS d JOIN kypost_mail.outbox AS o ON o.org_id = d.org_id AND o.mailbox_id = d.mailbox_id AND o.id = d.job
+  WHERE d.org_id = $1 AND d.mailbox_id = $2 AND d.job = $3 AND substr(d.claim, 9) = $4 AND (`+strings.Replace(owedWhere, "?", "$5", 1)+` OR d.claim LIKE `+startMarks+` AND EXISTS (
+   SELECT 1 FROM kypost_mail.outbox_feedback AS f WHERE f.org_id = $1 AND f.mailbox_id = $2 AND f.job = $3 AND f.sequence = d.sequence))),
+ EXISTS (SELECT 1 FROM kypost_mail.outbox_deliveries WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND state <> 'accepted'),
+ EXISTS (SELECT 1 FROM kypost_mail.outbox WHERE org_id = $1 AND mailbox_id = $2 AND id = $3 AND sent_reserved = 1)`, r.s.org(), r.s.mbx(), id, tail, claimed).Scan(&mine, &unsent, &unfiled); err != nil || !mine {
+		return false, false, false, err
 	}
 	_, err = r.tx.Exec(r.ctx, `UPDATE kypost_mail.outbox_deliveries SET claim = $4, next_attempt = CASE WHEN state = 'accepted' THEN 0 ELSE $5 END, `+abandonSet+`
  WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND `+abandonStates+`$6)`, r.s.org(), r.s.mbx(), id, claim, toldFailed, claimed)
-	return unsent, mine, err
+	return unsent, unfiled, mine, err
 }
 
 func (r returnShared) finishRow(id string, claimed int64) (*finishRow, int64, error) {
 	var row finishRow
 	var size int64
-	err := r.tx.QueryRow(r.ctx, `SELECT d.sequence, d.claim, octet_length(o.ciphertext)
+	err := r.tx.QueryRow(r.ctx, `SELECT d.sequence, d.claim, `+sharedNow+`, octet_length(o.ciphertext)
  FROM kypost_mail.outbox AS o JOIN kypost_mail.outbox_deliveries AS d ON d.org_id = o.org_id AND d.mailbox_id = o.mailbox_id AND d.job = o.id
  WHERE o.org_id = $1 AND o.mailbox_id = $2 AND o.id = $3 AND (`+strings.Replace(unfinishedWhere, "?", "$4", 1)+`)
- ORDER BY d.sequence LIMIT 1`, r.s.org(), r.s.mbx(), id, claimed).Scan(&row.sequence, &row.claim, &size)
+ ORDER BY d.sequence LIMIT 1`, r.s.org(), r.s.mbx(), id, claimed).Scan(&row.sequence, &row.claim, &row.now, &size)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, 0, nil
 	}

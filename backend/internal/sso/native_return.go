@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/brand"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
@@ -200,40 +201,22 @@ func (s NativeOutbound) Finish(ctx context.Context, mailboxID string) error {
 		return err
 	}
 	// Large messages, and those the server stopped on, come last, one at a time.
-	var few, alone []string
-	started := map[string]mailbox.OutboundStart{}
-	survived := map[string]bool{}
-	defer func() {
-		for id, start := range started {
-			s.stopFinish(mailboxID, id, start, survived[id])
-		}
-	}()
-	for _, id := range ids {
-		start, err := box.StartFinish(ctx, id, s.now(), false)
-		started[id] = start // even after an error the note may be stored
-		if err != nil {
-			return err
-		}
-		if start.Alone {
-			alone = append(alone, id)
-		} else if len(start.Due) > 0 {
-			few = append(few, id)
-		}
-	}
-	for more := len(few) > aFew; more; {
-		if more, err = box.TellUnsent(ctx, key, few, s.now(), func(jobs []mailbox.OutboundJob, r []mailbox.Returned) []byte {
-			return returnList(jobs, r, s.now())
-		}); err != nil {
+	list := false
+	for group := range slices.Chunk(ids, mailbox.MaxListed) {
+		if list, err = s.tellFinished(ctx, box, key, mailboxID, group, list); err != nil {
 			return err
 		}
 	}
+	var alone []string
 	var failed error
-	for _, id := range few {
+	for _, id := range ids {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return errors.Join(failed, ctx.Err())
 		}
-		err := s.returnJob(ctx, box, key, id, nil)
-		survived[id] = err == nil
+		large, err := s.finishSmall(ctx, box, key, mailboxID, id)
+		if large {
+			alone = append(alone, id)
+		}
 		failed = errors.Join(failed, err)
 	}
 	for _, id := range alone {
@@ -245,26 +228,77 @@ func (s NativeOutbound) Finish(ctx context.Context, mailboxID string) error {
 	return failed
 }
 
+// tellFinished tells the sender about the small messages of ids with one notice, if they are more
+// than aFew, or if list says that such a notice came before. Only these are noted as started: they
+// are read together.
+func (s NativeOutbound) tellFinished(ctx context.Context, box *mailbox.Store, key []byte, mailboxID string, ids []string, list bool) (bool, error) {
+	if !list && len(ids) <= aFew {
+		return false, nil
+	}
+	var small []string
+	started := map[string]mailbox.OutboundStart{}
+	read := false
+	defer func() {
+		for id, start := range started {
+			s.stopFinish(mailboxID, id, start, read)
+		}
+	}()
+	for _, id := range ids {
+		start, err := box.StartFinish(ctx, id, s.now(), false)
+		started[id] = start // even after an error the note may be stored
+		if err != nil {
+			return list, err
+		}
+		if len(start.Due) > 0 {
+			small = append(small, id)
+		}
+	}
+	list = list || len(small) > aFew
+	for more := list && len(small) > 0; more; {
+		var err error
+		if more, err = box.TellUnsent(ctx, key, small, s.now(), func(jobs []mailbox.OutboundJob, r []mailbox.Returned) []byte {
+			return returnList(jobs, r, s.now())
+		}); err != nil {
+			return list, err
+		}
+	}
+	read = true
+	return list, nil
+}
+
+// finishSmall is Finish for one message. alone says that it is for finishAlone.
+func (s NativeOutbound) finishSmall(ctx context.Context, box *mailbox.Store, key []byte, mailboxID, id string) (alone bool, err error) {
+	start, err := box.StartFinish(ctx, id, s.now(), false)
+	survived := false
+	defer func() { s.stopFinish(mailboxID, id, start, survived) }()
+	if err != nil || len(start.Due) == 0 {
+		return start.Alone, err
+	}
+	err = s.returnJob(ctx, box, key, id, nil)
+	survived = err == nil
+	return false, err
+}
+
 // finishAlone is Finish for a message that is large or that the server stopped on: it waits for
 // its turn and its memory first, like Recover, and after stopsToReturn stops it ends unread.
 func (s NativeOutbound) finishAlone(ctx context.Context, box *mailbox.Store, key []byte, mailboxID, id string) error {
 	ctx, done := mailbox.Sending(ctx)
 	defer done()
-	leave, err := largeRecovery(ctx)
-	if err != nil {
-		return err
-	}
-	defer leave()
 	start, err := box.StartFinish(ctx, id, s.now(), false)
-	if err != nil || !start.Alone {
-		return err // another process works on it; a note of ours ends below
-	}
-	if err := mailbox.SendingRoom(ctx, start.Size); err != nil {
-		return err
-	}
-	start, err = box.StartFinish(ctx, id, s.now(), true)
 	survived := false
 	defer func() { s.stopFinish(mailboxID, id, start, survived) }()
+	if err != nil || !start.Alone {
+		return err // another process works on it, or did: the next pass looks again
+	}
+	unread := start.Stops >= stopsToReturn
+	if !unread {
+		leave, err := aloneWithRoom(ctx, start.Size)
+		if err != nil {
+			return err
+		}
+		defer leave()
+	}
+	start, err = box.StartFinish(ctx, id, s.now(), true)
 	if err != nil || len(start.Due) == 0 {
 		return err
 	}
@@ -273,6 +307,9 @@ func (s NativeOutbound) finishAlone(ctx context.Context, box *mailbox.Store, key
 	}
 	if start.Stops >= stopsToReturn {
 		return s.abandon(ctx, box, mailboxID, id, start)
+	}
+	if unread {
+		return imapadapter.ErrOpenBusy // somebody got through it meanwhile: next time with memory
 	}
 	err = s.returnJob(ctx, box, key, id, nil)
 	survived = err == nil
