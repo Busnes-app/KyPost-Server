@@ -40,7 +40,7 @@ func (s *Server) handlePGPPayload(w http.ResponseWriter, r *http.Request) {
 
 	u, err := s.users.Get(ac.UserID)
 	if err != nil {
-		http.Error(w, "user unavailable", http.StatusInternalServerError)
+		http.Error(w, "user unavailable", failed(w, err))
 		return
 	}
 	// The protection gate is applied further down, once this UID's shape is

@@ -742,6 +742,17 @@ inside the container. On systems without systemd, schedule
 
 ## Troubleshooting
 
+### A request answered 500
+
+Every such answer leaves one log line, `a request failed`, with the route's pattern
+(`route`), the time taken (`duration_ms`) and the kind of error (`error_kind`): `pool_wait`
+(no free database connection), `document_busy` (other writers were faster at every try),
+`lock_wait`, `database_<SQLSTATE>`, `deadline`, `transaction_ended`, `connection_ended`,
+`missing`, `network` and some more, or the error's type in the program. `unstated` means
+that the route gave no reason; often a line just before has it. The line never has the
+error's text, an address, a person or an object's name. A request whose caller left is
+not logged.
+
 ### Ollama or model issues
 
 - Check the logs with `docker compose logs -f kypost-server`.

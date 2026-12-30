@@ -48,7 +48,7 @@ func (s *Server) handleContactsExport(w http.ResponseWriter, r *http.Request) {
 
 	list, err := store.List()
 	if err != nil {
-		http.Error(w, "failed to read contacts", http.StatusInternalServerError)
+		http.Error(w, "failed to read contacts", failed(w, err))
 		return
 	}
 

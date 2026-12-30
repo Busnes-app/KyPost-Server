@@ -54,7 +54,7 @@ func (s *Server) withAdminStepUp(next http.HandlerFunc) http.HandlerFunc {
 func (s *Server) handleUsersList(w http.ResponseWriter, r *http.Request) {
 	all, err := s.users.List()
 	if err != nil {
-		http.Error(w, "failed to list users", http.StatusInternalServerError)
+		http.Error(w, "failed to list users", failed(w, err))
 		return
 	}
 	out := make([]users.Public, 0, len(all))

@@ -17,7 +17,7 @@ All code under `backend/internal/mailcache/`. Consumed by both `api/`
 
 ## Local Contracts
 
-- Storage is selected through `vol.OpenDocument` at construction. File mode retains the file behavior below; table mode reloads the row and CAS-retries the complete mutation. Keep new writers on that seam, including key-generation and privacy updates. Shared contracts: [../vol/AGENTS.md](../vol/AGENTS.md).
+- Storage is selected through `vol.OpenDocument` at construction. File mode retains the file behavior below; table mode reloads the row and CAS-retries the complete mutation. Keep new writers on that seam, including key-generation and privacy updates. `Sync` waits a short random time between its tries, holding neither `s.mu` nor a connection; lost at every try it is `vol.ErrBusy`, which `GET /api/inbox` answers with 503 and `Retry-After`. Shared contracts: [../vol/AGENTS.md](../vol/AGENTS.md).
 
 - `sourceIdentity` survives every cache write. API/daemon preflight and bind before consuming mail IDs; a different native namespace or mode is refused. Legacy windows cannot adopt native sources. This cache is not migration authority: state admission must also succeed. Native HTTP ignores unscoped cursors and returns fresh full snapshots until durable scoped deltas are qualified.
 

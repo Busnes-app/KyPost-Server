@@ -496,7 +496,7 @@ func (s *Server) pairingSubscriber(w http.ResponseWriter, userID string) (*state
 	}
 	subscriberID, err := store.GetOrCreateSubscriberID()
 	if err != nil {
-		http.Error(w, "failed to load subscriber id", http.StatusInternalServerError)
+		http.Error(w, "failed to load subscriber id", failed(w, err))
 		return nil, "", false
 	}
 	// Keep the unauthenticated register endpoint's subscriber -> user index
@@ -1082,7 +1082,7 @@ func (s *Server) handleNotificationNativeDevices(w http.ResponseWriter, r *http.
 		}
 		existingDev, foundDev, derr := store.GetNativeDevice(deviceID)
 		if derr != nil {
-			http.Error(w, "failed to remove native device", http.StatusInternalServerError)
+			http.Error(w, "failed to remove native device", failed(w, derr))
 			return
 		}
 		if foundDev && ownerID == "" && existingDev.UserID != "" {
@@ -1100,7 +1100,7 @@ func (s *Server) handleNotificationNativeDevices(w http.ResponseWriter, r *http.
 		existingDev.DeviceID = deviceID
 		removed, err := s.removeRevokedNativeDevice(r.Context(), store, existingDev)
 		if err != nil {
-			http.Error(w, "failed to remove native device", http.StatusInternalServerError)
+			http.Error(w, "failed to remove native device", failed(w, err))
 			return
 		}
 		// Only when this user actually owned it. The eviction used to be
@@ -1114,7 +1114,7 @@ func (s *Server) handleNotificationNativeDevices(w http.ResponseWriter, r *http.
 		}
 		if ownerID != "" {
 			if err := s.revokeNativeSetupSessionsForDevices(r.Context(), ownerID, deviceID); err != nil {
-				http.Error(w, "failed to remove native device", http.StatusInternalServerError)
+				http.Error(w, "failed to remove native device", failed(w, err))
 				return
 			}
 		}

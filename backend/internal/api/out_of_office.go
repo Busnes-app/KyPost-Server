@@ -215,7 +215,7 @@ func (s *Server) handleOutOfOffice(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		o, err := s.loadOutOfOffice(ac.UserID)
 		if err != nil {
-			http.Error(w, "failed to read out-of-office settings", http.StatusInternalServerError)
+			http.Error(w, "failed to read out-of-office settings", failed(w, err))
 			return
 		}
 		writeJSON(w, http.StatusOK, s.oooView(ac.UserID, o))
@@ -248,7 +248,7 @@ func (s *Server) handleOutOfOffice(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	case err != nil:
-		http.Error(w, "failed to save out-of-office settings", http.StatusInternalServerError)
+		http.Error(w, "failed to save out-of-office settings", failed(w, err))
 		return
 	}
 	s.logger.Info("out-of-office settings saved", "user_id", ac.UserID)

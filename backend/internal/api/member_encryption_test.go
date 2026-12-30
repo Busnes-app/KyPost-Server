@@ -30,6 +30,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso/ssotest"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
 	"github.com/Busnes-app/kypost-server/backend/internal/vol"
@@ -238,6 +239,64 @@ func TestMembersGetEncryptedMailOnly(t *testing.T) {
 	job := fx.queued(fx.sendPGP(clientEncryptedSendRequest{Deliveries: []clientEncryptedDelivery{to(b, strings.Replace(sealed, "To: "+b, "To: Team Lunch <"+b+">", 1))}}), before)
 	if job == nil || strings.Contains(string(job.Deliveries[0].Raw), "Team Lunch") {
 		t.Errorf("a name in To: %+v", job)
+	}
+}
+
+// One check reads each thing once for a recipient, and the check just before a message is
+// stored reads all of it again: whatever ended in between stops the send.
+func TestLastSendCheckReadsAgain(t *testing.T) {
+	type fixture struct {
+		*ruleFixture
+		mine   *state.Store
+		sender state.NativeDevice
+	}
+	phone := func(fx *ruleFixture, m orgMember) (*state.Store, state.NativeDevice) {
+		store, now := must1(fx.srv.userStore(m.ID)), time.Now().UTC()
+		end := now.Add(time.Hour).Unix()
+		d := state.NativeDevice{DeviceID: "phone-" + newID(fx.orgFixture), Platform: "android", PushToken: "push-" + m.ID, SecretHash: "hash", UserID: m.ID,
+			SSOSubject: m.SSOSub, SSOIssuedAt: now.Unix(), ExpiresAt: end, HardExpiresAt: end}
+		check(fx.orgFixture, store.UpsertNativeDevice(d))
+		return store, d
+	}
+	const recipient = `"code":"encryption_required"`
+	for name, tt := range map[string]struct {
+		between func(fixture)
+		refusal string
+	}{
+		"nothing":                 {func(fixture) {}, ""},
+		"the recipient's v6 key":  {func(fx fixture) { phone(fx.ruleFixture, fx.b) }, recipient},
+		"the recipient's account": {func(fx fixture) { must1(fx.srv.users.Deactivate(fx.b.ID)) }, recipient},
+		"the sender's phone":      {func(fx fixture) { must1(fx.mine.RemoveNativeDevice(fx.sender.DeviceID)) }, "Nothing was sent"},
+		"the sender's account":    {func(fx fixture) { must1(fx.srv.users.Deactivate(fx.a.ID)) }, "sender authority changed"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx := fixture{ruleFixture: newRuleFixture(t)}
+			b, bUser := fx.equip(fx.b)
+			fx.mine, fx.sender = phone(fx.ruleFixture, fx.a)
+			body := string(must1(json.Marshal(clientEncryptedSendRequest{Deliveries: []clientEncryptedDelivery{to(b, fx.sealed(b, bUser.PGPPublicKeyV6))}})))
+			var reads []string
+			checks := 0
+			keyReadHook = func(what string) {
+				if reads = append(reads, what); what == "ledger" {
+					if checks++; checks == 2 {
+						tt.between(fx)
+					}
+				}
+			}
+			defer func() { keyReadHook = nil }()
+			u := must1(fx.srv.users.Get(fx.a.ID))
+			req := httptest.NewRequest(http.MethodPost, "/api/mail/send-pgp", strings.NewReader(body))
+			req = req.WithContext(context.WithValue(req.Context(), authContextKey{}, AuthContext{UserID: u.ID, OrgID: u.OrgID, DeviceID: fx.sender.DeviceID, DeviceWitness: state.NativeDeviceWitness(fx.sender), NativeSendEpoch: u.NativeSendEpoch}))
+			w := httptest.NewRecorder()
+			fx.srv.handleMailSendPGP(w, req)
+			stored := len(must1(fx.box.QueuedOutboundFrom(t.Context(), fx.key)))
+			if once := []string{"ledger", "settings", "account", "members", "store"}; name == "nothing" && (w.Code >= 300 || stored != 1 || !slices.Equal(reads, slices.Concat(once, once))) {
+				t.Errorf("%d %s, %d stored, read %v", w.Code, w.Body, stored, reads)
+			}
+			if tt.refusal != "" && (checks != 2 || w.Code < 400 || stored != 0 || !strings.Contains(w.Body.String(), tt.refusal)) {
+				t.Errorf("%d checks: %d %s, %d stored", checks, w.Code, w.Body, stored)
+			}
+		})
 	}
 }
 

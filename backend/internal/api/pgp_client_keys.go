@@ -100,7 +100,7 @@ func (s *Server) handlePGPWrappedKey(w http.ResponseWriter, r *http.Request) {
 	}
 	u, err := s.users.Get(ac.UserID)
 	if err != nil {
-		http.Error(w, "user unavailable", http.StatusInternalServerError)
+		http.Error(w, "user unavailable", failed(w, err))
 		return
 	}
 	if u.PGPFingerprint == "" {
@@ -474,7 +474,7 @@ func (s *Server) handlePGPGetEnvelopeSlot(w http.ResponseWriter, r *http.Request
 	}
 	u, err := s.users.Get(ac.UserID)
 	if err != nil {
-		http.Error(w, "user unavailable", http.StatusInternalServerError)
+		http.Error(w, "user unavailable", failed(w, err))
 		return
 	}
 	slot := r.PathValue("slot")
