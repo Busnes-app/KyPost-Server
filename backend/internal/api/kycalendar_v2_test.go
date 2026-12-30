@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -27,6 +28,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/kycalendar"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
 )
@@ -813,6 +815,136 @@ func TestCalendarOrganisationOnHold(t *testing.T) {
 	if got := fx.ask(before.MessageID); got[0] != "waiting" {
 		t.Error("asked:", got)
 	}
+}
+
+// Before the first payment a grant opens ordinary mail, not calendar mail: nothing is claimed,
+// counted or stored for it. Only the cancellation of an invitation that reached its guest goes.
+func TestCalendarSendUnderAGrant(t *testing.T) {
+	fx := newCalendarFixture(t)
+	mailDB, stateDB := filepath.Join(fx.srv.userStateDir(fx.a.ID), "mailbox", "mailbox.db"), filepath.Join(fx.srv.stateDir, "state.db")
+	stored := func(external string, date int64) {
+		t.Helper()
+		must1(fx.srv.tenancy.Exec(`UPDATE orgs SET external_send = ?, external_send_since = ? WHERE id = ?`, external, date, fx.a.OrgID))
+	}
+	paid := func() { t.Helper(); stored("plan", time.Now().Add(-8*24*time.Hour).Unix()) }
+	granted := func() { t.Helper(); stored("granted", time.Now().Add(time.Hour).Unix()) }
+	bodyOf := func(method, to string) (string, map[string]any) {
+		m := fx.mail(method, to)
+		return m.MessageID, fx.body(m, fx.event(method, fx.from, to, fx.n))
+	}
+	send := func(method, to string) string {
+		t.Helper()
+		id, b := bodyOf(method, to)
+		if status, got := fx.post(b); status != 202 || got != "queued" {
+			t.Fatal(method, to, status, got)
+		}
+		fx.dueNow(fx.row(id).Job)
+		return id
+	}
+	usage := func() string {
+		t.Helper()
+		messages, recipients, err := fx.srv.globalStore.OrgSendUsage(t.Context(), []string{fx.a.ID}, time.Now().Unix())
+		check(fx.orgFixture, err)
+		left := must1(fx.srv.globalStore.CalendarInvitesLeft(t.Context(), fx.a.ID, fx.a.OrgID, time.Now()))
+		return fmt.Sprint(messages, recipients, left, len(must1(fx.box.PendingOutbound(t.Context(), 100))))
+	}
+	refused := func(what, method, to string) {
+		t.Helper()
+		before := usage()
+		id, b := bodyOf(method, to)
+		if status, got := fx.post(b); status != 403 || got != "external_send_blocked" {
+			t.Error(what, status, got)
+		}
+		if after := usage(); after != before || fx.row(id).Job != "" {
+			t.Errorf("%s left something: %s, before %s, claim %q", what, after, before, fx.row(id).Job)
+		}
+	}
+	tags := must1(kycalendar.LoadTags())
+	dir := filepath.Join(fx.srv.stateDir, "receiving")
+	must1(ingress.Open(dir, ingress.ReceivingLimits)).Close()
+	fx.exec(filepath.Join(dir, "ingress.db"), ingress.Kind, `INSERT INTO calendar_invitations(owner,tag,seen) VALUES(?,?,?)`, fx.a.ID, tags.Invitation(fx.a.ID, "event-1", outsider), time.Now().Unix())
+
+	// Two invitations from a paid time: one left, one still waits.
+	const reached, waits = "reached@outside.test", "waits@outside.test"
+	paid()
+	first := send("REQUEST", reached)
+	fx.exec(mailDB, mailbox.Kind, `UPDATE outbox_deliveries SET state='accepted' WHERE job=?`, fx.row(first).Job)
+	waiting := send("REQUEST", waits)
+
+	granted()
+	refused("an invitation", "REQUEST", outsider)
+	refused("a change", "REQUEST", reached)
+	refused("an answer", "REPLY", outsider)
+	refused("a cancellation without an invitation", "CANCEL", outsider)
+	refused("a cancellation of one that hasn't left", "CANCEL", waits)
+	_, _, rec := fx.signed("/api/calendar/recipients", kycalendar.EventRecipients, newID(fx.orgFixture), map[string]any{"sub": fx.sub, "issuer": fx.iss, "org_id": fx.a.OrgID, "recipients": []string{outsider}})
+	if !strings.Contains(rec.Body.String(), `"left":0`) {
+		t.Error("recipients:", rec.Body)
+	}
+
+	// What was stored before stays where it is.
+	attempts := func(id string) (n int) {
+		t.Helper()
+		var db *sql.DB
+		if dbbackend.Postgres() {
+			db = must1(dbbackend.Open(mailDB, dbbackend.Options{Kind: mailbox.Kind}))
+		} else {
+			db = must1(dbbackend.OpenSQLiteFile(mailDB, "_pragma=busy_timeout(5000)"))
+		}
+		defer db.Close()
+		check(fx.orgFixture, db.QueryRowContext(t.Context(), `SELECT attempts FROM outbox_deliveries WHERE job=?`, fx.row(id).Job).Scan(&n))
+		return n
+	}
+	try := func(id string) error {
+		_, err := fx.srv.nativeOutbound().Submit(t.Context(), fx.a.ID, fx.row(id).Job, 0)
+		return err
+	}
+	before := attempts(waiting)
+	if err := try(waiting); !errors.Is(err, sso.ErrNativeOutboundHeld) || attempts(waiting) != before {
+		t.Error("an invitation stored before the grant:", err)
+	}
+
+	for name, end := range map[string]func(){
+		"ended":          func() { stored("granted", time.Now().Add(-time.Second).Unix()) },
+		"without an end": func() { stored("granted", 0) },
+		"unknown state":  func() { stored("later", time.Now().Add(time.Hour).Unix()) },
+		"no state":       func() { stored("none", 0) },
+	} {
+		end()
+		refused(name, "CANCEL", reached)
+		refused(name, "REQUEST", outsider)
+	}
+
+	granted()
+	id, b := bodyOf("CANCEL", reached)
+	recipients := usage()
+	if status, got := fx.post(b); status != 202 || got != "queued" {
+		t.Fatal("the cancellation:", status, got)
+	}
+	fx.dueNow(fx.row(id).Job)
+	job := must1(fx.read(fx.row(id).Job))
+	if job.CalendarKind != state.CalendarCancel || usage()[:strings.LastIndex(usage(), " ")] != recipients[:strings.LastIndex(recipients, " ")] {
+		t.Error("the cancellation:", job.CalendarKind, usage(), "before", recipients)
+	}
+	if err := try(id); errors.Is(err, sso.ErrNativeOutboundHeld) || attempts(id) == 0 {
+		t.Error("the cancellation wasn't tried:", err)
+	}
+	fx.exec(mailDB, mailbox.Kind, `UPDATE outbox_deliveries SET state='accepted' WHERE job=?`, fx.row(id).Job)
+	if got := fx.ask(id); got[0] != "handed_over" {
+		t.Error(got)
+	}
+	freshGuard(fx.srv)
+	if status, got := fx.post(b); status != 200 || got != "duplicate" {
+		t.Error("the cancellation again:", status, got)
+	}
+	refused("a second cancellation", "CANCEL", reached)
+
+	// The first payment brings the ordinary rules at once.
+	stored("ramp", time.Now().Unix())
+	fx.exec(stateDB, state.Kind, `UPDATE calendar_sealed_sends SET busy_since = 0`)
+	send("REQUEST", outsider)
+	send("REQUEST", waits)
+	send("CANCEL", "late@outside.test")
 }
 
 // Whom the organizer types: told for the organisation's own people and others alike, counted as a

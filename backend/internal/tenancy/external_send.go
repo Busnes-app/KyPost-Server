@@ -50,9 +50,16 @@ func (e *ExternalSend) setStored(state string, date int64) {
 
 // ExternalSendError identifies every refused outside recipient. The entire send
 // is refused, so a mixed list is never silently shortened or partly submitted.
-type ExternalSendError struct{ Recipients []string }
+type ExternalSendError struct {
+	Recipients []string
+	// Calendar: ordinary mail may go out, calendar mail may not.
+	Calendar bool
+}
 
-func (*ExternalSendError) Error() string {
+func (e *ExternalSendError) Error() string {
+	if e.Calendar {
+		return "Calendar mail can't be sent outside Krotri yet"
+	}
 	return "Sending outside Krotri unlocks when your subscription starts"
 }
 
@@ -241,6 +248,17 @@ func storeNow(ctx context.Context, db *sql.DB, now time.Time) (time.Time, error)
 // CheckExternal returns the outside recipients and their current ceiling from
 // the same payment snapshot. Existing org admission remains independent.
 func (g *Gate) CheckExternal(ctx context.Context, org string, recipients, localDomains []string, now time.Time) ([]string, config.SendQuota, error) {
+	return g.checkExternal(ctx, org, recipients, localDomains, now, false)
+}
+
+// CheckCalendar is CheckExternal for calendar mail, which a grant doesn't include
+// (ExternalSendError.Calendar). The caller lets the cancellation of an invitation that reached its
+// guest through.
+func (g *Gate) CheckCalendar(ctx context.Context, org string, recipients, localDomains []string, now time.Time) ([]string, config.SendQuota, error) {
+	return g.checkExternal(ctx, org, recipients, localDomains, now, true)
+}
+
+func (g *Gate) checkExternal(ctx context.Context, org string, recipients, localDomains []string, now time.Time, calendar bool) ([]string, config.SendQuota, error) {
 	empty := config.SendQuota{}
 	if g == nil || g.DB == nil {
 		return nil, empty, ErrNotServed
@@ -271,6 +289,9 @@ func (g *Gate) CheckExternal(ctx context.Context, org string, recipients, localD
 	ceiling := o.External.Ceiling(ramp)
 	if !allowed || ceiling.MessagesPerHour <= 0 || ceiling.RecipientsPerDay <= 0 {
 		return external, empty, &ExternalSendError{Recipients: external}
+	}
+	if calendar && o.Granted() {
+		return external, empty, &ExternalSendError{Recipients: external, Calendar: true}
 	}
 	return external, ceiling, nil
 }

@@ -106,7 +106,7 @@ Checks run in this order:
 | 409 | `bad_recipient` | `REQUEST`/`CANCEL`: `from` is not the `ORGANIZER`, or `recipient` is not an `ATTENDEE`. `REPLY`: `from` is not an `ATTENDEE`, or `recipient` is not the `ORGANIZER`. |
 | 409 | `no_invitation` | `REPLY` only: no recorded invitation (KYCALENDAR.md, Provenance). |
 | 503 | `unavailable` | Multi-tenant: the org is not served now (suspended, or its status unknown). |
-| 403 | `external_send_blocked` | Multi-tenant: the org hasn't paid, so it may send only to addresses on Krotri (paid-before-external-send). |
+| 403 | `external_send_blocked` | Multi-tenant: the org hasn't paid, so it may send only to addresses on Krotri (paid-before-external-send). A grant before the first payment doesn't include calendar mail. |
 | 200 | `duplicate` (as `outcome`) | An earlier request with this message ID was handed over: the relay took it, or the outbox holds it and finishes it. Nothing is sent again. |
 | 409 | `not_confirmed` | An earlier request with this message ID may have gone out, and KyPost can't tell. It isn't sent again, and must not be shown as sent. |
 | 429 | `rate_limited` | The user's sending quota; `Retry-After` set. Charged once per message ID. |

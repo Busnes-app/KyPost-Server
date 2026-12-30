@@ -84,6 +84,7 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 	if !ok {
 		return
 	}
+	job.CalendarPart, _ = r.Context().Value(calendarReplySentKey{}).(bool)
 	hasSent := len(sent) > 0
 	ctx, done := mailbox.Sending(r.Context())
 	defer done()

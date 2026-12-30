@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"slices"
 	"strconv"
@@ -214,8 +215,18 @@ func (s *Server) calendarSend(ctx context.Context, eventID string, body []byte) 
 		return "", errUnavailable
 	}
 	recipients := []string{req.Recipient}
-	if _, _, err := s.orgGate().CheckExternal(ctx, u.OrgID, recipients, s.nativeDomains.InternalSendDomains(), now); errors.As(err, new(*tenancy.ExternalSendError)) {
-		return "", refuse(http.StatusForbidden, "external_send_blocked", "")
+	claimID, event := state.KyCalendarClaim(u.ID, req.MessageID), tags.Event(u.OrgID, u.ID, object.UID, req.From, req.Recipient)
+	_, _, err = s.orgGate().CheckCalendar(ctx, u.OrgID, recipients, s.nativeDomains.InternalSendDomains(), now)
+	if refused := new(tenancy.ExternalSendError); errors.As(err, &refused) {
+		if !refused.Calendar || req.Method != "CANCEL" {
+			return "", refuse(http.StatusForbidden, "external_send_blocked", "")
+		}
+		reached, err := s.calendarInviteReached(ctx, state.CalendarSend{SealedSend: state.SealedSend{MessageID: claimID, UserID: u.ID, Mailbox: mailboxID}, Event: event}, now)
+		if err != nil {
+			return "", errUnavailable
+		} else if !reached {
+			return "", refuse(http.StatusForbidden, "external_send_blocked", "")
+		}
 	} else if err != nil {
 		return "", errUnavailable
 	}
@@ -224,8 +235,8 @@ func (s *Server) calendarSend(ctx context.Context, eventID string, body []byte) 
 	if err != nil {
 		return "", errUnavailable
 	}
-	row := state.CalendarSend{SealedSend: state.SealedSend{MessageID: state.KyCalendarClaim(u.ID, req.MessageID), UserID: u.ID, Mailbox: mailboxID, Job: job, ExpiresAt: req.Expires},
-		Event: tags.Event(u.OrgID, u.ID, object.UID, req.From, req.Recipient)}
+	row := state.CalendarSend{SealedSend: state.SealedSend{MessageID: claimID, UserID: u.ID, Mailbox: mailboxID, Job: job, ExpiresAt: req.Expires},
+		Event: event}
 	claim, err := s.globalStore.ClaimCalendarSend(ctx, &row, now)
 	if err != nil {
 		return "", errUnavailable
@@ -269,6 +280,22 @@ func (s *Server) calendarSend(ctx context.Context, eventID string, body []byte) 
 		s.logger.Error("kycalendar sealed claim not released", "event_id", eventID)
 	}
 	return "", f
+}
+
+// calendarInviteReached reports whether the invitation that row cancels reached its guest. Only its
+// cancellation goes out under a grant.
+func (s *Server) calendarInviteReached(ctx context.Context, row state.CalendarSend, now time.Time) (bool, error) {
+	row.Arrival = math.MaxInt64
+	waiting, _, err := s.globalStore.OlderCalendarSends(ctx, row, now)
+	if err != nil {
+		return false, err
+	}
+	for _, r := range waiting { // one may have left since anybody asked
+		if _, _, err := s.calendarEnd(ctx, r); err != nil {
+			return false, err
+		}
+	}
+	return s.globalStore.CalendarInviteReached(ctx, row.MessageID, row.Event, now)
 }
 
 // calendarReplaced ends row, which a newer message replaced before it was stored, once that one is
@@ -584,7 +611,8 @@ func (s *Server) handleCalendarRecipients(w http.ResponseWriter, r *http.Request
 			f.retryAfter = max(1, int(wait.Seconds()))
 			return 0, nil, f
 		}
-		if o, err := tenancy.LookupOrg(ctx, s.tenancy, u.OrgID); err != nil || s.orgServe(ctx, u.OrgID) != nil {
+		o, err := tenancy.LookupOrg(ctx, s.tenancy, u.OrgID)
+		if err != nil || s.orgServe(ctx, u.OrgID) != nil {
 			return 0, nil, errUnavailable
 		} else if allowed, _ := o.ExternalAllowed(time.Now()); !allowed {
 			return 0, nil, refuse(http.StatusForbidden, "external_send_blocked", "")
@@ -617,9 +645,11 @@ func (s *Server) handleCalendarRecipients(w http.ResponseWriter, r *http.Request
 		for _, address := range req.Recipients {
 			out = append(out, map[string]string{"address": address, "class": classes[address]})
 		}
-		left, err := s.globalStore.CalendarInvitesLeft(ctx, u.ID, u.OrgID, time.Now())
-		if err != nil {
-			return 0, nil, errUnavailable
+		left := 0 // a grant includes no invitations to outside guests
+		if !o.Granted() {
+			if left, err = s.globalStore.CalendarInvitesLeft(ctx, u.ID, u.OrgID, time.Now()); err != nil {
+				return 0, nil, errUnavailable
+			}
 		}
 		return http.StatusOK, map[string]any{"recipients": out, "left": left}, nil
 	})

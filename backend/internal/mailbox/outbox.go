@@ -66,6 +66,9 @@ type OutboundJob struct {
 	// CalendarKind is what such a message is to its guest (state.CalendarNew and the others). It
 	// decides what the message is charged for.
 	CalendarKind string `json:",omitempty"`
+	// CalendarPart marks other mail that KyPost built with a calendar part: a booking's, or an
+	// answer sent from webmail.
+	CalendarPart bool `json:",omitempty"`
 	// Supersedes names older jobs of this mailbox that end unsent in the transaction that
 	// stores this one. Any of them being sent right now refuses it (ErrOutboundBusy).
 	Supersedes []string `json:"-"`

@@ -249,6 +249,14 @@ func (s *Store) ProlongCalendarInvite(ctx context.Context, event string, ends ti
 	return err
 }
 
+// CalendarInviteReached reports whether an open invitation to event left, or messageID was already
+// taken, which is then a repeat. An ended send no longer names its event.
+func (s *Store) CalendarInviteReached(ctx context.Context, messageID, event string, now time.Time) (reached bool, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM calendar_open_invites WHERE event = ? AND reached = 1 AND ends > ?)
+ OR EXISTS(SELECT 1 FROM calendar_sealed_sends WHERE message_id = ? AND (event = ? OR state <> ''))`, event, now.Unix(), messageID, event).Scan(&reached)
+	return reached, err
+}
+
 // CalendarInvitesLeft is how many new guests user can invite now.
 func (s *Store) CalendarInvitesLeft(ctx context.Context, user, org string, now time.Time) (int, error) {
 	var mine, ours, open int

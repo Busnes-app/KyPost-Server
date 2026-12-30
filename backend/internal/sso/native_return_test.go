@@ -233,6 +233,10 @@ func (o *servedOrgs) CheckExternal(context.Context, string, []string, []string, 
 	return nil, config.SendQuota{}, o.err
 }
 
+func (o *servedOrgs) CheckCalendar(ctx context.Context, org string, to, local []string, now time.Time) ([]string, config.SendQuota, error) {
+	return o.CheckExternal(ctx, org, to, local, now)
+}
+
 // While an account is paused or its organisation isn't served, nothing ends, nobody is told and
 // no day counts towards the end of a kept message. Afterwards all of it goes on.
 func TestFinishWaitsForAHeldAccount(t *testing.T) {

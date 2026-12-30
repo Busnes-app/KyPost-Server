@@ -200,6 +200,46 @@ func TestExternalGrant(t *testing.T) {
 	}
 }
 
+// Calendar mail goes outside only after a payment. Nothing else about the answer differs.
+func TestCheckCalendar(t *testing.T) {
+	db, err := Open(t.TempDir(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	now, g := time.Now(), &Gate{DB: db}
+	hour := now.Add(time.Hour).Unix()
+	for i, c := range []struct {
+		external       ExternalSend
+		mail, calendar bool
+	}{
+		{ExternalSend{State: "granted", Until: hour}, true, false},
+		{ExternalSend{State: "granted", Until: now.Unix() - 1}, false, false},
+		{ExternalSend{State: "granted"}, false, false},
+		{ExternalSend{State: "later", Until: hour}, false, false},
+		{ExternalSend{}, false, false},
+		{ExternalSend{State: "ramp", Since: now.Unix() - 60}, true, true},
+		{ExternalSend{State: "plan", Since: now.Add(-8 * 24 * time.Hour).Unix()}, true, true},
+	} {
+		if err := ApplyOrg(t.Context(), db, suitedir.Org{ID: id, Status: suitedir.OrgActive, Enabled: true, Revision: int64(i + 1), HomeRegion: "a-1", Quotas: []byte(`{}`)}, now, c.external); err != nil {
+			t.Fatal(err)
+		}
+		to, local := []string{"a@here.test", "b@outside.test"}, []string{"here.test"}
+		_, _, mail := g.CheckExternal(t.Context(), id, to, local, now)
+		_, _, calendar := g.CheckCalendar(t.Context(), id, to, local, now)
+		if (mail == nil) != c.mail || (calendar == nil) != c.calendar {
+			t.Errorf("%+v: mail %v, calendar %v", c.external, mail, calendar)
+		}
+		if refused := new(ExternalSendError); calendar != nil && (!errors.As(calendar, &refused) || refused.Calendar != c.mail || len(refused.Recipients) != 1 || refused.Recipients[0] != to[1]) {
+			t.Errorf("%+v: %+v", c.external, refused)
+		}
+		if external, _, err := g.CheckCalendar(t.Context(), id, to[:1], local, now); err != nil || len(external) != 0 {
+			t.Errorf("%+v, on Krotri: %v %v", c.external, external, err)
+		}
+	}
+}
+
 func TestExternalDomainExemptionsExpire(t *testing.T) {
 	db, err := Open(t.TempDir(), true)
 	if err != nil {
