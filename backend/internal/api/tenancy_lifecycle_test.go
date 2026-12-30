@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -763,11 +764,38 @@ func listed(id, status string, rev int64, quotas ...string) suitedir.Org {
 	return suitedir.Org{ID: id, Status: status, Revision: rev, Enabled: true, Quotas: json.RawMessage(q), HomeRegion: testCell}
 }
 
+// pointAtOrgs makes idp answer the suite directory reads of srv's issuer, which stays the one
+// that srv's accounts belong to. A server without an issuer gets idp itself.
 func pointAtOrgs(t *testing.T, srv *Server, idp *orgsIdP, secret string) {
 	t.Helper()
-	if err := srv.ssoStore.Save(sso.SSOSettings{Enabled: true, IssuerURL: idp.URL, ClientID: "kypost", ClientSecret: secret}); err != nil {
+	settings := srv.ssoStore.Load()
+	settings.Enabled, settings.ClientID, settings.ClientSecret = true, "kypost", secret
+	if settings.IssuerURL == "" {
+		settings.IssuerURL = idp.URL
+	}
+	issuer, err := url.Parse(settings.IssuerURL)
+	if err != nil {
 		t.Fatal(err)
 	}
+	if err := srv.ssoStore.Save(settings); err != nil {
+		t.Fatal(err)
+	}
+	was := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = was })
+	http.DefaultTransport = orgsTransport{was, issuer.Host, strings.TrimPrefix(idp.URL, "http://")}
+}
+
+type orgsTransport struct {
+	http.RoundTripper
+	issuer, idp string // hosts
+}
+
+func (o orgsTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Host == o.issuer && (r.URL.Path == "/api/suite/orgs" || r.URL.Path == "/api/suite/erased") {
+		r = r.Clone(r.Context())
+		r.URL.Scheme, r.URL.Host = "http", o.idp
+	}
+	return o.RoundTripper.RoundTrip(r)
 }
 
 func orgRow(t *testing.T, db *sql.DB, org string) tenancy.Org {

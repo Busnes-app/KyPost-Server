@@ -99,7 +99,7 @@ func TestRestoreReleaseWaitsForKyIdentity(t *testing.T) {
 
 	// KyIdentity unreachable: no read recorded, the hold cannot be released, sign-in is
 	// refused and receiving answers a temporary refusal.
-	if err := srv.restoreReads(ctx, epoch, time.Now()); err == nil {
+	if err := srv.restoreReads(ctx, epoch, new(erasedPosition), time.Now()); err == nil {
 		t.Fatal("restore reads passed with KyIdentity down")
 	}
 	if read, err := tenancy.RestoreRead(ctx, px.db, epoch); err != nil || read {
@@ -117,7 +117,7 @@ func TestRestoreReleaseWaitsForKyIdentity(t *testing.T) {
 
 	// A hold that can't be read has no epoch: nothing is asked and nothing recorded.
 	asked := idp.lastSince()
-	if err := srv.restoreReads(ctx, "", time.Now()); err == nil || idp.lastSince() != asked {
+	if err := srv.restoreReads(ctx, "", new(erasedPosition), time.Now()); err == nil || idp.lastSince() != asked {
 		t.Fatal("a restore read ran without the hold's epoch", err)
 	}
 	if read, err := tenancy.RestoreRead(ctx, px.db, ""); err != nil || read {
@@ -133,7 +133,7 @@ func TestRestoreReleaseWaitsForKyIdentity(t *testing.T) {
 	if err := tenancy.SetMailboxMembers(ctx, px.db, px.b.extra, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := srv.restoreReads(ctx, epoch, time.Now()); err != nil {
+	if err := srv.restoreReads(ctx, epoch, new(erasedPosition), time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if idp.lastSince() != "0" {
@@ -143,7 +143,7 @@ func TestRestoreReleaseWaitsForKyIdentity(t *testing.T) {
 		t.Fatal("the restore read was not recorded", err)
 	}
 	// Once recorded, the hold's polls are the ordinary incremental ones again.
-	if err := srv.restoreReads(ctx, epoch, time.Now()); err != nil {
+	if err := srv.restoreReads(ctx, epoch, new(erasedPosition), time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if since := idp.lastSince(); since == "0" {

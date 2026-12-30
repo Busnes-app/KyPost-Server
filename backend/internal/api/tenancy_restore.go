@@ -1,7 +1,6 @@
 package api
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -27,8 +26,8 @@ import (
 // release the hold.
 
 // erasedPurgeError is an erased subject whose purge cannot start: a restore read is not
-// recorded and the hold stays, the constant read (readErased) does not get past it. It names
-// the entry by its revision, never by subject or org.
+// recorded and the hold stays; every poll tries it again. It names the entry by its
+// revision, never by subject or org.
 type erasedPurgeError struct {
 	revision int64
 	err      error
@@ -90,13 +89,13 @@ func loopbackHost(host string) bool {
 
 // restoreReads runs while a restore hold stands: a poll of every org from revision 0, then
 // every erased subject, each starting the purge it calls for (a deleted org's by the purge
-// runner, an erased member's here). Only when both succeed is the hold's epoch recorded;
-// after that the ordinary incremental poll resumes. Once the hold is released, readErased
-// goes on with the list.
+// runner, an erased member's here). at is how far this hold's polls have read the list. Only
+// when both have succeeded to the end is the hold's epoch recorded; after that the ordinary
+// incremental poll resumes. Once the hold is released, readErased goes on with the list.
 //
 // Without an epoch (heldEpoch could not read the hold) there is nothing to record the reads
 // under: it reads nothing, and the next tick asks again.
-func (s *Server) restoreReads(ctx context.Context, epoch string, now time.Time) error {
+func (s *Server) restoreReads(ctx context.Context, epoch string, at *erasedPosition, now time.Time) error {
 	if epoch == "" {
 		return errors.New("the restore hold cannot be read")
 	}
@@ -112,28 +111,16 @@ func (s *Server) restoreReads(ctx context.Context, epoch string, now time.Time) 
 	if err := s.pollOrgsFrom(ctx, dir, 0, now); err != nil {
 		return err
 	}
-	// suitedir ends a call at its page bound without an error: read until nothing is left.
-	var stuck error
-	for since := int64(0); ; {
-		erased, next, err := dir.Erased(ctx, since)
-		if err != nil {
+	// One call for the next part of the list, and one to see that nothing comes after it. A
+	// longer list goes on from at with the next poll.
+	for range 2 {
+		if more, err := s.readErased(ctx, at, now); err != nil {
 			return err
+		} else if !more {
+			return tenancy.RecordRestoreRead(ctx, s.tenancy, epoch, now)
 		}
-		if len(erased) == 0 {
-			break
-		}
-		if _, err := s.eraseListed(ctx, erased, now); err != nil {
-			if one := (*erasedPurgeError)(nil); !errors.As(err, &one) || ctx.Err() != nil {
-				return err
-			}
-			stuck = cmp.Or(stuck, err)
-		}
-		since = next
 	}
-	if stuck != nil {
-		return stuck
-	}
-	return tenancy.RecordRestoreRead(ctx, s.tenancy, epoch, now)
+	return nil
 }
 
 // purgedMailboxes is LifecycleStore.Purged. A single install has no purges.

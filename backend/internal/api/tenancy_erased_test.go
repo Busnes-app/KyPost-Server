@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"net/http"
@@ -61,7 +62,7 @@ func newErasedList(t *testing.T) *erasedList {
 // read is one poll; it returns the since of every request it sent.
 func (l *erasedList) read(want error) string {
 	l.t.Helper()
-	if err := l.srv.readErased(l.t.Context(), &l.at, l.now); !errors.Is(err, want) {
+	if _, err := l.srv.readErased(l.t.Context(), &l.at, l.now); !errors.Is(err, want) {
 		l.t.Fatalf("read: %v, want %v", err, want)
 	}
 	return l.idp.takeAsked()
@@ -100,7 +101,7 @@ func TestErasedListByTwoServers(t *testing.T) {
 	errs := make([]error, 4)
 	for i := range errs {
 		srv := []*Server{l.srv, b}[i%2]
-		wg.Go(func() { errs[i] = srv.readErased(t.Context(), new(erasedPosition), l.now) })
+		wg.Go(func() { _, errs[i] = srv.readErased(t.Context(), new(erasedPosition), l.now) })
 	}
 	wg.Wait()
 	check(l.orgFixture, errors.Join(errs...))
@@ -217,18 +218,149 @@ func TestErasedListGoesOnPastAStuckEntry(t *testing.T) {
 	l.begun("member-a2", "member-b")
 	l.logs.take()
 	l.srv.pollErased(t.Context(), &l.at, l.now)
-	l.asked(l.idp.takeAsked(), "0") // since 0, after revision 1
+	l.asked(l.idp.takeAsked(), "2") // it waits, and the position went on
 	out := l.logs.take()
 	if !strings.Contains(out, "an erased person's purge cannot start") || !strings.Contains(out, `"2"`) {
 		t.Error("the log line:", out)
 	}
-	if l.at.last.Revision != 1 {
-		t.Fatal("the position went past the stuck entry:", l.at.last.Revision)
-	}
+
+	// With KyIdentity down it still waits; with a new entry both are tried.
+	l.idp.set(http.StatusServiceUnavailable)
+	l.srv.pollErased(t.Context(), &l.at, l.now)
+	l.idp.set(0)
+	l.idp.setErased(gone("member-a2", orgA, 1), gone("early", orgC, 2), gone("member-b", orgB, 3), gone("later", orgB, 4))
+	l.read(errErasedOrgUnknown)
+	l.begun("later", "member-a2", "member-b")
 	setOrg(t, l.srv.tenancy, orgC, "active", true, `{}`)
-	l.read(nil)
-	l.begun("early", "member-a2", "member-b")
-	l.asked(l.read(nil), "2")
+	l.asked(l.read(nil), "3")
+	l.begun("early", "later", "member-a2", "member-b")
+	if len(l.at.waiting) != 0 {
+		t.Fatal("somebody still waits", l.at.waiting)
+	}
+}
+
+// TestErasedListGoesOnFromAStuckEntryPastOneCall: a first entry that cannot start keeps nobody
+// behind the 50,000 entries of one call waiting for good, and a restore read goes on with the
+// next poll and is recorded only when it has seen the end and nobody waits.
+func TestErasedListGoesOnFromAStuckEntryPastOneCall(t *testing.T) {
+	const orgC = "cccccccc-3333-4333-8333-cccccccccccc"
+	l := newErasedList(t)
+	setOrg(t, l.srv.tenancy, orgB, "deleted", false, `{}`) // whose people need nothing of their own
+	list := []suitedir.ErasedSubject{gone("early", orgC, 1)}
+	for rev := int64(2); rev <= 100_001; rev++ {
+		list = append(list, gone("somebody", orgB, rev))
+	}
+	l.idp.setErased(append(list, gone("member-a2", orgA, 100_002))...)
+	requests := func(asked string) int { return len(strings.Fields(asked)) }
+	for range 3 {
+		if n := requests(l.read(errErasedOrgUnknown)); n > 100 {
+			t.Fatal(n, "requests in one poll")
+		}
+	}
+	l.begun("member-a2")
+
+	restore, epoch := new(erasedPosition), "epoch-of-this-hold"
+	l.idp.set(0, listed(orgA, suitedir.OrgActive, 5), listed(orgB, suitedir.OrgDeleted, 6), listed(orgC, suitedir.OrgActive, 7))
+	for poll := 1; ; poll++ {
+		check(l.orgFixture, l.srv.restoreReads(t.Context(), epoch, restore, l.now))
+		if n := requests(l.idp.takeAsked()); n > 200 {
+			t.Fatal(n, "requests in one restore poll")
+		}
+		read, err := tenancy.RestoreRead(t.Context(), l.srv.tenancy, epoch)
+		check(l.orgFixture, err)
+		if read != (poll == 2) {
+			t.Fatal("recorded", read, "after poll", poll)
+		}
+		if read {
+			break
+		}
+	}
+	l.begun("early", "member-a2")
+}
+
+// TestErasedListAfterARestoreOfTheRunningPoller: a restore takes back what was recorded, so
+// the poller that had read the list reads it from the start under the hold.
+func TestErasedListAfterARestoreOfTheRunningPoller(t *testing.T) {
+	px := newPurgeFixture(t)
+	idp := newOrgsIdP(t)
+	pointAtOrgs(t, px.srv, idp, "suite-secret")
+	idp.set(0, listed(orgA, suitedir.OrgActive, 5), listed(orgB, suitedir.OrgActive, 6))
+	idp.setErased(gone("member-a2", orgA, 5))
+	was := orgPollInterval
+	orgPollInterval = 10 * time.Millisecond
+	ctx, cancel := context.WithCancel(t.Context())
+	var wg sync.WaitGroup
+	defer func() { cancel(); wg.Wait(); orgPollInterval = was }()
+	wg.Go(func() { px.srv.StartOrgPoller(ctx) })
+	wait := func(what string, done func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(time.Minute); !done(); time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("never:", what)
+			}
+		}
+	}
+	wait("a poll that goes on from the entry", func() bool { return strings.HasSuffix(idp.takeAsked(), "4") })
+
+	epoch := heldAfterRestore(t, px)
+	asked := ""
+	wait("a restore read recorded", func() bool {
+		asked += " " + idp.takeAsked()
+		read, err := tenancy.RestoreRead(t.Context(), px.db, epoch)
+		check(px.orgFixture, err)
+		return read
+	})
+	asked += " " + idp.takeAsked()
+	if !slices.Contains(strings.Fields(asked), "0") {
+		t.Fatal("the list was not read from the start under the hold:", asked)
+	}
+	if scopes := purgesOf(t, px.db); !slices.Contains(scopes, tenancy.PurgeScope{Org: orgA, Subject: "member-a2"}) {
+		t.Fatal("purges after the restore:", scopes)
+	}
+}
+
+// TestErasedListOfAnotherIssuer: the same subject under another issuer is another person, with
+// an account or only a binding, and in the listed person's org too.
+func TestErasedListOfAnotherIssuer(t *testing.T) {
+	l := newErasedList(t)
+	settings := l.srv.ssoStore.Load()
+	settings.IssuerURL = "https://new-idp.example"
+	check(l.orgFixture, l.srv.ssoStore.Save(settings))
+	pointAtOrgs(t, l.srv, l.idp, "suite-secret")
+	check(l.orgFixture, tenancy.BindSubject(t.Context(), l.srv.tenancy, "https://idp.example", "bound-only", orgA))
+	for _, living := range []string{"member-a2", "bound-only"} {
+		l.at = erasedPosition{}
+		l.idp.setErased(gone(living, orgA, 1), gone("of-the-new-issuer", orgB, 2))
+		l.read(errErasedOtherIssuer)
+		l.begun("of-the-new-issuer")
+		if org, err := tenancy.SubjectOrg(t.Context(), l.srv.tenancy, settings.IssuerURL, living); err != nil || org != "" {
+			t.Fatal("a refused entry was bound", org, err)
+		}
+		// Nor does a restore's read take them; its hold stays.
+		if err := l.srv.restoreReads(t.Context(), "epoch-"+living, new(erasedPosition), l.now); !errors.Is(err, errErasedOtherIssuer) {
+			t.Fatal("restore read:", err)
+		}
+		l.begun("of-the-new-issuer")
+	}
+	living := func() {
+		t.Helper()
+		if u, err := l.srv.users.Get(l.other.ID); err != nil || !u.Active {
+			t.Fatal("a living account of another issuer:", u.Active, err)
+		}
+	}
+	living()
+
+	// With an account under each issuer nobody can tell whose rows a purge would take.
+	_, err := l.srv.users.CreateSSOUserIssuer(settings.IssuerURL, "second", users.RoleUser, "member-a2", "", "", orgA)
+	if errors.Is(err, users.ErrSSOSubTaken) {
+		return // accounts in users.json: one for each subject
+	}
+	check(l.orgFixture, err)
+	l.at = erasedPosition{}
+	l.idp.setErased(gone("member-a2", orgA, 1))
+	l.read(errErasedOtherIssuer)
+	l.begun("of-the-new-issuer")
+	living()
 }
 
 // TestErasedListByOrg: what each kind of org makes of an entry. One that contradicts the org a
@@ -252,17 +384,21 @@ func TestErasedListByOrg(t *testing.T) {
 	l.idp.setErased(gone("far", orgC, 2), gone("early", orgD, 3))
 	l.read(errErasedOrgUnknown)
 	l.begun()
-	if l.at.last.Revision != 2 {
-		t.Fatal("an entry of an org nobody knows yet was passed", l.at.last.Revision)
+	if len(l.at.waiting) != 1 {
+		t.Fatal("an entry of an org nobody knows yet does not wait", l.at.waiting)
 	}
 	setOrg(t, srv.tenancy, orgD, "deleted", false, `{}`)
 	l.read(nil)
 	l.begun()
+	if len(l.at.waiting) != 0 {
+		t.Fatal("an entry of a deleted org waits", l.at.waiting)
+	}
 
 	l.logs.take()
 	// One has an account in org B, the other only the binding, as after a cut-short set-up.
 	check(l.orgFixture, tenancy.BindSubject(ctx, srv.tenancy, srv.ssoStore.Load().IssuerURL, "bound-only", orgB))
 	for _, living := range []string{"member-b", "bound-only"} {
+		l.at = erasedPosition{}
 		l.idp.setErased(gone("early", orgD, 3), gone(living, orgA, 4))
 		l.read(errErasedElsewhere)
 		l.begun()
@@ -275,6 +411,7 @@ func TestErasedListByOrg(t *testing.T) {
 	}
 
 	// Somebody of whom Mail never heard: a late message makes no account for them.
+	l.at = erasedPosition{}
 	l.idp.setErased(gone("early", orgD, 3), gone("never-seen", orgA, 5))
 	l.read(nil)
 	l.begun("never-seen")
@@ -292,7 +429,8 @@ func TestLateMessageAfterTheErasedList(t *testing.T) {
 	idp := newOrgsIdP(t)
 	pointAtOrgs(t, px.srv, idp, "suite-secret")
 	idp.setErased(gone("member-a2", orgA, 1))
-	check(px.orgFixture, px.srv.readErased(t.Context(), new(erasedPosition), time.Now()))
+	_, err := px.srv.readErased(t.Context(), new(erasedPosition), time.Now())
+	check(px.orgFixture, err)
 	check(px.orgFixture, px.srv.ssoStore.Save(bound))
 	check(px.orgFixture, px.srv.runPurges(t.Context(), time.Now()))
 

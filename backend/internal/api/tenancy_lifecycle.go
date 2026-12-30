@@ -20,7 +20,7 @@ import (
 // Entitlements and lifecycle (docs/superpowers/specs/2026-11-20-tenancy-design.md, K8,
 // "Lifecycle" and "PR 5 as built"). A single-tenant install never polls and gates nothing.
 
-const orgPollInterval = time.Minute
+var orgPollInterval = time.Minute // a var for the tests
 
 // reasonHeld is a scheduled send's reason while its org is not served; past the retry
 // window it returns to Drafts with it (K open question 6).
@@ -184,12 +184,16 @@ func (s *Server) StartOrgPoller(ctx context.Context) {
 	t := time.NewTicker(orgPollInterval)
 	defer t.Stop()
 	var erased erasedPosition
+	var readFor string // the hold's epoch that erased belongs to, "" without a hold
 	for {
 		// While a restore hold stands, the poll is the full restore read (6c).
 		poll := s.pollOrgs
 		epoch, held := s.heldEpoch()
+		if epoch != readFor {
+			erased, readFor = erasedPosition{}, epoch // a restore took back what was recorded
+		}
 		if held {
-			poll = func(ctx context.Context, now time.Time) error { return s.restoreReads(ctx, epoch, now) }
+			poll = func(ctx context.Context, now time.Time) error { return s.restoreReads(ctx, epoch, &erased, now) }
 		}
 		var stuck *erasedPurgeError
 		if err := poll(ctx, time.Now()); errors.As(err, &stuck) && ctx.Err() == nil {
@@ -199,9 +203,8 @@ func (s *Server) StartOrgPoller(ctx context.Context) {
 			s.logger.Error("org entitlements not refreshed; members get a 503 once the cache is 24 hours old", "error", "suite directory unavailable or its answer malformed")
 		}
 		// After the org poll, which caches the orgs the list names, but also when it failed.
-		if held {
-			erased = erasedPosition{} // the restore read has the list
-		} else {
+		// While a hold stands, the restore read has the list.
+		if !held {
 			s.pollErased(ctx, &erased, time.Now())
 		}
 		// Grants expire on their own, so a failed poll does not stop the report. Its errors

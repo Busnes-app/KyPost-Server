@@ -725,7 +725,7 @@ func TestARestoreDoesNotEraseASharedMailbox(t *testing.T) {
 			idp.erased = []suitedir.ErasedSubject{{Sub: "member-a2", OrgID: orgA, Revision: 1}}
 			idp.mu.Unlock()
 			idp.set(0, listed(orgA, suitedir.OrgActive, 5), listed(orgB, suitedir.OrgActive, 6))
-			if err := fx.srv.restoreReads(ctx, epoch, time.Now()); !errors.Is(err, errMembersUnconfirmed) {
+			if err := fx.srv.restoreReads(ctx, epoch, new(erasedPosition), time.Now()); !errors.Is(err, errMembersUnconfirmed) {
 				t.Fatal("the erasure did not wait for the members:", err)
 			}
 			check(fx, fx.srv.runPurges(ctx, time.Now()))
@@ -742,7 +742,7 @@ func TestARestoreDoesNotEraseASharedMailbox(t *testing.T) {
 			if w := fx.staffCall(staff, "POST", "/api/admin/mailboxes/"+box+"/members", body, orgA); w.Code != http.StatusOK {
 				t.Fatal("staff could not confirm the members", w.Code, w.Body)
 			}
-			check(fx, fx.srv.restoreReads(ctx, epoch, time.Now()))
+			check(fx, fx.srv.restoreReads(ctx, epoch, new(erasedPosition), time.Now()))
 			check(fx, fx.srv.runPurges(ctx, time.Now()))
 			owner, err := fx.srv.extraMailboxOwner(box)
 			if confirmed && (err != nil || owner != fx.a.ID) {
@@ -993,7 +993,7 @@ func TestAnErasureWithOneUnconfirmedMailboxChangesNothing(t *testing.T) {
 	idp := newOrgsIdP(t)
 	pointAtOrgs(t, fx.srv, idp, "suite-secret")
 	idp.set(0, listed(orgA, suitedir.OrgActive, 5), listed(orgB, suitedir.OrgActive, 6))
-	check(fx, fx.srv.restoreReads(ctx, epoch, time.Now()))
+	check(fx, fx.srv.restoreReads(ctx, epoch, new(erasedPosition), time.Now()))
 	_, err = px.db.Exec(`DELETE FROM mailbox_members`)
 	check(fx, err)
 	confirm := func(box string) {

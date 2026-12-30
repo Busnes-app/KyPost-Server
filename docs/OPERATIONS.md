@@ -250,7 +250,8 @@ daemon, and only with an order that KyIdentity signed for exactly that erasure:
   don't wait for it. One line can come from an organisation this server has not
   heard of yet. If it returns every minute, find out why: for example,
   KyIdentity and KyPost name different organisations for the same person
-  (then `org binding refused` stands in the log too), and nothing is erased until that is settled.
+  (then `org binding refused` stands in the log too), or the person's account or binding here
+  belongs to another sign-in provider (issuer). That person is not erased until it is settled.
   `the list of erased people not read` means that KyIdentity or the database did not answer.
 - Provisioning creates a third login role, `kypost_purge`, the only one that may
   erase mail. Give its URL to the daemon alone, with
