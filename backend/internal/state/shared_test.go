@@ -537,23 +537,23 @@ func TestSharedStateFailsClosed(t *testing.T) {
 
 const week = 604800
 
-// Spec §7.1 PR 3 gate: a decision expires at its own 30-day cutoff to the
+// Spec §7.1 PR 3 gate: a decision expires at its own 24-hour cutoff to the
 // second, inside the weekly partition that straddles it; wholly expired weeks
-// are dropped; decisions_default rows with no usable time expire by
-// inserted_at. Negative: the runtime role can do none of it directly, and no
+// are dropped; decisions_default rows with no usable time, or one ahead of
+// the clock, expire by inserted_at. Negative: the runtime role can do none of it directly, and no
 // caller can move the cutoff later.
-func TestDecisionsExact30DayCutoffAcrossWeeklyPartition(t *testing.T) {
+func TestDecisionsExact24HourCutoffAcrossWeeklyPartition(t *testing.T) {
 	e := sharedv2test.Setup(t)
 	ctx := context.Background()
 	a := openScope(t, e, "orgA", "userA")
 	b := openScope(t, e, "orgB", "userB")
 
 	now := time.Now().Add(-time.Minute).Truncate(time.Second)
-	cutoff := now.Unix() - 30*86400
+	cutoff := now.Unix() - 86400
 	if cutoff%week == 0 { // keep cutoff-1 and cutoff in one week
 		now, cutoff = now.Add(-2*time.Second), cutoff-2
 	}
-	if _, err := state.ExpireSharedDecisions(ctx, now); err != nil {
+	if _, _, err := state.ExpireSharedDecisions(ctx, now); err != nil {
 		t.Fatal(err)
 	}
 	straddle := fmt.Sprint("decisions_w", cutoff/week)
@@ -574,12 +574,14 @@ func TestDecisionsExact30DayCutoffAcrossWeeklyPartition(t *testing.T) {
 	at(a, "before", cutoff-1)
 	at(a, "exact", cutoff)
 	at(a, "after", cutoff+1)
-	at(a, "recent", now.Unix()-86400)
+	at(a, "recent", now.Unix()-3600)
 	at(b, "otherBefore", cutoff-1)
 	at(a, "oldWeek", gone*week+5)
 	must(t, a.AddDecision(state.Decision{MessageID: "undated", AtUTC: "not a time"}))
 	must(t, a.AddDecision(state.Decision{MessageID: "undatedOld", AtUTC: "not a time"}))
-	if _, err := e.Super.Exec(ctx, `UPDATE kypost_user_state.decisions SET inserted_at = $1 WHERE message_id = 'undatedOld'`, cutoff-1); err != nil {
+	at(a, "ahead", now.Unix()+100*week)
+	at(a, "aheadOld", now.Unix()+100*week)
+	if _, err := e.Super.Exec(ctx, `UPDATE kypost_user_state.decisions SET inserted_at = $1 WHERE message_id IN ('undatedOld', 'aheadOld')`, cutoff-1); err != nil {
 		t.Fatal(err)
 	}
 	if n := e.Int(t, `SELECT count(*) FROM kypost_user_state.decisions WHERE message_id IN ('before', 'exact', 'after')
@@ -605,30 +607,30 @@ func TestDecisionsExact30DayCutoffAcrossWeeklyPartition(t *testing.T) {
 			t.Errorf("runtime role ran %q", q)
 		}
 	}
-	deleted, err := state.ExpireSharedDecisions(ctx, now)
+	deleted, _, err := state.ExpireSharedDecisions(ctx, now)
 	must(t, err)
 	var left []string
 	rows, err := e.Super.Query(ctx, `SELECT message_id FROM kypost_user_state.decisions ORDER BY message_id`)
 	must(t, err)
 	left, err = pgx.CollectRows(rows, pgx.RowTo[string])
 	must(t, err)
-	if got := strings.Join(left, ","); got != "after,exact,recent,undated" || deleted != 3 {
-		t.Fatalf("left = %s (deleted %d), want after,exact,recent,undated (3)", got, deleted)
+	if got := strings.Join(left, ","); got != "after,ahead,exact,recent,undated" || deleted != 4 {
+		t.Fatalf("left = %s (deleted %d), want after,ahead,exact,recent,undated (4)", got, deleted)
 	}
 	if n := e.Int(t, `SELECT count(*) FROM pg_catalog.pg_class WHERE relname = $1`, fmt.Sprint("decisions_w", gone)); n != 0 {
 		t.Fatal("the wholly expired week was not dropped")
 	}
-	if ds, _ := a.DecisionsStrict(0); len(ds) != 4 {
-		t.Fatalf("scope A reads %d decisions, want 4", len(ds))
+	if ds, _ := a.DecisionsStrict(0); len(ds) != 5 {
+		t.Fatalf("scope A reads %d decisions, want 5", len(ds))
 	}
 
-	// Negative: a later now cannot expire a row before its 30 days (the
+	// Negative: a later now cannot expire a row before its 24 hours (the
 	// database clock bounds it; the cutoff rows are past that by now).
-	if _, err := state.ExpireSharedDecisions(ctx, now.AddDate(0, 3, 0)); err != nil {
+	if _, _, err := state.ExpireSharedDecisions(ctx, now.AddDate(0, 3, 0)); err != nil {
 		t.Fatal(err)
 	}
 	if n := e.Int(t, `SELECT count(*) FROM kypost_user_state.decisions WHERE message_id IN ('recent', 'undated')`); n != 2 {
-		t.Fatal("a future now expired rows inside their 30 days")
+		t.Fatal("a future now expired rows inside their 24 hours")
 	}
 }
 
@@ -839,7 +841,7 @@ func TestDecisionRotationWaitsForAWriter(t *testing.T) {
 	_, err = tx.Exec(ctx, `UPDATE kypost_user_state.scopes SET next_decision_id = next_decision_id + 1 WHERE scope_id = 'u1'`)
 	ck(err)
 	rotated := make(chan error, 1)
-	go func() { _, err := state.ExpireSharedDecisions(ctx, time.Now()); rotated <- err }()
+	go func() { _, _, err := state.ExpireSharedDecisions(ctx, time.Now()); rotated <- err }()
 	time.Sleep(300 * time.Millisecond)
 	_, err = tx.Exec(ctx, `INSERT INTO kypost_user_state.decisions (org_id, scope_id, id, at_unix) VALUES ('orgA', 'u1', 1, $1)`, time.Now().Unix())
 	ck(err)

@@ -369,6 +369,12 @@ func (s *Store) recordNotifyingShared(l *Lease, d *Decision, n *PendingNotificat
 			}
 		}
 		if len(ids) == 0 {
+			if d != nil && d.Status == "failed" {
+				// The message will be tried again, perhaps after this decision has expired.
+				_, err := tx.Exec(ctx, `UPDATE kypost_user_state.deferrals SET reported = TRUE WHERE org_id = $1 AND scope_id = $2 AND message_id = $3`,
+					s.org(), s.sid(), d.MessageID)
+				return err
+			}
 			return nil
 		}
 		if err := s.markProcessedShared(ctx, tx, ids...); err != nil {
@@ -380,7 +386,7 @@ func (s *Store) recordNotifyingShared(l *Lease, d *Decision, n *PendingNotificat
 	})
 }
 
-// cleanupShared is Cleanup in chunks. Decisions are not here: their 30-day
+// cleanupShared is Cleanup in chunks. Decisions are not here: their 24-hour
 // retention is the tenant-wide ExpireSharedDecisions.
 func (s *Store) cleanupShared(cutoff time.Time) error {
 	now := time.Now()
@@ -640,29 +646,28 @@ func (s *Store) upsertSubscriptionShared(sub NotificationSubscription) error {
 	})
 }
 
-// ExpireSharedDecisions is the cell's two-stage 30-day decisions retention
+// ExpireSharedDecisions is the cell's two-stage 24-hour decisions retention
 // (spec §2.3): one call rotates the weekly partitions (dropping every week
 // wholly past the cutoff, creating the next four), then deletes what remains
-// past the cutoff in chunks of sharedChunk, each its own transaction. now
-// may only be earlier than the database clock (tests pin it); the functions
-// never take a later one. It returns the rows deleted.
-func ExpireSharedDecisions(ctx context.Context, now time.Time) (int64, error) {
+// past the cutoff, as dbbackend.Sweep. now may only be earlier than the
+// database clock (tests pin it); the functions never take a later one. It
+// returns the rows deleted and whether some may be left. A rotation refused by
+// its lock timeout does not keep the rows: they are deleted one by one then.
+func ExpireSharedDecisions(ctx context.Context, now time.Time) (int64, bool, error) {
 	err := dbbackend.SystemTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `SELECT * FROM kypost_user_state.sys_rotate_decision_partitions()`)
 		return err
 	})
-	var total int64
-	for err == nil {
-		var n int64
-		err = dbbackend.SystemTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
-			return tx.QueryRow(ctx, `SELECT kypost_user_state.sys_expire_decisions($1, $2)`, now.Unix(), sharedChunk).Scan(&n)
-		})
-		total += n
-		if n < sharedChunk {
-			break
-		}
-	}
-	return total, err
+	total, more, e := dbbackend.Sweep(ctx, `SELECT kypost_user_state.sys_expire_decisions($2, $1)`, now.Unix())
+	return total, more, errors.Join(err, e)
+}
+
+// ExpireSharedBackupAudit deletes the administrators' audit rows of the shared
+// layout that are over 24 hours old (kypost_state.sys_expire_backup_audit), as
+// dbbackend.Sweep; the runtime role itself may only add rows. The same actions
+// are in the security log.
+func ExpireSharedBackupAudit(ctx context.Context) (int64, bool, error) {
+	return dbbackend.Sweep(ctx, `SELECT kypost_state.sys_expire_backup_audit($1)`)
 }
 
 // redactedPullData is a pull notification's data reduced to its message
@@ -838,7 +843,9 @@ const (
 	sharedDeferralAttempts = `SELECT attempts FROM kypost_user_state.deferrals WHERE org_id = $1 AND scope_id = $2 AND message_id = $3`
 	sharedDeferralStats    = `SELECT count(*), min(first_at) FROM kypost_user_state.deferrals WHERE org_id = $1 AND scope_id = $2`
 	sharedHasDecision      = `SELECT count(*) FROM kypost_user_state.decisions WHERE org_id = $1 AND scope_id = $2 AND message_id = $3 AND status = $4`
-	sharedRedactDecisions  = `UPDATE kypost_user_state.decisions SET subject = '' WHERE org_id = $1 AND scope_id = $2
+	sharedFailureReported  = `SELECT EXISTS (SELECT 1 FROM kypost_user_state.deferrals WHERE org_id = $1 AND scope_id = $2 AND message_id = $3 AND reported)
+ OR EXISTS (SELECT 1 FROM kypost_user_state.decisions WHERE org_id = $1 AND scope_id = $2 AND message_id = $3 AND status = 'failed')`
+	sharedRedactDecisions = `UPDATE kypost_user_state.decisions SET subject = '' WHERE org_id = $1 AND scope_id = $2
  AND message_id = $3 AND subject <> ''`
 	sharedRemoveSubscription = `DELETE FROM kypost_user_state.notifications WHERE org_id = $1 AND scope_id = $2 AND endpoint = $3`
 	sharedHoldsSubscription  = `SELECT EXISTS(SELECT 1 FROM kypost_user_state.notifications WHERE org_id = $1 AND scope_id = $2 AND endpoint = $3)`

@@ -5,7 +5,7 @@
 -- Classes:
 --   rls     per-tenant: SELECT/INSERT/UPDATE/DELETE for kypost under FORCE RLS
 --   rls_ro  per-tenant: SELECT for kypost under FORCE RLS (writes via authority sync only)
---   rls_once per-tenant write-once bindings: SELECT/INSERT for kypost under FORCE RLS
+--   rls_once per-tenant write-once bindings and audits: SELECT/INSERT for kypost under FORCE RLS
 --   ingress raw delivery/routing/counters: no kypost access; kypost_receiving only
 --   select  governance/platform: SELECT only for kypost
 --   dml     platform, no tenant content: SELECT/INSERT/UPDATE/DELETE for kypost
@@ -183,11 +183,11 @@ FROM (VALUES
     ('kypost_ingress', 'mail_blocks', 'rls', 'ORG(org)'),
     ('kypost_ingress', 'mail_block_days', 'rls', 'ORG(org)'),
     ('kypost_ingress', 'org_block_requests', 'rls', 'ORG(org)'),
-    ('kypost_ingress', 'org_block_audit', 'rls', 'ORG(org)'),
+    ('kypost_ingress', 'org_block_audit', 'rls_once', 'ORG(org)'),
     ('kypost_ingress', 'forward_jobs', 'rls', 'ORG(org)'),
     ('kypost_ingress', 'forward_destinations', 'rls', 'USR(owner)'),
     ('kypost_ingress', 'forward_settings', 'rls', 'USR(owner)'),
-    ('kypost_ingress', 'forward_audit', 'rls', 'USR(owner)'),
+    ('kypost_ingress', 'forward_audit', 'rls_once', 'USR(owner)'),
     ('kypost_ingress', 'forward_confirmation_admissions', 'rls', 'USR(owner)'),
     ('kypost_ingress', 'forward_attempts', 'rls', 'USR(owner)'),
     ('kypost_ingress', 'forward_arrivals', 'rls', 'USR(owner)'),
@@ -449,6 +449,10 @@ $seqs$;
 -- Receiving workload: all of kypost_ingress, plus the capability verifiers.
 GRANT USAGE ON SCHEMA kypost_ingress, kypost_rls TO kypost_receiving;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA kypost_ingress TO kypost_receiving;
+-- The audits are only added to: #26 to #28 delete from them.
+REVOKE UPDATE, DELETE ON kypost_ingress.org_block_audit, kypost_ingress.forward_audit FROM kypost_receiving;
+-- An erasure takes a person's records in batches (#28); org_block_audit's key begins with its own.
+CREATE INDEX IF NOT EXISTS forward_audit_owner ON kypost_ingress.forward_audit (owner);
 GRANT USAGE ON ALL SEQUENCES IN SCHEMA kypost_ingress TO kypost_receiving;
 -- The mark an accepted message's transaction leaves (pgdialect.Settled).
 GRANT USAGE ON SCHEMA kypost_catalog TO kypost_receiving;
@@ -726,6 +730,104 @@ BEGIN
     DELETE FROM kypost_ingress.forward_attempts AS x WHERE x.began <= v_now - 2592000;
     DELETE FROM kypost_ingress.forward_receipts AS r WHERE r.arrived <= v_now - 2592000;
     RETURN v_jobs;
+END
+$fn$;
+
+-- #25 to #27: the retention of records of who did what, across tenants, at most
+-- p_limit rows a call and never over 1,000. One table each, so that a lock on one
+-- can't keep the others. The cutoffs are fixed and the clock is the
+-- database's, so no caller can expire a row early.
+--
+-- #25: the administrators' audit (kypost_state.backup_audit), 24 hours. "at" is
+-- UTC RFC 3339 text of one length, so it compares as text; anything else in it
+-- has no usable age and goes.
+CREATE OR REPLACE FUNCTION kypost_state.sys_expire_backup_audit(p_limit INTEGER)
+RETURNS BIGINT
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+DECLARE
+    v_cutoff TEXT := pg_catalog.to_char((pg_catalog.statement_timestamp() - INTERVAL '24 hours') AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"');
+    v_n BIGINT;
+BEGIN
+    DELETE FROM kypost_state.backup_audit AS a WHERE a.id IN (
+        SELECT x.id FROM kypost_state.backup_audit AS x
+        WHERE x.at COLLATE "C" < v_cutoff COLLATE "C"
+           OR x.at !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+        ORDER BY x.id LIMIT LEAST(GREATEST(p_limit, 0), 1000));
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    RETURN v_n;
+END
+$fn$;
+
+-- #26: the organizations' sender-block audit, 24 hours.
+CREATE OR REPLACE FUNCTION kypost_ingress.sys_expire_org_block_audit(p_limit INTEGER)
+RETURNS BIGINT
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+DECLARE
+    v_cutoff BIGINT := pg_catalog.floor(pg_catalog.date_part('epoch', pg_catalog.statement_timestamp()))::BIGINT - 86400;
+    v_n BIGINT;
+BEGIN
+    DELETE FROM kypost_ingress.org_block_audit AS a WHERE a.ctid = ANY (ARRAY(
+        SELECT x.ctid FROM kypost_ingress.org_block_audit AS x WHERE x.at < v_cutoff
+        LIMIT LEAST(GREATEST(p_limit, 0), 1000)));
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    RETURN v_n;
+END
+$fn$;
+
+-- #27: the forwarding audit, 30 days.
+CREATE OR REPLACE FUNCTION kypost_ingress.sys_expire_forward_audit(p_limit INTEGER)
+RETURNS BIGINT
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+DECLARE
+    v_cutoff BIGINT := pg_catalog.floor(pg_catalog.date_part('epoch', pg_catalog.statement_timestamp()))::BIGINT - 2592000;
+    v_n BIGINT;
+BEGIN
+    DELETE FROM kypost_ingress.forward_audit AS a WHERE a.ctid = ANY (ARRAY(
+        SELECT x.ctid FROM kypost_ingress.forward_audit AS x WHERE x.changed < v_cutoff
+        LIMIT LEAST(GREATEST(p_limit, 0), 1000)));
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    RETURN v_n;
+END
+$fn$;
+
+-- #28: what the two ingress audits hold on the people of a signed erasure, and of an
+-- organization's all that names it. Only the order's own entries count. One call takes at most
+-- p_limit rows, never over 1,000, and returns how many it found: the caller commits each and goes
+-- on until one finds none. A row that another server deletes meanwhile counts as found, so
+-- neither of two stops early.
+CREATE OR REPLACE FUNCTION kypost_ingress.sys_purge_audits(p_org_id TEXT, p_subject TEXT, p_limit INTEGER)
+RETURNS BIGINT
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+DECLARE
+    v_limit INTEGER := LEAST(GREATEST(p_limit, 0), 1000);
+    v_users TEXT[];
+    v_rows  TID[];
+    v_n     BIGINT;
+BEGIN
+    PERFORM 1 FROM kypost_tenancy.org_purges AS p
+    WHERE p.org_id = p_org_id AND p.subject = p_subject AND p.auth_order_hash IS NOT NULL
+    FOR SHARE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'no authorized purge for this scope' USING ERRCODE = '42501';
+    END IF;
+    SELECT COALESCE(pg_catalog.array_agg(m.id), '{}') INTO v_users FROM kypost_tenancy.org_purge_members AS m
+    WHERE m.org_id = p_org_id AND m.subject = p_subject AND m.kind = 'user';
+    v_rows := ARRAY(SELECT x.ctid FROM kypost_ingress.org_block_audit AS x
+        WHERE x.org = p_org_id AND (p_subject = '' OR x.account = ANY (v_users)) LIMIT v_limit);
+    DELETE FROM kypost_ingress.org_block_audit AS a WHERE a.ctid = ANY (v_rows);
+    v_n := pg_catalog.cardinality(v_rows);
+    v_rows := ARRAY(SELECT x.ctid FROM kypost_ingress.forward_audit AS x
+        WHERE x.owner = ANY (v_users) LIMIT v_limit - v_n);
+    DELETE FROM kypost_ingress.forward_audit AS a WHERE a.ctid = ANY (v_rows);
+    RETURN v_n + pg_catalog.cardinality(v_rows);
 END
 $fn$;
 

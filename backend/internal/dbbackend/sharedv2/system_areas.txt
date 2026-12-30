@@ -341,7 +341,7 @@ kypost_ingress.forward_attempts SELECT, INSERT, UPDATE, DELETE
 	ingress.Store.ReleaseForwardAttempt
 	ingress.Store.forwardLocalDisposition
 	ingress.migrateForwardAttemptRetries
-kypost_ingress.forward_audit SELECT, INSERT, UPDATE, DELETE
+kypost_ingress.forward_audit SELECT, INSERT
 	ingress.forwardAudit
 kypost_ingress.forward_confirmation_admissions SELECT, INSERT, UPDATE, DELETE
 	ingress.Store.RequestForwardConfirmation
@@ -405,7 +405,7 @@ kypost_ingress.mail_block_days SELECT, INSERT, UPDATE, DELETE
 	ingress.Store.PruneMailBlockDays
 	ingress.Store.RecordMailBlockDrop
 	ingress.settleMailBlocks
-kypost_ingress.org_block_audit SELECT, INSERT, UPDATE, DELETE
+kypost_ingress.org_block_audit SELECT, INSERT
 	ingress.Store.FinishOrgBlock
 	ingress.Store.MailBlockRows
 kypost_ingress.org_block_requests SELECT, INSERT, UPDATE, DELETE

@@ -118,15 +118,40 @@ func TestSharedMemberErasure(t *testing.T) {
 	if _, err := x.e.Super.Exec(t.Context(), `INSERT INTO kypost_user_state.scopes (org_id, scope_id, scope_kind, status, created_at) VALUES ($1, $2, 'user', 'active', 1)`, orgA, early); err != nil {
 		t.Fatal(err)
 	}
+	// checkMemberErasure leaves each person's forwarding a record of its own.
+	for _, m := range []orgMember{x.a, x.other} {
+		_, err := x.e.Super.Exec(t.Context(), `INSERT INTO kypost_ingress.org_block_audit (org, account, operation_id, action, block_id, at) SELECT $1, $2, $2 || i, 'add', 'b', $3 FROM generate_series(1, 2500) AS i`, m.OrgID, m.ID, time.Now().Unix())
+		check(x.orgFixture, err)
+	}
+	const audits = `SELECT (SELECT count(*) FROM kypost_ingress.org_block_audit WHERE account = $1) + (SELECT count(*) FROM kypost_ingress.forward_audit WHERE owner = $1)`
+	const done = `SELECT count(*) FROM kypost_tenancy.org_purges WHERE done_at IS NOT NULL`
 	checkMemberErasure(t, x.purgeFixture, func(ctx context.Context) error {
 		if err := x.erase(ctx); err != nil {
 			return err
 		}
+		// The runner is cut off after two batches of the audits. They stay gone, the erasure
+		// stays open, and the next pass ends it.
+		_, err := x.e.Super.Exec(ctx, `CREATE FUNCTION public.stop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+				IF (SELECT count(*) FROM kypost_ingress.org_block_audit WHERE account = TG_ARGV[0]) <= 500 THEN RAISE EXCEPTION 'cut off'; END IF;
+				RETURN NULL; END $$;
+			CREATE TRIGGER stop BEFORE DELETE ON kypost_ingress.org_block_audit FOR EACH STATEMENT EXECUTE FUNCTION public.stop('`+x.other.ID+`')`)
+		check(x.orgFixture, err)
+		if err := x.srv.runPurges(ctx, time.Now()); err == nil || !strings.Contains(err.Error(), "cut off") {
+			t.Errorf("a runner cut off: %v", err)
+		}
+		if left, ended := x.e.Int(t, audits, x.other.ID), x.e.Int(t, done); left != 501 || ended != 0 {
+			t.Errorf("after the cut: %d records left, %d erasures done; want 501 and 0", left, ended)
+		}
+		_, err = x.e.Super.Exec(ctx, `DROP TRIGGER stop ON kypost_ingress.org_block_audit; DROP FUNCTION public.stop()`)
+		check(x.orgFixture, err)
 		return x.srv.runPurges(ctx, time.Now())
 	})
 	check(x.orgFixture, x.daemon.pass(t.Context(), time.Now().Add(2*settleTime)))
 	if n := x.e.Int(t, `SELECT count(*) FROM kypost_tenancy.org_purges WHERE state = 's3_objects_deleted'`); n != 1 {
 		t.Error("the daemon did not finish the member's erasure")
+	}
+	if gone, kept := x.e.Int(t, audits, x.other.ID), x.e.Int(t, audits, x.a.ID); gone != 0 || kept != 2501 {
+		t.Errorf("the ingress audits: %d records of the member, %d of a colleague; want 0 and 2501", gone, kept)
 	}
 	if x.rows(orgB) != others {
 		t.Error("another org's rows changed")
