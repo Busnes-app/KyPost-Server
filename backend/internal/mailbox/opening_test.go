@@ -7,6 +7,8 @@ import (
 	"io"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 )
 
 // openingsLeft reports memory or accounts that no opening should hold any more.
@@ -385,6 +388,10 @@ func TestShownHeaderIsBounded(t *testing.T) {
 		start := "X: y\r\n"
 		raw := []byte(start + strings.Repeat(line, (maxShownHeader-len(start)-2)/len(line)) + "\r\ntext")
 		ctx, done := Opening(t.Context())
+		over := slices.Concat(raw[:len(raw)-len("\r\ntext")], raw)
+		if passed, _ := Passing(t.Context()); unshownHeader(passed, over) || !unshownHeader(ctx, over) {
+			t.Fatalf("%q: a header over the limit is left out by a pass, or by nobody", line)
+		}
 		if unshownHeader(ctx, raw) {
 			t.Fatalf("%q: a header under the limit is left out", line)
 		}
@@ -430,11 +437,12 @@ func TestLargeMessagesAreParsedInTurn(t *testing.T) {
 		}()
 		return parsed
 	}
-	turn := ParseTurn(ctx, len(large))
+	turn, err := ParseTurn(ctx, len(large))
+	must(t, err)
 	waiting, searching := parse(ctx, large), make(chan error, 1)
 	go func() {
 		var used int64
-		found, err := bodyMatches(large, "body", "some words", &used)
+		found, err := bodyMatches(t.Context(), large, "body", "some words", &used)
 		if err == nil && !found {
 			err = errors.New("not found")
 		}
@@ -448,6 +456,21 @@ func TestLargeMessagesAreParsedInTurn(t *testing.T) {
 	case <-searching:
 		t.Error("a search parses a large message beside another")
 	case <-time.After(50 * time.Millisecond):
+	}
+	// One whose request ends doesn't wait on.
+	gone, cancel := context.WithCancel(ctx)
+	left := parse(gone, large)
+	cancel()
+	select {
+	case err := <-left:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("an ended request: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("an ended request still waits for its turn")
+	}
+	if _, err := bodyMatches(gone, large, "body", "some words", new(int64)); !errors.Is(err, context.Canceled) {
+		t.Errorf("an ended search: %v", err)
 	}
 	turn()
 	must(t, <-waiting)
@@ -471,7 +494,7 @@ func TestLargeNestedMessageGivesItsTurnBack(t *testing.T) {
 				return
 			}
 			var used int64
-			if _, err := bodyMatches(nested, "body", "nowhere", &used); err != nil && !errors.Is(err, imapadapter.ErrMalformedMIME) {
+			if _, err := bodyMatches(ctx, nested, "body", "nowhere", &used); err != nil && !errors.Is(err, imapadapter.ErrMalformedMIME) {
 				ended <- fmt.Errorf("search: %w", err)
 				return
 			}
@@ -514,7 +537,8 @@ func TestOpeningAsksForAccessAfterItsParseTurn(t *testing.T) {
 		ended.Store(false)
 		ctx, done := Opening(t.Context())
 		must(t, open(ctx))
-		turn := ParseTurn(ctx, 2*largeOpen)
+		turn, err := ParseTurn(ctx, 2*largeOpen)
+		must(t, err)
 		opened := make(chan error, 1)
 		go func() { opened <- open(ctx) }()
 		time.Sleep(50 * time.Millisecond)
@@ -524,5 +548,178 @@ func TestOpeningAsksForAccessAfterItsParseTurn(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 		done()
+	}
+}
+
+// textMail is a message with a text of about size bytes.
+func textMail(size int) []byte {
+	return []byte("From: a@outside.test\r\nTo: alice@example.test\r\nSubject: large\r\n\r\n" + strings.Repeat("some words\r\n", size/12))
+}
+
+// New mail is handed over in parts whose texts there is memory for. A message there is no memory
+// for now is only named, and keeps neither the others nor their headers from the caller.
+func TestUnreadMailComesInParts(t *testing.T) {
+	wait := openWait
+	t.Cleanup(func() { openWait = wait })
+	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, Limits{MessageBytes: 12 << 20, PayloadBytes: 80 << 20, Records: 100})
+	c, err := NewClient(s, "alice@example.test")
+	must(t, err)
+	unread := func(ctx context.Context, after int, want ...int) {
+		t.Helper()
+		ctx, done := Opening(ctx)
+		defer done()
+		got, next, err := c.ListUnreadInbox(ctx, strconv.Itoa(after))
+		must(t, err)
+		ids := make([]int, len(got))
+		for i, m := range got {
+			ids[i], _ = strconv.Atoi(m.ID)
+		}
+		if !slices.Equal(ids, want) || next != strconv.Itoa(want[len(want)-1]) {
+			t.Fatalf("after %d: %v up to %s, want %v", after, ids, next, want)
+		}
+	}
+	var ids []int
+	for i, size := range []int{unreadBytes + 1<<20, 3 << 20, 3 << 20, 3 << 20} {
+		ids = append(ids, importClient(t, s, strconv.Itoa(i), textMail(size)))
+	}
+	unread(t.Context(), 0, ids[0]) // alone, although it is over the limit
+	unread(t.Context(), ids[0], ids[1], ids[2])
+	unread(t.Context(), ids[2], ids[3])
+	// A pass keeps the headers of its page, and many short lines take many times their size.
+	lines := func(n int) string { return "Subject: lines\r\n" + strings.Repeat("X:\n", n) + "\r\ntext" }
+	fits := unreadBytes / (2 + imapadapter.HeaderLineRoom)
+	for i, n := range []int{fits / 2, fits / 3, fits / 2, 0} {
+		ids = append(ids, importClient(t, s, "lines"+strconv.Itoa(i), []byte("From: bob@example.test\r\nTo: alice@example.test\r\n"+lines(n))))
+	}
+	unread(t.Context(), ids[3], ids[4], ids[5])
+	unread(t.Context(), ids[5], ids[6], ids[7])
+
+	small := importClient(t, s, "small", testRaw)
+	large := importClient(t, s, "large", textMail(3<<20))
+	last := importClient(t, s, "last", testRaw)
+	openWait = 50 * time.Millisecond
+	must(t, openBytes.Acquire(t.Context(), openBytesMax))
+	busy := func(ctx context.Context) {
+		t.Helper()
+		got, next, err := c.ListUnreadInbox(ctx, strconv.Itoa(ids[7]))
+		if err != nil || len(got) != 3 || next != strconv.Itoa(last) {
+			t.Fatalf("beside a message without memory: %d messages up to %s, %v", len(got), next, err)
+		}
+		for i, m := range got {
+			if m.Busy != (i == 1) || m.Subject == "" || (m.Body == "") != m.Busy {
+				t.Errorf("message %s: %+v", m.ID, m)
+			}
+		}
+	}
+	ctx, done := Passing(t.Context())
+	busy(ctx)
+	openWait = time.Minute // it waited once
+	begun := time.Now()
+	busy(ctx)
+	fields, err := c.FetchHeaderFields(ctx, "", []int{small, large, last}, "Subject")
+	if !errors.Is(err, imapadapter.ErrOpenBusy) || len(fields) != 2 || len(fields[small]) == 0 || len(fields[last]) == 0 {
+		t.Fatalf("headers beside a message without memory: %v, %v", fields, err)
+	}
+	if took := time.Since(begun); took > 30*time.Second {
+		t.Fatalf("a pass waited again: %s", took)
+	}
+	done()
+	openWait = 50 * time.Millisecond
+	ctx, done = Opening(t.Context())
+	if fields, err := c.FetchHeaderFields(ctx, "", []int{small, large, last}, "Subject"); !errors.Is(err, imapadapter.ErrOpenBusy) || fields != nil {
+		t.Fatalf("headers for a request: %v, %v", fields, err)
+	}
+	done()
+	ctx, done = Passing(t.Context())
+	got, next, err := c.ListUnreadInbox(ctx, strconv.Itoa(ids[5]))
+	if err != nil || len(got) < 2 || !got[0].Busy || got[1].Busy || next != strconv.Itoa(last) {
+		t.Fatalf("a header there is no memory for: %d messages up to %s, %v", len(got), next, err)
+	}
+	done()
+	openBytes.Release(openBytesMax)
+	unread(t.Context(), small, large, last)
+	if openingsLeft() {
+		t.Fatal("memory is left over")
+	}
+}
+
+// New mail is parsed in turn as well, and access that ends during the wait counts.
+func TestUnreadMailAsksForAccessAfterItsParseTurn(t *testing.T) {
+	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, Limits{MessageBytes: 12 << 20, PayloadBytes: 40 << 20, Records: 100})
+	importClient(t, s, "large", textMail(2*largeOpen))
+	c, err := NewClient(s, "alice@example.test")
+	must(t, err)
+	var ended atomic.Bool
+	c.admit = func(ctx context.Context, _ *Prepared) error {
+		if ended.Load() && LiveAccess(ctx) {
+			return ErrOwner
+		}
+		return nil
+	}
+	ctx, done := Opening(t.Context())
+	defer done()
+	turn, err := ParseTurn(ctx, 2*largeOpen)
+	must(t, err)
+	listed := make(chan error, 1)
+	go func() {
+		got, _, err := c.ListUnreadInbox(ctx, "")
+		if err == nil {
+			err = fmt.Errorf("%d messages", len(got))
+		}
+		listed <- err
+	}()
+	select {
+	case err := <-listed:
+		t.Fatalf("parsed beside another large message: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	ended.Store(true)
+	turn()
+	if err := <-listed; !errors.Is(err, ErrOwner) {
+		t.Fatalf("access that ended: %v", err)
+	}
+}
+
+// An import has all it needs before it begins, or leaves the message for later.
+func TestImportingTakesItsMemoryFirst(t *testing.T) {
+	wait := openWait
+	openWait = 50 * time.Millisecond
+	t.Cleanup(func() { openWait = wait })
+	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, testLimits)
+	const size = 3 << 20
+	ctx, done, err := Importing(t.Context(), testOwner, size)
+	must(t, err)
+	held := OpeningHolds(ctx)
+	if held != 2*size*openCost {
+		t.Fatalf("held %d", held)
+	}
+	must(t, openBytes.Acquire(t.Context(), openBytesMax-held))
+	must(t, s.admitOpening(ctx, 2*size)) // what follows has its memory
+	done()
+	must(t, openBytes.Acquire(t.Context(), held))
+	if ctx, _, err := Importing(t.Context(), testOwner, size); !errors.Is(err, imapadapter.ErrOpenBusy) || ctx != nil {
+		t.Fatalf("an import without memory: %v", err)
+	}
+	ctx, done, err = Importing(t.Context(), testOwner, largeOpen)
+	must(t, err)
+	done()
+	if OpeningKind(ctx) != "" {
+		t.Error("a small message is limited")
+	}
+	openBytes.Release(openBytesMax)
+	if openingsLeft() {
+		t.Fatal("memory is left over")
+	}
+}
+
+// A message whose text is too large to be read has no match, and ends no search.
+func TestSearchPassesATooLargeText(t *testing.T) {
+	raw := []byte("Subject: s\r\nContent-Type: text/plain; charset=windows-1252\r\nContent-Transfer-Encoding: 8bit\r\n\r\n" + strings.Repeat(strings.Repeat("\x80", 70)+"\r\n", 10<<20/72))
+	if _, err := imapadapter.ParseLargeStoredContent(raw); !errors.Is(err, mailmsg.ErrMessageTooLarge) {
+		t.Fatalf("not too large: %v", err)
+	}
+	var used int64
+	if found, err := bodyMatches(t.Context(), raw, "body", "word", &used); found || err != nil {
+		t.Fatalf("%v, %v", found, err)
 	}
 }

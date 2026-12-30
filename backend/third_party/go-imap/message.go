@@ -354,13 +354,12 @@ func (d *Dialer) SetFlags(uid int, flags Flags) (err error) {
 }
 
 // ReadEnvelope parses a fetched message. KyPost patch: replace it to limit what a parse takes.
-var ReadEnvelope = enmime.ReadEnvelope
+var ReadEnvelope = func(raw string) (*enmime.Envelope, error) { return enmime.ReadEnvelope(strings.NewReader(raw)) }
 
 // parseEmailBody parses an RFC 2822 message body string and populates the Email fields.
 // Returns true if parsing succeeded.
 func (d *Dialer) parseEmailBody(e *Email, bodyStr string) bool {
-	r := strings.NewReader(bodyStr)
-	env, err := ReadEnvelope(r)
+	env, err := ReadEnvelope(bodyStr)
 	if err != nil {
 		if Verbose {
 			warnLog(d.ConnNum, d.Folder, "email body could not be parsed", "error", err)

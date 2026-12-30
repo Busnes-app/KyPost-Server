@@ -494,10 +494,7 @@ func committing(bodies ...*pendingBody) error {
 }
 
 // pgpBody reports whether raw is OpenPGP-encrypted mail (spec §3.1 #5).
-func pgpBody(raw []byte) bool {
-	p, err := imapadapter.ParseRawContent(raw)
-	return err == nil && p.Content.PGPEncrypted
-}
+func pgpBody(raw []byte) bool { return imapadapter.PGPEncrypted(raw) }
 
 // applyVerdictShared is applyVerdictTx on the shared layout.
 func (s *Store) applyVerdictShared(ctx context.Context, tx pgx.Tx, id int64, at time.Time, v Verdict) (string, error) {

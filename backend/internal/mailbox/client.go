@@ -47,6 +47,10 @@ func (c *Client) MessageReferenceGeneration() string { return c.store.MessageRef
 const batchBytes = int64(192 << 20)
 const batchCount = 1000
 
+// unreadBytes is how much text ListUnreadInbox hands over at once, or one message. The header
+// lines count too, which the caller may ask for next. What follows is there for the next call.
+const unreadBytes = 8 << 20
+
 // NewClient borrows the store; the caller owns its lifetime and closure.
 func NewClient(store *Store, from string) (*Client, error) {
 	a, err := mail.ParseAddress(from)
@@ -256,17 +260,18 @@ func (c *Client) parsed(ctx context.Context, folder string, uid int) (imapadapte
 }
 
 // parseStored parses a stored message as read (or its read error) and prices the work.
-func parseStored(raw []byte, err error) (imapadapter.ParsedContent, int64, error) {
-	return parseWith(imapadapter.ParseStoredContent, raw, err)
+func parseStored(ctx context.Context, raw []byte, err error) (imapadapter.ParsedContent, int64, error) {
+	return parseWith(ctx, imapadapter.ParseStoredContent, raw, err)
 }
 
-// maxShownHeader is the largest header of a message that a marked request (Opening) reads.
+// maxShownHeader is the largest header of a message that a marked request (Opening) reads. A pass
+// over new mail, of which there are few at once, reads any: a rule may test it.
 // Every line of a header is kept on its own, so one of short lines takes over twenty times its
 // size: up to 6 MiB for this much, which no opening counts.
 const maxShownHeader = 256 << 10
 
 func unshownHeader(ctx context.Context, raw []byte) bool {
-	return OpeningKind(ctx) != "" && imapadapter.HeaderBlockExceeds(raw, maxShownHeader)
+	return OpeningKind(ctx) != "" && !passing(ctx) && imapadapter.HeaderBlockExceeds(raw, maxShownHeader)
 }
 
 // parseShown is parseStored for a caller that takes only what a page shows. A message that has
@@ -275,14 +280,18 @@ func parseShown(ctx context.Context, raw []byte, err error) (imapadapter.ParsedC
 	if err == nil && unshownHeader(ctx, raw) {
 		return imapadapter.ParsedContent{}, int64(len(raw)), imapadapter.ErrMalformedMIME
 	}
-	defer ParseTurn(ctx, len(raw))()
-	return parseWith(imapadapter.ParseLargeStoredContent, raw, err)
+	return parseWith(ctx, imapadapter.ParseLargeStoredContent, raw, err)
 }
 
-func parseWith(parse func([]byte) (imapadapter.ParsedContent, error), raw []byte, err error) (imapadapter.ParsedContent, int64, error) {
+func parseWith(ctx context.Context, parse func([]byte) (imapadapter.ParsedContent, error), raw []byte, err error) (imapadapter.ParsedContent, int64, error) {
 	if err != nil {
 		return imapadapter.ParsedContent{}, 0, err
 	}
+	done, err := ParseTurn(ctx, len(raw))
+	if err != nil {
+		return imapadapter.ParsedContent{}, 0, err
+	}
+	defer done()
 	parsed, err := parse(raw)
 	if err == nil && parsed.Content.PGPEncryptedPayload == "" && bytes.HasPrefix(raw, []byte(receipt.HeaderName+": ")) {
 		if line, _, ok := bytes.Cut(raw, []byte("\r\n")); ok && len(line) <= receipt.MaxHeader {
@@ -405,6 +414,8 @@ func (c *Client) NotifyMessage(ctx context.Context, id string) (imapadapter.Mess
 	return imapadapter.Message{ID: id, Sender: o.Sender, Subject: o.Subject, Keywords: o.Keywords, PGPEncrypted: m.PGP}, true, nil
 }
 
+// ListUnreadInbox returns the unread messages after checkpoint, up to the limits of one page, and
+// the checkpoint after them. A message there is no memory for now is Busy.
 func (c *Client) ListUnreadInbox(ctx context.Context, checkpoint string) ([]imapadapter.Message, string, error) {
 	defer runtime.KeepAlive(c)
 	if err := c.checkAccess(ctx); err != nil {
@@ -432,11 +443,22 @@ func (c *Client) ListUnreadInbox(ctx context.Context, checkpoint string) ([]imap
 	}
 	read := c.store.readAhead(ctx, "INBOX", ids, mailmsg.MaxInboundMessageBytes, nil)
 	out := []imapadapter.Message{}
-	var used int64
+	var used, kept int64
 	next := after
 	for i, m := range messages {
 		o := nativeOverview(m)
-		p, size, err := parseStored(read(i, batchBytes-used))
+		raw, err := read(i, batchBytes-used)
+		header := int64(0)
+		if err == nil && !imapadapter.HeaderBlockExceeds(raw, imapadapter.MaxHeader) {
+			// A small message can have a header that takes as much as a large message.
+			if header = int64(imapadapter.HeaderRoom(raw)); header > largeOpen {
+				err = c.store.admitOpening(ctx, header)
+			}
+		}
+		p, size, err := parseStored(ctx, raw, err)
+		if denied := c.accessAfterWait(ctx); denied != nil {
+			return nil, checkpoint, denied
+		}
 		if errors.Is(err, ErrNotFound) {
 			continue
 		}
@@ -447,10 +469,12 @@ func (c *Client) ListUnreadInbox(ctx context.Context, checkpoint string) ([]imap
 		}
 		tooLarge := errors.Is(err, mailmsg.ErrMessageTooLarge)
 		malformed := lost || errors.Is(err, imapadapter.ErrMalformedMIME)
-		if err != nil && !tooLarge && !malformed {
+		busy := errors.Is(err, imapadapter.ErrOpenBusy)
+		if err != nil && !tooLarge && !malformed && !busy {
 			return nil, checkpoint, err
 		}
-		if !tooLarge && used+size > batchBytes {
+		kept += int64(len(p.Text)+len(p.HTML)) + header
+		if !tooLarge && used+size > batchBytes || kept > unreadBytes && len(out) > 0 {
 			break
 		}
 		used += size
@@ -458,7 +482,7 @@ func (c *Client) ListUnreadInbox(ctx context.Context, checkpoint string) ([]imap
 		if err != nil {
 			return nil, checkpoint, err
 		}
-		out = append(out, imapadapter.Message{DeliveredTo: to, ID: o.MessageID, Subject: o.Subject, Sender: o.Sender, SentTo: o.SentTo, CC: o.CC, BCC: o.BCC, Keywords: o.Keywords, AtUTC: o.AtUTC, Body: p.Text, BodyHTML: p.HTML, HasAttachments: p.Content.HasAttachments, PGPEncrypted: p.Content.PGPEncrypted, TooLarge: tooLarge, ParseError: malformed, Lost: lost})
+		out = append(out, imapadapter.Message{DeliveredTo: to, ID: o.MessageID, Subject: o.Subject, Sender: o.Sender, SentTo: o.SentTo, CC: o.CC, BCC: o.BCC, Keywords: o.Keywords, AtUTC: o.AtUTC, Body: p.Text, BodyHTML: p.HTML, HasAttachments: p.Content.HasAttachments, PGPEncrypted: p.Content.PGPEncrypted, TooLarge: tooLarge, ParseError: malformed, Lost: lost, Busy: busy})
 		next = m.ID
 	}
 	return out, strconv.FormatInt(next, 10), nil
@@ -493,10 +517,14 @@ func (c *Client) GetAttachment(ctx context.Context, folder string, uid, index in
 	return imapadapter.NewAttachmentInfo(index, p.Attachments[index]), p.Attachments[index].Content, nil
 }
 
-// FetchHeaderFields collects what EachHeader reads.
+// FetchHeaderFields collects what EachHeader reads. A pass gets what there was memory for beside
+// ErrOpenBusy.
 func (c *Client) FetchHeaderFields(ctx context.Context, folder string, uids []int, fields ...string) (map[int][]string, error) {
 	out := map[int][]string{}
 	if err := c.EachHeader(ctx, folder, uids, func(uid int, lines []string) { out[uid] = lines }, fields...); err != nil {
+		if passing(ctx) && errors.Is(err, imapadapter.ErrOpenBusy) {
+			return out, err
+		}
 		return nil, err
 	}
 	return out, nil
@@ -505,7 +533,8 @@ func (c *Client) FetchHeaderFields(ctx context.Context, folder string, uids []in
 // EachHeader hands fn the named header lines of each message of uids in their order, once, as
 // soon as they are read, so that a caller which keeps little of them never holds the page. It
 // leaves out a message that is gone, lost or too large, and ends with the work one batch may
-// cost.
+// cost. For a pass it also leaves out the messages there is no memory for, and says ErrOpenBusy
+// after the others.
 func (c *Client) EachHeader(ctx context.Context, folder string, uids []int, fn func(uid int, lines []string), fields ...string) error {
 	defer runtime.KeepAlive(c)
 	if err := c.checkAccess(ctx); err != nil {
@@ -526,6 +555,7 @@ func (c *Client) EachHeader(ctx context.Context, folder string, uids []int, fn f
 	read := c.store.readAhead(ctx, folder, int64s(uids), mailmsg.MaxInboundMessageBytes, nil)
 	done := make(map[int]bool, len(uids))
 	var used int64
+	var busy error
 	for i, uid := range uids {
 		if done[uid] {
 			continue
@@ -533,6 +563,10 @@ func (c *Client) EachHeader(ctx context.Context, folder string, uids []int, fn f
 		raw, err := read(i, batchBytes-used)
 		if denied := c.accessAfterWait(ctx); denied != nil {
 			return denied
+		}
+		if passing(ctx) && errors.Is(err, imapadapter.ErrOpenBusy) {
+			busy = err
+			continue
 		}
 		if errors.Is(err, ErrNotFound) || errors.Is(err, mailmsg.ErrMessageTooLarge) || err != nil && c.bodyLost(ctx, int64(uid), err) {
 			continue
@@ -570,7 +604,7 @@ func (c *Client) EachHeader(ctx context.Context, folder string, uids []int, fn f
 		done[uid] = true
 		fn(uid, lines)
 	}
-	return nil
+	return busy
 }
 
 // SearchMessages returns the newest matches. When it cannot look at every message (one that
@@ -758,7 +792,7 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit,
 				if used > batchBytes {
 					return stop(errSearchBudget)
 				}
-				ok, err := bodyMatches(raw, field, query, &used)
+				ok, err := bodyMatches(ctx, raw, field, query, &used)
 				if err != nil {
 					return stop(err)
 				}
@@ -848,7 +882,7 @@ var errSearchBudget = errors.New("mailbox search byte budget exceeded; narrow th
 
 // bodyMatches reports whether raw's headers ("all") or decoded text contain
 // query, charging the decoded text to used.
-func bodyMatches(raw []byte, field, query string, used *int64) (bool, error) {
+func bodyMatches(ctx context.Context, raw []byte, field, query string, used *int64) (bool, error) {
 	if field == "all" {
 		headers, err := mail.ReadMessage(bytes.NewReader(raw))
 		if err != nil {
@@ -863,15 +897,17 @@ func bodyMatches(raw []byte, field, query string, used *int64) (bool, error) {
 		}
 	}
 	if len(raw) > largeOpen { // one at a time with the openings, as ParseTurn says
-		parsing.Lock()
-		defer parsing.Unlock()
+		if err := parsing.Acquire(ctx, 1); err != nil {
+			return false, err
+		}
+		defer parsing.Release(1)
 	}
 	parse := imapadapter.ParseStoredContent
 	if len(raw) > searchBatchBytes {
 		parse = imapadapter.ParseLargeStoredContent
 	}
 	p, err := parse(raw)
-	if errors.Is(err, imapadapter.ErrMalformedMIME) {
+	if errors.Is(err, imapadapter.ErrMalformedMIME) || errors.Is(err, mailmsg.ErrMessageTooLarge) {
 		return false, nil
 	}
 	if err != nil {
@@ -944,7 +980,7 @@ func pageSays(page io.Reader, query string, addresses bool) bool {
 		return add([]byte(" ( " + link + " )"))
 	}
 	hidden := false
-	for tokens := html.NewTokenizer(fullReader{page}); ; {
+	for tokens := html.NewTokenizer(imapadapter.FullReader{Reader: page}); ; {
 		switch kind := tokens.Next(); kind {
 		case html.ErrorToken:
 			return closeLink() || bytes.Contains(seen, []byte(query))
@@ -995,19 +1031,6 @@ func pageSays(page io.Reader, query string, addresses bool) bool {
 			}
 		}
 	}
-}
-
-// fullReader fills what it is given and tells the end together with the last bytes. The tokenizer
-// doubles a buffer that is over half full before it asks for more, so a reader that answers in
-// parts, or tells the end by itself, makes it hold one long text twice over.
-type fullReader struct{ io.Reader }
-
-func (r fullReader) Read(p []byte) (int, error) {
-	n, err := io.ReadFull(r.Reader, p)
-	if err == io.ErrUnexpectedEOF {
-		err = io.EOF
-	}
-	return n, err
 }
 
 // pageShowsBatch is how much text PageShows gathers before it looks for a match.

@@ -1,6 +1,7 @@
 package ingress
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -319,5 +320,42 @@ func TestQuarantineUsesOrgShare(t *testing.T) {
 	}
 	if err := quarantine("other-too-many-bytes", other, 950); !errors.Is(err, ErrCapacity) {
 		t.Fatalf("assigned quarantine did not count against the org byte share: %v", err)
+	}
+}
+
+// GetFor reads the bytes of one mailbox's copy and says who else has one; SizeFor is what it
+// reads.
+func TestDeliveryOfOneMailbox(t *testing.T) {
+	ctx := context.Background()
+	s := fairStore(t, Limits{MessageBytes: 1024, PayloadBytes: 8192, Records: 8}, false)
+	raw := []byte("received message")
+	for _, id := range []string{"sealed", "plain", "staged"} {
+		for _, name := range []string{"a1", "b1"} {
+			if err := s.Bind(ctx, "g", id, "", name+"@example.test"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	a1, b1 := bytes.Repeat([]byte("a"), 500), bytes.Repeat([]byte("b"), 700)
+	if err := s.AcceptSealed(ctx, "g", "sealed", "", raw, map[string]Copy{"a1": {Raw: a1, Kind: CopyOwner}, "b1": {Raw: b1, Kind: CopyOwner}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Accept(ctx, "g", "plain", "", bytes.NewReader(raw)); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		id, mailbox string
+		size        int
+	}{{"sealed", "a1", len(a1)}, {"sealed", "b1", len(b1)}, {"plain", "a1", len(raw)}, {"staged", "a1", 0}} {
+		if size, err := s.SizeFor(ctx, "g", c.id, c.mailbox); err != nil || size != int64(c.size) {
+			t.Errorf("%s for %s: %d bytes, %v", c.id, c.mailbox, size, err)
+		}
+	}
+	d, err := s.GetFor(ctx, "g", "sealed", "b1")
+	if err != nil || d.State != "pending" || len(d.Copies) != 2 || len(d.Copies["a1"].Raw) != 0 || !bytes.Equal(d.Copies["b1"].Raw, b1) || d.Copies["a1"].Kind != CopyOwner || d.Raw != nil {
+		t.Fatalf("%s with %d copies, %v", d.State, len(d.Copies), err)
+	}
+	if d, err := s.GetFor(ctx, "g", "plain", "b1"); err != nil || !bytes.Equal(d.Raw, raw) || d.Copies != nil {
+		t.Fatalf("%q with %d copies, %v", d.Raw, len(d.Copies), err)
 	}
 }

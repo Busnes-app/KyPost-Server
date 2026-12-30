@@ -29,6 +29,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/health"
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailcache"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
@@ -207,6 +208,7 @@ type userCtx struct {
 	// subscriptions, notifications and sorter data. nil means store is it.
 	store   *state.Store
 	primary *state.Store
+	raw     *rawRead // of the message being handled; nil outside of that
 	// mailbox is the native mailbox ID notifications carry ("" for IMAP).
 	mailbox  string
 	mail     imapadapter.Client
@@ -235,6 +237,7 @@ type userCtx struct {
 	// every header a rule tests. knownSenders is nil when contacts could not
 	// be read, which turns the known-sender pre-sort off rather than guessing.
 	headers      map[int]map[string][]string
+	headersBusy  bool // of some message they were not read: no memory for it now
 	knownSenders map[string]bool
 	// head is this user's embedding sorter for the tick (nil: LLM only), and
 	// guesses memoises its answer per message so the rate-limit pre-check and
@@ -1079,7 +1082,7 @@ func mailCacheEntriesFromMessages(messages []imapadapter.Message) []mailcache.En
 	entries := make([]mailcache.Entry, 0, len(messages))
 	for _, msg := range messages {
 		uid, err := strconv.Atoi(strings.TrimSpace(msg.ID))
-		if err != nil {
+		if err != nil || msg.Busy { // its row would say that it is empty
 			continue
 		}
 		entries = append(entries, mailcache.Entry{
@@ -1128,6 +1131,9 @@ func (p *Poller) passMailbox(u users.User, mailboxID string, imapConfigModTime t
 	// IMAP fetch, classifier call and state writes that Wait() blocks on.
 	ctx, cancel := context.WithTimeout(p.lifetimeCtx(), tickTimeout)
 	defer cancel()
+	// The passes, the imports and whoever opens mail share the memory for large messages.
+	ctx, done := mailbox.Passing(ctx)
+	defer done()
 
 	// Resume a durable replacement even when the user disabled future encryption,
 	// or another mail client has marked the original read.
@@ -1161,9 +1167,26 @@ func (p *Poller) passMailbox(u users.User, mailboxID string, imapConfigModTime t
 	if err != nil {
 		return passFailed, err
 	}
-	mailCache := p.warmMailCache(u.ID, a, messages)
-	headersNeeded, headersErr := p.loadBatchHeaders(ctx, &uc, messages)
-	res := p.processBatch(ctx, uc, messages, mailCache, headersNeeded, headersErr)
+	fetched, stopped := 0, false
+	var res tickResult
+	for {
+		mailCache := p.warmMailCache(u.ID, a, messages)
+		headersNeeded, headersErr := p.loadBatchHeaders(ctx, &uc, messages) // reads the same messages again
+		mailbox.Opened(ctx, keptBytes(messages, uc.headers))
+		res.add(p.processBatch(ctx, uc, messages, mailCache, headersNeeded, headersErr))
+		mailbox.Opened(ctx, 0)
+		fetched += len(messages)
+		// The checkpoint stays below a message there was no memory for, so every pass begins
+		// there again. The mail behind its page is handled now instead of after it.
+		if res.busy == 0 || len(messages) == 0 || res.ledgerErr != nil || res.rateLimited > 0 || ctx.Err() != nil || !p.mayAct(u.ID) {
+			break
+		}
+		if messages, nextCheckpoint, err = uc.mail.ListUnreadInbox(ctx, nextCheckpoint); err != nil {
+			p.log.Error("fetch unread inbox failed", "user_id", uc.id, "error_kind", imapadapter.ErrorKind(err))
+			stopped = true
+			break
+		}
+	}
 	if !p.mayAct(u.ID) {
 		p.commitCheckpoint(uc, checkpoint, nextCheckpoint, res.deferredIDs)
 		return passFailed, res.ledgerErr
@@ -1220,12 +1243,14 @@ func (p *Poller) passMailbox(u users.User, mailboxID string, imapConfigModTime t
 		}
 	}
 
-	p.recordTick(uc, len(messages), res, checkpointHeld)
+	p.recordTick(uc, fetched, res, checkpointHeld)
 	// Only a pass that found no mail is quiet: this one may have stopped before a body it
 	// could not read, or at the batch limit.
-	if res.failed > 0 || len(res.deferredIDs) > 0 || checkpointHeld {
+	if res.failed > 0 || len(res.deferredIDs) > res.busy || checkpointHeld && res.busy == 0 || stopped {
 		left = passFailed
-	} else if len(messages) > 0 {
+	} else if res.busy > 0 {
+		left = max(left, passWaiting) // every page was read: only these wait, and new mail need not
+	} else if fetched > 0 {
 		left = max(left, passMore)
 	} else if res.ledgerErr == nil && !moreCopies {
 		p.setQuiet(key, quiet)
@@ -1423,10 +1448,12 @@ func (p *Poller) warmMailCache(userID string, a sso.NativeAssignment, messages [
 }
 
 // loadBatchHeaders makes one header-only FETCH for the batch, feeding both
-// pre-sort and header rules, and loads the known senders. TooLarge messages
-// are left out: their size is the reason nothing of them is downloaded. If the
+// pre-sort and header rules, and loads the known senders. TooLarge and Busy
+// messages are left out: their size is the reason nothing of them is downloaded;
+// one with a ParseError is never sorted. If the
 // fetch fails while a rule tests a header, headersErr holds the batch rather
 // than letting the rule run blind; pre-sort alone just loses its bulk check.
+// A message there is no memory for holds only itself: the others' headers are there.
 func (p *Poller) loadBatchHeaders(ctx context.Context, uc *userCtx, messages []imapadapter.Message) (headersNeeded bool, headersErr error) {
 	ruleHeaders := rules.HeaderNames(uc.rules)
 	headersNeeded = len(ruleHeaders) > 0
@@ -1435,18 +1462,19 @@ func (p *Poller) loadBatchHeaders(ctx context.Context, uc *userCtx, messages []i
 	}
 	uids := make([]int, 0, len(messages))
 	for _, m := range messages {
-		if uid, err := strconv.Atoi(strings.TrimSpace(m.ID)); err == nil && !m.TooLarge && !m.Lost {
+		if uid, err := strconv.Atoi(strings.TrimSpace(m.ID)); err == nil && !m.TooLarge && !m.ParseError && !m.Busy {
 			uids = append(uids, uid)
 		}
 	}
 	headerNames := append(slices.Clone(ruleHeaders), presortHeaderNames...)
 	slices.Sort(headerNames)
 	headerLines, err := uc.mail.FetchHeaderFields(ctx, "", uids, slices.Compact(headerNames)...)
+	uc.headers, uc.headersBusy = nil, errors.Is(err, imapadapter.ErrOpenBusy)
 	switch {
-	case err == nil:
+	case err == nil || uc.headersBusy:
 		uc.headers = headersByUID(headerLines)
 	case headersNeeded:
-		p.log.Error("fetch message headers failed; holding messages for header rules", "user_id", uc.id, "error_kind", imapadapter.ErrorKind(err))
+		p.log.Error("fetch message headers failed; holding messages", "user_id", uc.id, "error_kind", imapadapter.ErrorKind(err))
 		headersErr = fmt.Errorf("fetch message headers: %w", err)
 	default:
 		p.log.Error("fetch message headers failed; pre-sort bulk check off this tick", "user_id", uc.id, "error_kind", imapadapter.ErrorKind(err))
@@ -1469,10 +1497,28 @@ type tickResult struct {
 	// retries it" only holds while the checkpoint stays below them; see
 	// imapadapter.ClampCheckpoint.
 	deferredIDs []string
+	busy        int // how many of them wait for memory only
 	// ledgerErr fails the tick once its work is persisted, so a state-store
 	// outage reaches health instead of showing up only as mail that quietly
 	// stopped being processed.
 	ledgerErr error
+}
+
+// add counts the next page of the same tick.
+func (r *tickResult) add(page tickResult) {
+	r.processed += page.processed
+	r.skippedSeen += page.skippedSeen
+	r.failed += page.failed
+	r.rateLimited += page.rateLimited
+	r.deferredIDs = append(r.deferredIDs, page.deferredIDs...)
+	r.busy += page.busy
+	r.ledgerErr = page.ledgerErr // the first one ends the tick
+}
+
+// deferBusy defers msg, uncounted: there is no memory for it now.
+func (r *tickResult) deferBusy(msg imapadapter.Message) {
+	r.deferredIDs = append(r.deferredIDs, msg.ID)
+	r.busy++
 }
 
 // deferFrom defers msgs, all of them untouched.
@@ -1480,6 +1526,48 @@ func (r *tickResult) deferFrom(msgs []imapadapter.Message) {
 	for _, m := range msgs {
 		r.deferredIDs = append(r.deferredIDs, m.ID)
 	}
+}
+
+// keptBytes is what the texts and headers of a page take while it is handled.
+func keptBytes(messages []imapadapter.Message, headers map[int]map[string][]string) (n int) {
+	for _, m := range messages {
+		n += len(m.Body) + len(m.BodyHTML)
+	}
+	for _, header := range headers {
+		for _, values := range header {
+			for _, v := range values {
+				n += len(v) + imapadapter.HeaderLineRoom
+			}
+		}
+	}
+	return n
+}
+
+// rawRead is the new message being handled as it is stored, read once for all that ask for it.
+// So a large one there is no memory for is known before anything is done that could not be done
+// again: it is deferred then.
+type rawRead struct {
+	raw  []byte
+	busy bool
+}
+
+// rawMessage reads the new message uc is for as it is stored.
+func rawMessage(ctx context.Context, uc userCtx, uid int) ([]byte, error) {
+	if uc.raw == nil {
+		return uc.mail.FetchRawMessage(ctx, "", uid)
+	}
+	if uc.raw.busy {
+		return nil, imapadapter.ErrOpenBusy
+	}
+	if len(uc.raw.raw) > 0 {
+		return uc.raw.raw, nil
+	}
+	raw, err := uc.mail.FetchRawMessage(ctx, "", uid)
+	uc.raw.busy = errors.Is(err, imapadapter.ErrOpenBusy)
+	if err == nil {
+		uc.raw.raw = raw
+	}
+	return raw, err
 }
 
 // processBatch runs each unprocessed message through handleMessage, deferring
@@ -1496,7 +1584,26 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 	var res tickResult
 	claimed := p.messageClaims()
 	defer claimed.release()
+	// A rule that tests a header does not decide without it.
+	awaitsHeaders := func(msg imapadapter.Message, uid int) bool {
+		switch {
+		case headersErr != nil:
+			res.deferredIDs = append(res.deferredIDs, msg.ID)
+			if res.ledgerErr == nil {
+				res.ledgerErr = headersErr
+			}
+		case !headersNeeded || msg.TooLarge || msg.ParseError || uc.headers[uid] != nil:
+			return false
+		case uc.headersBusy:
+			res.deferBusy(msg)
+		default: // past the header byte budget: a later, smaller batch fetches it
+			res.deferredIDs = append(res.deferredIDs, msg.ID)
+		}
+		return true
+	}
+	kept := keptBytes(messages, uc.headers)
 	for i, msg := range messages {
+		mailbox.Opened(ctx, kept)
 		seen, err := uc.store.Seen(msg.ID)
 		if err != nil {
 			// Unknown is not unprocessed. Reprocessing re-labels the message and
@@ -1511,6 +1618,11 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 			res.skippedSeen++
 			continue
 		}
+		if msg.Busy {
+			res.deferBusy(msg)
+			continue
+		}
+		uid, _ := strconv.Atoi(strings.TrimSpace(msg.ID))
 		lease, ok := claimed.take(uc.store, uc.id, msg.ID)
 		if !ok {
 			// Another host works on it (or the claim cannot be read): hold it, uncounted.
@@ -1529,7 +1641,7 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 			}
 		}
 		uc := uc
-		uc.claim = lease
+		uc.claim, uc.raw = lease, &rawRead{}
 		if _, notice := imapadapter.SentMailNotice(uc.mail, msg.Keywords); notice {
 			uc.sortsNothing()
 		}
@@ -1548,13 +1660,25 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 			if phish {
 				p.mirrorPhishKeyword(mailCache, msg)
 			}
+			phish = phish || hasPhishKeyword(msg.Keywords) // by a pass that deferred it
 			if p.orgGate == nil && harvestEnabled {
 				p.harvestAutocrypt(ctx, uc, msg, harvestSuppressed)
 			}
 			p.forwardInvitation(ctx, uc, msg)
 			msg.Keywords = imapadapter.ShownKeywords(msg.Keywords) // no rule or notification sees the store's own marks
 			if !phish && (p.orgGate == nil || !msg.PGPEncrypted) {
+				// No reply to what a rule would throw away.
+				if uc.repliesNow() && !uc.raw.busy && awaitsHeaders(msg, uid) {
+					continue
+				}
 				p.outOfOfficeReply(ctx, uc, msg, ownAddress)
+			}
+			busy := uc.raw.busy
+			uc.raw = nil
+			mailbox.Opened(ctx, kept) // sorting can take a while
+			if busy {
+				res.deferBusy(msg) // the next pass does all of the above
+				continue
 			}
 		}
 		// Messages already sorted at import (rules and labels applied in their
@@ -1586,17 +1710,7 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 				continue
 			}
 		}
-		if headersErr != nil {
-			res.deferredIDs = append(res.deferredIDs, msg.ID)
-			if res.ledgerErr == nil {
-				res.ledgerErr = headersErr
-			}
-			continue
-		}
-		uid, _ := strconv.Atoi(strings.TrimSpace(msg.ID))
-		// Past the header byte budget: a later, smaller batch fetches it.
-		if headersNeeded && !msg.TooLarge && !msg.ParseError && uc.headers[uid] == nil {
-			res.deferredIDs = append(res.deferredIDs, msg.ID)
+		if awaitsHeaders(msg, uid) {
 			continue
 		}
 		// The rate limit rations LLM calls; mail pre-sort labels, or that the
@@ -1633,6 +1747,8 @@ func (p *Poller) processBatch(ctx context.Context, uc userCtx, messages []imapad
 		case errors.Is(err, errIncomingRateLimited):
 			res.rateLimited++
 			res.deferredIDs = append(res.deferredIDs, msg.ID)
+		case errors.Is(err, imapadapter.ErrOpenBusy): // sealing it reads it again
+			res.deferBusy(msg)
 		case errors.Is(err, state.ErrLeaseLost), errors.Is(err, errMayNotAct):
 			res.deferredIDs = append(res.deferredIDs, msg.ID)
 		case err != nil:

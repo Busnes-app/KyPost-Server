@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"mime"
 	"os"
 	"slices"
@@ -35,7 +34,10 @@ type Message struct {
 	ParseError bool
 	// Lost is set with ParseError when the content is gone from object storage for good
 	// (ErrBodyLost).
-	Lost     bool
+	Lost bool
+	// Busy marks a message there is no memory for now (ErrOpenBusy): it has only its envelope,
+	// and a later listing reads it.
+	Busy     bool
 	ID       string
 	Subject  string
 	Sender   string
@@ -1478,7 +1480,7 @@ func init() {
 	goimap.MaxLiteralSize = maxIMAPLiteral
 	goimap.MaxLineSize = maxIMAPLine
 	goimap.MaxResponseSize = maxIMAPResponse
-	goimap.ReadEnvelope = func(r io.Reader) (*enmime.Envelope, error) { return readEnvelope(r) }
+	goimap.ReadEnvelope = func(raw string) (*enmime.Envelope, error) { return withText(readEnvelope, []byte(raw)) }
 }
 
 // Close tears down this client's IMAP connection, if it has opened one.
