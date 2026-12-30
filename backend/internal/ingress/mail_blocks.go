@@ -22,7 +22,7 @@ CREATE INDEX IF NOT EXISTS mail_block_days_expiry ON mail_block_days(day);
 CREATE TABLE IF NOT EXISTS mail_block_rcpts (gateway TEXT NOT NULL, id TEXT NOT NULL, recipient TEXT NOT NULL, PRIMARY KEY(gateway,id,recipient),
   FOREIGN KEY(gateway,id) REFERENCES deliveries(gateway,id) ON DELETE CASCADE);`
 
-func migrateMailBlocks(db *sql.DB, pg bool) error {
+func migrateMailBlocks(db openingDB, pg bool) error {
 	var n int
 	if err := db.QueryRow(pick(pg,
 		"SELECT count(*) FROM sqlite_master WHERE type='table' AND name='mail_block_rcpts'",

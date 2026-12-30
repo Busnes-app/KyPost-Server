@@ -261,22 +261,28 @@ func archivedDelivery(ctx context.Context, tx *sql.Tx, gateway, id string) (tomb
 }
 
 func Open(dir string, limits Limits) (*Store, error) {
-	return openStore(dir, limits, false, dbbackend.Postgres())
+	return openStore(context.Background(), dir, limits, false, dbbackend.Postgres())
 }
 
 // OpenExisting is the runtime opener. Only explicit initialization may create
 // a holding database; missing accepted-mail storage must never look empty.
 func OpenExisting(dir string, limits Limits) (*Store, error) {
+	return OpenExistingContext(context.Background(), dir, limits)
+}
+
+// OpenExistingContext is OpenExisting for a caller that holds a fence: on PostgreSQL its reads,
+// and an upgrade they find missing, stay within ctx. The store does not keep ctx.
+func OpenExistingContext(ctx context.Context, dir string, limits Limits) (*Store, error) {
 	pg, err := dbbackend.Held(filepath.Join(dir, "ingress.db"))
 	if err != nil {
 		return nil, err
 	}
-	return openStore(dir, limits, true, pg)
+	return openStore(ctx, dir, limits, true, pg)
 }
 
 // uninitialised is the error for a schema without limits: os.ErrNotExist when it holds
 // nothing else either, as provisioning or an interrupted initialization leaves it.
-func uninitialised(db *sql.DB) error {
+func uninitialised(db openingDB) error {
 	var used bool
 	if err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM deliveries) OR EXISTS(SELECT 1 FROM archived) OR EXISTS(SELECT 1 FROM routes)").Scan(&used); err != nil {
 		return err
@@ -287,7 +293,19 @@ func uninitialised(db *sql.DB) error {
 	return fmt.Errorf("receiving storage holds nothing yet: %w", os.ErrNotExist)
 }
 
-func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
+// openingDB is a store's database while openStore works on it: all of it ends with ctx.
+type openingDB struct {
+	*sql.DB
+	ctx context.Context
+}
+
+func (db openingDB) QueryRow(query string, args ...any) *sql.Row {
+	return db.QueryRowContext(db.ctx, query, args...)
+}
+
+func (db openingDB) Begin() (*sql.Tx, error) { return db.BeginTx(db.ctx, nil) }
+
+func openStore(ctx context.Context, dir string, limits Limits, existing, pg bool) (*Store, error) {
 	if limits.MessageBytes <= 0 || limits.MessageBytes > 64<<20 || limits.PayloadBytes < limits.MessageBytes || limits.Records <= 0 || limits.PayloadBytes > math.MaxInt64/4 || int64(limits.Records) > (math.MaxInt64-4*limits.PayloadBytes)/(32<<10) {
 		return nil, errors.New("invalid ingress limits")
 	}
@@ -309,7 +327,7 @@ func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
 	}
 	var db *sql.DB
 	if pg {
-		if db, err = dbbackend.Open(path, dbbackend.Options{Kind: Kind, DDL: pgIngressDDL, Create: !existing}); err != nil {
+		if db, err = dbbackend.Open(path, dbbackend.Options{Kind: Kind, DDL: pgIngressDDL, Create: !existing, Context: ctx}); err != nil {
 			return nil, err
 		}
 	} else {
@@ -330,18 +348,22 @@ func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
 		db.SetMaxOpenConns(1)
 	}
 	s := &Store{db: db, limits: limits, path: path, postgres: pg, physicalLimit: max(32<<20, 4*limits.PayloadBytes+int64(limits.Records)*(32<<10))}
+	if !pg {
+		ctx = context.Background()
+	}
+	opening := openingDB{db, ctx}
 	if existing {
 		var persisted Limits
-		err := db.QueryRow("SELECT message_bytes,payload_bytes,records FROM limits WHERE id=1").Scan(&persisted.MessageBytes, &persisted.PayloadBytes, &persisted.Records)
+		err := opening.QueryRow("SELECT message_bytes,payload_bytes,records FROM limits WHERE id=1").Scan(&persisted.MessageBytes, &persisted.PayloadBytes, &persisted.Records)
 		if pg && errors.Is(err, sql.ErrNoRows) {
-			err = uninitialised(db)
+			err = uninitialised(opening)
 		}
 		if err == nil && !persisted.raisableTo(limits) {
 			err = errLimits
 		}
 		if err == nil {
 			var tables int
-			err = db.QueryRow(pick(pg, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('routes','deliveries','bindings')",
+			err = opening.QueryRow(pick(pg, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('routes','deliveries','bindings')",
 				"SELECT COUNT(*) FROM pg_tables WHERE schemaname=current_schema() AND tablename IN ('routes','deliveries','bindings')")).Scan(&tables)
 			if err == nil && tables != 3 {
 				err = errors.New("receiving storage is incomplete; preserve it and reconcile")
@@ -357,28 +379,28 @@ func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
 			}
 		}
 		if err == nil && persisted != limits {
-			err = raiseLimits(db, limits)
+			err = raiseLimits(opening, limits)
 		}
 		if err == nil {
-			err = migrateMailBlocks(db, pg)
+			err = migrateMailBlocks(opening, pg)
 		}
 		if err == nil {
-			err = migrateOrgMailBlocks(db, pg)
+			err = migrateOrgMailBlocks(opening, pg)
 		}
 		if err == nil {
-			err = migrateScanVerdict(db, pg)
+			err = migrateScanVerdict(opening, pg)
 		}
 		if err == nil {
-			err = migrateForwardQueue(db, pg)
+			err = migrateForwardQueue(opening, pg)
 		}
 		if err == nil {
-			err = migrateForwardArrivals(db, pg)
+			err = migrateForwardArrivals(opening, pg)
 		}
 		if err == nil {
-			err = errors.Join(migrateForwardFallback(db, pg), migrateForwardAttemptRecipient(db, pg), migrateForwardOutcomes(db, pg), migrateForwardRedirects(db, pg), migrateForwardFeedbackOutcome(db, pg), migrateCalendarParts(db, pg))
+			err = errors.Join(migrateForwardFallback(opening, pg), migrateForwardAttemptRecipient(opening, pg), migrateForwardOutcomes(opening, pg), migrateForwardRedirects(opening, pg), migrateForwardFeedbackOutcome(opening, pg), migrateCalendarParts(opening, pg))
 		}
 		if err == nil {
-			err = migrateArchive(context.Background(), db, pg)
+			err = migrateArchive(ctx, db, pg)
 		}
 		if err == nil && !pg {
 			err = addOrgs(db)
@@ -392,7 +414,7 @@ func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
 		}
 		return s, nil
 	}
-	tx, err := db.Begin()
+	tx, err := opening.Begin()
 	if err == nil {
 		defer func() { _ = tx.Rollback() }()
 		if !pg { // dbbackend.Open ran pgSchema
@@ -409,19 +431,19 @@ func openStore(dir string, limits Limits, existing, pg bool) (*Store, error) {
 		}
 	}
 	if err == nil {
-		err = migrateArchive(context.Background(), db, pg)
+		err = migrateArchive(ctx, db, pg)
 	}
 	if err == nil {
-		err = migrateScanVerdict(db, pg)
+		err = migrateScanVerdict(opening, pg)
 	}
 	if err == nil {
-		err = migrateForwardQueue(db, pg)
+		err = migrateForwardQueue(opening, pg)
 	}
 	if err == nil {
-		err = migrateForwardArrivals(db, pg)
+		err = migrateForwardArrivals(opening, pg)
 	}
 	if err == nil {
-		err = errors.Join(migrateForwardFallback(db, pg), migrateForwardAttemptRecipient(db, pg), migrateForwardOutcomes(db, pg), migrateForwardRedirects(db, pg), migrateForwardFeedbackOutcome(db, pg), migrateCalendarParts(db, pg))
+		err = errors.Join(migrateForwardFallback(opening, pg), migrateForwardAttemptRecipient(opening, pg), migrateForwardOutcomes(opening, pg), migrateForwardRedirects(opening, pg), migrateForwardFeedbackOutcome(opening, pg), migrateCalendarParts(opening, pg))
 	}
 	if err == nil {
 		err = fsutil.SyncDir(dir)
@@ -493,7 +515,7 @@ func (l Limits) raisableTo(c Limits) bool {
 	return l.MessageBytes <= c.MessageBytes && l.PayloadBytes <= c.PayloadBytes && l.Records <= c.Records
 }
 
-func raiseLimits(db *sql.DB, limits Limits) error {
+func raiseLimits(db openingDB, limits Limits) error {
 	tx, err := db.Begin()
 	if err != nil {
 		return err

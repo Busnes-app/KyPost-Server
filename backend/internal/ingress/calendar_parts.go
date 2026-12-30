@@ -38,7 +38,7 @@ ALTER TABLE sealed ADD COLUMN calendar_looked BIGINT NOT NULL DEFAULT 0;`
 
 var pgCalendarPartsSchema = strings.NewReplacer("BLOB", "BYTEA", "ADD COLUMN", "ADD COLUMN IF NOT EXISTS").Replace(calendarPartsSchema)
 
-func migrateCalendarParts(db *sql.DB, pg bool) error {
+func migrateCalendarParts(db openingDB, pg bool) error {
 	return migrateForwardColumn(db, pg,
 		`SELECT count(*) FROM sqlite_master WHERE type='table' AND name='calendar_missed'`,
 		`SELECT count(*) FROM pg_tables WHERE schemaname=current_schema() AND tablename='calendar_missed'`,

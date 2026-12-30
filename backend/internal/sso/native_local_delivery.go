@@ -388,18 +388,18 @@ func (s NativeOutbound) checkLocalMailBlock(ctx context.Context, recipient Nativ
 	if resolve == nil && orgID != "" {
 		return false, ErrNativeProvisioning
 	}
+	read, end := context.WithTimeout(ctx, HeldReadWait)
+	defer end()
 	// Before the store is looked for: on a hosted server a recipient without an organisation is
 	// refused, as mail from outside is.
-	scopes, err := MailBlockScopes(ctx, map[string]NativeAssignment{recipient.Owner.Mailbox: recipient}, resolve)
+	scopes, err := MailBlockScopes(read, map[string]NativeAssignment{recipient.Owner.Mailbox: recipient}, resolve)
 	if err != nil {
 		return false, err
 	}
 	dir := filepath.Join(s.StateRoot, "receiving")
 	if dbbackend.Postgres() {
 		// Replica state is ephemeral: blocks live in Postgres, so ask the catalog.
-		read, end := context.WithTimeout(ctx, HeldReadWait)
 		held, err := dbbackend.ExistsContext(read, filepath.Join(dir, "ingress.db"))
-		end()
 		if err != nil || !held {
 			return false, err
 		}
@@ -411,7 +411,7 @@ func (s NativeOutbound) checkLocalMailBlock(ctx context.Context, recipient Nativ
 	} else if err != nil {
 		return false, err
 	}
-	holding, err := ingress.OpenExisting(dir, ingress.ReceivingLimits)
+	holding, err := ingress.OpenExistingContext(read, dir, ingress.ReceivingLimits)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
@@ -419,7 +419,7 @@ func (s NativeOutbound) checkLocalMailBlock(ctx context.Context, recipient Nativ
 		return false, err
 	}
 	defer holding.Close()
-	blocked, err := holding.BlockedMailboxes(ctx, scopes, from, raw)
+	blocked, err := holding.BlockedMailboxes(read, scopes, from, raw)
 	if err != nil {
 		return false, err
 	}

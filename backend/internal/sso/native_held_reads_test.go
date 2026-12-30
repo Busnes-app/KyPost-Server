@@ -16,6 +16,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
+	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -66,6 +67,13 @@ func tableSender(t *testing.T) (NativeOutbound, users.User, mailbox.OutboundJob)
 	}
 	secrets := t.TempDir()
 	if _, err := mailmsg.SaveDomainRelay(t.Context(), filepath.Join(a.config, "native-relay.json"), filepath.Join(secrets, "native-relay.key"), mailmsg.DomainRelay{Domains: []string{"example.test"}, Issuer: nativeIssuer, Host: "127.0.0.1", Port: 465, Username: "operator", Password: "test-only"}); err != nil {
+		t.Fatal(err)
+	}
+	holding, err := ingress.Open(filepath.Join(a.root, "receiving"), ingress.ReceivingLimits) // local delivery asks it for blocked senders
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := holding.Close(); err != nil {
 		t.Fatal(err)
 	}
 	job := mailbox.OutboundJob{From: "one@example.test", NativeSendEpoch: u.NativeSendEpoch, PGPRevision: u.PGPRevision,
@@ -150,13 +158,15 @@ func TestFullPoolBesideTheDomainFence(t *testing.T) {
 	t.Run("queue", func(t *testing.T) {
 		full(t, 1, func() error { return sender.Queue(ctx, u.ID, id, job) })
 	})
-	t.Run("settings", func(t *testing.T) { // the reads after the first one are bounded too
-		var waited atomic.Bool
+	stall := func(t *testing.T, frame string, do func() error) { // each connection this function asks for
+		t.Helper()
+		var since atomic.Pointer[time.Time]
 		t.Cleanup(pgdialect.BorrowFaultForTest(func(ctx context.Context, _ bool) error {
-			if fence.holds.Load() == 0 || !bytes.Contains(debug.Stack(), []byte("withSettingsFence")) {
+			if fence.holds.Load() == 0 || !bytes.Contains(debug.Stack(), []byte(frame)) {
 				return nil
 			}
-			waited.Store(true)
+			now := time.Now()
+			since.CompareAndSwap(nil, &now)
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -164,13 +174,20 @@ func TestFullPoolBesideTheDomainFence(t *testing.T) {
 				return dbbackend.ErrPoolWait
 			}
 		}))
-		start := time.Now()
-		if err := sender.Queue(ctx, u.ID, id, job); !waited.Load() || !Temporary(err) {
-			t.Fatal("not a temporary failure:", err)
+		err := do()
+		if since.Load() == nil {
+			t.Fatal("it never asked for a connection", err)
 		}
-		if took := fence.freed.Load().Sub(start); took > HeldReadWait+2*time.Second {
+		var reply *textproto.Error
+		if !Temporary(err) && (!errors.As(err, &reply) || reply.Code != 451) {
+			t.Error("not a temporary failure:", err)
+		}
+		if took := fence.freed.Load().Sub(*since.Load()); took > HeldReadWait+2*time.Second {
 			t.Error("the fence was held too long", took)
 		}
+	}
+	t.Run("settings", func(t *testing.T) { // the reads after the first one are bounded too
+		stall(t, "withSettingsFence", func() error { return sender.Queue(ctx, u.ID, id, job) })
 	})
 	if _, _, err := sender.Status(ctx, u.ID, id); err == nil {
 		t.Fatal("a refused message is queued")
@@ -184,22 +201,32 @@ func TestFullPoolBesideTheDomainFence(t *testing.T) {
 	t.Run("delivery", func(t *testing.T) {
 		full(t, 2, func() error { return sender.Recover(ctx, u.ID, id) })
 	})
-	statuses, _, err := sender.Status(ctx, u.ID, id)
-	if err != nil || len(statuses) != 1 || statuses[0].State != "retryable" {
-		t.Fatal("the message does not wait for its next try", statuses, err)
+	due := func() { // the message waits for its next try, which is now
+		t.Helper()
+		statuses, _, err := sender.Status(ctx, u.ID, id)
+		if err != nil || len(statuses) != 1 || statuses[0].State != "retryable" {
+			t.Fatal("the message does not wait for its next try", statuses, err)
+		}
+		mail, err := dbbackend.Open(filepath.Join(sender.StateRoot, "users", u.ID, "mailbox", "mailbox.db"), dbbackend.Options{Kind: mailbox.Kind})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = mail.ExecContext(ctx, "UPDATE outbox_deliveries SET next_attempt=0 WHERE job=?", id)
+		if err := errors.Join(err, mail.Close()); err != nil {
+			t.Fatal(err)
+		}
 	}
-	mail, err := dbbackend.Open(filepath.Join(sender.StateRoot, "users", u.ID, "mailbox", "mailbox.db"), dbbackend.Options{Kind: mailbox.Kind})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = mail.ExecContext(ctx, "UPDATE outbox_deliveries SET next_attempt=0 WHERE job=?", id)
-	if err := errors.Join(err, mail.Close()); err != nil {
-		t.Fatal(err)
+	due()
+	for _, frame := range []string{"ingress.OpenExistingContext", "BlockedMailboxes"} {
+		t.Run(frame, func(t *testing.T) {
+			stall(t, frame, func() error { _, err := sender.Submit(ctx, u.ID, id, 0); return err })
+		})
+		due()
 	}
 	if _, err := sender.Submit(ctx, u.ID, id, 0); err != nil {
 		t.Fatal(err)
 	}
-	if statuses, _, err = sender.Status(ctx, u.ID, id); err != nil || len(statuses) != 1 || statuses[0].State != "accepted" {
+	if statuses, _, err := sender.Status(ctx, u.ID, id); err != nil || len(statuses) != 1 || statuses[0].State != "accepted" {
 		t.Fatal("the message never arrived", statuses, err)
 	}
 	a, _, err := NewLifecycleStore(sender.ConfigDir).NativeAssignment(nativeIssuer, "one")

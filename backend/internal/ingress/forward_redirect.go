@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS forward_redirect_arrivals (
  FOREIGN KEY(gateway,id,address) REFERENCES bindings(gateway,id,address) ON DELETE CASCADE);
 CREATE INDEX IF NOT EXISTS forward_redirect_arrivals_owner ON forward_redirect_arrivals(owner);`
 
-func migrateForwardRedirects(db *sql.DB, pg bool) error {
+func migrateForwardRedirects(db openingDB, pg bool) error {
 	return migrateForwardColumn(db, pg,
 		`SELECT count(*) FROM sqlite_master WHERE type='table' AND name='forward_redirect_grants'`,
 		`SELECT count(*) FROM pg_tables WHERE schemaname=current_schema() AND tablename='forward_redirect_grants'`,
