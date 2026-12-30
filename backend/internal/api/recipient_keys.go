@@ -35,7 +35,7 @@ import (
 func (s *Server) internalKeys(ctx context.Context, asker string, addresses []string, preferV6 bool) (map[string]resolvedKey, error) {
 	out := map[string]resolvedKey{}
 	err := s.internalAccounts(ctx, asker, addresses, func(address string, u *users.User, masked string) error {
-		rk, v4, err := s.recipientKeys(ctx, asker, u, masked)
+		rk, v4, err := s.recipientKeys(ctx, asker, u, masked, preferV6)
 		if !preferV6 {
 			rk = v4
 		}
@@ -51,18 +51,19 @@ func (s *Server) internalKeys(ctx context.Context, asker string, addresses []str
 // recipientKeys are the keys of an address as keyHolderOf found it, the best one and the v4
 // one: accountKeys, or for a masked address the keys of its own that its owner's webmail
 // published, which nothing ties to the account. A masked address without any has tierNone.
+// preferV6 says that the best one will do for the caller, who has no use for v4 alone.
 //
 // Each call reads again: what it says holds for the check that asked, never for a later one,
 // since a device or an account may have ended in between. Like the reads before it, it costs
 // an address without a key as much as a masked one: the asker's own list is read then, and
 // not used. Whether the owner's devices are ready for v6 isn't asked for a masked address:
 // the answer would tell something about the account.
-func (s *Server) recipientKeys(ctx context.Context, asker string, u *users.User, masked string) (best, v4 resolvedKey, err error) {
+func (s *Server) recipientKeys(ctx context.Context, asker string, u *users.User, masked string, preferV6 bool) (best, v4 resolvedKey, err error) {
 	none := resolvedKey{Tier: tierNone}
 	best, v4 = none, none
 	if u != nil && masked == "" {
 		best, v4, err = s.accountKeys(*u)
-		if err = errors.Join(err, ctx.Err()); err != nil || best.Usable && v4.Usable {
+		if err = errors.Join(err, ctx.Err()); err != nil || v4.Usable || preferV6 && best.Usable {
 			return best, v4, err
 		}
 	}

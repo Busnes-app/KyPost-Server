@@ -239,7 +239,7 @@ func (s *Server) memberEncryption(ctx context.Context, asker string, deliveries 
 	members, noKey := map[string]certificates{}, map[string]bool{}
 	err := s.internalAccounts(ctx, asker, recipients, func(address string, u *users.User, masked string) error {
 		noKey[address] = true
-		best, v4, err := s.recipientKeys(ctx, asker, u, masked)
+		best, v4, err := s.recipientKeys(ctx, asker, u, masked, true)
 		if err == nil && best.Usable {
 			members[address] = certificates{best.Armored, v4.Armored}
 			delete(noKey, address)

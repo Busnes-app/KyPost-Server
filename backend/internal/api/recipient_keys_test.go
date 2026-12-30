@@ -85,6 +85,20 @@ func TestAccountKeyVersions(t *testing.T) {
 			t.Errorf("%s: %+v, %+v, %v", tt.u.Username, best, old, err)
 		}
 	}
+	// The read that hides why there is no key comes only where the caller gets none.
+	stores := 0
+	keyReadHook = func(string) { stores++ }
+	t.Cleanup(func() { keyReadHook = nil })
+	for _, tt := range []struct {
+		u        users.User
+		preferV6 bool
+		want     int
+	}{{v4, true, 0}, {v4, false, 0}, {v6, true, 0}, {v6, false, 1}, {created, true, 1}, {created, false, 1}} {
+		stores = 0
+		if _, _, err := s.recipientKeys(t.Context(), v4.ID, &tt.u, "", tt.preferV6); err != nil || stores != tt.want {
+			t.Errorf("%s, v6 %v: %d reads, want %d, %v", tt.u.Username, tt.preferV6, stores, tt.want, err)
+		}
+	}
 	v4.PGPPublicKey = "damaged"
 	if _, _, err := s.accountKeys(v4); err == nil {
 		t.Error("a certificate that doesn't parse counts as no key")
