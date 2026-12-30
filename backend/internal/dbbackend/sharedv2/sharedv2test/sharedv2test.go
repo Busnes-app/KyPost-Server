@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -111,6 +112,35 @@ func (e *Env) RoleURL(role string) string {
 	u, _ := url.Parse(e.SuperURL)
 	u.User = url.User(role)
 	return u.String()
+}
+
+// Repartition rebuilds the given mail tables, still empty, with n parts each: all three as an
+// older release set them up (16), or fewer of them for a mix that provisioning must refuse.
+// None given = all three.
+func Repartition(t testing.TB, super *pgx.Conn, n int, tables ...string) {
+	t.Helper()
+	if len(tables) == 0 {
+		tables = []string{"messages", "message_bodies", "changes"}
+	}
+	_, err := super.Exec(context.Background(), fmt.Sprintf(`DO $$
+DECLARE t TEXT; c TEXT; opts TEXT; i INT;
+BEGIN
+  FOREACH t IN ARRAY ARRAY[%s] LOOP
+    FOR c, opts IN SELECT k.relname, array_to_string(k.reloptions, ', ') FROM pg_inherits AS h JOIN pg_class AS k ON k.oid = h.inhrelid
+        WHERE h.inhparent = format('kypost_mail.%%I', t)::regclass LOOP
+      EXECUTE format('ALTER TABLE kypost_mail.%%I DETACH PARTITION kypost_mail.%%I', t, c);
+      EXECUTE format('DROP TABLE kypost_mail.%%I', c);
+    END LOOP;
+    FOR i IN 0..%[2]d - 1 LOOP
+      EXECUTE format('CREATE TABLE kypost_mail.%%I PARTITION OF kypost_mail.%%I FOR VALUES WITH (MODULUS %[2]d, REMAINDER %%s) WITH (%%s)',
+        t || '_p' || lpad(i::text, 2, '0'), t, i, opts);
+      EXECUTE format('ALTER TABLE kypost_mail.%%I OWNER TO kypost_owner', t || '_p' || lpad(i::text, 2, '0'));
+    END LOOP;
+  END LOOP;
+END $$`, "'"+strings.Join(tables, "', '")+"'", n))
+	if err != nil {
+		t.Fatalf("rebuilding %v with %d parts: %v", tables, n, err)
+	}
 }
 
 // Int runs a one-value integer query as the superuser.

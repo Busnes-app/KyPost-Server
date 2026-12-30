@@ -69,8 +69,8 @@ func seedCell(t *testing.T, n, rows, bodyBytes, partitions int) *benchCell {
 	t.Cleanup(mailbox.InstallSeal(func(_ context.Context, _ mailbox.Owner, raw []byte) ([]byte, []string, func(), error) {
 		return raw, nil, func() {}, nil
 	}))
-	if partitions != 16 {
-		repartition(t, e, partitions)
+	if partitions != 32 {
+		sharedv2test.Repartition(t, e.Super, partitions)
 	}
 	c := &benchCell{e: e, rows: rows}
 	start := time.Now()
@@ -141,31 +141,6 @@ func seedCell(t *testing.T, n, rows, bodyBytes, partitions int) *benchCell {
 	return c
 }
 
-// repartition rebuilds the three hash-partitioned tables, still empty, with
-// n partitions so B3 can compare 16 with 32.
-func repartition(t *testing.T, e *sharedv2test.Env, n int) {
-	t.Helper()
-	_, err := e.Super.Exec(context.Background(), fmt.Sprintf(`DO $$
-DECLARE t TEXT; i INT;
-BEGIN
-  FOREACH t IN ARRAY ARRAY['message_bodies', 'changes', 'messages'] LOOP
-    FOR i IN 0..15 LOOP
-      EXECUTE format('ALTER TABLE kypost_mail.%%I DETACH PARTITION kypost_mail.%%I', t, t || '_p' || lpad(i::text, 2, '0'));
-      EXECUTE format('DROP TABLE kypost_mail.%%I', t || '_p' || lpad(i::text, 2, '0'));
-    END LOOP;
-  END LOOP;
-  FOREACH t IN ARRAY ARRAY['messages', 'message_bodies', 'changes'] LOOP
-    FOR i IN 0..%[1]d - 1 LOOP
-      EXECUTE format('CREATE TABLE kypost_mail.%%I PARTITION OF kypost_mail.%%I FOR VALUES WITH (MODULUS %[1]d, REMAINDER %%s)%%s',
-        t || '_p' || lpad(i::text, 2, '0'), t, i, CASE WHEN t = 'messages' THEN ' WITH (fillfactor = 85)' ELSE '' END);
-    END LOOP;
-  END LOOP;
-END $$`, n))
-	if err != nil {
-		t.Fatalf("repartitioning to %d: %v", n, err)
-	}
-}
-
 func percentiles(d []time.Duration) string {
 	slices.Sort(d)
 	at := func(p float64) time.Duration { return d[min(len(d)-1, int(float64(len(d))*p))] }
@@ -192,7 +167,7 @@ func TestBenchSharedB3Growth(t *testing.T) {
 		t.Skip("set KYPOST_BENCH_SHARED=1 to run the B3 harness")
 	}
 	n, rows := benchEnv(t, "KYPOST_BENCH_MAILBOXES", 200), benchEnv(t, "KYPOST_BENCH_ROWS", 200)
-	parts, ops := benchEnv(t, "KYPOST_BENCH_PARTITIONS", 16), benchEnv(t, "KYPOST_BENCH_OPS", 300)
+	parts, ops := benchEnv(t, "KYPOST_BENCH_PARTITIONS", 32), benchEnv(t, "KYPOST_BENCH_OPS", 300)
 	c := seedCell(t, n, rows, benchEnv(t, "KYPOST_BENCH_BODY", 512), parts)
 	ctx := context.Background()
 	if _, err := c.e.Super.Exec(ctx, `CREATE EXTENSION IF NOT EXISTS pgstattuple`); err != nil {
@@ -288,7 +263,7 @@ func TestBenchSharedB1RSSAndVerifier(t *testing.T) {
 		t.Skip("set KYPOST_BENCH_SHARED=1 to run the B1 harness")
 	}
 	n, requests := benchEnv(t, "KYPOST_BENCH_MAILBOXES", 200), benchEnv(t, "KYPOST_BENCH_REQUESTS", 2000)
-	c := seedCell(t, n, benchEnv(t, "KYPOST_BENCH_ROWS", 100), 512, 16)
+	c := seedCell(t, n, benchEnv(t, "KYPOST_BENCH_ROWS", 100), 512, benchEnv(t, "KYPOST_BENCH_PARTITIONS", 32))
 	ctx := context.Background()
 	var db string
 	if err := c.e.Super.QueryRow(ctx, `SELECT current_database()`).Scan(&db); err != nil {

@@ -48,7 +48,8 @@ ALTER TABLE kypost_catalog.releases ADD COLUMN IF NOT EXISTS rights TEXT[];
 -- Memberships are dbbackend.CheckRoleRights'. It is kept here, not in the servers, so that
 -- one of the release before compares what this provisioning wrote in the same words. The
 -- weekly partitions come and go (07_sysfn.sql #11): they count only once somebody else owns
--- or may use one.
+-- or may use one. Which other table is part of which is here too: a detached part keeps its
+-- owner and rights, but its rows are gone from every read.
 CREATE OR REPLACE FUNCTION kypost_catalog.current_rights() RETURNS SETOF TEXT
 LANGUAGE sql STABLE
 SET search_path = pg_catalog
@@ -100,6 +101,9 @@ AS $fn$
     UNION ALL SELECT what || ' belongs to ' || pg_get_userbyid(relowner)
         || CASE WHEN relrowsecurity THEN ', row security' ELSE '' END || CASE WHEN relforcerowsecurity THEN ', forced' ELSE '' END
         FROM rels WHERE NOT (weekly AND pg_get_userbyid(relowner) = 'kypost_owner')
+    UNION ALL SELECT r.what || ' is part of ' || p.what || ', ' || pg_get_expr(c.relpartbound, c.oid)
+        FROM pg_inherits AS i JOIN rels AS r ON r.oid = i.inhrelid JOIN rels AS p ON p.oid = i.inhparent JOIN pg_class AS c ON c.oid = i.inhrelid
+        WHERE NOT r.weekly AND NOT i.inhdetachpending
     UNION ALL SELECT what || ' belongs to ' || pg_get_userbyid(proowner) || CASE WHEN prosecdef THEN ', runs as its owner' ELSE '' END FROM fns
     UNION ALL SELECT a.what || ' gives ' || CASE x.grantee WHEN 0 THEN 'PUBLIC' ELSE pg_get_userbyid(x.grantee) END || ' ' || x.privilege_type
         || CASE WHEN x.is_grantable THEN ' with the right to pass it on' ELSE '' END
