@@ -308,7 +308,7 @@ func Patient(ctx context.Context) context.Context {
 
 // StorageSilent reports whether a read failed because the bucket did not answer in time or
 // answered with a server error: the message is there and may open the next time.
-func StorageSilent(err error) bool { return errors.Is(err, errUnavailable) && vol.NoAnswer(err) }
+func StorageSilent(err error) bool { return errors.Is(err, errUnavailable) && vol.Silent(err) }
 
 // readObject reads a body object and checks it against its row's size and SHA-256.
 func (s *Store) readObject(ctx context.Context, object string, size int64, sum []byte) ([]byte, error) {

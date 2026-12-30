@@ -138,6 +138,12 @@ func TestSilentBucketIsLogged(t *testing.T) {
 	read(gone)
 	o = object(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotFound) }, nil)
 	read(context.Background())
+	// Nor is a key service that does not answer.
+	o = object(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("sealed")) }, nil)
+	o.key = func(ctx context.Context, _ string) ([]byte, error) { <-ctx.Done(); return nil, ctx.Err() }
+	if _, err := o.ReadBody(context.Background(), BodyPrefix(DefaultAppPrefix, "cell-a", "0d6c8d5e-5f4e-4c1a-9a43-6f2b1c0e7a01", "box")+strings.Repeat("0", 32), 6, true); !NoAnswer(err) {
+		t.Fatalf("a silent key service: %v", err)
+	}
 	if logs.Len() != 0 {
 		t.Fatalf("logged: %s", logs.String())
 	}

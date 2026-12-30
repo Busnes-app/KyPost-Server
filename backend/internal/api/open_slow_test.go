@@ -13,8 +13,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/ky-primitives/s3"
+	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
 	"github.com/Busnes-app/kypost-server/backend/internal/processor"
@@ -25,10 +27,10 @@ import (
 )
 
 // silentBucket puts message bodies into a bucket that takes every write and, once silent,
-// answers no read. gets counts the reads.
-func silentBucket(t *testing.T) (silent *atomic.Bool, gets *atomic.Int32) {
+// answers no read. gets counts the reads, and onGet runs in each.
+func silentBucket(t *testing.T) (silent *atomic.Bool, gets *atomic.Int32, onGet *atomic.Pointer[func()]) {
 	t.Helper()
-	silent, gets = &atomic.Bool{}, &atomic.Int32{}
+	silent, gets, onGet = &atomic.Bool{}, &atomic.Int32{}, &atomic.Pointer[func()]{}
 	var objects sync.Map
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPut {
@@ -39,6 +41,9 @@ func silentBucket(t *testing.T) (silent *atomic.Bool, gets *atomic.Int32) {
 			return
 		}
 		gets.Add(1)
+		if f := onGet.Load(); f != nil {
+			(*f)()
+		}
 		if silent.Load() {
 			panic(http.ErrAbortHandler)
 		}
@@ -58,13 +63,13 @@ func silentBucket(t *testing.T) (silent *atomic.Bool, gets *atomic.Int32) {
 	})
 	mailbox.SetObjectThreshold(8 << 10)
 	t.Cleanup(func() { mailbox.SetObjectBodies(nil); mailbox.SetObjectThreshold(0) })
-	return silent, gets
+	return silent, gets, onGet
 }
 
 // Opening a message while its storage is silent keeps the status and text every client knows,
 // and tells the web page with a header that asking again is worth it.
 func TestOpeningNamesSlowStorage(t *testing.T) {
-	silent, gets := silentBucket(t)
+	silent, gets, onGet := silentBucket(t)
 	srv, owner := mailBodyServer(t, &fakeMailClient{})
 	store := must1(mailbox.Open(filepath.Join(t.TempDir(), "mailbox"), mailbox.Owner{Issuer: "https://identity.example.test", Subject: owner, Mailbox: owner},
 		mailbox.Limits{MessageBytes: 1 << 20, PayloadBytes: 4 << 20, Records: 100}))
@@ -104,6 +109,50 @@ func TestOpeningNamesSlowStorage(t *testing.T) {
 		}
 	}
 
+	// The wait ends with the request, and that is no error of the server's.
+	var logs bytes.Buffer
+	srv.logger = must1(logging.NewWithOutput(&logs))
+	for _, path := range []string{"/api/mail/body", "/api/mail/pgp-payload"} {
+		logs.Reset()
+		gets.Store(0)
+		ctx, leave := context.WithCancel(t.Context())
+		req := httptest.NewRequest(http.MethodGet, path+"?messageId="+ref, nil).WithContext(ctx)
+		authRequestAs(srv, req, owner)
+		during := func() { leave() }
+		onGet.Store(&during)
+		routes.ServeHTTP(httptest.NewRecorder(), req)
+		onGet.Store(nil)
+		if gets.Load() != 1 || logs.Len() != 0 {
+			t.Errorf("%s, the page left: %d requests, logged %s", path, gets.Load(), logs.String())
+		}
+	}
+
+	// A sign-in that ended while storage was slow gets no mail, once the answer is late.
+	silent.Store(false)
+	late := lateAnswer
+	t.Cleanup(func() { lateAnswer = late })
+	sealed := must1(store.Append(t.Context(), "INBOX", strings.NewReader("From: a@example.test\r\nTo: tester@example.com\r\nSubject: s\r\nMIME-Version: 1.0\r\n"+
+		"Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=b\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n"+
+		"--b\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n\r\n"+strings.Repeat("a line of text\r\n", 1000)+"-----END PGP MESSAGE-----\r\n--b--\r\n"), false))
+	key := must1(pgpmailtest.GenerateIdentity(owner, "tester@example.com"))
+	must1(srv.users.SetPGPIdentityClientProtected(owner, key.Fingerprint, key.KeyID, key.ArmoredPublicKey, `{"v":1}`, "generated", "now", nil))
+	for path, id := range map[string]int64{"/api/mail/body": id, "/api/mail/pgp-payload": sealed} {
+		ref := url.QueryEscape("n1:" + store.MessageReferenceGeneration() + ":" + strconv.FormatInt(id, 10))
+		for wait, want := range map[time.Duration]int{0: http.StatusUnauthorized, time.Hour: http.StatusOK} {
+			lateAnswer = wait
+			req := httptest.NewRequest(http.MethodGet, path+"?messageId="+ref, nil)
+			authRequestAs(srv, req, owner)
+			end := func() { _ = srv.dropSession(context.Background(), "session-token-"+owner) }
+			onGet.Store(&end)
+			rec := httptest.NewRecorder()
+			routes.ServeHTTP(rec, req)
+			onGet.Store(nil)
+			if rec.Code != want || want != http.StatusOK && strings.Contains(rec.Body.String(), "a line of text") {
+				t.Errorf("%s, ended session, late after %v: %d %s", path, wait, rec.Code, rec.Body)
+			}
+		}
+	}
+
 	// Any other reason isn't named, so nothing asks again by itself.
 	srv, owner = mailBodyServer(t, &fakeMailClient{bodyUnavailable: map[int]bool{7: true}})
 	if rec, _ := fetchMailBody(t, srv, owner, "messageId=7&mailbox=INBOX"); rec.Code != http.StatusBadGateway || rec.Header().Get(storageHeader) != "" {
@@ -113,7 +162,7 @@ func TestOpeningNamesSlowStorage(t *testing.T) {
 
 // A member of a shared mailbox gets the same header with that route's own answer.
 func TestSharedMailboxNamesSlowStorage(t *testing.T) {
-	silent, _ := silentBucket(t)
+	silent, _, _ := silentBucket(t)
 	fx, _ := newOrgFixture(t)
 	s, ctx, box := fx.srv, context.Background(), fx.a.extra
 	check(fx, tenancy.SetMailboxMembers(ctx, s.tenancy, box, []string{fx.other.ID}))

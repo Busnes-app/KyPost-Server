@@ -5,9 +5,9 @@ export const STORAGE_SLOW = "The mail storage is slow to answer right now. Your 
 
 /**
  * Asks again while storage is slow, after 2 seconds and then longer pauses, for about a minute
- * from the first such failure (kept in since, 0 for none, so that a caller that starts over
- * does not start a new minute). Any other failure is the caller's at once. waiting is called
- * before each pause; no request follows once stopped says so.
+ * from the first such failure (kept in since, 0 for none, so that neither a caller that starts
+ * over nor another one for the same message starts a new minute). Any other failure is the
+ * caller's at once. waiting is called before each pause; no request follows once stopped says so.
  */
 export async function whileStorageSlow<T>(
   ask: () => Promise<T>,
@@ -17,9 +17,7 @@ export async function whileStorageSlow<T>(
 ): Promise<T> {
   for (;;) {
     try {
-      const answer = await ask();
-      since.current = 0;
-      return answer;
+      return await ask();
     } catch (e) {
       if (!isStorageSlow(e) || stopped()) throw e;
       since.current ||= Date.now();

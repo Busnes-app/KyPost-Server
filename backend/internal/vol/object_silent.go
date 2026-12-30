@@ -16,7 +16,6 @@ const (
 	phaseFirstByte = "first_byte"
 	phaseBody      = "body"
 	phaseRefused   = "error_answer" // the bucket answered with a status other than 200
-	phaseKey       = "key"          // not the bucket: the organisation's data key
 )
 
 // readProgress is how far one try of ReadBody came, for the log. NoteProgress fills it.

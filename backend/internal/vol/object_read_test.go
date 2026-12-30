@@ -117,6 +117,8 @@ func TestReadBodyAsksOnceMore(t *testing.T) {
 		t.Fatalf("a caller that left: asked %d times: %v", asked.Load(), err)
 	}
 
+	readTries[1].base, readTries[2].base = 600*time.Millisecond, 600*time.Millisecond
+
 	// The key service reports a time-out in its own words. That is asked again too, but not
 	// its refusal, nor a body that isn't authentic.
 	errKey := errors.New("key service: request failed")
@@ -136,8 +138,35 @@ func TestReadBodyAsksOnceMore(t *testing.T) {
 			}
 			return nil, errKey
 		}
-		if _, err := o.ReadBody(context.Background(), sealed, int64(len(body)), false); !errors.Is(err, tc.fails) || asked.Load() != tc.asked || NoAnswer(err) != errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("%s: asked %d times: %v", name, asked.Load(), err)
+		// Patient or not: the bucket gave the body each time, so it is neither asked a third time nor blamed.
+		for _, patient := range []bool{false, true} {
+			asked.Store(0)
+			if _, err := o.ReadBody(context.Background(), sealed, int64(len(body)), patient); !errors.Is(err, tc.fails) || asked.Load() != tc.asked || NoAnswer(err) != errors.Is(err, context.DeadlineExceeded) || Silent(err) {
+				t.Fatalf("%s, patient %v: asked %d times: %v", name, patient, asked.Load(), err)
+			}
+		}
+	}
+
+	// With every place for a third try taken a read ends after its second, and gives back none
+	// that isn't its own.
+	places := thirdTries
+	t.Cleanup(func() { thirdTries = places })
+	thirdTries = make(chan struct{}, 1)
+	for _, free := range []bool{true, false, true} {
+		want := int32(3)
+		if !free {
+			want = 2
+			thirdTries <- struct{}{}
+		}
+		o, asked := bucket(t, func(_ int32, _ http.ResponseWriter, r *http.Request) { stall(r, 5*time.Second) })
+		if _, err := o.ReadBody(context.Background(), "kypost/cells/cell-a/probe/x", 12, true); !Silent(err) || asked.Load() != want {
+			t.Fatalf("free %v: asked %d times, want %d: %v", free, asked.Load(), want, err)
+		}
+		if held := len(thirdTries); held != 0 == free {
+			t.Fatalf("free %v: %d places taken afterwards", free, held)
+		}
+		if !free {
+			<-thirdTries
 		}
 	}
 }

@@ -578,7 +578,7 @@ since the line before. The mail itself is not lost, and the person who opened it
 
 | Field | Meaning |
 |---|---|
-| `phase` | Where the last try stopped: `connect`, `first_byte`, `body`, `error_answer` (the storage answered with an error) or `key` (reading the organisation's key, not the storage) |
+| `phase` | Where the last try stopped: `connect`, `first_byte`, `body`, or `error_answer` (the storage answered with an error) |
 | `status` | The storage's HTTP status, 0 if there was none |
 | `duration_ms`, `attempts` | The time all tries took together, and how many there were |
 | `storage_request_id` | The storage's own number for the last request, for its support; empty if it never answered |

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"time"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
@@ -40,13 +41,34 @@ func opensMail(next http.HandlerFunc) http.HandlerFunc {
 
 // writeBodyUnavailable answers for one message whose body can't be read now. silent is
 // MessageContent.Silent, which vol.Object.ReadBody has logged, within its limit.
-func (s *Server) writeBodyUnavailable(w http.ResponseWriter, uid int, silent bool) {
+func (s *Server) writeBodyUnavailable(w http.ResponseWriter, r *http.Request, uid int, silent bool) {
 	if silent {
 		w.Header().Set(storageHeader, "slow")
-	} else {
+	} else if !hungUp(r) {
 		s.logger.Error("message body unavailable", "uid", strconv.Itoa(uid))
 	}
 	http.Error(w, "failed to fetch message", http.StatusBadGateway)
+}
+
+// hungUp says whether the caller left, as the web page does when another message is opened: a
+// read that ended for it is no error of the server's.
+func hungUp(r *http.Request) bool { return errors.Is(r.Context().Err(), context.Canceled) }
+
+// lateAnswer is how long an opening may take before its sign-in is asked for again; a variable
+// for the tests.
+var lateAnswer = 5 * time.Second
+
+// stillLetIn is stillServed for an opening that may have waited for storage since began: after
+// lateAnswer the session or device must still be good too. It writes the refusal.
+func (s *Server) stillLetIn(w http.ResponseWriter, r *http.Request, began time.Time) bool {
+	if time.Since(began) > lateAnswer {
+		r := r.WithContext(withRequestAdmissionCache(r.Context())) // not what was read at the start
+		if ac, err := s.resolveMailAuthContext(r); err != nil {
+			s.refuseMailAuth(w, r, ac, err)
+			return false
+		}
+	}
+	return s.stillServed(w, r)
 }
 
 // writeOpenBusy answers imapadapter.ErrOpenBusy and says whether err was that.

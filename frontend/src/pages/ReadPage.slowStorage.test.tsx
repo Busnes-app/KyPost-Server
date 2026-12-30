@@ -7,14 +7,14 @@ import { MemoryRouter } from "react-router";
 
 const getJSON = vi.fn();
 vi.mock("../api/client", () => ({
-  getJSON: (url: string) => getJSON(url),
+  getJSON: (url: string, _headers: unknown, signal?: AbortSignal) => getJSON(url, signal),
   selectedMailboxId: () => "",
   postJSON: () => Promise.resolve({ ok: true, results: [] }),
   toErrorMessage: (_e: unknown, fallback: string) => fallback
 }));
 
 const getPGPMessagePayload = vi.fn();
-vi.mock("../api/pgp", () => ({ getPGPMessagePayload: (_mailbox: string, id: string) => getPGPMessagePayload(id) }));
+vi.mock("../api/pgp", () => ({ getPGPMessagePayload: (_mailbox: string, id: string, signal?: AbortSignal) => getPGPMessagePayload(id, signal) }));
 
 const decrypted = { body: "secret text", bodyMode: "plain", signed: false, verified: false, signerFingerprint: "", signerConflict: false, attachments: [], attachmentsOmitted: 0, protectedHeaders: {} };
 const verifySignedMessage = vi.fn();
@@ -37,6 +37,7 @@ import { ReadPage } from "./ReadPage";
 // Encrypted rows are not preloaded, so every request below is the opened message's own.
 const row = { sender: "a@example.com", status: "read", atUtc: "2026-07-27T10:00:00Z" };
 const first = { ...row, messageId: "1", subject: "First", pgpEncrypted: true };
+const button = (name: string) => screen.getByRole("button", { name }) as HTMLButtonElement;
 const second = { ...row, messageId: "2", subject: "Second", pgpEncrypted: true };
 const signed = { ...row, messageId: "3", subject: "Signed", pgpSigned: true };
 
@@ -181,19 +182,79 @@ it.each([403, 404, 410, 500, 502, 503])("asks once for any other failure (%i)", 
   expect(reader()).not.toContain("slow to answer");
 });
 
-it("notes no verdict for a signature whose message storage did not give", async () => {
+const checked = { body: "checked text", bodyMode: "plain", signed: true, verified: true, signerFingerprint: "AB", signerConflict: false };
+
+// The signed message is there to read; only the check waits, and says so once it gives up.
+it("notes no verdict for a signature storage did not give, and checks it when asked", async () => {
   answerBody = () => Promise.resolve({ body: "signed text", bodyMode: "plain", pgpSigned: true });
   getPGPMessagePayload.mockImplementation(slow);
-  verifySignedMessage.mockResolvedValue({ body: "checked text", bodyMode: "plain", signed: true, verified: true, signerFingerprint: "AB", signerConflict: false });
+  verifySignedMessage.mockResolvedValue(checked);
   await show(signed);
   await open("Signed");
+  expect(again()).toBeNull();
   await wait(65_000);
   expect(reader()).toContain("signed text");
-  expect(reader()).not.toContain("slow to answer");
+  expect(reader()).toContain("The signature couldn't be checked. The mail storage is slow to answer right now.");
+  expect([button("Reply").disabled, button("Forward").disabled]).toEqual([false, false]);
 
   getPGPMessagePayload.mockResolvedValue({ signedPartBase64: "a", signaturePayload: "b", signerKeys: [] });
-  fireEvent.click(screen.getByRole("button", { name: "Close" }));
-  await wait(1_000);
-  await open("Signed");
+  fireEvent.click(button("Try again"));
+  await wait(0);
   expect(reader()).toContain("checked text");
+  expect(reader()).not.toContain("slow to answer");
+  expect(again()).toBeNull();
+});
+
+it("answers nothing in reply while the text is held up, and everything afterwards", async () => {
+  getPGPMessagePayload.mockImplementation(slow);
+  await show(first);
+  await open("First");
+  await wait(65_000);
+  const off = () => ["Reply", "Reply All", "Forward"].map((name) => button(name).disabled);
+  expect(off()).toEqual([true, true, true]);
+  getPGPMessagePayload.mockResolvedValue({ encryptedPayload: "cipher", signerKeys: [] });
+  fireEvent.click(button("Try again"));
+  await wait(0);
+  expect(off()).toEqual([false, false, false]);
+});
+
+it("ends the requests of a message that is left, and only those", async () => {
+  const signals: Record<string, AbortSignal[]> = { "1": [], "2": [] };
+  const hang = (id: string, signal: AbortSignal) => {
+    signals[id].push(signal);
+    return new Promise((_, reject) => signal.addEventListener("abort", () => reject(new DOMException("left", "AbortError"))));
+  };
+  const view = await show(first, second);
+  const list = getJSON.getMockImplementation() as (url: string) => Promise<unknown>;
+  getJSON.mockImplementation((url: string, signal: AbortSignal) =>
+    url.startsWith("/api/mail/body") ? hang(new URL(url, "https://example.test").searchParams.get("messageId") ?? "", signal) : list(url));
+  getPGPMessagePayload.mockImplementation(hang);
+  const ended = (id: string) => signals[id].map((signal) => signal.aborted);
+
+  await open("First");
+  await wait(20_000);
+  expect(ended("1")).toEqual([false, false]);
+  await open("Second");
+  expect([ended("1"), ended("2")]).toEqual([[true, true], [false, false]]);
+  fireEvent.click(button("Close"));
+  await wait(1_000);
+  expect(ended("2")).toEqual([true, true]);
+  expect(reader()).toBe("");
+
+  // Opened again, it is asked for anew.
+  await open("First");
+  expect(ended("1")).toEqual([true, true, false, false]);
+  view.unmount();
+  await wait(0);
+  expect(ended("1")).toEqual([true, true, true, true]);
+});
+
+it("does not go on preloading from storage that is slow", async () => {
+  answerBody = slow;
+  const plain = (id: string) => ({ ...row, messageId: id, subject: `Plain ${id}` });
+  await show(plain("4"), plain("5"), plain("6"));
+  await wait(5_000);
+  expect(bodyAsked).toEqual(["4"]);
+  await open("Plain 5");
+  expect(bodyAsked).toEqual(["4", "5"]);
 });
