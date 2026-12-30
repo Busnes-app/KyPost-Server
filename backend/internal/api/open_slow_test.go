@@ -195,3 +195,43 @@ func TestSharedMailboxNamesSlowStorage(t *testing.T) {
 		}
 	}
 }
+
+// A mailbox that was withdrawn while storage was slow gives no mail either: a late answer does
+// not go by the admission the request was let in with.
+func TestLateOpeningAsksForTheMailboxAgain(t *testing.T) {
+	_, _, onGet := silentBucket(t)
+	fx, _ := newOrgFixture(t)
+	s := fx.srv
+	a, _, err := s.nativeMailAssignment(t.Context(), fx.a.ID)
+	check(fx, err)
+	st, err := mailbox.OpenExisting(filepath.Join(a.Dir(s.stateDir), "mailbox"), a.Owner, a.Limits, a.Source)
+	check(fx, err)
+	t.Cleanup(func() { _ = st.Close() })
+	id, err := st.Import(t.Context(), mailbox.Receipt{Gateway: "late", Delivery: newID(fx), Sender: "a@example.test", Recipients: []mailbox.Recipient{{Address: a.Address, Generation: 1}}},
+		strings.NewReader("From: a@example.test\r\nTo: "+a.Address+"\r\nSubject: s\r\n\r\n"+strings.Repeat("a line of text\r\n", 1000)))
+	check(fx, err)
+	path := "/api/mail/body?messageId=" + url.QueryEscape("n1:"+st.MessageReferenceGeneration()+":"+strconv.FormatInt(id, 10))
+	late, on := lateAnswer, s.ssoStore.Load()
+	t.Cleanup(func() { lateAnswer = late })
+	for _, c := range []struct {
+		wait     time.Duration
+		withdraw bool
+		want     int
+	}{{0, false, http.StatusOK}, {time.Hour, true, http.StatusOK}, {0, true, http.StatusUnauthorized}} {
+		lateAnswer = c.wait
+		check(fx, s.ssoStore.Save(on))
+		during := func() {
+			if c.withdraw {
+				off := on
+				off.Enabled = false
+				_ = s.ssoStore.Save(off)
+			}
+		}
+		onGet.Store(&during)
+		w := fx.call(fx.a, http.MethodGet, path, "", nil)
+		onGet.Store(nil)
+		if w.Code != c.want || strings.Contains(w.Body.String(), "a line of text") != (c.want == http.StatusOK) {
+			t.Errorf("late after %v, withdrawn %v: %d %.200s", c.wait, c.withdraw, w.Code, w.Body)
+		}
+	}
+}

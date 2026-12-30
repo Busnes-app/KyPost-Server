@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { MemoryRouter } from "react-router";
+import { Link, MemoryRouter } from "react-router";
 
 // While storage is slow an opened message says so and is asked for again by itself, for about a
 // minute and only while it is open. Every other failure stays as it was and is asked for once.
@@ -62,7 +62,7 @@ async function show(...rows: unknown[]) {
     bodyAsked.push(id);
     return answerBody(id);
   });
-  const view = render(<MemoryRouter><ReadPage /></MemoryRouter>);
+  const view = render(<MemoryRouter><Link to="?mailbox=Archive">Archive folder</Link><ReadPage /></MemoryRouter>);
   await wait(50);
   return view;
 }
@@ -251,10 +251,65 @@ it("ends the requests of a message that is left, and only those", async () => {
 
 it("does not go on preloading from storage that is slow", async () => {
   answerBody = slow;
-  const plain = (id: string) => ({ ...row, messageId: id, subject: `Plain ${id}` });
   await show(plain("4"), plain("5"), plain("6"));
   await wait(5_000);
   expect(bodyAsked).toEqual(["4"]);
   await open("Plain 5");
   expect(bodyAsked).toEqual(["4", "5"]);
+});
+
+const plain = (id: string, status = "read") => ({ ...row, status, messageId: id, subject: `Plain ${id}` });
+
+// Every body request hangs until it is answered or ended; one entry for each.
+function hangingBodies() {
+  const asked: { id: string; signal?: AbortSignal; answer: () => void }[] = [];
+  const list = getJSON.getMockImplementation() as (url: string) => Promise<unknown>;
+  getJSON.mockImplementation((url: string, signal?: AbortSignal) => !url.startsWith("/api/mail/body") ? list(url)
+    : new Promise((resolve, reject) => {
+      const id = new URL(url, "https://example.test").searchParams.get("messageId") ?? "";
+      asked.push({ id, signal, answer: () => resolve({ body: `text ${id}`, bodyMode: "plain" }) });
+      signal?.addEventListener("abort", () => reject(new DOMException("left", "AbortError")));
+    }));
+  return asked;
+}
+async function showHanging(...rows: unknown[]) {
+  await show();
+  const asked = hangingBodies();
+  const list = getJSON.getMockImplementation() as (url: string, signal?: AbortSignal) => Promise<unknown>;
+  getJSON.mockImplementation((url: string, signal?: AbortSignal) => !url.startsWith("/api/inbox") ? list(url, signal)
+    : Promise.resolve({ tabs: ["Primary"], byTab: { Primary: url.includes("mailbox=Archive") ? [] : rows } }));
+  await wait(30_000);
+  return asked;
+}
+
+it("does not ask again for a message the reader closed while the preload waited for it too", async () => {
+  const asked = await showHanging(plain("4"), plain("5"), plain("6"));
+  await open("Plain 5");
+  asked[0].answer();
+  await wait(0);
+  expect(asked.map((a) => a.id)).toEqual(["4", "5"]);
+  fireEvent.click(button("Close"));
+  await wait(1_000);
+  expect(asked[1].signal?.aborted).toBe(true);
+  expect(asked.map((a) => a.id)).toEqual(["4", "5", "6"]);
+});
+
+it("ends the preload's request with the folder or the page, not when a row changes", async () => {
+  const asked = await showHanging(plain("4", "unread"), plain("5"));
+  await open("Plain 4"); // which marks it read
+  expect(asked.map((a) => a.id)).toEqual(["4"]);
+  expect(asked[0].signal?.aborted).toBe(false);
+  asked[0].answer();
+  await wait(0);
+  expect(reader()).toContain("text 4");
+  expect(asked.map((a) => a.id)).toEqual(["4", "5"]);
+  fireEvent.click(screen.getByText("Archive folder"));
+  await wait(1_000);
+  expect(asked[1].signal?.aborted).toBe(true);
+  expect(asked).toHaveLength(2);
+  cleanup();
+
+  const more = await showHanging(plain("7"));
+  cleanup();
+  expect(more.map((a) => [a.id, a.signal?.aborted])).toEqual([["7", true]]);
 });

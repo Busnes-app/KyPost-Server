@@ -218,6 +218,7 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   const slowSince = useRef(0);
   const opened = useRef(new AbortController()); // ends the open message's requests when it is left
   const [askedAgain, setAskedAgain] = useState(0); // presses of "Try again"
+  const preloading = useRef(new AbortController()); // ends the preload's request when the folder is left
   const bodyCacheRef = useRef(new Map<string, Promise<MessageBody>>());
   const [attachments, setAttachments] = useState<AttachmentInfo[]>([]);
   const [attachmentsLoading, setAttachmentsLoading] = useState(false);
@@ -1637,13 +1638,16 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   // current request or starts its own behind that one.
   useEffect(() => {
     let cancelled = false;
+    const { signal } = preloading.current;
     void (async () => {
       for (const message of pageRows.map(openTarget)) {
-        if (cancelled) return;
+        if (cancelled || signal.aborted) return;
         // Encrypted rows have no server-side body; the payload is fetched on open.
         if (message.body === undefined && !message.pgpEncrypted) {
           // Storage that is slow is not asked for the rest of the page too.
-          await fetchMessageBody(message).catch((e: unknown) => { cancelled ||= isStorageSlow(e); });
+          // One the reader asked for is waited for, and not asked for again if the reader ends it.
+          await (bodyCacheRef.current.get(decryptedKey(message)) ?? fetchMessageBody(message, signal))
+            .catch((e: unknown) => { cancelled ||= isStorageSlow(e); });
         }
       }
     })();
@@ -1654,6 +1658,14 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     // fully represented by the page rows and mailbox.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pageRows, listedMailbox]);
+
+  // Below the preload, which still has the old folder's rows when the folder changes and must
+  // find its requests ended then.
+  useEffect(() => {
+    const requests = new AbortController();
+    preloading.current = requests;
+    return () => requests.abort();
+  }, [mailbox]);
 
   // Fetch the opened message's body.
   //
