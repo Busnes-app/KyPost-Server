@@ -439,19 +439,25 @@ func (s *Server) handleNativeOutboxStatus(w http.ResponseWriter, r *http.Request
 }
 
 // outboundFiles is the file rule for u as clients get it, from snap if that has it: files may go
-// to localDomains only, and while allowed is false to nobody. Absent where there is no rule:
-// external IMAP/SMTP accounts, and servers without outbound checks.
+// to localDomains only, and while allowed is false to nobody. granted means outside mail before a
+// payment: Drive's public links are closed then, so clients don't point to them. Absent where
+// there is no rule: external IMAP/SMTP accounts, and servers without outbound checks.
 func (s *Server) outboundFiles(ctx context.Context, u users.User, snap *meSnapshot) (map[string]any, bool) {
 	if scan, err := config.OutboundScanning(); err != nil || !scan.Enabled || u.NativeMailboxSource == "" {
 		return nil, false
 	}
 	var local []string
-	var warmup bool
+	var warmup, granted bool
 	var err error
 	if snap != nil && snap.hasFilePolicy {
-		local, warmup, err = snap.localDomains, snap.outboundWarmup, snap.filePolicyErr
+		local, warmup, granted, err = snap.localDomains, snap.outboundWarmup, snap.outboundGranted, snap.filePolicyErr
 	} else {
 		local, warmup, err = sso.FilePolicy(ctx, s.nativeDomains, s.orgGate(), u.OrgID)
+		if err == nil && !warmup && u.OrgID != "" {
+			var org tenancy.Org
+			org, err = s.orgGate().ServedOrg(ctx, u.OrgID)
+			granted = org.Granted()
+		}
 	}
 	if err != nil && !s.multiTenant() {
 		return nil, false
@@ -459,7 +465,11 @@ func (s *Server) outboundFiles(ctx context.Context, u users.User, snap *meSnapsh
 	if err != nil { // without a rule the client would allow files
 		local, warmup = []string{}, true
 	}
-	return map[string]any{"localDomains": local, "allowed": !warmup}, true
+	files := map[string]any{"localDomains": local, "allowed": !warmup}
+	if granted && !warmup {
+		files["granted"] = true
+	}
+	return files, true
 }
 
 // filesRefused applies the links-only file rule to recipients the server can see.

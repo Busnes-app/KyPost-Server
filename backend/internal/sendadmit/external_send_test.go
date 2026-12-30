@@ -265,3 +265,64 @@ func TestExternalRampRecipientsAndClockBoundary(t *testing.T) {
 		}
 	}
 }
+
+// Under a grant each member sends 10 mails an hour to 30 outside recipients a day, whatever higher
+// number the feed names, until its end; the first payment brings the normal rules at once.
+func TestExternalGrantAdmission(t *testing.T) {
+	a, db := fixture(t, `{}`)
+	a.LocalDomains = []string{"local.test"}
+	ctx, now := context.Background(), time.Now()
+	apply := func(e tenancy.ExternalSend) {
+		t.Helper()
+		if err := tenancy.ApplyOrg(ctx, db, suitedir.Org{ID: orgA, Status: "active", Revision: 2, Enabled: true, HomeRegion: "cell-a", MemberSendPerHour: 60, MemberRecipientsPerDay: 1000}, now, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	member := func(id string) users.User {
+		if err := tenancy.BindUser(ctx, db, id, orgA); err != nil {
+			t.Fatal(err)
+		}
+		return users.User{ID: id, OrgID: orgA}
+	}
+	outside := func(n int) []string {
+		to := make([]string, n)
+		for i := range to {
+			to[i] = fmt.Sprintf("r%d@outside.test", i)
+		}
+		return to
+	}
+	end := now.Add(time.Hour).Unix()
+	apply(tenancy.ExternalSend{State: "granted", Until: end, PerHour: 30, RecipientsPerDay: 200})
+	hour, day := member("grant-hour"), member("grant-day")
+	for i := range 10 {
+		if _, err := a.Admit(ctx, fmt.Sprint("hour", i), hour, outside(1), install, now); err != nil {
+			t.Fatal(i, err)
+		}
+	}
+	if _, err := a.Admit(ctx, "hour-over", hour, outside(1), install, now); !errors.Is(err, state.ErrSendQuota) {
+		t.Fatalf("11th mail in an hour: %v", err)
+	}
+	if _, err := a.Admit(ctx, "hour-local", hour, []string{"x@local.test"}, install, now); err != nil {
+		t.Fatalf("mail inside: %v", err)
+	}
+	if _, err := a.Admit(ctx, "day-31", day, outside(31), install, now); !errors.Is(err, state.ErrSendTooLarge) {
+		t.Fatalf("31 recipients at once: %v", err)
+	}
+	if _, err := a.Admit(ctx, "day-30", day, outside(30), install, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Admit(ctx, "day-over", day, outside(1), install, now); !errors.Is(err, state.ErrSendQuota) {
+		t.Fatalf("31st recipient in a day: %v", err)
+	}
+	var denied *tenancy.ExternalSendError
+	for i, e := range []tenancy.ExternalSend{{State: "granted"}, {State: "granted", Until: now.Add(-time.Minute).Unix()}, {State: "granted", Since: now.Add(-time.Hour).Unix()}} {
+		apply(e)
+		if _, err := a.Admit(ctx, fmt.Sprint("ended", i), member("grant-ended"), outside(1), install, now); !errors.As(err, &denied) {
+			t.Fatalf("%+v: %v", e, err)
+		}
+	}
+	apply(tenancy.ExternalSend{State: "ramp", Since: now.Add(-time.Minute).Unix(), Until: end})
+	if _, err := a.Admit(ctx, "paid", member("grant-paid"), outside(50), install, now); err != nil {
+		t.Fatalf("50 recipients after the first payment: %v", err)
+	}
+}

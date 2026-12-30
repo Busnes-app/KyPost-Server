@@ -120,6 +120,25 @@ func TestFilesAfterFirstPayment(t *testing.T) {
 	same("paid seven days ago", fx.a, true)
 	same("another member of it", fx.other, true)
 	same("the other organisation, a minute short", fx.b, false)
+	// A grant allows the same until its end, and tells the clients so.
+	grant := func(until time.Time) {
+		t.Helper()
+		rev++
+		check(fx.orgFixture, tenancy.ApplyOrg(ctx, s.tenancy, suitedir.Org{ID: orgA, Status: suitedir.OrgActive, Revision: rev, Enabled: true, Quotas: []byte(`{}`), HomeRegion: testCell}, time.Now(), tenancy.ExternalSend{State: "granted", Until: until.Unix()}))
+	}
+	granted := func(what string, want bool) {
+		t.Helper()
+		if files, ok := s.outboundFiles(ctx, must1(s.users.Get(fx.a.ID)), nil); !ok || (files["granted"] == true) != want {
+			t.Errorf("%s: clients get %v %v", what, files, ok)
+		}
+	}
+	granted("paid", false)
+	grant(time.Now().Add(time.Hour))
+	same("a grant", fx.a, true)
+	granted("a grant", true)
+	grant(time.Now().Add(-time.Second))
+	same("a grant that ended", fx.a, false)
+	granted("a grant that ended", false)
 	paid(orgA, suitedir.OrgActive, time.Unix(0, 0))
 	same("no payment", fx.a, false)
 	if err := s.filesRefused(ctx, staffOrg, []string{to}); !errors.Is(err, outboundscan.ErrWarmupFiles) {
@@ -206,6 +225,13 @@ func TestFilesAfterFirstPaymentInOneReading(t *testing.T) {
 			if code, me := callMeJSON(t, s, token); code != 200 || me["outboundFiles"].(map[string]any)["allowed"] != allowed {
 				t.Errorf("one by one %v: %d %v, want %v", s.disableAuthBatchPG, code, me["outboundFiles"], allowed)
 			}
+		}
+	}
+	check(fx, tenancy.ApplyOrg(t.Context(), s.tenancy, suitedir.Org{ID: orgB, Status: suitedir.OrgActive, Revision: 101, Enabled: true, Quotas: []byte(`{}`), HomeRegion: testCell},
+		time.Now(), tenancy.ExternalSend{State: "granted", Until: time.Now().Add(time.Hour).Unix()}))
+	for _, s.disableAuthBatchPG = range []bool{true, false} {
+		if code, me := callMeJSON(t, s, tokens[false]); code != 200 || me["outboundFiles"].(map[string]any)["allowed"] != true || me["outboundFiles"].(map[string]any)["granted"] != true {
+			t.Errorf("a grant, one by one %v: %d %v", s.disableAuthBatchPG, code, me["outboundFiles"])
 		}
 	}
 }

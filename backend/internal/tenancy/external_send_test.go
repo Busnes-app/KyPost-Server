@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -113,6 +114,89 @@ func TestLocalOrgFeedPaymentAndTransport(t *testing.T) {
 	dir.Issuer = "http://not-loopback.invalid"
 	if _, _, err := ListOrgs(ctx, dir, 0); !errors.Is(err, suitedir.ErrInsecureIssuer) {
 		t.Fatal(err)
+	}
+}
+
+// A grant opens outside mail and files until its end, by no other date and in no other state, and
+// its limits can be lowered by the feed but not raised.
+func TestExternalGrant(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	org := func(e ExternalSend) Org {
+		return Org{Known: true, Status: suitedir.OrgActive, Enabled: true, PolledAt: now, External: e}
+	}
+	soon, past := now.Unix()+1, now.Add(-time.Hour).Unix()
+	suspended := org(ExternalSend{State: "granted", Until: soon})
+	suspended.Status = suitedir.OrgSuspended
+	for name, tc := range map[string]struct {
+		org  Org
+		want bool
+	}{
+		"a second before the end":  {org(ExternalSend{State: "granted", Until: soon}), true},
+		"at the end":               {org(ExternalSend{State: "granted", Until: now.Unix()}), false},
+		"no end":                   {org(ExternalSend{State: "granted"}), false},
+		"no end, a payment date":   {org(ExternalSend{State: "granted", Since: past}), false},
+		"an end before 1970":       {org(ExternalSend{State: "granted", Until: -1}), false},
+		"an end, but state none":   {org(ExternalSend{State: "none", Until: soon}), false},
+		"an end, but state ramp":   {org(ExternalSend{State: "ramp", Until: soon}), false},
+		"an end, but state plan":   {org(ExternalSend{State: "plan", Until: soon}), false},
+		"an end, but no state":     {org(ExternalSend{Until: soon}), false},
+		"an end, another state":    {org(ExternalSend{State: "Granted", Until: soon}), false},
+		"a suspended organisation": {suspended, false},
+	} {
+		if allowed, ramp := tc.org.ExternalAllowed(now); allowed != tc.want || ramp {
+			t.Errorf("%s: mail %v, ramp %v", name, allowed, ramp)
+		}
+		if got := tc.org.FilesAllowed(now); got != tc.want {
+			t.Errorf("%s: files %v", name, got)
+		}
+		if tc.org.paidExternal(now) {
+			t.Errorf("%s: counts as paid", name)
+		}
+	}
+	for _, tc := range []struct{ hour, day, wantHour, wantDay int }{{0, 0, 10, 30}, {10, 30, 10, 30}, {30, 200, 10, 30}, {3, 7, 3, 7}, {-1, -1, 0, 0}} {
+		if q := (ExternalSend{State: "granted", PerHour: tc.hour, RecipientsPerDay: tc.day}).Ceiling(false); q.MessagesPerHour != tc.wantHour || q.RecipientsPerDay != tc.wantDay {
+			t.Errorf("the feed says %d and %d: %+v", tc.hour, tc.day, q)
+		}
+	}
+
+	// From the feed through the store, and replaced by a payment, whose date is not read as an end.
+	db, err := Open(t.TempDir(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	rev := int64(0)
+	stored := func(feed string) Org {
+		t.Helper()
+		var e ExternalSend
+		if err := json.Unmarshal([]byte(feed), &e); err != nil {
+			t.Fatal(err)
+		}
+		rev++
+		if err := ApplyOrg(t.Context(), db, suitedir.Org{ID: id, Status: suitedir.OrgActive, Enabled: true, Revision: rev, HomeRegion: "a-1", Quotas: []byte(`{}`)}, now, e); err != nil {
+			t.Fatal(err)
+		}
+		o, err := LookupOrg(t.Context(), db, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if files, err := (&Gate{DB: db}).FilesAllowed(t.Context(), id); err != nil || files != o.FilesAllowed(now) {
+			t.Errorf("%s: files %v %v", feed, files, err)
+		}
+		return o
+	}
+	end := now.Add(180 * 24 * time.Hour).Unix()
+	if o := stored(fmt.Sprintf(`{"external_send":"granted","external_send_until":%d,"externalSendPerHour":10,"externalRecipientsPerDay":30}`, end)); o.External != (ExternalSend{State: "granted", Until: end, PerHour: 10, RecipientsPerDay: 30}) || !o.FilesAllowed(now) {
+		t.Errorf("stored %+v", o.External)
+	}
+	// The payment date is not an end: a grant that names only that stays closed.
+	if o := stored(fmt.Sprintf(`{"external_send":"granted","external_send_since":%d}`, end)); o.External.Until != 0 || o.FilesAllowed(now) {
+		t.Errorf("a grant without an end: %+v", o.External)
+	}
+	o := stored(fmt.Sprintf(`{"external_send":"ramp","external_send_since":%d,"external_send_until":%d}`, past, end))
+	if allowed, ramp := o.ExternalAllowed(now); !allowed || !ramp || o.External.Until != 0 || o.FilesAllowed(now) || !o.paidExternal(now) {
+		t.Errorf("after the first payment: %+v", o.External)
 	}
 }
 

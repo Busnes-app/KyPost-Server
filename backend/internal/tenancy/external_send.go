@@ -24,6 +24,28 @@ type ExternalSend struct {
 	Since            int64  `json:"external_send_since,omitempty"`
 	PerHour          int    `json:"externalSendPerHour,omitempty"`
 	RecipientsPerDay int    `json:"externalRecipientsPerDay,omitempty"`
+	// Until is when externalGranted ends, in Unix seconds. No other state reads it.
+	Until int64 `json:"external_send_until,omitempty"`
+}
+
+// externalGranted is outside mail until a date, for an organisation that hasn't paid.
+const externalGranted = "granted"
+
+// date is what the column external_send_since holds: the first payment or, for a grant, its end.
+// One column, so that no server writes a state beside the date of another.
+func (e ExternalSend) date() int64 {
+	if e.State == externalGranted {
+		return e.Until
+	}
+	return e.Since
+}
+
+// setStored reads the columns external_send and external_send_since (date).
+func (e *ExternalSend) setStored(state string, date int64) {
+	e.State, e.Since, e.Until = state, date, 0
+	if state == externalGranted {
+		e.Since, e.Until = 0, date
+	}
 }
 
 // ExternalSendError identifies every refused outside recipient. The entire send
@@ -35,7 +57,13 @@ func (*ExternalSendError) Error() string {
 }
 
 func (o Org) ExternalAllowed(now time.Time) (allowed, ramp bool) {
-	if !o.Served(now) || o.External.Since <= 0 || o.External.Since > now.Unix() {
+	if !o.Served(now) {
+		return false, false
+	}
+	if o.Granted() {
+		return o.External.Until > now.Unix(), false
+	}
+	if o.External.Since <= 0 || o.External.Since > now.Unix() {
 		return false, false
 	}
 	age := now.Sub(time.Unix(o.External.Since, 0))
@@ -49,9 +77,18 @@ func (o Org) ExternalAllowed(now time.Time) (allowed, ramp bool) {
 	}
 }
 
+// Granted reports whether o's outside mail rests on a grant, running or ended.
+func (o Org) Granted() bool { return o.External.State == externalGranted }
+
+// paidExternal is ExternalAllowed by a payment, so without a grant.
+func (o Org) paidExternal(now time.Time) bool {
+	allowed, _ := o.ExternalAllowed(now)
+	return allowed && !o.Granted()
+}
+
 // FilesAllowed reports whether o's members may send files: from ExternalRamp after the first
-// payment, as the terms say, and never without a payment date. Ask FilesAllowedAt, which knows
-// when nobody can tell.
+// payment, as the terms say, or while a grant runs, and never without a date. Ask
+// FilesAllowedAt, which knows when nobody can tell.
 func (o Org) FilesAllowed(now time.Time) bool {
 	allowed, ramp := o.ExternalAllowed(now)
 	return allowed && !ramp
@@ -98,19 +135,23 @@ func (g *Gate) FilesAllowedAt(org string, o Org, now time.Time) (bool, error) {
 // external_send_revision, external_send and external_send_since.
 func (o *Org) SetExternal(revision, externalRevision int64, state string, since int64) {
 	if revision == externalRevision {
-		o.External.State, o.External.Since = state, since
+		o.External.setStored(state, since)
 	}
 }
 
-// Ceiling is the plan's outside allowance, conservatively defaulted and
+// Ceiling is the plan's or the grant's outside allowance, conservatively defaulted and
 // bounded independently of the Krotri allowance and editable quotas.
 func (e ExternalSend) Ceiling(ramp bool) config.SendQuota {
-	q := config.SendQuota{MessagesPerHour: 10, RecipientsPerDay: 50}
+	q, most := config.SendQuota{MessagesPerHour: 10, RecipientsPerDay: 50}, config.SendQuota{MessagesPerHour: 30, RecipientsPerDay: 200}
+	if e.State == externalGranted {
+		q.RecipientsPerDay = 30
+		most = q
+	}
 	if e.PerHour != 0 {
-		q.MessagesPerHour = min(max(e.PerHour, 0), 30)
+		q.MessagesPerHour = min(max(e.PerHour, 0), most.MessagesPerHour)
 	}
 	if e.RecipientsPerDay != 0 {
-		q.RecipientsPerDay = min(max(e.RecipientsPerDay, 0), 200)
+		q.RecipientsPerDay = min(max(e.RecipientsPerDay, 0), most.RecipientsPerDay)
 	}
 	if ramp {
 		q.MessagesPerHour = min(q.MessagesPerHour, 10)
