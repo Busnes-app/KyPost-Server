@@ -649,7 +649,7 @@ BEGIN
     WHERE org_id = p_org_id AND scope_id = p_scope_id AND status <> 'purged';
     FOREACH v_t IN ARRAY ARRAY['scope_meta', 'decisions', 'processed', 'notifications', 'native_devices',
         'pull_notifications', 'pending_notifications', 'deferrals', 'sorter_predictions', 'sorter_corrections', 'snoozes',
-        'ooo_messages', 'ooo_senders', 'address_keys', 'scopes'] LOOP
+        'ooo_messages', 'ooo_senders', 'address_keys', 'masked_addresses', 'scopes'] LOOP
         EXECUTE pg_catalog.format('DELETE FROM kypost_user_state.%I WHERE org_id = $1 AND scope_id = $2', v_t)
             USING p_org_id, p_scope_id;
         GET DIAGNOSTICS v_n = ROW_COUNT;

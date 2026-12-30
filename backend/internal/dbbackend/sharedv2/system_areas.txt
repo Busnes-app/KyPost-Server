@@ -715,6 +715,7 @@ kypost_tenancy.org_storage SELECT, INSERT, UPDATE, DELETE
 	tenancy.setGrantsPostgres
 kypost_tenancy.masked_creations SELECT, INSERT, UPDATE, DELETE
 	tenancy.Gate.AdmitMaskedCreation
+	tenancy.maskedCreationsSince
 
 [receiving] Raw receiving
 kypost_ingress.archived SELECT, INSERT, UPDATE, DELETE

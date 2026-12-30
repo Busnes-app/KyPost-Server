@@ -166,6 +166,28 @@ cell; a release that rewrites a large table says so in the changelog. It is one 
 It changes no password.
 
 To go back, start the release before again. The database still lists it, and nothing has to be undone. Provisioning with an older image is refused.
+A release that moves data has its own rules for going back:
+
+##### Going back past the masked address table
+
+The release that adds `kypost_user_state.masked_addresses` moves each account's masked addresses out of its settings
+within a few minutes of its first start. The release before reads only the list in the settings, which stays as it was at the
+move. This way back is for a cell without customers. **Once real mail has arrived, fix forward**: the dump would lose that mail.
+
+1. Before the update: stop every KyPost process, then take a dump of the database. Nothing may start in between.
+2. To go back, stop every KyPost process, restore that dump and start the release before.
+
+Without the dump, the release before may run on the same database only if no masked address was made or changed since the
+move. With every KyPost process stopped, ask as the superuser (other roles see no rows and would always get 0):
+
+```sql
+SELECT count(*) AS changed_addresses, count(DISTINCT (org_id, scope_id)) AS accounts
+  FROM kypost_user_state.masked_addresses WHERE changed_at > 0;
+```
+
+Both 0: start the release before. Anything else: use the dump. The release before would not know the addresses made since, so
+their owners could not see, pause or delete them while mail to them still arrives. It would also have the older state of those
+changed since, so an owner could resume an address they had deleted.
 
 #### Load run of the connection pools
 

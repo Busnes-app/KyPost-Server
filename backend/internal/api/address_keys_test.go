@@ -20,7 +20,6 @@ import (
 	"github.com/Busnes-app/ky-primitives/addresskey"
 	"github.com/ProtonMail/gopenpgp/v3/armor"
 
-	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
@@ -119,7 +118,7 @@ func unarmored(t *testing.T, certificate string) []byte {
 // A masked address in use has a key of its own, for everyone on the server. Nothing in an answer
 // about it is its owner's, and paused, expired or deleted it answers like an address nobody has.
 func TestMaskedAddressHasItsOwnKey(t *testing.T) {
-	_, fx := newSharedRuleFixture(t)
+	e, fx := newSharedRuleFixture(t)
 	s := fx.srv
 	fx.equip(fx.a)
 	secret, name := addressSecretOf(7)
@@ -210,9 +209,7 @@ func TestMaskedAddressHasItsOwnKey(t *testing.T) {
 	}
 	update(http.MethodPut, `{"state":"active"}`)
 	shown("resumed")
-	expires := func(at int64) {
-		check(fx.orgFixture, config.UpdateUserSettings(s.userSettingsPath(fx.b.ID), func(u *config.UserSettings) error { u.MaskedAddresses[0].ExpiresAt = at; return nil }))
-	}
+	expires := func(at int64) { setMaskedExpiry(t, e, masked, at) }
 	expires(time.Now().Unix() - 1)
 	gone("expired")
 	if w := fx.publish(fx.b, masked, addressKeyBody(secret, name, masked)); w.Code != 409 {

@@ -94,8 +94,8 @@ func TestProvisionIsIdempotentAndHardened(t *testing.T) {
 	if n := count(t, e.super, `SELECT count(*) FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace
 		WHERE n.nspname IN ('kypost_mail', 'kypost_user_state') AND c.relkind IN ('r', 'p') AND NOT c.relispartition
 		  AND c.relrowsecurity AND c.relforcerowsecurity AND pg_get_userbyid(c.relowner) = 'kypost_owner'
-		  AND EXISTS (SELECT 1 FROM pg_policy AS p WHERE p.polrelid = c.oid AND p.polname = 'tenant_iso')`); n != 36 {
-		t.Errorf("%d shared tables are owned, forced and policed, want 36 (21 mail + 15 user state)", n)
+		  AND EXISTS (SELECT 1 FROM pg_policy AS p WHERE p.polrelid = c.oid AND p.polname = 'tenant_iso')`); n != 37 {
+		t.Errorf("%d shared tables are owned, forced and policed, want 37 (21 mail + 16 user state)", n)
 	}
 	if n := count(t, e.super, `SELECT count(*) FROM pg_namespace AS n
 		WHERE (n.nspname LIKE 'kypost\_%' OR n.nspname = 'public')

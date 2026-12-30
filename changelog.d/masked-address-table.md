@@ -1,0 +1,3 @@
+Changed
+
+- **Masked addresses of hosted accounts have a table of their own.** Each account's list moves there from its settings by itself, shortly after the update; nothing is lost and deleted addresses stay deleted. Read [going back](docs/OPERATIONS.md#going-back-past-the-masked-address-table) before the update and take a dump of the database with every KyPost process stopped. New setting `KYPOST_MASKED_CREATIONS_PER_HOUR` (default 500): how many new masked addresses all organizations of a multi-tenant server together may make in an hour; one organization gets at most a fifth of it. Self-hosted servers keep their settings as they are.

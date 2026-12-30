@@ -81,7 +81,7 @@ var MultiShared = map[string]func(string) string{"KY_CELLS": list, "KYPOST_ORG_B
 	// SES feedback and the install's send quota (either mode): one topic and one limit per
 	// install. Joining only when set leaves every existing record unchanged.
 	"KYPOST_SES_SNS_TOPIC_ARN": trim, "KYPOST_SES_CONFIGURATION_SET": trim, "KYPOST_SEND_MESSAGES_PER_HOUR": trim, "KYPOST_SEND_RECIPIENTS_PER_DAY": trim,
-	config.ExternalCellRecipientsPerDay.Key: trim, "KYPOST_DIRECT_REPORTERS": trim, tenancy.FeedbackDKIMSelectorEnv: trim,
+	config.ExternalCellRecipientsPerDay.Key: trim, config.MaskedCreationsPerHour.Key: trim, "KYPOST_DIRECT_REPORTERS": trim, tenancy.FeedbackDKIMSelectorEnv: trim,
 	config.InternalEncryptionEnv: trim, config.CustomDomainsEnv: lower, config.DKIMSuffixEnv: trim, config.DomainResolverEnv: trim, config.DKIMZoneEnv: trim, config.SendingGatewayPinsEnv: list,
 	config.AndroidAssetLinksEnv: trim, config.AppleAppIDEnv: trim,
 	// Each replica meters SSO starts in its own memory; its default compares as unset, so
@@ -238,8 +238,10 @@ func Fingerprint(totpKeyPath string, getenv func(string) string, keys map[string
 	}
 	for name, canon := range MultiShared {
 		v := canon(getenv(name))
-		if name == config.ExternalCellRecipientsPerDay.Key && getenv("KYPOST_TENANCY") == config.TenancyMulti && v == "" {
-			v = strconv.Itoa(config.ExternalCellRecipientsPerDay.Default)
+		for _, limit := range []config.IntEnv{config.ExternalCellRecipientsPerDay, config.MaskedCreationsPerHour} {
+			if name == limit.Key && getenv("KYPOST_TENANCY") == config.TenancyMulti && v == "" {
+				v = strconv.Itoa(limit.Default)
+			}
 		}
 		if name == tenancy.FeedbackDKIMSelectorEnv && getenv("KYPOST_TENANCY") == config.TenancyMulti && v == "" {
 			v = "@off"

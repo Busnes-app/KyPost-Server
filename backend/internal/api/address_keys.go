@@ -184,7 +184,7 @@ func (s *Server) handleAddressKeyPublish(w http.ResponseWriter, r *http.Request)
 	address := strings.ToLower(r.PathValue("address"))
 	var k state.AddressKey
 	// Under the lock that pausing, deleting and deleting the account's key take too.
-	err = s.withMaskedSettings(r.Context(), userID, func(ctx context.Context, st *config.UserSettings, _ func() error) error {
+	err = s.withMaskedSettings(r.Context(), ac.UserID, func(ctx context.Context, st *config.UserSettings, _ func() error) error {
 		i := slices.IndexFunc(st.MaskedAddresses, func(m config.MaskedAddress) bool { return m.Address == address })
 		if i < 0 {
 			return errMaskedUnknown
