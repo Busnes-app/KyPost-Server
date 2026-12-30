@@ -575,7 +575,7 @@ func TestOwnCopyWithoutRoomStaysInThePoolAndEnds(t *testing.T) {
 	t.Cleanup(func() { SetPoolCheck(nil) })
 	job := outboxTestJob()
 	job.Sent = []byte("From: alice@example.test\r\nTo: visible@outside.test\r\nSubject: Short\r\n\r\nHi.\r\n")
-	_, sealed, err := s.sealOutbound(outboxMaster, outboxTestID, job)
+	sealed, err := s.sealOutbound(outboxMaster, outboxTestID, job)
 	must(t, err)
 	plainOnly = int64(len(sealed)+len(job.Sent)) + 64 // the plain copy fits, its sealed bound does not
 	must(t, s.QueueOutbound(ctx, outboxMaster, outboxTestID, job))

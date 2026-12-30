@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
@@ -156,6 +157,7 @@ func (s NativeOutbound) withAuthority(ctx context.Context, mailboxID, from strin
 		return err
 	}
 	defer release()
+	ctx = mailbox.SendingNow(ctx)
 	read, end := HeldRead(ctx)
 	current, err := s.Domains.ReadSetContext(read)
 	end()
@@ -552,10 +554,11 @@ func (s NativeOutbound) queue(ctx context.Context, mailboxID, id string, job mai
 			if err := s.admitHostedJob(ctx, u, id, job.CalendarKind, allRecipients, relay.NewDomain); err != nil {
 				return err
 			}
-			claim.stored = true
 			if err := box.QueueOutbound(ctx, key, id, job); err != nil {
+				claim.stored = !errors.Is(err, imapadapter.ErrOpenBusy) && !errors.Is(err, mailmsg.ErrMessageTooLarge)
 				return err
 			}
+			claim.stored = true
 			if !claimPrimary || scanErr != nil {
 				return nil
 			}
@@ -704,13 +707,44 @@ func (s NativeOutbound) spendCellBudget(ctx context.Context, org, id string, seq
 // success response. Internal callers supply a server-generated immutable ID.
 // Every mailboxID below names the sending mailbox; a primary's is its user ID.
 func (s NativeOutbound) Queue(ctx context.Context, mailboxID, id string, job mailbox.OutboundJob) error {
-	_, err := s.queue(ctx, mailboxID, id, job, false)
+	_, err := s.queueRoom(ctx, mailboxID, id, job, false)
 	return err
+}
+
+// queueRoom is queue with the memory for job, taken before any lock.
+func (s NativeOutbound) queueRoom(ctx context.Context, mailboxID, id string, job mailbox.OutboundJob, claimPrimary bool) (claim nativeOutboundClaim, err error) {
+	// queue may give each recipient a delivery of their own.
+	most := job
+	most.Deliveries = nil
+	for _, d := range job.Deliveries {
+		for _, recipient := range d.Recipients {
+			most.Deliveries = append(most.Deliveries, mailbox.OutboundDelivery{Recipients: []string{recipient}, Raw: d.Raw})
+		}
+	}
+	size, err := mailbox.OutboundSize(most)
+	if err != nil {
+		return claim, err
+	}
+	ctx, done := mailbox.Sending(ctx)
+	defer done()
+	if err := mailbox.SendingRoom(ctx, size+4<<10); err != nil { // and what queue adds
+		return claim, err
+	}
+	stored := false
+	err = mailbox.SendingPass(ctx, func(ctx context.Context) error {
+		claim, err = s.queue(ctx, mailboxID, id, job, claimPrimary)
+		stored = stored || claim.stored
+		return err
+	})
+	claim.stored = stored
+	return claim, err
 }
 
 // Send records every delivery and Sent obligation before dialing the first.
 func (s NativeOutbound) Send(ctx context.Context, mailboxID, id string, job mailbox.OutboundJob) (NativeOutboundResult, error) {
-	claim, err := s.queue(ctx, mailboxID, id, job, true)
+	ctx, done := mailbox.Sending(ctx)
+	defer done()
+	claim, err := s.queueRoom(ctx, mailboxID, id, job, true)
 	if err != nil {
 		s.giveBack(claim)
 		return NativeOutboundResult{Queued: errors.Is(err, state.ErrExternalCellBudget), NotStored: !claim.stored}, err
@@ -779,6 +813,11 @@ func bareOutcome(submission error) error {
 
 // Submit rechecks current authority for a stored attempt, never a cached grant.
 func (s NativeOutbound) Submit(ctx context.Context, mailboxID, id string, sequence int) (NativeOutboundResult, error) {
+	ctx, done := mailbox.Sending(ctx)
+	defer done()
+	if err := mailbox.SendingBack(ctx); err != nil { // another delivery of the job was on its way
+		return NativeOutboundResult{}, err
+	}
 	// The stored From selects the domain to prove; the job is reread under the fence.
 	box, key, err := s.openStorage(mailboxID)
 	if err != nil {
@@ -938,7 +977,15 @@ func (s NativeOutbound) deliver(ctx context.Context, c nativeOutboundClaim) (Nat
 	}
 	// All authority/device locks are released before TLS/AUTH/DATA. Record the
 	// real outcome even if the HTTP caller disconnected after the durable claim.
+	if !c.delivery.Local {
+		mailbox.SendingOut(ctx)
+	}
 	messageID, directID, submission := s.submitDelivery(ctx, c)
+	if errors.Is(submission, imapadapter.ErrOpenBusy) { // nothing was handed over
+		s.giveBack(c)
+		return NativeOutboundResult{Independent: c.independent, Deliveries: c.deliveries}, submission
+	}
+	c.delivery.Raw = nil // filing Sent reads the job again
 	result := NativeOutboundResult{Accepted: submission == nil || errors.Is(submission, mailmsg.ErrSMTPAcceptedThenFailed), Independent: c.independent, Deliveries: c.deliveries}
 	if !result.Accepted && c.unlisted(submission) {
 		// Refused before the message was handed over. It waits like any other message from a domain
@@ -1197,6 +1244,8 @@ func (s NativeOutbound) Status(ctx context.Context, mailboxID, id string) ([]mai
 		return nil, false, err
 	}
 	defer box.Close()
+	ctx, done := mailbox.Sending(ctx)
+	defer done()
 	// A filed Sent copy is sent > 0 for whole and compacted jobs alike.
 	_, statuses, sent, err := box.ReadOutbound(ctx, key, id)
 	for i := range statuses {
@@ -1323,6 +1372,8 @@ func WillRetry(status mailbox.OutboundStatus, cause error) bool {
 // Recover attempts only due, definitely unsent work. A primary must be accepted
 // before follow-ons; ambiguous/crashed attempts never authorize an automatic retry.
 func (s NativeOutbound) Recover(ctx context.Context, mailboxID, id string) error {
+	ctx, done := mailbox.Sending(ctx)
+	defer done()
 	box, key, err := s.openStorage(mailboxID)
 	if err != nil {
 		return err
@@ -1350,6 +1401,7 @@ func (s NativeOutbound) Recover(ctx context.Context, mailboxID, id string) error
 	if accepted && len(job.Sent) > 0 && sent == 0 || job.NoticeOwed() {
 		filingErr = errors.Join(filingErr, s.FileSent(ctx, mailboxID, id))
 	}
+	job.Sent, job.Deliveries = nil, nil // a delivery that waits for memory reads them again
 	refused, err := s.recoverDeliveries(ctx, mailboxID, id, job, statuses, primaryAccepted)
 	if len(refused) > 0 {
 		err = errors.Join(err, s.returnUnsealed(ctx, mailboxID, id, refused))
@@ -1439,6 +1491,9 @@ func (s NativeOutbound) recoverDeliveries(ctx context.Context, mailboxID, id str
 		}
 		if unread && job.Independent {
 			continue // the others don't wait for this one's keys
+		}
+		if errors.Is(submitErr, imapadapter.ErrOpenBusy) {
+			return refused, errors.Join(failed, submitErr) // all of it waits, still due
 		}
 		if errors.Is(submitErr, ErrNativeOutboundHeld) || errors.Is(submitErr, state.ErrExternalCellBudget) || errors.Is(submitErr, state.ErrSendQuota) {
 			return refused, failed

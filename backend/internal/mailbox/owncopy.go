@@ -3,9 +3,7 @@ package mailbox
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -109,11 +107,10 @@ func (j OutboundJob) NoticeOwed() bool { return j.Ended.reserves() == 1 }
 
 // endedJob is job sealed again without its Sent copy, the notice owed.
 func (s *Store) endedJob(master []byte, id string, job OutboundJob, noRoom bool) ([]byte, error) {
-	queued, err := json.Marshal(job.asQueued())
+	intent, err := intentDigest(job)
 	if err != nil {
 		return nil, err
 	}
-	intent := sha256.Sum256(queued)
 	msg, err := mail.ReadMessage(bytes.NewReader(job.Sent))
 	if err != nil {
 		return nil, ErrOutbound
@@ -123,9 +120,8 @@ func (s *Store) endedJob(master []byte, id string, job OutboundJob, noRoom bool)
 		to = plain
 	}
 	job.Sent = nil
-	job.Ended = &endedCopy{Intent: intent[:], Own: job.From, To: to, Date: msg.Header.Get("Date"), NoRoom: noRoom}
-	_, sealed, err := s.sealOutbound(master, id, job)
-	return sealed, err
+	job.Ended = &endedCopy{Intent: intent, Own: job.From, To: to, Date: msg.Header.Get("Date"), NoRoom: noRoom}
+	return s.sealOutbound(master, id, job)
 }
 
 // settledJob is job sealed again once its account was told: its receipt when the
@@ -133,8 +129,7 @@ func (s *Store) endedJob(master []byte, id string, job OutboundJob, noRoom bool)
 func (s *Store) settledJob(master []byte, id string, job OutboundJob, statuses []OutboundStatus) ([]byte, error) {
 	job.Ended = &endedCopy{Intent: job.Ended.Intent, Told: true}
 	if job.intent == nil {
-		_, sealed, err := s.sealOutbound(master, id, job)
-		return sealed, err
+		return s.sealOutbound(master, id, job)
 	}
 	if sealed := s.outboundReceipt(master, id, job, statuses, 0); sealed != nil {
 		return sealed, nil

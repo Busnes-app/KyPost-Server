@@ -4,10 +4,13 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/directfeedback"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
@@ -23,20 +26,36 @@ const sharedNow = `pg_catalog.floor(pg_catalog.date_part('epoch', pg_catalog.sta
 
 // loadOutboundShared is readOutbound on the shared layout.
 func (s *Store) loadOutboundShared(ctx context.Context, tx pgx.Tx, master []byte, id string) (OutboundJob, []OutboundStatus, int64, error) {
-	key, err := s.outboundKey(master, id)
-	if err != nil {
-		return OutboundJob{}, nil, 0, err
-	}
-	var r outboxRow
+	return s.loadOutbound(ctx, master, id, func() (outboxRow, error) { return s.outboxRowShared(ctx, tx, id) }, func(size int64, yield func([]byte) error) error {
+		rows, err := tx.Query(ctx, `SELECT pg_catalog.substr(o.ciphertext, g.at, $5) FROM kypost_mail.outbox AS o, pg_catalog.generate_series(1, $4::integer, $5) AS g(at)
+ WHERE o.org_id = $1 AND o.mailbox_id = $2 AND o.id = $3 ORDER BY g.at`, s.org(), s.mbx(), id, size, outboxPiece)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var p pgtype.DriverBytes // the connection's own memory, until the next row
+			if err := rows.Scan(&p); err != nil {
+				return err
+			}
+			if err := yield(p); err != nil {
+				return err
+			}
+		}
+		return rows.Err()
+	})
+}
+
+func (s *Store) outboxRowShared(ctx context.Context, tx pgx.Tx, id string) (r outboxRow, err error) {
 	var sentID *int64
-	if tx.QueryRow(ctx, `SELECT CASE WHEN octet_length(o.ciphertext) <= $4 THEN o.ciphertext END, octet_length(o.ciphertext),
+	if tx.QueryRow(ctx, `SELECT CASE WHEN octet_length(o.ciphertext) <= $4 THEN o.ciphertext ELSE pg_catalog.substr(o.ciphertext, 1, $5) END, octet_length(o.ciphertext),
  o.sent_bytes, o.sent_reserved, o.sent_id, m.digest,
  (SELECT count(*) FROM kypost_mail.outbox_independent AS i WHERE i.org_id = $1 AND i.mailbox_id = $2 AND i.job = $3)
  FROM kypost_mail.outbox AS o
  LEFT JOIN kypost_mail.messages AS m ON m.org_id = o.org_id AND m.mailbox_id = o.mailbox_id AND m.id = o.sent_id AND m.mailbox_id = $2
- WHERE o.org_id = $1 AND o.mailbox_id = $2 AND o.id = $3`, s.org(), s.mbx(), id, maxOutboundBytes).Scan(
+ WHERE o.org_id = $1 AND o.mailbox_id = $2 AND o.id = $3`, s.org(), s.mbx(), id, largeOpen, envelopeHead).Scan(
 		&r.raw, &r.size, &r.sentBytes, &r.sentReserved, &sentID, &r.sentDigest, &r.independent) != nil {
-		return OutboundJob{}, nil, 0, ErrOutbound
+		return r, ErrOutbound
 	}
 	if sentID != nil {
 		r.sentID = sql.NullInt64{Int64: *sentID, Valid: true}
@@ -44,20 +63,40 @@ func (s *Store) loadOutboundShared(ctx context.Context, tx pgx.Tx, master []byte
 	rows, err := tx.Query(ctx, `SELECT sequence, state, attempts, next_attempt, claim FROM kypost_mail.outbox_deliveries
  WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 ORDER BY sequence LIMIT 101`, s.org(), s.mbx(), id)
 	if err != nil {
-		return OutboundJob{}, nil, 0, err
+		return r, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var d outboxDelivery
 		if err := rows.Scan(&d.Sequence, &d.State, &d.Attempts, &d.NextAttempt, &d.claim); err != nil {
-			return OutboundJob{}, nil, 0, err
+			return r, err
 		}
 		r.deliveries = append(r.deliveries, d)
 	}
 	if rows.Err() != nil {
-		return OutboundJob{}, nil, 0, ErrOutbound
+		return r, ErrOutbound
 	}
-	return s.checkOutbound(key, r)
+	return r, nil
+}
+
+// resealShared stores sealed for job id; set are further columns to change.
+func (s *Store) resealShared(ctx context.Context, tx pgx.Tx, id string, sealed []byte, set string) error {
+	return execLarge(ctx, tx, `UPDATE kypost_mail.outbox SET ciphertext = $4`+set+` WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`,
+		s.org(), s.mbx(), id, sealed)
+}
+
+// execLarge runs sql, whose last parameter is large, without pgx's copy of it.
+func execLarge(ctx context.Context, tx pgx.Tx, sql string, args ...any) error {
+	params, formats := make([][]byte, len(args)), make([]int16, len(args))
+	for i, a := range args {
+		switch a := a.(type) {
+		case []byte:
+			params[i], formats[i] = a, pgx.BinaryFormatCode
+		default:
+			params[i] = fmt.Append(nil, a)
+		}
+	}
+	return tx.Conn().PgConn().ExecParams(ctx, sql, params, nil, formats, nil).Read().Err
 }
 
 func (s *Store) readOutboundShared(ctx context.Context, master []byte, id string) (job OutboundJob, statuses []OutboundStatus, sent int64, err error) {
@@ -68,7 +107,7 @@ func (s *Store) readOutboundShared(ctx context.Context, master []byte, id string
 	return job, statuses, sent, err
 }
 
-func (s *Store) queueOutboundShared(ctx context.Context, master []byte, id string, job OutboundJob, plain, sealed []byte) error {
+func (s *Store) queueOutboundShared(ctx context.Context, master []byte, id string, job OutboundJob, sealed []byte) error {
 	replay := false
 	err := s.txSettled(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		var exists bool
@@ -81,7 +120,7 @@ func (s *Store) queueOutboundShared(ctx context.Context, master []byte, id strin
 			if err != nil {
 				return err
 			}
-			if !sameOutbound(prior, plain) {
+			if !sameOutbound(prior, job) {
 				return ErrConflict
 			}
 			replay = true
@@ -98,8 +137,8 @@ func (s *Store) queueOutboundShared(ctx context.Context, master []byte, id strin
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO kypost_mail.outbox (org_id, mailbox_id, id, ciphertext, sent_bytes, sent_reserved)
- VALUES ($1, $2, $3, $4, $5, $6)`, s.org(), s.mbx(), id, sealed, sentBytes, reserved); err != nil {
+		if err := execLarge(ctx, tx, `INSERT INTO kypost_mail.outbox (org_id, mailbox_id, id, sent_bytes, sent_reserved, ciphertext)
+ VALUES ($1, $2, $3, $4, $5, $6)`, s.org(), s.mbx(), id, sentBytes, reserved, sealed); err != nil {
 			return err
 		}
 		if job.Independent {
@@ -130,6 +169,9 @@ func (s *Store) claimOutboundShared(ctx context.Context, master []byte, id strin
 	var claim string
 	err := s.txSettled(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		job, statuses, _, err := s.loadOutboundShared(ctx, tx, master, id)
+		if errors.Is(err, imapadapter.ErrOpenBusy) {
+			return err
+		}
 		if err != nil || sequence < 0 || sequence >= len(statuses) || job.RelayGeneration != generation || job.intent != nil {
 			return ErrOutbound
 		}
@@ -219,8 +261,7 @@ func (s *Store) compactOutboundShared(ctx context.Context, tx pgx.Tx, master []b
  WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND state = 'failed' AND next_attempt = 0`, s.org(), s.mbx(), id, owedFailed)
 			return err
 		}
-		_, err = tx.Exec(ctx, `UPDATE kypost_mail.outbox SET ciphertext = $4 WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`,
-			s.org(), s.mbx(), id, sealed)
+		err = s.resealShared(ctx, tx, id, sealed, "")
 	}
 	return err
 }
@@ -328,9 +369,7 @@ func (s *Store) fileCopyNoticeShared(ctx context.Context, tx pgx.Tx, master []by
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `UPDATE kypost_mail.outbox SET ciphertext = $4, sent_reserved = 0
- WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`, s.org(), s.mbx(), id, sealed)
-	return err
+	return s.resealShared(ctx, tx, id, sealed, ", sent_reserved = 0")
 }
 
 // endOwnCopyShared is endOwnCopy on the shared layout.
@@ -344,8 +383,7 @@ func (s *Store) endOwnCopyShared(ctx context.Context, master []byte, id string, 
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE kypost_mail.outbox SET ciphertext = $4, sent_bytes = 0
- WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`, s.org(), s.mbx(), id, sealed); err != nil {
+		if err := s.resealShared(ctx, tx, id, sealed, ", sent_bytes = 0"); err != nil {
 			return err
 		}
 		return s.compactOutboundShared(ctx, tx, master, id)

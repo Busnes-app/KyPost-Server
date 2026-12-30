@@ -94,8 +94,8 @@ func intentDigest(job OutboundJob) ([]byte, error) {
 	return sum.Sum(nil), nil
 }
 
-// sealedLen is how long job is once it is sealed.
-func sealedLen(job OutboundJob) (int64, error) {
+// OutboundSize is how long job is once it is stored.
+func OutboundSize(job OutboundJob) (int64, error) {
 	parts, err := jobParts(job)
 	if err != nil {
 		return 0, err

@@ -83,6 +83,11 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 	if !ok {
 		return
 	}
+	hasSent := len(sent) > 0
+	deliveries, sent = nil, nil // Send stores the message, and what follows reads it from there
+	ctx, done := mailbox.Sending(r.Context())
+	defer done()
+	r = r.WithContext(ctx)
 	id, err := fsutil.NewUUIDv4()
 	if err != nil {
 		http.Error(w, "cannot create native delivery intent; retry later", http.StatusServiceUnavailable)
@@ -111,7 +116,7 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 		return
 	}
 	if first.Independent {
-		s.finishNativeDirectSend(w, r, sendCtx, sender, mailboxID, id, first, sendErr, len(sent) > 0, warning)
+		s.finishNativeDirectSend(w, r, sendCtx, sender, mailboxID, id, first, sendErr, hasSent, warning)
 		return
 	}
 	if !first.Accepted {
@@ -186,12 +191,12 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 		missed = refused
 		warning = joinWarnings(warning, openText(waiting, refused, unsure, err))
 	}
-	if !first.SentSaved && len(sent) > 0 {
+	if !first.SentSaved && hasSent {
 		finish, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Second)
 		first.SentSaved = sender.FileSent(finish, mailboxID, id) == nil
 		cancel()
 	}
-	if !first.SentSaved && len(sent) > 0 {
+	if !first.SentSaved && hasSent {
 		warning = joinWarnings(warning, "email accepted but Sent filing remains pending; sending it again will not repair Sent")
 	}
 	if missed > 0 {

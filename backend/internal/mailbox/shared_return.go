@@ -27,10 +27,11 @@ func (r returnShared) fail(id string, sequences []int, claim string) error {
 }
 
 func (r returnShared) reseal(id string, sealed []byte, freeSent bool) error {
-	_, err := r.tx.Exec(r.ctx, `UPDATE kypost_mail.outbox SET ciphertext = $4,
- sent_bytes = CASE WHEN $5 THEN 0 ELSE sent_bytes END, sent_reserved = CASE WHEN $5 THEN 0 ELSE sent_reserved END
- WHERE org_id = $1 AND mailbox_id = $2 AND id = $3`, r.s.org(), r.s.mbx(), id, sealed, freeSent)
-	return err
+	set := ""
+	if freeSent {
+		set = ", sent_bytes = 0, sent_reserved = 0"
+	}
+	return r.s.resealShared(r.ctx, r.tx, id, sealed, set)
 }
 
 func (r returnShared) insert(folder string, raw, stored []byte, pending *pendingBody, digest string, sealed, draft bool, labels string) (message int64, err error) {

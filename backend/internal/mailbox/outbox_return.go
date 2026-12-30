@@ -1,9 +1,8 @@
 package mailbox
 
 import (
+	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"slices"
 	"strconv"
@@ -68,6 +67,10 @@ type returnTx interface {
 // the outbox for UnsentKeepFor at least; each later call tries again. The notice asks for no room: it is
 // small, and the job gives up more. Nothing left to do is no error.
 func (s *Store) ReturnOutbound(ctx context.Context, master []byte, id string, refused []int, now time.Time, notice ReturnNotice) error {
+	return SendingPass(ctx, func(ctx context.Context) error { return s.returnOutbound(ctx, master, id, refused, now, notice) })
+}
+
+func (s *Store) returnOutbound(ctx context.Context, master []byte, id string, refused []int, now time.Time, notice ReturnNotice) error {
 	job, statuses, sent, err := s.ReadOutbound(ctx, master, id)
 	if err != nil {
 		return err
@@ -100,7 +103,7 @@ func (s *Store) ReturnOutbound(ctx context.Context, master []byte, id string, re
 				if !counted {
 					return nil, errNothingToReturn
 				}
-				_, sealed, err := s.sealOutbound(master, id, job)
+				sealed, err := s.sealOutbound(master, id, job)
 				if err != nil {
 					return nil, err
 				}
@@ -153,6 +156,14 @@ const (
 // nobody has to Drafts, one by one and without a notice of their own; a stop in between loses
 // nothing. It answers whether anything is left to tell.
 func (s *Store) TellUnsent(ctx context.Context, master []byte, ids []string, now time.Time, notice UnsentList) (more bool, err error) {
+	err = SendingPass(ctx, func(ctx context.Context) error {
+		more, err = s.tellUnsent(ctx, master, ids, now, notice)
+		return err
+	})
+	return more, err
+}
+
+func (s *Store) tellUnsent(ctx context.Context, master []byte, ids []string, now time.Time, notice UnsentList) (more bool, err error) {
 	err = s.returnTx(ctx, master, func(tx returnTx) (*pendingBody, error) {
 		var jobs []OutboundJob
 		var results []Returned
@@ -175,7 +186,7 @@ func (s *Store) TellUnsent(ctx context.Context, master []byte, ids []string, now
 			}
 			if leaves {
 				job.Told, job.Listed = now.Unix(), true
-				_, sealed, err := s.sealOutbound(master, id, job)
+				sealed, err := s.sealOutbound(master, id, job)
 				if err != nil {
 					return nil, err
 				}
@@ -189,7 +200,10 @@ func (s *Store) TellUnsent(ctx context.Context, master []byte, ids []string, now
 				}
 			}
 			last = id
-			job.Sent = rawHeader(job.Sent) // all the notice reads
+			job.Sent = bytes.Clone(rawHeader(job.Sent)) // all the notice reads
+			for i := range job.Deliveries {
+				job.Deliveries[i].Raw = nil
+			}
 			jobs, results = append(jobs, job), append(results, Returned{Was: was, Others: others})
 		}
 		if last == "" {
@@ -350,14 +364,12 @@ func (s *Store) withoutSent(master []byte, id string, job OutboundJob, draft *re
 		}
 	}
 	job = job.asQueued()
-	queued, err := json.Marshal(job)
+	intent, err := intentDigest(job)
 	if err != nil {
 		return nil, err
 	}
-	intent := sha256.Sum256(queued)
-	job.Sent, job.Ended = nil, &endedCopy{Intent: intent[:], Told: true}
-	_, sealed, err := s.sealOutbound(master, id, job)
-	return sealed, err
+	job.Sent, job.Ended = nil, &endedCopy{Intent: intent, Told: true}
+	return s.sealOutbound(master, id, job)
 }
 
 // returnTx runs fn in one write transaction and commits what it names.
