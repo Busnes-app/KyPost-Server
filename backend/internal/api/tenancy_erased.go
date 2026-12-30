@@ -20,6 +20,10 @@ import (
 // cannot see: an org that another cell had before, or that KyIdentity did not list for Mail.
 const erasedFullRead = 24 * time.Hour
 
+// erasedRetries is how many waiting entries one read tries again. It bounds the read's work,
+// and with a call's 50,000 entries its query stays below PostgreSQL's 65,535 parameters.
+const erasedRetries = 1000
+
 var (
 	errErasedOrgUnknown  = errors.New("the org is not cached yet")
 	errErasedElsewhere   = errors.New("the subject is bound to another org")
@@ -36,9 +40,10 @@ type erasedPosition struct {
 }
 
 // readErased starts the purge of everybody listed since at, with one call (at most 100
-// requests), and of those that wait. more is false once the list has nothing new. An entry is
-// done with only when its purge is recorded or it needs none; one that cannot start waits in at
-// and is tried with each poll, so it keeps neither the others nor the rest of a long list back.
+// requests), and of those that wait. more is false once the list has nothing new and nobody
+// waits untried. An entry is done with only when its purge is recorded or it needs none; one
+// that cannot start waits in at and is tried again, the longest untried first (erasedRetries),
+// so it keeps neither the others nor the rest of a long list back.
 //
 // The call asks for the last entry again. If it doesn't come first, the list isn't the one that
 // was read (KyIdentity was restored): what waits is forgotten, because it may not be listed any
@@ -63,7 +68,8 @@ func (s *Server) readErased(ctx context.Context, at *erasedPosition, now time.Ti
 		}
 		erased = erased[1:]
 	}
-	due := slices.Concat(at.waiting, erased)
+	retried := min(len(at.waiting), erasedRetries)
+	due := slices.Concat(at.waiting[:retried], erased)
 	if len(due) == 0 {
 		return false, nil // an idle poll reads nothing from the database
 	}
@@ -71,11 +77,12 @@ func (s *Server) readErased(ctx context.Context, at *erasedPosition, now time.Ti
 	if stuck := (*erasedPurgeError)(nil); err != nil && !errors.As(err, &stuck) {
 		return false, err // nothing is known about the entries: the next poll reads them again
 	}
-	at.waiting = waiting
+	untried := at.waiting[retried:]
+	at.waiting = slices.Concat(untried, waiting)
 	if len(erased) != 0 {
 		at.last = erased[len(erased)-1]
 	}
-	return len(erased) != 0, err
+	return len(erased) != 0 || len(untried) != 0, err
 }
 
 // eraseListed starts the purge of each listed person who has none, and returns those whose

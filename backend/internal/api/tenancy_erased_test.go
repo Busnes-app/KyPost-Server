@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -278,6 +279,40 @@ func TestErasedListGoesOnFromAStuckEntryPastOneCall(t *testing.T) {
 	l.begun("early", "member-a2")
 }
 
+// TestErasedListWithManyWaiting: one read tries a bounded number again, the longest untried
+// first, and does not say that it is done before everybody was tried.
+func TestErasedListWithManyWaiting(t *testing.T) {
+	const orgC = "cccccccc-3333-4333-8333-cccccccccccc"
+	l := newErasedList(t)
+	l.at.fullAt = l.now
+	for i := range 2*erasedRetries + 1 {
+		org := staffOrg // whose people need nothing
+		if i == 0 {
+			org = orgC // not known yet
+		}
+		l.at.waiting = append(l.at.waiting, gone("somebody", org, int64(i+1)))
+	}
+	for _, want := range []struct {
+		err     error
+		more    bool
+		waiting int
+	}{{errErasedOrgUnknown, true, erasedRetries + 2}, {nil, true, 2}, {errErasedOrgUnknown, false, 1}} {
+		more, err := l.srv.readErased(t.Context(), &l.at, l.now)
+		if !errors.Is(err, want.err) || more != want.more || len(l.at.waiting) != want.waiting {
+			t.Fatalf("more %v, %d wait, %v; want %+v", more, len(l.at.waiting), err, want)
+		}
+	}
+
+	if dbbackend.OnPostgresTest() { // one read's largest query
+		orgs := make([]string, 50_000+erasedRetries)
+		for i := range orgs {
+			orgs[i] = strconv.Itoa(i)
+		}
+		_, _, err := tenancy.HandOverMembers(t.Context(), l.srv.tenancy, nil, orgs)
+		check(l.orgFixture, err)
+	}
+}
+
 // TestErasedListAfterARestoreOfTheRunningPoller: a restore takes back what was recorded, so
 // the poller that had read the list reads it from the start under the hold.
 func TestErasedListAfterARestoreOfTheRunningPoller(t *testing.T) {
@@ -316,6 +351,17 @@ func TestErasedListAfterARestoreOfTheRunningPoller(t *testing.T) {
 	}
 	if scopes := purgesOf(t, px.db); !slices.Contains(scopes, tenancy.PurgeScope{Org: orgA, Subject: "member-a2"}) {
 		t.Fatal("purges after the restore:", scopes)
+	}
+
+	// Nobody has released the hold yet, and the list is still read.
+	// Staff confirmed that nobody but member-b had access to their other mailbox.
+	check(px.orgFixture, tenancy.SetMailboxMembers(t.Context(), px.db, px.b.extra, nil))
+	idp.setErased(gone("member-a2", orgA, 5), gone("member-b", orgB, 7))
+	wait("the purge of somebody listed after the restore read", func() bool {
+		return slices.Contains(purgesOf(t, px.db), tenancy.PurgeScope{Org: orgB, Subject: "member-b"})
+	})
+	if _, held := px.srv.heldEpoch(); !held {
+		t.Fatal("the hold is gone")
 	}
 }
 

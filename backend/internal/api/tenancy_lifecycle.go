@@ -203,7 +203,7 @@ func (s *Server) StartOrgPoller(ctx context.Context) {
 			s.logger.Error("org entitlements not refreshed; members get a 503 once the cache is 24 hours old", "error", "suite directory unavailable or its answer malformed")
 		}
 		// After the org poll, which caches the orgs the list names, but also when it failed.
-		// While a hold stands, the restore read has the list.
+		// While a hold stands, restoreReads has the list.
 		if !held {
 			s.pollErased(ctx, &erased, time.Now())
 		}

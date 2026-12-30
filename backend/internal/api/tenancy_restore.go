@@ -91,7 +91,7 @@ func loopbackHost(host string) bool {
 // every erased subject, each starting the purge it calls for (a deleted org's by the purge
 // runner, an erased member's here). at is how far this hold's polls have read the list. Only
 // when both have succeeded to the end is the hold's epoch recorded; after that the ordinary
-// incremental poll resumes. Once the hold is released, readErased goes on with the list.
+// incremental polls resume, of the orgs and from at of the list, also while the hold stays.
 //
 // Without an epoch (heldEpoch could not read the hold) there is nothing to record the reads
 // under: it reads nothing, and the next tick asks again.
@@ -102,7 +102,9 @@ func (s *Server) restoreReads(ctx context.Context, epoch string, at *erasedPosit
 	if read, err := tenancy.RestoreRead(ctx, s.tenancy, epoch); err != nil {
 		return err
 	} else if read {
-		return s.pollOrgs(ctx, now)
+		err := s.pollOrgs(ctx, now)
+		s.pollErased(ctx, at, now)
+		return err
 	}
 	dir, ok := s.ssoStore.Load().SuiteDirectory()
 	if !ok {
