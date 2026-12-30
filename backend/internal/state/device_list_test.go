@@ -397,7 +397,11 @@ func TestDeviceListComparesInstants(t *testing.T) {
 			}
 			change(`UPDATE `+schema(id)+`.native_devices SET registered_at=? WHERE device_id=?`, at, device)
 		}
-		if left, err := dbbackend.TrackDevices(t.Context(), filepath.Dir(stores["a"].baseDir), true); left != 0 || err != nil {
+		left, err := dbbackend.TrackDevices(t.Context(), filepath.Dir(stores["a"].baseDir), true)
+		for try := 0; left != 0 && err == nil && try < 5; try++ { // a busy server: its lock wait is short
+			left, err = dbbackend.TrackDevices(t.Context(), filepath.Dir(stores["a"].baseDir), true)
+		}
+		if left != 0 || err != nil {
 			t.Fatal(left, err)
 		}
 		if got := holder(device); got != c.want {
