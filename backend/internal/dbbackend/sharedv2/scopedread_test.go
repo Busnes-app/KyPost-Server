@@ -3,7 +3,10 @@ package sharedv2_test
 import (
 	"context"
 	"errors"
+	"net/url"
+	"os"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -162,5 +165,54 @@ func TestOrganisationsTakeTurnsOnOneConnection(t *testing.T) {
 				t.Errorf("after %s the connection was kept: %t", what, kept)
 			}
 		}
+	}
+}
+
+// The same through PgBouncer in transaction mode (KYPOST_TEST_TXPOOLER, its host:port), where the
+// organisations' reads come from several client connections and share one server connection.
+func TestOrganisationsTakeTurnsThroughAPooler(t *testing.T) {
+	pooler := os.Getenv("KYPOST_TEST_TXPOOLER")
+	if pooler == "" {
+		t.Skip("KYPOST_TEST_TXPOOLER not set")
+	}
+	e := setup(t)
+	ctx := t.Context()
+	u, err := url.Parse(e.roleURL("kypost"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.Host = pooler
+	dbbackend.SetURLForTest(t, u.String())
+	var pids sync.Map
+	var g sync.WaitGroup
+	for _, s := range []dbbackend.Scope{mbxA, mbxB, mbxA, mbxB} {
+		g.Go(func() {
+			for i := range 25 {
+				got, err := subjects(ctx, s)
+				if err != nil || len(got) != 2 || slices.ContainsFunc(got, func(m string) bool { return m[:4] != s.OrgID }) {
+					t.Errorf("%s sees %q (%v)", s.OrgID, got, err)
+				}
+				query, fails := `SELECT pg_backend_pid()`, i%3 == 2
+				if fails {
+					query = `SELECT 1 / (id - id)::int FROM kypost_mail.messages`
+				}
+				var pid int
+				err = dbbackend.ScopedRead(ctx, s, func(ctx context.Context, r dbbackend.Reader) error {
+					return r.QueryRow(ctx, query).Scan(&pid)
+				})
+				if fails != (sqlState(err) == "22012") || !fails && err != nil {
+					t.Errorf("%s: %v", query, err)
+				}
+				if !fails {
+					pids.Store(pid, true)
+				}
+			}
+		})
+	}
+	g.Wait()
+	n := 0
+	pids.Range(func(any, any) bool { n++; return true })
+	if n != 1 {
+		t.Errorf("%d server connections, want one that both take turns on", n)
 	}
 }

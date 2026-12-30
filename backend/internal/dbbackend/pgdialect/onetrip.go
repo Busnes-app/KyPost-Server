@@ -63,20 +63,42 @@ func (c *conn) noteOneTrip(query string, r driver.Rows) {
 	}
 }
 
+// holds returns the state of a connection that holds query prepared for one trip, else nil.
+func (c *conn) holds(query string) *connState {
+	v, ok := connStates.Load(c.inner.Conn())
+	if !ok {
+		return nil
+	}
+	s := v.(*connState)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.oneTrip[query]; !ok {
+		return nil
+	}
+	return s
+}
+
+func (s *connState) forget(query string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.oneTrip, query)
+}
+
+func values(args []driver.NamedValue) []any {
+	out := make([]any, len(args))
+	for i, a := range args {
+		out[i] = a.Value
+	}
+	return out
+}
+
 // oneTrip runs a standalone read together with its scope, in one round trip. It answers false when
 // the long way must be taken: nothing of the statement has been handed out then, and the
 // connection is as it was.
 func (c *conn) oneTrip(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, bool, error) {
 	pc := c.inner.Conn()
-	v, ok := connStates.Load(pc)
-	if !ok {
-		return nil, false, nil
-	}
-	s := v.(*connState)
-	s.mu.Lock()
-	_, ok = s.oneTrip[query]
-	s.mu.Unlock()
-	if !ok {
+	s := c.holds(query)
+	if s == nil {
 		return nil, false, nil
 	}
 	path, want := SearchPath(c.c.schema), c.c.schema
@@ -90,11 +112,7 @@ func (c *conn) oneTrip(ctx context.Context, query string, args []driver.NamedVal
 		b.Queue(scopeOnePathSQL, path)
 	}
 	b.Queue(scopeOneCheckSQL, path, want, c.c.readOnly)
-	values := make([]any, len(args))
-	for i, a := range args {
-		values[i] = a.Value
-	}
-	b.Queue(query, values...)
+	b.Queue(query, values(args)...)
 	QueueReset(&b, pc) // last, so the connection goes back as it came whatever the statement called
 	r := pc.SendBatch(ctx, &b)
 	_, err := r.Exec()
@@ -107,24 +125,28 @@ func (c *conn) oneTrip(ctx context.Context, query string, args []driver.NamedVal
 		// argument did not encode: the long way says which. Anything else fails as scoping does.
 		var pg *pgconn.PgError
 		if !pc.IsClosed() && ctx.Err() == nil && (!errors.As(err, &pg) || pg.Code == "22012" || pg.Code == "42P01" || pg.Code == "3F000") {
-			s.mu.Lock()
-			delete(s.oneTrip, query)
-			s.mu.Unlock()
+			s.forget(query)
 			return nil, false, nil
 		}
 		return nil, true, err
 	}
 	NoteConnSchema(pc, c.c.schema)
+	out, err := batchRead(r, pc)
+	return out, true, err
+}
+
+// batchRead hands out the rows of the store's own read, the next result of r.
+func batchRead(r pgx.BatchResults, pc *pgx.Conn) (driver.Rows, error) {
 	rows, _ := r.Query()
 	out := &oneTripRows{batch: r, rows: rows, types: pc.TypeMap()}
 	out.more = rows.Next() // as pgx's driver does: the statement's own error comes from Query
 	if err := rows.Err(); err != nil {
 		_ = out.Close()
-		return nil, true, err
+		return nil, err
 	}
 	out.fields = rows.FieldDescriptions()
 	oneTripCount.Add(1)
-	return out, true, nil
+	return out, nil
 }
 
 // oneTripRows hands a batch's rows to database/sql with the values pgx's own driver gives.

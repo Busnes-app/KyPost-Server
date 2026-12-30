@@ -9,6 +9,8 @@ import (
 	"errors"
 	"slices"
 	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 )
 
 // CloudflarePilotGateway is the local one-message pickup namespace.
@@ -197,7 +199,7 @@ func removeMailBlock(ctx context.Context, db mailBlockExecutor, scope MailBlockS
 // Callers supply no account for a shared mailbox.
 func (s *Store) BlockedMailboxes(ctx context.Context, scopes map[string]MailBlockScope, sender string, raw []byte) (map[string]MailBlockScope, error) {
 	var matches map[senderMatch]bool
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := s.db.BeginTx(pgdialect.ReadsOnly(ctx), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}

@@ -107,7 +107,7 @@ func PrepareShared(ctx context.Context, org string, owner Owner, limits Limits, 
 
 // mailboxRowShared reads the active parent row bound to owner and limits, and
 // its tokens; anything else is ErrPreparation.
-func mailboxRowShared(ctx context.Context, tx pgx.Tx, org string, owner Owner, limits Limits) (namespace, generation string, err error) {
+func mailboxRowShared(ctx context.Context, tx dbbackend.Reader, org string, owner Owner, limits Limits) (namespace, generation string, err error) {
 	var got Owner
 	var gotLimits Limits
 	var status string
@@ -128,8 +128,8 @@ func mailboxRowShared(ctx context.Context, tx pgx.Tx, org string, owner Owner, l
 }
 
 // checkScopeShared requires the mailbox's user-state scope to be active and
-// bound to source, under the scope's capability (Rescope).
-func checkScopeShared(ctx context.Context, tx pgx.Tx, org, id, source string) error {
+// bound to source, under the scope's capability.
+func checkScopeShared(ctx context.Context, tx dbbackend.Reader, org, id, source string) error {
 	var status, bound string
 	err := tx.QueryRow(ctx, `SELECT status, mail_source FROM kypost_user_state.scopes WHERE org_id = $1 AND scope_id = $2`, org, id).Scan(&status, &bound)
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && (status != "active" || bound != source) {
@@ -139,20 +139,24 @@ func checkScopeShared(ctx context.Context, tx pgx.Tx, org, id, source string) er
 }
 
 // preparedShared is a prepared mailbox's mail source: what the per-user
-// databases' checks read, from the owner's rows.
+// databases' checks read, from the owner's rows. Each row has its own scope, so
+// these are two reads of one round trip each; nothing is written after them.
 func preparedShared(ctx context.Context, org string, owner Owner, limits Limits) (source string, err error) {
-	err = dbbackend.ScopedTx(ctx, mailboxScope(org, owner.Mailbox), dbbackend.TxOptions{ReadOnly: true}, func(ctx context.Context, tx pgx.Tx) error {
-		namespace, _, err := mailboxRowShared(ctx, tx, org, owner, limits)
-		if err != nil {
-			return err
-		}
+	err = dbbackend.ScopedRead(ctx, mailboxScope(org, owner.Mailbox), func(ctx context.Context, r dbbackend.Reader) error {
+		namespace, _, err := mailboxRowShared(ctx, r, org, owner, limits)
 		source = MailSource(owner, namespace)
-		if err := dbbackend.Rescope(ctx, tx, dbbackend.Scope{Kind: dbbackend.ScopeState, OrgID: org, EntityID: owner.Mailbox}); err != nil {
-			return err
-		}
-		return checkScopeShared(ctx, tx, org, owner.Mailbox, source)
+		return err
 	})
-	return source, err
+	if err != nil {
+		return "", err
+	}
+	err = dbbackend.ScopedRead(ctx, dbbackend.Scope{Kind: dbbackend.ScopeState, OrgID: org, EntityID: owner.Mailbox}, func(ctx context.Context, r dbbackend.Reader) error {
+		return checkScopeShared(ctx, r, org, owner.Mailbox, source)
+	})
+	if err != nil {
+		return "", err
+	}
+	return source, nil
 }
 
 // ownerTenant is dbbackend.OwnerTenant; an owner no organization is bound to
@@ -203,9 +207,9 @@ func OpenShared(ctx context.Context, org string, owner Owner, limits Limits) (*S
 	}
 	scope := mailboxScope(org, owner.Mailbox)
 	s := &Store{db: dbbackend.FailingDB(errSharedPending), owner: owner, limits: limits, postgres: true, table: true, shared: &scope}
-	err := dbbackend.ScopedTx(ctx, scope, dbbackend.TxOptions{ReadOnly: true}, func(ctx context.Context, tx pgx.Tx) error {
+	err := dbbackend.ScopedRead(ctx, scope, func(ctx context.Context, r dbbackend.Reader) error {
 		var err error
-		s.namespace, s.referenceGeneration, err = mailboxRowShared(ctx, tx, org, owner, limits)
+		s.namespace, s.referenceGeneration, err = mailboxRowShared(ctx, r, org, owner, limits)
 		return err
 	})
 	if err != nil {

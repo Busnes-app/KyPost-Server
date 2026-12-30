@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/volumes"
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -161,7 +162,7 @@ func (s *Store) CredentialCleanupOwed(ctx context.Context) ([]User, error) {
 }
 
 func (s *Store) accountSnapshotByIDs(ctx context.Context, ids []string, filter bool, action func([]User) error) error {
-	tx, err := s.accounts.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	tx, err := s.accounts.BeginTx(pgdialect.ReadsOnly(ctx), &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return err
 	}

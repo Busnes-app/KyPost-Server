@@ -156,8 +156,8 @@ func TestRequestRoundTrips(t *testing.T) {
 				{"the inbox list", http.MethodGet, "/api/inbox", "", 18},
 				{"the unchanged inbox", http.MethodGet, page, "", 15},
 				{"opening a message", http.MethodGet, "/api/mail/body?messageId=" + url.QueryEscape(id), "", 14},
-				{"sending", http.MethodPost, "/api/mail/send", `{"to":"friend@example.org","subject":"hi","body":"hi","mode":"plain"}`, 245}, // with the delivery behind it: 226 to 241
-				{"sending sealed to another organisation", http.MethodPost, "/api/mail/send-pgp", sealed, 370},                               // with the delivery behind it: 359 to 362
+				{"sending", http.MethodPost, "/api/mail/send", `{"to":"friend@example.org","subject":"hi","body":"hi","mode":"plain"}`, 204}, // with the delivery behind it: 194 to 200
+				{"sending sealed to another organisation", http.MethodPost, "/api/mail/send-pgp", sealed, 304},                               // with the delivery behind it: 294 to 298
 			} {
 				c.name, c.budget = c.name+suffix, c.budget+extra
 				warm := 12 // every connection of the pools prepares the request's statements

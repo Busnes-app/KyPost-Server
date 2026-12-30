@@ -730,7 +730,8 @@ type conn struct {
 	lockKey        int64
 	atomic         bool // borrowed with the store-only search path
 	inTx           bool
-	dirty          bool // true if borrow ran a tx, write, error, or non-clean query
+	owed           string // the BEGIN of a ReadsOnly transaction, until its first statement
+	dirty          bool   // true if borrow ran a tx, write, error, or non-clean query
 	rowWrites      bool
 	requiredSchema string
 }
@@ -817,6 +818,13 @@ func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, e
 // beginTx begins a transaction; slot is false for a statement's own (autoWrap), which holds
 // its connection no longer than a statement does.
 func (c *conn) beginTx(ctx context.Context, opts driver.TxOptions, slot bool) (driver.Tx, error) {
+	if begin := c.readBegin(ctx, opts); begin != "" {
+		if err := c.take(ctx, true, true); err != nil {
+			return nil, err
+		}
+		c.owed, c.inTx = begin, true
+		return &readTxn{ctx: ctx, c: c}, nil
+	}
 	c.dirty = true
 	if scoped(ctx) &&
 		!c.readOnly && !opts.ReadOnly && !c.rowWrites &&
@@ -894,6 +902,11 @@ func (c *conn) autoWrap(ctx context.Context, query string) bool {
 
 func (c *conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	c.dirty = true
+	if c.owed != "" {
+		if err := c.start(ctx); err != nil {
+			return nil, err
+		}
+	}
 	if err := c.borrow(ctx, false); err != nil {
 		return nil, err
 	}
@@ -935,10 +948,18 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 func (c *conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	if c.inTx && len(args) == 0 && strings.Contains(query, ";") {
 		if stmts, _ := Split(query); len(stmts) > 1 {
+			if c.owed != "" {
+				if err := c.start(ctx); err != nil {
+					return nil, err
+				}
+			}
 			return c.queryBatch(ctx, stmts)
 		}
 	}
 	query = Translate(query)
+	if c.owed != "" {
+		return c.startWith(ctx, query, args)
+	}
 	atomic, _ := ctx.Value(atomicWriteKey{}).(bool)
 	single := !atomic && (c.inner == nil || c.unscoped) && !c.dirty && !c.inTx && IsRead(query) && isCleanReadQuery(query)
 	if single {

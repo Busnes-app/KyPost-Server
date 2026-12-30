@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 )
 
 // The v3 authority on Postgres: the same tables, keys, indexes and invariants as
@@ -233,11 +234,11 @@ func (a sqliteAuthority) runPostgres(ctx context.Context, write bool, pre *subje
 	if err != nil {
 		return nil, err
 	}
-	opts := &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}
+	begin, opts := pgdialect.ReadsOnly(ctx), &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}
 	if write {
-		opts = nil
+		begin, opts = ctx, nil
 	}
-	tx, err := db.BeginTx(ctx, opts)
+	tx, err := db.BeginTx(begin, opts)
 	if err != nil {
 		return nil, authorityErr(err)
 	}

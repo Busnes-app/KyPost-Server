@@ -96,7 +96,7 @@ func (s *Store) Obligations(ctx context.Context, mailbox string, after int64, li
 
 // Bindings reads a delivery's bindings without its bytes.
 func (s *Store) Bindings(ctx context.Context, gateway, id string) ([]Binding, error) {
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := s.db.BeginTx(pgdialect.ReadsOnly(ctx), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
