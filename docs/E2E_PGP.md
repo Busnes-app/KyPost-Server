@@ -1835,7 +1835,7 @@ delivering it. Compose names everyone by what they get before
 Send: "Encrypted for: anna@example.com. Readable copy for: name@example.net." If a readable copy would go to someone it
 hasn't named yet, Send stops once and names them.
 
-- **Keys** (`resolveHostedRecipients`, `recipientKey`): `check` marks addresses on the
+- **Keys** (`resolveHostedRecipients`, `recipientKeys`): `check` marks addresses on the
   server's own domains with `hosted`; only for those is the key fetched. A key saved in
   Contacts can't replace that answer, only stop the send: when it differs, or when the
   server has no key any more. If any saved key is confirmed, only confirmed ones count. If
