@@ -349,17 +349,32 @@ func TestReadsOnlyTwoClientsTakeTurns(t *testing.T) {
 		defer clients[schema].Close()
 	}
 	pids := map[string]bool{}
+	const divide = `SELECT (1/(length(v)-?))::text FROM t` // 9 fails
+	prepared := false
 	before := oneTripCount.Load()
 	for i := range 12 {
 		for _, schema := range schemas {
 			tx := begin(t, clients[schema])
 			defer func() { _ = tx.Rollback() }() // or a failure below waits for it forever
 			if i%3 == 2 {                        // an error in the first trip or behind it
+				// Only a prepared read shares the first trip: prepare it, and see that it does.
+				for range 2 {
+					shared := oneTripCount.Load()
+					want(t, tx, divide, "1", 8)
+					if err := tx.Commit(); err != nil {
+						t.Fatal(err)
+					}
+					prepared = oneTripCount.Load() > shared
+					tx = begin(t, clients[schema])
+				}
+				if !prepared {
+					t.Fatal("the read is not prepared for the first trip")
+				}
 				if i%2 == 0 {
 					want(t, tx, readV, schema, "x")
 				}
 				var v string
-				if err := tx.QueryRow(`SELECT (1/(length(v)-?))::text FROM t`, 9).Scan(&v); err == nil || !strings.Contains(err.Error(), "division by zero") {
+				if err := tx.QueryRow(divide, 9).Scan(&v); err == nil || !strings.Contains(err.Error(), "division by zero") {
 					t.Fatalf("no error: %v", err)
 				}
 				_ = tx.Rollback()
