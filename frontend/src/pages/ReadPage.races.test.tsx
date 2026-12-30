@@ -132,6 +132,27 @@ describe("ReadPage request ordering", () => {
     expect(screen.queryByText(/^Found/)).toBeNull();
   });
 
+  it("leaves a search, its results and its point with the folder", async () => {
+    routes["/api/mail/search"] = async () => ({ results: [{ ...msgA, subject: "Inbox result" }], continue: "point" });
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText("Message A");
+    const input = screen.getByRole<HTMLInputElement>("searchbox", { name: "Search mail" });
+
+    await user.type(input, "q{Enter}");
+    await screen.findByText("Inbox result");
+    await user.click(screen.getByRole("button", { name: "Go to Archive" }));
+    await waitFor(() => expect(screen.queryByText("Inbox result")).toBeNull());
+    expect(screen.queryByText(/^Found/)).toBeNull();
+    expect(input.value).toBe("");
+
+    await user.type(input, "q{Enter}");
+    await screen.findByText("Inbox result");
+    const last = getJSON.mock.calls.map(([url]) => String(url)).filter((url) => url.startsWith("/api/mail/search")).pop();
+    expect(last).toContain("mailbox=Archive");
+    expect(last).not.toContain("continue=");
+  });
+
   it("does not restore old rows or reload the old folder after navigation", async () => {
     const deleting = deferred<unknown>();
     postJSON.mockReturnValue(deleting.promise);

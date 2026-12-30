@@ -167,7 +167,8 @@ func (s *Store) walkSearch(ctx context.Context, folder string, w *searchWalk, lo
 	if w.continued {
 		full, err = s.walkChanges(ctx, folder, w, look)
 		if errors.Is(err, ErrCursor) {
-			w.continued, w.gone = false, nil // not a point of this mailbox as it is now
+			// Not a point of this mailbox as it is now, so neither is what the run said so far.
+			*w = searchWalk{follow: w.follow, texts: w.texts}
 		} else if full || err != nil {
 			return full, err
 		}

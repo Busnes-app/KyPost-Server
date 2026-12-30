@@ -216,3 +216,29 @@ func TestSearchTakesBackWhatItFoundAhead(t *testing.T) {
 		t.Fatalf("second run: %+v, next %+v: %v", run, run.Next, err)
 	}
 }
+
+// When the mailbox goes back in time during a run, nothing the run said before that is left.
+func TestSearchStartsAnewWhenTheMailboxWentBack(t *testing.T) {
+	ctx := context.Background()
+	_, s, c, ids := lossMailbox(t, 6)
+	run, err := c.SearchFrom(ctx, "INBOX", "body", "needle", 5, SearchPoint{})
+	if err != nil || run.Next == nil {
+		t.Fatalf("first run: %+v: %v", run, err)
+	}
+	for _, id := range ids[4:] {
+		must(t, s.Update(ctx, "INBOX", int64(id), true, true, nil))
+	}
+	defer func() { searchFetched = nil }()
+	searchFetched = func([]int64) {
+		searchFetched = nil
+		for _, q := range []string{"UPDATE messages SET folder='Archive' WHERE id=" + fmt.Sprint(ids[5]), "DELETE FROM changes WHERE revision>1"} {
+			_, err := s.db.ExecContext(ctx, q)
+			must(t, err)
+		}
+	}
+	// The sender of the last message matches, and the text of the one before it is read.
+	run, err = c.SearchFrom(ctx, "INBOX", "all", "a5@", 200, *run.Next)
+	if err != nil || run.Continued || len(run.Found)+len(run.Gone) != 0 || run.Next != nil {
+		t.Fatalf("second run: %+v: %v", run, err)
+	}
+}

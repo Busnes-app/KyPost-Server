@@ -1629,6 +1629,7 @@ func (s *Server) handleMailSearch(w http.ResponseWriter, r *http.Request) {
 
 	var results []imapadapter.Overview
 	answer := map[string]any{}
+	cut := false // more is left, but there is no key to go on with
 	if native, ok := mailClient.(continuingSearch); ok {
 		points := s.searchPointsFor(ac, mailClient, mailbox, field, q)
 		run, runErr := native.SearchFrom(r.Context(), mailbox, field, q, limit, points.point(r.URL.Query().Get("continue")))
@@ -1649,6 +1650,8 @@ func (s *Server) handleMailSearch(w http.ResponseWriter, r *http.Request) {
 		}
 		if next := points.text(run.Next); next != "" {
 			answer["continue"] = next
+		} else {
+			cut = run.Next != nil
 		}
 		if run.Continued {
 			answer["continued"] = true
@@ -1662,8 +1665,8 @@ func (s *Server) handleMailSearch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
-	incomplete := errors.Is(err, imapadapter.ErrIncomplete)
-	if err != nil && !incomplete {
+	incomplete := errors.Is(err, imapadapter.ErrIncomplete) || cut
+	if err != nil && !errors.Is(err, imapadapter.ErrIncomplete) {
 		http.Error(w, fmt.Sprintf("search failed: %v", err), http.StatusServiceUnavailable)
 		return
 	}

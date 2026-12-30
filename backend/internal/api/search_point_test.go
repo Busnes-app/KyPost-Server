@@ -50,6 +50,8 @@ func TestMailSearchGoesOn(t *testing.T) {
 		Continue  string       `json:"continue"`
 		Continued bool         `json:"continued"`
 		Gone      []string     `json:"gone"`
+
+		Incomplete bool `json:"incomplete"`
 	}) {
 		t.Helper()
 		req := httptest.NewRequest(http.MethodGet, "/api/mail/search?"+query, nil)
@@ -63,7 +65,7 @@ func TestMailSearchGoesOn(t *testing.T) {
 	}
 
 	first := search("q=hello&field=body")
-	if first.Continue == "" || first.Continued || first.Gone != nil || len(first.Results) != 1 {
+	if first.Continue == "" || first.Incomplete || first.Continued || first.Gone != nil || len(first.Results) != 1 {
 		t.Fatalf("first run: %+v", first)
 	}
 	next := "&continue=" + url.QueryEscape(first.Continue)
@@ -105,5 +107,8 @@ func TestMailSearchGoesOn(t *testing.T) {
 	srv.pairingSecret = ""
 	if got := points(ac, "g1-0"); got.text(&mailbox.SearchPoint{Below: 2}) != "" || got.point(text).Below != 0 {
 		t.Error("a point without a key")
+	}
+	if got := search("q=hello&field=body"); got.Continue != "" || !got.Incomplete {
+		t.Errorf("without a key, an answer with more left: %+v", got)
 	}
 }
