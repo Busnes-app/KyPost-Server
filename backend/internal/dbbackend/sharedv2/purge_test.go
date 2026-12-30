@@ -1080,3 +1080,55 @@ func TestPurgedParentCannotBeReadmitted(t *testing.T) {
 		t.Errorf("insert racing a whole-org authorization: %v", err)
 	}
 }
+
+// The two ingress audits lose young records only to a signed erasure, and only those of the
+// people whom it names.
+func TestAuditsLeaveWithASignedErasure(t *testing.T) {
+	e := setup(t)
+	ctx := t.Context()
+	system, p := e.connect(t, "kypost_system"), e.connect(t, "kypost_purge")
+	if _, err := e.super.Exec(ctx, `
+		INSERT INTO kypost_ingress.org_block_audit (org, account, operation_id, action, block_id, at) VALUES
+			('orgA', 'userA', '1', 'add', 'b', 1), ('orgA', 'userC', '2', 'add', 'b', 1), ('orgB', 'userB', '3', 'add', 'b', 1);
+		INSERT INTO kypost_ingress.forward_audit (owner, destination, action, revision, changed) VALUES
+			('userA', 'x@example.test', 'confirm', 1, 1), ('userB', 'x@example.test', 'confirm', 1, 1);
+		INSERT INTO kypost_tenancy.org_purges (org_id, subject, step, started_at) VALUES ('orgA', 'subjectA', 0, 0);
+		INSERT INTO kypost_tenancy.org_purge_members (org_id, subject, kind, issuer, id) VALUES ('orgA', 'subjectA', 'user', '', 'userA')`); err != nil {
+		t.Fatal(err)
+	}
+	purge := func(org, subject string) (n int, err error) {
+		err = system.QueryRow(ctx, `SELECT kypost_ingress.sys_purge_audits($1, $2)`, org, subject).Scan(&n)
+		return n, err
+	}
+	for _, s := range [][2]string{{"orgA", "subjectA"}, {"orgB", ""}} { // unsigned, and none at all
+		if _, err := purge(s[0], s[1]); sqlState(err) != "42501" {
+			t.Errorf("%v without a signed order: %v", s, err)
+		}
+	}
+	left := func() (blocks, forwards string) {
+		t.Helper()
+		if err := e.super.QueryRow(ctx, `SELECT (SELECT COALESCE(string_agg(account, ',' ORDER BY account), '') FROM kypost_ingress.org_block_audit),
+			(SELECT COALESCE(string_agg(owner, ',' ORDER BY owner), '') FROM kypost_ingress.forward_audit)`).Scan(&blocks, &forwards); err != nil {
+			t.Fatal(err)
+		}
+		return blocks, forwards
+	}
+	if err := authorize(p, e.memberPurge(t, "A")); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := purge("orgA", "subjectA"); err != nil || n != 2 {
+		t.Errorf("the member's erasure: %d, %v", n, err)
+	}
+	if b, f := left(); b != "userB,userC" || f != "userB" {
+		t.Errorf("after the member's erasure: %q, %q", b, f)
+	}
+	if err := authorize(p, sharedv2test.NewPurgeOrder(t, e.super, "orgA", "", "")); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := purge("orgA", ""); err != nil || n != 1 {
+		t.Errorf("the organization's erasure: %d, %v", n, err)
+	}
+	if b, f := left(); b != "userB" || f != "userB" {
+		t.Errorf("after the organization's erasure: %q, %q", b, f)
+	}
+}

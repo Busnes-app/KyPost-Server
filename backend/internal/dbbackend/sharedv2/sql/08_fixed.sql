@@ -445,6 +445,8 @@ $seqs$;
 -- Receiving workload: all of kypost_ingress, plus the capability verifiers.
 GRANT USAGE ON SCHEMA kypost_ingress, kypost_rls TO kypost_receiving;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA kypost_ingress TO kypost_receiving;
+-- The audits are only added to: #26 to #28 delete from them.
+REVOKE UPDATE, DELETE ON kypost_ingress.org_block_audit, kypost_ingress.forward_audit FROM kypost_receiving;
 GRANT USAGE ON ALL SEQUENCES IN SCHEMA kypost_ingress TO kypost_receiving;
 -- The mark an accepted message's transaction leaves (pgdialect.Settled).
 GRANT USAGE ON SCHEMA kypost_catalog TO kypost_receiving;
@@ -785,6 +787,35 @@ BEGIN
         LIMIT LEAST(GREATEST(p_limit, 0), 1000)));
     GET DIAGNOSTICS v_n = ROW_COUNT;
     RETURN v_n;
+END
+$fn$;
+
+-- #28: what the two ingress audits hold on the people of a signed erasure, and of an
+-- organization's all that names it. Only the order's own entries count.
+CREATE OR REPLACE FUNCTION kypost_ingress.sys_purge_audits(p_org_id TEXT, p_subject TEXT)
+RETURNS BIGINT
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+DECLARE
+    v_users TEXT[];
+    v_rows  BIGINT;
+    v_n     BIGINT;
+BEGIN
+    PERFORM 1 FROM kypost_tenancy.org_purges AS p
+    WHERE p.org_id = p_org_id AND p.subject = p_subject AND p.auth_order_hash IS NOT NULL
+    FOR SHARE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'no authorized purge for this scope' USING ERRCODE = '42501';
+    END IF;
+    SELECT COALESCE(pg_catalog.array_agg(m.id), '{}') INTO v_users FROM kypost_tenancy.org_purge_members AS m
+    WHERE m.org_id = p_org_id AND m.subject = p_subject AND m.kind = 'user';
+    DELETE FROM kypost_ingress.org_block_audit AS a
+    WHERE a.org = p_org_id AND (p_subject = '' OR a.account = ANY (v_users));
+    GET DIAGNOSTICS v_rows = ROW_COUNT;
+    DELETE FROM kypost_ingress.forward_audit AS a WHERE a.owner = ANY (v_users);
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    RETURN v_rows + v_n;
 END
 $fn$;
 

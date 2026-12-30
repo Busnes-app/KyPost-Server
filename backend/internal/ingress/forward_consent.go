@@ -11,6 +11,8 @@ import (
 	"errors"
 	"net/mail"
 	"strings"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 )
 
 const forwardConsentSchema = `
@@ -331,9 +333,15 @@ var forwardOwnerTables = [...]string{
 	"forward_destinations", "forward_settings", "forward_confirmation_admissions", "forward_audit", "forward_jobs", "forward_attempts", "forward_arrivals", "forward_receipts", "forward_redirect_arrivals", "forward_redirect_grants",
 }
 
+// PurgeForwardOwners erases what forwarding holds on owners, except the shared layout's audit:
+// only a signed erasure deletes there (sys_purge_audits).
 func (s *Store) PurgeForwardOwners(ctx context.Context, owners []string) error {
 	if len(owners) == 0 {
 		return nil
+	}
+	shared, err := dbbackend.ServesShared(ctx)
+	if err != nil {
+		return err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -345,6 +353,9 @@ func (s *Store) PurgeForwardOwners(ctx context.Context, owners []string) error {
 			return ErrForwardDestination
 		}
 		for _, table := range forwardOwnerTables {
+			if shared && table == "forward_audit" {
+				continue
+			}
 			if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE owner=?", owner); err != nil {
 				return err
 			}
@@ -371,9 +382,15 @@ func (s *Store) ForwardOwnerRows(ctx context.Context, owners []string) (int, err
 }
 
 func forwardAudit(ctx context.Context, tx *sql.Tx, owner, destination, action string, revision, now int64) error {
-	if _, err := tx.ExecContext(ctx, `DELETE FROM forward_audit WHERE changed<=?`, now-90*86400); err != nil {
+	shared, err := dbbackend.ServesShared(ctx)
+	if err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO forward_audit(owner,destination,action,revision,changed) VALUES(?,?,?,?,?)`, owner, destination, action, revision, now)
+	if !shared { // there sys_expire_forward_audit does it
+		if _, err := tx.ExecContext(ctx, `DELETE FROM forward_audit WHERE changed<=?`, now-90*86400); err != nil {
+			return err
+		}
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO forward_audit(owner,destination,action,revision,changed) VALUES(?,?,?,?,?)`, owner, destination, action, revision, now)
 	return err
 }

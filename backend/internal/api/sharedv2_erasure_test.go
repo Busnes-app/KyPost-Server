@@ -118,6 +118,11 @@ func TestSharedMemberErasure(t *testing.T) {
 	if _, err := x.e.Super.Exec(t.Context(), `INSERT INTO kypost_user_state.scopes (org_id, scope_id, scope_kind, status, created_at) VALUES ($1, $2, 'user', 'active', 1)`, orgA, early); err != nil {
 		t.Fatal(err)
 	}
+	// checkMemberErasure leaves each person's forwarding a record of its own.
+	for _, m := range []orgMember{x.a, x.other} {
+		_, err := x.e.Super.Exec(t.Context(), `INSERT INTO kypost_ingress.org_block_audit (org, account, operation_id, action, block_id, at) SELECT $1, $2, $2, 'add', 'b', 1`, m.OrgID, m.ID)
+		check(x.orgFixture, err)
+	}
 	checkMemberErasure(t, x.purgeFixture, func(ctx context.Context) error {
 		if err := x.erase(ctx); err != nil {
 			return err
@@ -127,6 +132,10 @@ func TestSharedMemberErasure(t *testing.T) {
 	check(x.orgFixture, x.daemon.pass(t.Context(), time.Now().Add(2*settleTime)))
 	if n := x.e.Int(t, `SELECT count(*) FROM kypost_tenancy.org_purges WHERE state = 's3_objects_deleted'`); n != 1 {
 		t.Error("the daemon did not finish the member's erasure")
+	}
+	const audits = `SELECT (SELECT count(*) FROM kypost_ingress.org_block_audit WHERE account = $1) + (SELECT count(*) FROM kypost_ingress.forward_audit WHERE owner = $1)`
+	if gone, kept := x.e.Int(t, audits, x.other.ID), x.e.Int(t, audits, x.a.ID); gone != 0 || kept != 2 {
+		t.Errorf("the ingress audits: %d records of the member, %d of a colleague; want 0 and 2", gone, kept)
 	}
 	if x.rows(orgB) != others {
 		t.Error("another org's rows changed")

@@ -119,11 +119,11 @@ GRANT SELECT (gateway, delivery, mailbox, destination, expires), DELETE ON kypos
 GRANT SELECT (gateway, id, state) ON kypost_ingress.deliveries TO kypost_sysfn;
 GRANT SELECT (gateway, delivery, mailbox, destination, outcome, began), UPDATE (outcome), DELETE ON kypost_ingress.forward_attempts TO kypost_sysfn;
 GRANT SELECT (arrived), DELETE ON kypost_ingress.forward_receipts TO kypost_sysfn;
--- The audit sweeps (#25 to #27) read only a row's age and place.
--- PostgreSQL takes and enforces a column grant on the system column ctid.
+-- The audit sweeps (#25 to #27) read a row's age, and an erasure (#28) whose it is. The two
+-- without an ID are swept by ctid, a system column, so theirs is a grant on the table.
 GRANT SELECT (id, at), DELETE ON kypost_state.backup_audit TO kypost_sysfn;
-GRANT SELECT (ctid, at), DELETE ON kypost_ingress.org_block_audit TO kypost_sysfn;
-GRANT SELECT (ctid, changed), DELETE ON kypost_ingress.forward_audit TO kypost_sysfn;
+GRANT SELECT, DELETE ON kypost_ingress.org_block_audit TO kypost_sysfn;
+GRANT SELECT, DELETE ON kypost_ingress.forward_audit TO kypost_sysfn;
 -- The dispatch resolvers (#17, #18) read only the columns that map a key to
 -- its owner.
 GRANT USAGE ON SCHEMA kypost_native_authority TO kypost_sysfn;
@@ -183,8 +183,11 @@ GRANT EXECUTE ON FUNCTION
     kypost_native_authority.sys_purge_ledger(TEXT, TEXT, BYTEA, BYTEA),
     kypost_tenancy.sys_advance_purge(TEXT, TEXT, TEXT)
 TO kypost_purge;
--- The purge runner asks before it removes the accounts.
-GRANT EXECUTE ON FUNCTION kypost_tenancy.sys_other_orgs(TEXT, TEXT[]) TO kypost_system;
+-- The purge runner asks before it removes the accounts, and has the audits erased.
+GRANT EXECUTE ON FUNCTION
+    kypost_tenancy.sys_other_orgs(TEXT, TEXT[]),
+    kypost_ingress.sys_purge_audits(TEXT, TEXT)
+TO kypost_system;
 -- An erasure's request names the database it is for.
 GRANT USAGE ON SCHEMA kypost_rls, kypost_native_authority TO kypost_purge;
 GRANT SELECT ON kypost_rls.database_id TO kypost_purge;

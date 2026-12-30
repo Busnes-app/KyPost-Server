@@ -358,7 +358,24 @@ func TestRuntimeAddsRecordsAndOnlySweepsDelete(t *testing.T) {
 	}
 	wantDenied(t, tx, "42501", `UPDATE kypost_ingress.org_block_audit SET at = 0`)
 	wantDenied(t, tx, "42501", `UPDATE kypost_ingress.forward_audit SET changed = 0`)
+	// The time of a decision says when it expires; only its subject is ever blanked.
+	wantDenied(t, tx, "42501", `UPDATE kypost_user_state.decisions SET at_unix = 1`)
+	wantDenied(t, tx, "42501", `UPDATE kypost_user_state.decisions SET inserted_at = 1`)
+	if tag, err := tx.Exec(ctx, `UPDATE kypost_user_state.decisions SET subject = ''`); err != nil || tag.RowsAffected() == 0 {
+		t.Errorf("blanking a subject: %v, %v", tag, err)
+	}
 	_ = tx.Rollback(ctx)
+	for _, role := range []string{"kypost_system", "kypost_receiving"} {
+		rtx, err := e.connect(t, role).Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for table, at := range map[string]string{"kypost_ingress.org_block_audit": "at", "kypost_ingress.forward_audit": "changed"} {
+			wantDenied(t, rtx, "42501", `DELETE FROM `+table)
+			wantDenied(t, rtx, "42501", `UPDATE `+table+` SET `+at+` = 0`)
+		}
+		_ = rtx.Rollback(ctx)
+	}
 
 	for _, q := range []string{
 		`DELETE FROM kypost_user_state.decisions`,

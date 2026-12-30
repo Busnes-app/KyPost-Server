@@ -150,8 +150,8 @@ GRANT SELECT, INSERT, UPDATE ON
     kypost_mail.mailboxes, kypost_mail.messages, kypost_mail.outbox, kypost_mail.outbox_deliveries,
     kypost_user_state.scopes
 TO kypost;
--- Decisions leave only through their retention and an erasure.
-GRANT SELECT, INSERT, UPDATE ON kypost_user_state.decisions TO kypost;
+-- Decisions leave only through their retention and an erasure, so their time never changes.
+GRANT SELECT, INSERT, UPDATE (subject) ON kypost_user_state.decisions TO kypost;
 GRANT SELECT, INSERT, UPDATE, DELETE ON
     kypost_mail.message_bodies, kypost_mail.bodies, kypost_mail.body_tombstones, kypost_mail.body_orphans,
     kypost_mail.folders, kypost_mail.labels, kypost_mail.shared_reads, kypost_mail.import_verdicts,

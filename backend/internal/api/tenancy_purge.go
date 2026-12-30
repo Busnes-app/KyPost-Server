@@ -549,7 +549,8 @@ var errPurgeShared = errors.New("the daemon has not erased this purge's storage 
 
 // checkShared lets step 3 go on once the daemon has erased the rows. The accounts are the last
 // thing that says whose the objects are, so this looks at the bucket itself, and has the
-// database look once more whether an account of the purge is another org's.
+// database look once more whether an account of the purge is another org's. Then it has the
+// two ingress audits erased.
 func (s *Server) checkShared(ctx context.Context, scope tenancy.PurgeScope, snap tenancy.PurgeSnapshot) error {
 	at, err := tenancy.ReadSharedPurge(ctx, s.tenancy, scope)
 	if err != nil {
@@ -568,7 +569,9 @@ func (s *Server) checkShared(ctx context.Context, scope tenancy.PurgeScope, snap
 	if foreign {
 		return errors.New("an account or mailbox of this purge is recorded for another org too")
 	}
-	return nil
+	// Step 2 can't: it runs before the order is signed.
+	_, err = s.tenancy.ExecContext(ctx, `SELECT kypost_ingress.sys_purge_audits(?, ?)`, scope.Org, scope.Subject)
+	return err
 }
 
 // sweepObjects deletes the purge's objects on the shared_v2 layout and looks again. found, if
