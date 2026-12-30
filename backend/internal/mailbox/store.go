@@ -1300,6 +1300,11 @@ func (s *Store) RenameFolder(ctx context.Context, folder, target string) error {
 }
 
 func rawMetadata(raw []byte) (mail.Header, time.Time, error) {
+	if imapadapter.HeaderBlockExceeds(raw, imapadapter.MaxHeader) {
+		// Stored and listed, but it can't be read: the lines within the limit are enough.
+		lines := raw[:bytes.LastIndexByte(raw[:imapadapter.MaxHeader], '\n')+1]
+		raw = append(lines[:len(lines):len(lines)], "\r\n"...)
+	}
 	m, err := mail.ReadMessage(bytes.NewReader(raw))
 	if err != nil {
 		return nil, time.Time{}, errors.New("invalid RFC5322 message; retain holding copy")

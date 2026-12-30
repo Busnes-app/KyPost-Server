@@ -137,8 +137,7 @@ func (c *Client) ReplaceIncoming(ctx context.Context, source imapadapter.Incomin
 	if err != nil {
 		return 0, err
 	}
-	parsed, err := imapadapter.ParseRawContent(encrypted)
-	if err != nil || !parsed.Content.PGPEncrypted {
+	if !imapadapter.PGPEncrypted(encrypted) {
 		return 0, errors.New("incoming replacement is not readable PGP/MIME ciphertext; original preserved")
 	}
 	if ctx, err = c.store.readFirst(ctx, int64(source.UID)); err != nil {

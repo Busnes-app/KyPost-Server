@@ -606,6 +606,9 @@ func (t mcpTools) listMessages(ctx context.Context, _ *mcp.CallToolRequest, in l
 	if err != nil {
 		return nil, messagesOut{}, err
 	}
+	if !t.stillServed(ctx) {
+		return nil, messagesOut{}, errors.New(msgMailUnavailable)
+	}
 	out := messagesOut{Notice: untrustedNotice, Messages: msgs}
 	if more && len(overviews) > 0 {
 		out.NextBefore = imapadapter.MessageReference(client, overviews[len(overviews)-1].MessageID)
@@ -676,6 +679,9 @@ func (t mcpTools) searchMessages(ctx context.Context, _ *mcp.CallToolRequest, in
 			return nil, messagesOut{}, errors.New(msgMailUnavailable)
 		}
 		before = next
+	}
+	if !t.stillServed(ctx) {
+		return nil, messagesOut{}, errors.New(msgMailUnavailable)
 	}
 	msgs = msgs[:min(len(msgs), limit)]
 	return nil, messagesOut{Notice: untrustedNotice, Messages: msgs}, nil
@@ -813,7 +819,11 @@ const pgpArmor = "-----BEGIN PGP MESSAGE-----"
 // hide armor the other shows. An embedded message is the same bytes in both, so
 // only the first of them goes into it.
 func rawEncrypted(ctx context.Context, raw []byte) bool {
-	defer mailbox.ParseTurn(ctx, len(raw))()
+	turn, err := mailbox.ParseTurn(ctx, len(raw))
+	if err != nil {
+		return true
+	}
+	defer turn()
 	return rawEncryptedAt(raw, 0, 0, &verdictLeft{messages: maxAgentMessages, bytes: maxAgentBytes})
 }
 
@@ -831,7 +841,7 @@ func rawEncryptedAt(raw []byte, depth, held int, left *verdictLeft) bool {
 		return true
 	}
 	for _, declared := range []bool{false, true} {
-		root, err := imapadapter.ReadParts(bytes.NewReader(raw), enmime.MaxMIMEParts(256), enmime.DisableCharacterDetection(declared))
+		root, err := imapadapter.ReadParts(raw, enmime.MaxMIMEParts(256), enmime.DisableCharacterDetection(declared))
 		embedded := func(raw []byte) bool {
 			return !declared && rawEncryptedAt(raw, depth+1, held+len(raw), left)
 		}

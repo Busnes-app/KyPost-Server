@@ -215,7 +215,13 @@ func (p *Poller) sealStoredCopies(ctx context.Context, uc userCtx, cache backlog
 			cur.After = ref.ID
 			continue
 		}
-		if ref.Origin == "" || claimsEncrypted(raw) {
+		unclear := ref.Origin == ""
+		if !unclear {
+			if unclear, err = claimsEncrypted(ctx, raw); err != nil {
+				return more, errors.Join(err, finish())
+			}
+		}
+		if unclear {
 			cur.Counts.Unclear++
 			cur.After = ref.ID
 			continue
@@ -367,8 +373,7 @@ func (p *Poller) sealStoredCopy(ctx context.Context, uc userCtx, mail storedCopy
 }
 
 func (p *Poller) sealedToOwner(uc userCtx, u users.User, out []byte) bool {
-	parsed, err := imapadapter.ParseRawContent(out)
-	if err != nil || !parsed.Content.PGPEncrypted {
+	if !imapadapter.PGPEncrypted(out) {
 		return false
 	}
 	if pgpmail.AddressedTo(out, u.PGPPublicKey) {
@@ -381,17 +386,22 @@ func (p *Poller) sealedToOwner(uc userCtx, u users.User, out []byte) bool {
 // claimsEncrypted reports whether raw, which is not plainly end-to-end encrypted mail, says it
 // is encrypted, has an armoured message in its text, or can't be read as mail at all. Such a
 // copy may hold readable text beside a broken encrypted part, and sealing it again could make
-// it unreadable to every app.
-func claimsEncrypted(raw []byte) bool {
+// it unreadable to every app. The only error is that ctx ended.
+func claimsEncrypted(ctx context.Context, raw []byte) (bool, error) {
+	turn, err := mailbox.ParseTurn(ctx, len(raw))
+	if err != nil {
+		return false, err
+	}
+	defer turn()
 	parsed, err := imapadapter.ParseRawContent(raw)
 	if err != nil || parsed.Content.PGPEncrypted {
-		return true
+		return true, nil
 	}
 	if armor := "-----BEGIN PGP MESSAGE-----"; strings.Contains(parsed.Text, armor) || strings.Contains(parsed.HTML, armor) {
-		return true
+		return true, nil
 	}
 	mediaType, _, err := mime.ParseMediaType(parsed.Header.Get("Content-Type"))
-	return err != nil && parsed.Header.Get("Content-Type") != "" || mediaType == "multipart/encrypted"
+	return err != nil && parsed.Header.Get("Content-Type") != "" || mediaType == "multipart/encrypted", nil
 }
 
 // storedCopySealed reports whether id is stored encrypted, or gone, or can no longer tell:
@@ -411,6 +421,5 @@ func storedCopySealed(ctx context.Context, mail storedCopySealer, id int64) (boo
 	if err != nil {
 		return false, err
 	}
-	parsed, err := imapadapter.ParseRawContent(raw)
-	return err == nil && parsed.Content.PGPEncrypted, nil
+	return imapadapter.PGPEncrypted(raw), nil
 }

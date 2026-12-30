@@ -66,7 +66,7 @@ func sealTo(ctx context.Context, u users.User, raw []byte, devices func(id strin
 		// What the account wrote is for the account: without its own key nobody
 		// else's stands in, or it would hold a copy it can never read. Members are
 		// added to its key, never instead of it. An encrypted copy needs no key.
-		if parsed, err := imapadapter.ParseRawContent(raw); err == nil && parsed.Content.PGPEncrypted {
+		if imapadapter.PGPEncrypted(raw) {
 			return nil, nil, nil
 		}
 		if OwnCopyKey(u) != nil {
@@ -83,7 +83,7 @@ func sealTo(ctx context.Context, u users.User, raw []byte, devices func(id strin
 	if len(recipients) == 0 {
 		return nil, nil, errNoIncomingKey
 	}
-	if parsed, err := imapadapter.ParseRawContent(raw); err == nil && parsed.Content.PGPEncrypted {
+	if imapadapter.PGPEncrypted(raw) {
 		return nil, nil, nil
 	}
 	keys := make([]string, 0, len(recipients))
@@ -472,8 +472,7 @@ func replaced(ctx context.Context, mail backlogSealer, id int64) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	parsed, err := imapadapter.ParseRawContent(raw)
-	return err == nil && parsed.Content.PGPEncrypted, nil
+	return imapadapter.PGPEncrypted(raw), nil
 }
 
 // dropPlaintextResidue removes what still names a now-sealed message in plaintext: its

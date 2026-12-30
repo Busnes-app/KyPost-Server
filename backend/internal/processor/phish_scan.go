@@ -2,6 +2,7 @@ package processor
 
 import (
 	"context"
+	"errors"
 	"net/mail"
 	"net/url"
 	"regexp"
@@ -275,7 +276,7 @@ func (p *Poller) flagAppImpersonation(ctx context.Context, uc userCtx, msg imapa
 			// "" is the account's configured folder, which is where msg came
 			// from. A literal "INBOX" decided this exemption on a different
 			// message at the same UID for any account polling another folder.
-			if raw, err := uc.mail.FetchRawMessage(ctx, "", uid); err == nil && len(raw) > 0 {
+			if raw, err := rawMessage(ctx, uc, uid); err == nil && len(raw) > 0 {
 				if verifyDKIMCoversHeader(raw, ownDomain, "From") {
 					p.log.Info(
 						"app-impersonation scan: message is DKIM-authenticated and from the account's own address, not flagging",
@@ -283,6 +284,8 @@ func (p *Poller) flagAppImpersonation(ctx context.Context, uc userCtx, msg imapa
 					)
 					return false
 				}
+			} else if errors.Is(err, imapadapter.ErrOpenBusy) {
+				return false // deferred: the next pass decides
 			} else if err != nil {
 				p.log.Info("app-impersonation scan: raw fetch failed, treating as unauthenticated", "user_id", uc.id, "message_id", msg.ID, "error", err.Error())
 			}

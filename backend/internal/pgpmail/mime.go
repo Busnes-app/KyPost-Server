@@ -43,9 +43,9 @@ func OuterHeader(name string) bool {
 // to the input).
 func splitMessage(raw []byte) (envelope textproto.MIMEHeader, content []byte, err error) {
 	reader := textproto.NewReader(bufio.NewReader(bytes.NewReader(raw)))
-	header, err := reader.ReadMIMEHeader()
-	if err != nil && header == nil {
-		return nil, nil, fmt.Errorf("pgpmail: read message headers: %w", err)
+	header, err := readEnvelope(reader)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	contentType := header.Get("Content-Type")
@@ -67,6 +67,14 @@ func splitMessage(raw []byte) (envelope textproto.MIMEHeader, content []byte, er
 	buf.Write(body.Bytes())
 
 	return header, buf.Bytes(), nil
+}
+
+func readEnvelope(reader *textproto.Reader) (textproto.MIMEHeader, error) {
+	header, err := reader.ReadMIMEHeader()
+	if err != nil && header == nil {
+		return nil, fmt.Errorf("pgpmail: read message headers: %w", err)
+	}
+	return header, nil
 }
 
 // writeEnvelopeHeaders refolds encoded Subjects and Froms and Autocrypt keydata after
@@ -98,14 +106,14 @@ func writeEnvelopeHeaders(w io.Writer, envelope textproto.MIMEHeader) {
 // rules now" only counts by it.
 var OuterPlaceholderSubject = brand.EncryptedMailSubject()
 
-// protectContent wraps an inner MIME content part (a Content-Type header line
+// protectContent is what wraps an inner MIME content part (a Content-Type header line
 // plus body, as produced by splitMessage) in a Protected Headers v1 structure —
 // the "memoryhole" convention of draft-ietf-lamps-header-protection emitted and
 // consumed by Thunderbird, Mutt and K-9. The real subject is copied onto the
 // wrapper's own headers (protected-headers="v1") so an aware client shows it,
 // and, when non-empty, into a leading text/rfc822-headers "legacy display" part
 // so any other client still renders it readably. The original content is nested
-// byte-verbatim as the final part.
+// byte-verbatim as the final part: it goes between before and after.
 //
 // Scope is deliberately Subject-only (LAMPS baseline). Hand-assembled rather
 // than via a mime/multipart.Writer: CreatePart injects its own header
@@ -114,7 +122,7 @@ var OuterPlaceholderSubject = brand.EncryptedMailSubject()
 // autoSubmitted is the message's own Auto-Submitted, "" for a person's: the envelope never
 // shows that a message is an automatic reply, so it says so in here. readable names who got
 // the message readable; see EncryptOwnCopyMIME.
-func protectContent(content []byte, subject, autoSubmitted string, arrival bool, readable string) []byte {
+func protectContent(subject, autoSubmitted string, arrival bool, readable string) (before []byte, after string) {
 	subject = mailmsg.FoldEncodedWords(mailmsg.SanitizeHeaderValue(subject))
 	boundary := randomBoundary()
 
@@ -147,10 +155,7 @@ func protectContent(content []byte, subject, autoSubmitted string, arrival bool,
 	// delimiter; write it unconditionally after the (possibly multipart)
 	// content.
 	msg.WriteString("--" + boundary + "\r\n")
-	msg.Write(content)
-	msg.WriteString("\r\n")
-	msg.WriteString("--" + boundary + "--\r\n")
-	return msg.Bytes()
+	return msg.Bytes(), "\r\n--" + boundary + "--\r\n"
 }
 
 // EncryptMIME wraps a plaintext RFC 5322 message (as produced by
@@ -235,12 +240,16 @@ func encryptMIME(plaintext []byte, recipientArmoredPubKeys []string, signer *Ide
 	if len(recipientArmoredPubKeys) == 0 {
 		return nil, errors.New("pgpmail: at least one recipient key required")
 	}
-	envelope, content, err := splitMessage(plaintext)
+	var envelope textproto.MIMEHeader
+	var err error
+	content := plaintext
+	if preserveOriginal {
+		envelope, err = readEnvelope(textproto.NewReader(bufio.NewReader(bytes.NewReader(plaintext))))
+	} else {
+		envelope, content, err = splitMessage(plaintext)
+	}
 	if err != nil {
 		return nil, err
-	}
-	if preserveOriginal {
-		content = plaintext
 	}
 	realSubject := envelope.Get("Subject")
 	if realSubject != "" {
@@ -250,8 +259,10 @@ func encryptMIME(plaintext []byte, recipientArmoredPubKeys []string, signer *Ide
 	if readable {
 		recipientsRead = recipientList(envelope)
 	}
+	var before []byte
+	after := ""
 	if realSubject != "" || arrival || recipientsRead != "" {
-		content = protectContent(content, realSubject, envelope.Get("Auto-Submitted"), arrival, recipientsRead)
+		before, after = protectContent(realSubject, envelope.Get("Auto-Submitted"), arrival, recipientsRead)
 	}
 
 	recipients, err := crypto.NewKeyRing(nil)
@@ -294,38 +305,57 @@ func encryptMIME(plaintext []byte, recipientArmoredPubKeys []string, signer *Ide
 	if err != nil {
 		return nil, fmt.Errorf("pgpmail: build encryption handle: %w", err)
 	}
-	pgpMessage, err := encHandle.Encrypt(content)
-	if err != nil {
-		return nil, fmt.Errorf("pgpmail: encrypt: %w", err)
-	}
-	armored, err := pgpMessage.Armor()
-	if err != nil {
-		return nil, fmt.Errorf("pgpmail: armor encrypted message: %w", err)
-	}
-
-	return buildEncryptedEnvelope(envelope, armored), nil
+	return buildEncryptedEnvelope(envelope, len(content), func(armored io.Writer) error {
+		w, err := encHandle.EncryptingWriter(armored, crypto.Armor)
+		if err != nil {
+			return fmt.Errorf("pgpmail: encrypt: %w", err)
+		}
+		for _, part := range [][]byte{before, content, []byte(after)} {
+			if _, err := w.Write(part); err != nil {
+				return fmt.Errorf("pgpmail: encrypt: %w", err)
+			}
+		}
+		if err := w.Close(); err != nil {
+			return fmt.Errorf("pgpmail: encrypt: %w", err)
+		}
+		return nil
+	})
 }
 
-func buildEncryptedEnvelope(envelope textproto.MIMEHeader, armoredEncrypted string) []byte {
-	var msg bytes.Buffer
-	writeEnvelopeHeaders(&msg, envelope)
-	msg.WriteString("MIME-Version: 1.0\r\n")
+// buildEncryptedEnvelope builds a message around what encrypt writes, the armoured ciphertext of
+// about size bytes. That is written once, with room for the head before it: a large message is
+// never held twice.
+func buildEncryptedEnvelope(envelope textproto.MIMEHeader, size int, encrypt func(armored io.Writer) error) ([]byte, error) {
+	var head bytes.Buffer
+	writeEnvelopeHeaders(&head, envelope)
+	head.WriteString("MIME-Version: 1.0\r\n")
 
-	w := multipart.NewWriter(&msg)
-	msg.WriteString(`Content-Type: multipart/encrypted; protocol="application/pgp-encrypted"; boundary=` + w.Boundary() + "\r\n")
-	msg.WriteString("\r\n")
+	room := head.Len() + 1<<10 // the rest of the head takes half of that
+	var msg bytes.Buffer
+	msg.Grow(room + size + size*3/8 + 8<<10) // base64 in lines takes 1.36 times the size
+	msg.Write(make([]byte, room))
+	if err := encrypt(&msg); err != nil {
+		return nil, err
+	}
+
+	w := multipart.NewWriter(&head)
+	head.WriteString(`Content-Type: multipart/encrypted; protocol="application/pgp-encrypted"; boundary=` + w.Boundary() + "\r\n")
+	head.WriteString("\r\n")
 
 	control, _ := w.CreatePart(textproto.MIMEHeader{"Content-Type": {"application/pgp-encrypted"}})
 	_, _ = io.WriteString(control, "Version: 1\r\n")
 
-	data, _ := w.CreatePart(textproto.MIMEHeader{
+	_, _ = w.CreatePart(textproto.MIMEHeader{
 		"Content-Type":        {`application/octet-stream; name="encrypted.asc"`},
 		"Content-Disposition": {`inline; filename="encrypted.asc"`},
 	})
-	_, _ = io.WriteString(data, armoredEncrypted)
+	start := room - head.Len()
+	copy(msg.Bytes()[start:], head.Bytes())
 
+	head.Reset()
 	_ = w.Close()
-	return msg.Bytes()
+	msg.Write(head.Bytes())
+	return msg.Bytes()[start:], nil
 }
 
 // randomBoundary returns a MIME boundary with 128+ bits of entropy.

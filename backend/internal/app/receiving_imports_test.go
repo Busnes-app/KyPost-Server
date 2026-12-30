@@ -118,6 +118,69 @@ func deliver(t *testing.T, r *receivingRuntime, id string, to ...string) {
 	}
 }
 
+// holdLargeMail takes the memory that messages over 4 MiB may have, for two other people.
+func holdLargeMail(t *testing.T) (release func()) {
+	t.Helper()
+	var held []func()
+	for _, subject := range []string{"x", "y"} {
+		_, done, err := mailbox.Importing(context.Background(), mailbox.Owner{Issuer: "https://identity.example.test", Subject: subject}, 25<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, done)
+	}
+	return func() {
+		for _, done := range held {
+			done()
+		}
+	}
+}
+
+// A large message there is no memory for stays held and is imported later; what came after it
+// is imported now.
+func TestLeasedImportLeavesALargeMessageForLater(t *testing.T) {
+	r, created := importFixture(t, receivingOrgA, receivingOrgB)
+	ctx := context.Background()
+	if err := r.bind(ctx, "large", tlsSender, "one@example.test"); err != nil {
+		t.Fatal(err)
+	}
+	raw := "From: " + tlsSender + "\r\nTo: one@example.test\r\nSubject: large\r\n\r\n" + strings.Repeat("some words\r\n", 3<<20/12)
+	if err := r.accept(ctx, "large", tlsSender, strings.NewReader(raw)); err != nil {
+		t.Fatal(err)
+	}
+	deliver(t, r, "small", "one@example.test")
+	release := holdLargeMail(t)
+	pass(t, r, "replica-a")
+	if got := inbox(t, r, created[0]); !slices.Equal(got, []string{"small"}) {
+		t.Fatalf("without memory: %v", got)
+	}
+	if s := stateOf(t, r, receivingGateway, "large"); s != "pending" {
+		t.Fatalf("the large message is %s", s)
+	}
+	release()
+	pass(t, r, "replica-a")
+	if got := inbox(t, r, created[0]); !slices.Equal(got, []string{"small", "large"}) {
+		t.Fatalf("with memory: %v", got)
+	}
+	if s := stateOf(t, r, receivingGateway, "large"); s != "archived" {
+		t.Fatalf("the large message is %s", s)
+	}
+	holdLargeMail(t)() // the import gave its memory back
+}
+
+// A mailbox that lost its part of a delivery after the delivery was listed has nothing to import.
+func TestLeasedImportPassesOverAnUnboundMailbox(t *testing.T) {
+	r, _ := importFixture(t, receivingOrgA)
+	deliver(t, r, "one", "one@example.test")
+	tried, err := r.importObligationWithBatch(t.Context(), "replica-a", ingress.Obligation{Gateway: receivingGateway, ID: "one"}, "unbound", nil)
+	if tried || err != nil {
+		t.Fatalf("tried %v: %v", tried, err)
+	}
+	if s := stateOf(t, r, receivingGateway, "one"); s != "pending" {
+		t.Fatalf("the delivery is %s", s)
+	}
+}
+
 func assignment(t *testing.T, r *receivingRuntime, u users.User) sso.NativeAssignment {
 	t.Helper()
 	a, _, err := r.life.NativeAssignment(u.NativeMailboxIssuer, u.SSOSub)

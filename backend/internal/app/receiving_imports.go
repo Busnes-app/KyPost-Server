@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/fsutil"
@@ -280,6 +281,8 @@ func (r *receivingRuntime) importMailbox(ctx context.Context, holder string, pen
 			switch {
 			case errors.Is(err, errImportWait), errors.Is(err, tenancy.ErrImportDeleted):
 				return false, nil
+			case errors.Is(err, imapadapter.ErrOpenBusy):
+				logger.Info("receiving import of a large message waits for memory", "correlation_id", o.ID)
 			case err != nil:
 				batch.close()
 				logger.Error("receiving import deferred; holding bytes retained", "error", err.Error(), "correlation_id", o.ID)
@@ -298,7 +301,25 @@ func (r *receivingRuntime) importObligationWithBatch(ctx context.Context, holder
 	if state, err := r.obligationDone(ctx, o.Gateway, o.ID, bindings, m, batch); err != nil || state != ingress.NotDone {
 		return false, err
 	}
-	d, err := r.holding.Get(ctx, o.Gateway, o.ID)
+	size, err := r.holding.SizeFor(ctx, o.Gateway, o.ID, m)
+	if err != nil {
+		return false, err
+	}
+	var owner mailbox.Owner
+	for _, b := range bindings {
+		if b.Mailbox == m {
+			owner = mailbox.Owner{Issuer: b.Issuer, Subject: b.Subject, Mailbox: m}
+		}
+	}
+	if owner.Mailbox == "" {
+		return false, nil // unbound since Obligations listed it, so there is nobody to take memory for
+	}
+	ctx, done, err := mailbox.Importing(ctx, owner, size)
+	if err != nil {
+		return true, err
+	}
+	defer done()
+	d, err := r.holding.GetFor(ctx, o.Gateway, o.ID, m)
 	if err != nil || d.State != "pending" {
 		return false, err
 	}

@@ -357,6 +357,31 @@ func TestNativeClientMalformedMIMEIsPerMessage(t *testing.T) {
 	}
 }
 
+// A message with more header lines than are read is stored and listed with what comes first.
+func TestNativeClientLongHeaderIsStored(t *testing.T) {
+	ctx := context.Background()
+	s := openTest(t, filepath.Join(t.TempDir(), "mailbox"), testOwner, Limits{MessageBytes: 4 << 20, PayloadBytes: 16 << 20, Records: 100})
+	c, err := NewClient(s, "alice@example.test")
+	must(t, err)
+	raw := []byte("From: sender@outside.test\r\nSubject: long\r\n" + strings.Repeat("X-A: b\r\n", 1<<20/8) + "\r\nbody")
+	id := importClient(t, s, "long", raw)
+	list, err := s.List(ctx, "INBOX", 0, 10)
+	must(t, err)
+	if len(list) != 1 || list[0].Subject != "long" {
+		t.Fatalf("listed %+v", list)
+	}
+	bodies, err := c.GetMessageBodies(ctx, "", []int{id})
+	must(t, err)
+	if !bodies[id].ParseError {
+		t.Fatal("not marked as unreadable")
+	}
+	exact, err := c.FetchRawMessage(ctx, "", id)
+	must(t, err)
+	if !bytes.Equal(exact, raw) {
+		t.Fatal("the message was changed")
+	}
+}
+
 // The legacy layout reads one search body at a time, never a page at once.
 func TestNativeClientSearchFetchesOneBodyAtATime(t *testing.T) {
 	ctx := context.Background()

@@ -208,12 +208,15 @@ func (p *Poller) ownAddresses(uc userCtx, account string) map[string]bool {
 	return own
 }
 
+// repliesNow reports whether new mail in this mailbox gets the user's automatic reply.
+func (uc userCtx) repliesNow() bool { return uc.ooo.ActiveAt(time.Now()) && !uc.extraMailbox() }
+
 // outOfOfficeReply answers a new primary-mailbox message while the user's
 // reply is on. Best effort: it never fails the message, and logs IDs and a
 // reason only. The claim in the state store makes it once per message.
 func (p *Poller) outOfOfficeReply(ctx context.Context, uc userCtx, msg imapadapter.Message, account string) {
 	now := time.Now()
-	if !uc.ooo.ActiveAt(now) || uc.extraMailbox() || msg.TooLarge || msg.ParseError || account == "" || p.users == nil {
+	if !uc.repliesNow() || msg.TooLarge || msg.ParseError || account == "" || p.users == nil {
 		return
 	}
 	skip := func(reason string) {
@@ -236,7 +239,7 @@ func (p *Poller) outOfOfficeReply(ctx context.Context, uc userCtx, msg imapadapt
 	if err != nil {
 		return
 	}
-	raw, err := uc.mail.FetchRawMessage(ctx, "", uid)
+	raw, err := rawMessage(ctx, uc, uid)
 	if err != nil || len(raw) == 0 {
 		skip("unreadable")
 		return
