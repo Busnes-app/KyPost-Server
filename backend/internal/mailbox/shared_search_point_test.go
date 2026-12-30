@@ -2,6 +2,8 @@ package mailbox_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -135,6 +137,54 @@ func testSearchGoesOn(t *testing.T, s *mailbox.Store) {
 	}
 	want("one that came back", n, b, d)
 
+	// One found before whose text no longer matches.
+	change := func(folder string, id int64, body string) {
+		t.Helper()
+		raw, err := c.GetRawMessage(ctx, folder, int(id))
+		do(err)
+		sum := sha256.Sum256(raw)
+		_, err = c.ReplaceRawMessageCAS(ctx, folder, int(id), hex.EncodeToString(sum[:]), msg("s", body))
+		do(err)
+	}
+	point = mailbox.SearchPoint{}
+	run(2)
+	want("before the text changes", n, d)
+	change("INBOX", d, "other")
+	run(1)
+	want("the text changed", n, b)
+	change("INBOX", d, "needle")
+
+	// During the run that reaches the end: one below its place changes, one found leaves, one
+	// arrives, and one is moved in that the run has passed.
+	point = mailbox.SearchPoint{}
+	run(1)
+	want("before the last run", n)
+	during := func(fn func()) {
+		var stop func()
+		stop = mailbox.OnSearchFetchForTest(func([]int64) {
+			stop()
+			fn()
+		})
+	}
+	var late int64
+	during(func() {
+		do(s.Move(ctx, "INBOX", n, "Archive"))
+		late = add("needle")
+	})
+	if run(10) {
+		t.Fatal("no end, though all was looked at")
+	}
+	want("changes during the last run", late, d, b)
+	during(func() {
+		do(s.Move(ctx, "Archive", n, "INBOX"))
+		change("INBOX", late, "other")
+	})
+	point = mailbox.SearchPoint{}
+	if run(10) {
+		t.Fatal("no end of a single run")
+	}
+	want("changes during the only run", n, d, b)
+
 	// A point that this mailbox never gave out starts anew.
 	point = mailbox.SearchPoint{After: 1 << 40, Below: 2}
 	run(10)
@@ -150,38 +200,51 @@ func testSearchGoesOn(t *testing.T, s *mailbox.Store) {
 
 	// Whatever happens between the runs, the last one leaves what a new search finds.
 	random := rand.New(rand.NewPCG(1, 2))
-	where := map[int64]string{a: "Archive", b: "INBOX", x: "INBOX", d: "INBOX", n: "INBOX"}
-	for round := range 25 {
+	where := map[int64]string{a: "Archive", b: "INBOX", x: "INBOX", d: "INBOX", n: "INBOX", late: "INBOX"}
+	disturb := func() {
+		ids := make([]int64, 0, len(where))
+		for id := range where {
+			ids = append(ids, id)
+		}
+		slices.Sort(ids)
+		id := ids[random.IntN(len(ids))]
+		text := []string{"needle", "other"}[random.IntN(2)]
+		switch random.IntN(7) {
+		case 0, 1:
+			where[add(text)] = "INBOX"
+		case 2:
+			if len(ids) > 5 {
+				do(s.Delete(ctx, where[id], id))
+				delete(where, id)
+			}
+		case 3:
+			do(s.Update(ctx, where[id], id, random.IntN(2) == 0, random.IntN(2) == 0, nil))
+		case 4:
+			change(where[id], id, text)
+		default:
+			to := []string{"INBOX", "INBOX", "Archive"}[random.IntN(3)]
+			do(s.Move(ctx, where[id], id, to))
+			where[id] = to
+		}
+	}
+	for round := range 40 {
 		point = mailbox.SearchPoint{}
-		for more, runs := true, 0; more; runs++ {
-			more = run(1 + random.IntN(3))
+		changes := 20
+		stop := mailbox.OnSearchFetchForTest(func([]int64) {
+			if changes > 0 && random.IntN(3) == 0 {
+				changes--
+				disturb()
+			}
+		})
+		for run(1 + random.IntN(3)) {
 			for range random.IntN(4) {
-				if !more || runs > 8 {
-					break
-				}
-				ids := make([]int64, 0, len(where))
-				for id := range where {
-					ids = append(ids, id)
-				}
-				slices.Sort(ids)
-				id := ids[random.IntN(len(ids))]
-				switch random.IntN(6) {
-				case 0, 1:
-					where[add([]string{"needle", "other"}[random.IntN(2)])] = "INBOX"
-				case 2:
-					if len(ids) > 5 {
-						do(s.Delete(ctx, where[id], id))
-						delete(where, id)
-					}
-				case 3:
-					do(s.Update(ctx, where[id], id, random.IntN(2) == 0, random.IntN(2) == 0, nil))
-				default:
-					to := []string{"INBOX", "INBOX", "Archive"}[random.IntN(3)]
-					do(s.Move(ctx, where[id], id, to))
-					where[id] = to
+				if changes > 0 {
+					changes--
+					disturb()
 				}
 			}
 		}
+		stop()
 		slices.Sort(shown)
 		fresh, err := c.SearchMessages(ctx, "INBOX", "body", "needle", 200, 0)
 		do(err)

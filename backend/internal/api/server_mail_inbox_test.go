@@ -1077,7 +1077,7 @@ func TestHandleMailSearch_PopulatesKeywords(t *testing.T) {
 	srv.userMu.Unlock()
 	rec = httptest.NewRecorder()
 	srv.routes().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"lostNotSearched":2`) || strings.Contains(rec.Body.String(), "incomplete") || !strings.Contains(rec.Body.String(), `"messageId":"1"`) {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"lostNotSearched":2`) || !strings.Contains(rec.Body.String(), `"lost":["3","4"]`) || !strings.Contains(rec.Body.String(), `"tooLarge":["5"]`) || strings.Contains(rec.Body.String(), "incomplete") || !strings.Contains(rec.Body.String(), `"messageId":"1"`) {
 		t.Fatalf("search past lost text: status %d, body=%s", rec.Code, rec.Body.String())
 	}
 }
@@ -1086,7 +1086,7 @@ type lostSearchClient struct{ *fakeMailClient }
 
 func (c lostSearchClient) SearchFrom(ctx context.Context, folder, field, query string, limit int, _ mailbox.SearchPoint) (mailbox.SearchRun, error) {
 	found, err := c.SearchMessages(ctx, folder, field, query, limit, 0)
-	return mailbox.SearchRun{Found: found, Lost: 2}, err
+	return mailbox.SearchRun{Found: found, Lost: []int64{3, 4}, TooLarge: []int64{5}}, err
 }
 
 // stuckSearchClient's search ends only with its request.

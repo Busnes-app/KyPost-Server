@@ -1633,19 +1633,26 @@ func (s *Server) handleMailSearch(w http.ResponseWriter, r *http.Request) {
 		points := s.searchPointsFor(ac, mailClient, mailbox, field, q)
 		run, runErr := native.SearchFrom(r.Context(), mailbox, field, q, limit, points.point(r.URL.Query().Get("continue")))
 		results, err = run.Found, runErr
-		if run.Lost > 0 {
-			answer["lostNotSearched"] = run.Lost
+		refs := func(ids []int64) []string {
+			out := []string{}
+			for _, id := range ids {
+				out = append(out, imapadapter.MessageReference(mailClient, strconv.FormatInt(id, 10)))
+			}
+			return out
+		}
+		if len(run.Lost) > 0 {
+			answer["lostNotSearched"] = len(run.Lost)
+			answer["lost"] = refs(run.Lost)
+		}
+		if len(run.TooLarge) > 0 {
+			answer["tooLarge"] = refs(run.TooLarge)
 		}
 		if next := points.text(run.Next); next != "" {
 			answer["continue"] = next
 		}
 		if run.Continued {
 			answer["continued"] = true
-			gone := []string{}
-			for _, id := range run.Gone {
-				gone = append(gone, imapadapter.MessageReference(mailClient, strconv.FormatInt(id, 10)))
-			}
-			answer["gone"] = gone
+			answer["gone"] = refs(run.Gone)
 		}
 	} else {
 		results, err = mailClient.SearchMessages(r.Context(), mailbox, field, q, limit, 0)

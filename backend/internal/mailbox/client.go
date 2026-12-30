@@ -45,6 +45,10 @@ var _ imapadapter.Client = (*Client)(nil)
 func (c *Client) MessageReferenceGeneration() string { return c.store.MessageReferenceGeneration() }
 
 const batchBytes = int64(192 << 20)
+
+// searchBudget is batchBytes for one run of a search; a variable for the tests.
+var searchBudget = batchBytes
+
 const batchCount = 1000
 
 // unreadBytes is how much text ListUnreadInbox hands over at once, or one message. The header
@@ -736,7 +740,7 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit 
 			if found[i] || field != "body" && field != "all" || row || m.PGP && field == "body" || short >= 0 || unanswered == maxUnanswered {
 				continue
 			}
-			if budget += m.Size; budget > batchBytes {
+			if budget += m.Size; budget > searchBudget {
 				short = m.ID
 				continue
 			}
@@ -753,7 +757,10 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit 
 			}
 			o := nativeOverview(m)
 			if m.ID == short {
-				return false, walk.stopAt(m.ID, done, errSearchBudget)
+				if m.Size > searchBudget {
+					return false, walk.stopAt(m.ID, done, true, errSearchBudget)
+				}
+				return false, errSearchBudget // the next run begins with it
 			}
 			if unanswered == maxUnanswered && !found[i] {
 				walk.held = true
@@ -765,8 +772,9 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit 
 					unanswered++
 				}
 				if c.bodyLost(ctx, m.ID, err) {
-					walk.lost++
 					walk.read(m.ID)
+					walk.miss(m.ID)
+					walk.lost = append(walk.lost, m.ID)
 				} else {
 					incomplete = fmt.Errorf("%w: %w", imapadapter.ErrIncomplete, err)
 					walk.unread(m.ID)
@@ -775,16 +783,16 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit 
 				continue
 			}
 			if err != nil {
-				return false, walk.stopAt(m.ID, done, err)
+				return false, walk.stopAt(m.ID, done, false, err)
 			}
 			if !found[i] && fetched {
 				used += int64(len(raw))
-				if used > batchBytes {
-					return false, walk.stopAt(m.ID, done, errSearchBudget)
+				if used > searchBudget {
+					return false, walk.stopAt(m.ID, done, true, errSearchBudget)
 				}
 				ok, err := bodyMatches(ctx, raw, field, query, &used)
 				if err != nil {
-					return false, walk.stopAt(m.ID, done, err)
+					return false, walk.stopAt(m.ID, done, errors.Is(err, errSearchBudget), err)
 				}
 				found[i] = ok
 				walk.texts = true
@@ -796,6 +804,8 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit 
 				if len(walk.found) == limit {
 					return true, nil
 				}
+			} else {
+				walk.miss(m.ID)
 			}
 		}
 		return false, nil
@@ -913,7 +923,7 @@ func bodyMatches(ctx context.Context, raw []byte, field, query string, used *int
 		return false, err
 	}
 	*used += int64(len(p.Text) + len(p.HTML))
-	if *used > batchBytes {
+	if *used > searchBudget {
 		return false, errSearchBudget
 	}
 	if p.Content.PGPEncrypted {

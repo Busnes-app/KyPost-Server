@@ -101,7 +101,7 @@ func TestLostBody(t *testing.T) {
 			if got, err := c.FetchHeaderFields(ctx, "INBOX", ids, "X-Mark"); err != nil || len(got) != 2 {
 				t.Errorf("headers: %v: %v", got, err)
 			}
-			if run, err := c.SearchFrom(ctx, "INBOX", "body", "needle", 50, SearchPoint{}); err != nil || len(run.Found) != 2 || run.Lost != 1 || run.Next != nil {
+			if run, err := c.SearchFrom(ctx, "INBOX", "body", "needle", 50, SearchPoint{}); err != nil || len(run.Found) != 2 || len(run.Lost) != 1 || run.Next != nil {
 				t.Errorf("search: %+v: %v", run, err)
 			}
 			if _, err := c.GetRawMessage(ctx, "INBOX", ids[1]); !errors.Is(err, imapadapter.ErrBodyLost) {

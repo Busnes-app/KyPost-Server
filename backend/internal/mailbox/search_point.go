@@ -16,11 +16,15 @@ type SearchPoint struct {
 	After int64   `json:"a"`           // the mailbox's change up to which newer mail was looked at
 	Below int64   `json:"b"`           // from this ID on, everything was; 1: the whole folder
 	Again []int64 `json:"r,omitempty"` // but these, whose text could not be read
+	Ahead bool    `json:"h,omitempty"` // messages below Below were found too
 }
 
 // maxSearchAgain bounds Again. ponytail: past it the point stays where it is, so a folder with
 // more texts that cannot be read, and are not known as lost, is searched from there each time.
 const maxSearchAgain = 50
+
+// maxSearchGone ends a run at the page of changes that fills Gone; the next goes on from there.
+var maxSearchGone = 1000
 
 func (p SearchPoint) valid() bool {
 	return p.After >= 0 && p.Below >= 0 && len(p.Again) <= maxSearchAgain
@@ -28,24 +32,27 @@ func (p SearchPoint) valid() bool {
 
 // SearchRun is what one run of a search found.
 type SearchRun struct {
-	Found     []imapadapter.Overview
-	Lost      int          // messages whose text is lost: searching again does not help, bringing the objects back does
-	Gone      []int64      // messages that left the folder since the point the run began at
-	Continued bool         // the run went on from its point; if not, it began anew
-	Next      *SearchPoint // nil once every message was looked at
+	Found     []imapadapter.Overview // newest first
+	Lost      []int64                // messages whose text is lost: searching again does not help, bringing the objects back does
+	TooLarge  []int64                // messages whose text alone is more than a search may read: they are never searched
+	Gone      []int64                // changed since the point the run began at, and no longer matches of this folder
+	Continued bool                   // the run went on from its point; if not, it began anew
+	Next      *SearchPoint           // nil once every message was looked at
 }
 
 // SearchFrom is SearchMessages in runs: one that cannot look at everything, or fills its limit,
 // says where the next goes on. No message is left out: what arrived, was moved in or changed
 // since the first run is looked at first, then what is older than the last message looked at,
-// then the messages whose text could not be read. One that changed since it was found can be
-// found again. A run that fails with anything but imapadapter.ErrIncomplete is repeated from
-// the point it began at.
+// then the messages whose text could not be read, and at last what changed meanwhile: the
+// runs together end with what one search at the end of the last would find. One that changed
+// since it was found can be found again. A run that fails with anything but
+// imapadapter.ErrIncomplete is repeated from the point it began at.
 func (c *Client) SearchFrom(ctx context.Context, folder, field, query string, limit int, from SearchPoint) (SearchRun, error) {
 	from.Again = slices.Clone(from.Again)
 	walk := &searchWalk{at: from, follow: true, continued: from.Below > 0}
 	found, err := c.search(ctx, folder, field, query, limit, walk)
-	run := SearchRun{Found: found, Lost: walk.lost, Gone: walk.gone, Continued: walk.continued}
+	slices.SortFunc(found, func(a, b imapadapter.Overview) int { return b.UID - a.UID })
+	run := SearchRun{Found: found, Lost: walk.lost, TooLarge: walk.tooLarge, Gone: walk.gone, Continued: walk.continued}
 	if (err == nil || errors.Is(err, imapadapter.ErrIncomplete)) && (!walk.ended || walk.held || len(walk.at.Again) > 0) {
 		run.Next = &walk.at
 	}
@@ -60,24 +67,40 @@ type searchWalk struct {
 	texts     bool // the run has searched a text
 	held      bool // a message was passed without a look at its text: the point stays before it
 	ended     bool // the run came to the end of the folder
+	recheck   bool // the messages looked at now may have been found before
 	found     []imapadapter.Overview
-	lost      int
+	lost      []int64
+	tooLarge  []int64
 	gone      []int64 // never one that is in found
 }
 
 func (w *searchWalk) add(o imapadapter.Overview) {
-	w.drop(o.UID)
-	w.gone = slices.DeleteFunc(w.gone, func(id int64) bool { return id == int64(o.UID) })
+	w.forget(int64(o.UID))
+	w.gone = without(w.gone, int64(o.UID))
 	w.found = append(w.found, o)
+	w.at.Ahead = w.at.Ahead || w.held
 }
 
-// drop takes a message out of what this run found: it left, or is found again.
-func (w *searchWalk) drop(uid int) {
-	w.found = slices.DeleteFunc(w.found, func(o imapadapter.Overview) bool { return o.UID == uid })
+// miss notes a message that is no match, or no longer one.
+func (w *searchWalk) miss(id int64) {
+	w.forget(id)
+	if w.continued && w.recheck && !slices.Contains(w.gone, id) {
+		w.gone = append(w.gone, id)
+	}
+}
+
+// forget takes back what this run said of a message.
+func (w *searchWalk) forget(id int64) {
+	w.found = slices.DeleteFunc(w.found, func(o imapadapter.Overview) bool { return int64(o.UID) == id })
+	w.lost, w.tooLarge = without(w.lost, id), without(w.tooLarge, id)
+}
+
+func without(ids []int64, id int64) []int64 {
+	return slices.DeleteFunc(ids, func(other int64) bool { return other == id })
 }
 
 func (w *searchWalk) read(id int64) {
-	w.at.Again = slices.DeleteFunc(w.at.Again, func(again int64) bool { return again == id })
+	w.at.Again = without(w.at.Again, id)
 }
 
 // unread keeps a message whose text could not be read for later, behind the others.
@@ -91,10 +114,17 @@ func (w *searchWalk) unread(id int64) {
 }
 
 // stopAt ends a run at a message whose text took the rest of its time or budget. The next run
-// begins with it, or passes it if this one began with it: each run gets further.
-func (w *searchWalk) stopAt(id int64, done func(id int64), err error) error {
+// begins with it, or passes it if this one began with it: each run gets further. alone: the text
+// is over the budget by itself, so no later run can search it either.
+func (w *searchWalk) stopAt(id int64, done func(id int64), alone bool, err error) error {
 	if !w.texts {
-		w.unread(id)
+		if alone {
+			w.read(id)
+			w.miss(id)
+			w.tooLarge = append(w.tooLarge, id)
+		} else {
+			w.unread(id)
+		}
 		w.pass(id, done)
 	}
 	return err
@@ -134,10 +164,20 @@ func (s *Store) listIDs(ctx context.Context, folder string, ids []int64) (map[in
 // look is done with.
 func (s *Store) walkSearch(ctx context.Context, folder string, w *searchWalk, look func([]Message, func(int64)) (bool, error)) (full bool, err error) {
 	again := slices.Clone(w.at.Again) // of earlier runs
-	if w.follow {
-		if full, err = s.walkChanges(ctx, folder, w, look); full || err != nil {
+	if w.continued {
+		full, err = s.walkChanges(ctx, folder, w, look)
+		if errors.Is(err, ErrCursor) {
+			w.continued, w.gone = false, nil // not a point of this mailbox as it is now
+		} else if full || err != nil {
 			return full, err
 		}
+	}
+	if w.follow && !w.continued {
+		_, high, err := s.Changes(ctx, 0, 1)
+		if err != nil {
+			return false, err
+		}
+		w.at, again = SearchPoint{After: high}, nil
 	}
 	for below := w.at.Below; ; {
 		messages, err := s.List(ctx, folder, below, 200)
@@ -156,33 +196,36 @@ func (s *Store) walkSearch(ctx context.Context, folder string, w *searchWalk, lo
 		w.at.Below = 1
 	}
 	again = slices.DeleteFunc(again, func(id int64) bool { return !slices.Contains(w.at.Again, id) })
-	if len(again) == 0 {
+	if len(again) > 0 {
+		here, err := s.listIDs(ctx, folder, again)
+		if err != nil {
+			return false, err
+		}
+		var messages []Message
+		for _, id := range again {
+			if m, ok := here[id]; ok {
+				messages = append(messages, m)
+			} // else it left the folder, which its change tells
+		}
+		w.recheck = true
+		full, err = look(messages, func(int64) {})
+		w.recheck = false
+		if full || err != nil {
+			return full, err
+		}
+	}
+	if !w.follow || w.held {
 		return false, nil
 	}
-	here, err := s.listIDs(ctx, folder, again)
-	if err != nil {
-		return false, err
-	}
-	var messages []Message
-	for _, id := range again {
-		if m, ok := here[id]; ok {
-			messages = append(messages, m)
-		} else {
-			w.read(id) // it left the folder
-		}
-	}
-	return look(messages, func(int64) {})
+	return s.walkChanges(ctx, folder, w, look) // since the run began
 }
 
-// walkChanges looks at what changed in the part of the folder that earlier runs looked at. A
-// run that begins only notes the last change, before it reads its first message.
+// walkChanges looks at what changed, up to now, in the part of the folder that was looked at.
 func (s *Store) walkChanges(ctx context.Context, folder string, w *searchWalk, look func([]Message, func(int64)) (bool, error)) (full bool, err error) {
-	for after := w.at.After; w.continued; {
+	w.recheck = true
+	defer func() { w.recheck = false }()
+	for after := w.at.After; ; {
 		changes, high, err := s.Changes(ctx, after, 200)
-		if errors.Is(err, ErrCursor) {
-			w.continued = false // not a point of this mailbox as it is now
-			break
-		}
 		if err != nil {
 			return false, err
 		}
@@ -209,11 +252,12 @@ func (s *Store) walkChanges(ctx context.Context, folder string, w *searchWalk, l
 		var newer []Message
 		for _, id := range ids {
 			if m, ok := here[id]; !ok {
-				w.gone = append(w.gone, id)
-				w.drop(int(id))
 				w.read(id)
-			} else if id >= w.at.Below { // the rest is still ahead
+				w.miss(id)
+			} else if id >= w.at.Below {
 				newer = append(newer, m)
+			} else if w.at.Ahead { // still ahead, where it is found again if it matches
+				w.miss(id)
 			}
 		}
 		if full, err = look(newer, func(id int64) { w.at.After = first[id] }); full || err != nil {
@@ -223,8 +267,8 @@ func (s *Store) walkChanges(ctx context.Context, folder string, w *searchWalk, l
 		if !w.held {
 			w.at.After = after
 		}
+		if len(w.gone) >= maxSearchGone {
+			return true, nil
+		}
 	}
-	_, high, err := s.Changes(ctx, 0, 1)
-	w.at = SearchPoint{After: high}
-	return false, err
 }

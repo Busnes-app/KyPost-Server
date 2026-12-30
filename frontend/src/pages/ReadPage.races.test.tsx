@@ -282,9 +282,9 @@ describe("ReadPage request ordering", () => {
       const mail = (id: string, subject: string, day: string) => ({ ...msgA, messageId: id, subject, atUtc: `2026-01-${day}T00:00:00Z` });
       const subjects = () => screen.getAllByText(/^Hit /).map((node) => node.textContent);
       const runs: Record<string, unknown> = {
-        "": { results: [mail("1", "Hit one", "09"), mail("2", "Hit two", "08")], incomplete: true, lostNotSearched: 1, continue: "p 1" },
-        "p 1": { results: [mail("3", "Hit three", "07"), mail("4", "Hit new", "10"), mail("2", "Hit two, changed", "08")], continued: true, gone: ["1"], lostNotSearched: 1, continue: "p2" },
-        p2: { results: [mail("5", "Hit five", "01")], continued: true, gone: [] }
+        "": { results: [mail("1", "Hit one", "09"), mail("2", "Hit two", "08")], incomplete: true, lost: ["8"], continue: "p 1" },
+        "p 1": { results: [mail("3", "Hit three", "07"), mail("4", "Hit new", "10"), mail("2", "Hit two, changed", "08")], continued: true, gone: ["1"], lost: ["8", "9"], tooLarge: ["10"], continue: "p2" },
+        p2: { results: [mail("5", "Hit five", "01")], continued: true, gone: ["9"] }
       };
       let failing = false;
       routes["/api/mail/search"] = async (url) => {
@@ -297,6 +297,7 @@ describe("ReadPage request ordering", () => {
       await again();
       expect(subjects()).toEqual(["Hit new", "Hit two, changed", "Hit three"]);
       expect(screen.getByText(/The text of 2 messages was lost/)).toBeTruthy();
+      expect(screen.getByText(/The text of 1 message is too large to be searched/)).toBeTruthy();
 
       // A run that fails takes nothing away, and is repeated from the same place.
       failing = true;
@@ -307,6 +308,7 @@ describe("ReadPage request ordering", () => {
       await again();
       expect(screen.queryByRole("alert")).toBeNull();
       expect(subjects()).toEqual(["Hit new", "Hit two, changed", "Hit three", "Hit five"]);
+      expect(screen.getByText(/The text of 1 message was lost/)).toBeTruthy();
       expect(screen.queryByRole("button", { name: "Search again" })).toBeNull();
       expect(urls().map(point)).toEqual([null, "p 1", "p2", "p2"]);
 

@@ -1343,7 +1343,9 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     setSearchResults(results);
   }
   const [searchIncomplete, setSearchIncomplete] = useState(false);
-  const [searchLost, setSearchLost] = useState(0);
+  // Messages whose text no search reads, by ID: a later run can name one again.
+  const [searchLost, setSearchLost] = useState<string[]>([]);
+  const [searchTooLarge, setSearchTooLarge] = useState<string[]>([]);
   // Why the latest search has no answer: never shown as one that found nothing.
   const [searchFailed, setSearchFailed] = useState("");
   const searchKey = searchQuery.trim() ? `${searchField}\n${searchQuery}` : "";
@@ -1369,22 +1371,26 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
     setSearching(true);
     setActionError("");
     try {
-      const response = await getJSON<{ results: InboxEmail[]; incomplete?: boolean; lostNotSearched?: number; continue?: string; continued?: boolean; gone?: string[] }>(
+      const response = await getJSON<{ results: InboxEmail[]; incomplete?: boolean; lost?: string[]; tooLarge?: string[]; continue?: string; continued?: boolean; gone?: string[] }>(
         `/api/mail/search?q=${encodeURIComponent(searchQuery)}&field=${encodeURIComponent(searchField)}${mailbox ? `&mailbox=${encodeURIComponent(mailbox)}` : ""}&limit=100${point ? `&continue=${encodeURIComponent(point)}` : ""}`,
         undefined,
         abort.signal
       );
       if (searchId !== searchIdRef.current) return;
       const found = (response.results ?? []).filter((item) => !movedDuringSearch.has(item.messageId));
-      const lost = response.lostNotSearched ?? 0;
+      const lost = response.lost ?? [];
+      const tooLarge = response.tooLarge ?? [];
       if (response.continued) {
-        // One found before is there once, as it is now, and none that left the folder.
-        const replaced = new Set([...(response.gone ?? []), ...found.map((item) => item.messageId)]);
+        // What this run says of a message replaces what an earlier one said.
+        const replaced = new Set([...(response.gone ?? []), ...lost, ...tooLarge, ...(response.results ?? []).map((item) => item.messageId)]);
+        const kept = (ids: string[]) => ids.filter((id) => !replaced.has(id));
         setSearchResults((current) => [...current.filter((item) => !replaced.has(item.messageId)), ...found].sort((a, b) => b.atUtc.localeCompare(a.atUtc)));
-        setSearchLost((before) => before + lost);
+        setSearchLost((current) => [...kept(current), ...lost]);
+        setSearchTooLarge((current) => [...kept(current), ...tooLarge]);
       } else {
         replaceSearchResults(found);
         setSearchLost(lost);
+        setSearchTooLarge(tooLarge);
       }
       searchPointRef.current = response.continue ?? "";
       setSearchIncomplete(response.incomplete === true || Boolean(response.continue));
@@ -2211,9 +2217,14 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
                 <button type="button" className="link-button" disabled={searching} onClick={() => void performSearch(true)}>Search again</button>
               </p>
             ) : null}
-            {searchLost > 0 ? (
+            {searchLost.length > 0 ? (
               <p className="notice" role="status">
-                The text of {searchLost} message{searchLost === 1 ? "" : "s"} was lost in storage and couldn't be searched.
+                The text of {searchLost.length} message{searchLost.length === 1 ? "" : "s"} was lost in storage and couldn't be searched.
+              </p>
+            ) : null}
+            {searchTooLarge.length > 0 ? (
+              <p className="notice" role="status">
+                The text of {searchTooLarge.length} message{searchTooLarge.length === 1 ? " is" : "s is"} too large to be searched.
               </p>
             ) : null}
           </div>
