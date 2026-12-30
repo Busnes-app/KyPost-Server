@@ -386,6 +386,26 @@ describe("ReadPage request ordering", () => {
     expect(screen.queryByText("Old result")).toBeNull();
   });
 
+  it.each([true, false])("restores a result after a failed delete unless a search that went on took it away (%s)", async (left) => {
+    const deleting = deferred<unknown>();
+    postJSON.mockReturnValue(deleting.promise);
+    routes["/api/mail/search"] = async (url) => url.includes("continue=")
+      ? { results: [], continued: true, gone: [left ? msgA.messageId : "77"] }
+      : { results: [{ ...msgA, subject: "Hit" }], continue: "point" };
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.type(screen.getByRole("searchbox", { name: "Search mail" }), "old{Enter}");
+    await user.click(await screen.findByText("Hit"));
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    expect(screen.queryByText("Hit")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Search again" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Search again" })).toBeNull());
+
+    await act(async () => deleting.resolve({ ok: false, failed: [{ messageId: msgA.messageId, error: "refused" }] }));
+    expect(screen.queryByText("Hit") === null).toBe(left);
+  });
+
   it.each(["before", "after"])("keeps a moved message out of a search that replies %s the move", async (order) => {
     const deleting = deferred<unknown>();
     const newerSearch = deferred<unknown>();

@@ -1243,7 +1243,8 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
           )
         );
         if (searchView === searchViewRef.current) {
-          setSearchResults((current) => withRestored(current, prior.search, back));
+          const still = new Set([...back].filter((id) => !searchTakenRef.current.has(id)));
+          setSearchResults((current) => withRestored(current, prior.search, still));
         }
         const count = back.size === 1 ? "1 message" : `${back.size} messages`;
         const verb = action === "delete" ? "deleted" : action === "archive" ? "archived" : action === "spam" ? "moved to Spam" : "snoozed";
@@ -1338,8 +1339,11 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
   // A new query may be fetching while the previous results still show. A
   // rollback belongs to the displayed results, not to the in-flight query.
   const searchViewRef = useRef(0);
+  // What a run that went on took out of the results shown: a rollback does not bring it back.
+  const searchTakenRef = useRef(new Set<string>());
   function replaceSearchResults(results: InboxEmail[]) {
     searchViewRef.current++;
+    searchTakenRef.current.clear();
     setSearchResults(results);
   }
   const [searchIncomplete, setSearchIncomplete] = useState(false);
@@ -1383,6 +1387,8 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
       if (response.continued) {
         // What this run says of a message replaces what an earlier one said.
         const replaced = new Set([...(response.gone ?? []), ...lost, ...tooLarge, ...(response.results ?? []).map((item) => item.messageId)]);
+        for (const id of replaced) searchTakenRef.current.add(id);
+        for (const item of response.results ?? []) searchTakenRef.current.delete(item.messageId);
         const kept = (ids: string[]) => ids.filter((id) => !replaced.has(id));
         setSearchResults((current) => [...current.filter((item) => !replaced.has(item.messageId)), ...found].sort((a, b) => b.atUtc.localeCompare(a.atUtc)));
         setSearchLost((current) => [...kept(current), ...lost]);
