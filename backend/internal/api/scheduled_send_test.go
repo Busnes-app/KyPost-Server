@@ -885,6 +885,45 @@ func TestScheduledLargeSendWaitsForMemory(t *testing.T) {
 	}
 }
 
+// Without memory for the first large one, the smaller large ones behind it go on, sent or returned.
+func TestScheduledLargeSendLetsSmallerOnesPass(t *testing.T) {
+	f := newScheduledFixture(t, "250 queued")
+	ctx, at := t.Context(), sendTime()
+	text := func(mib int) map[string]any {
+		return map[string]any{"body": strings.Repeat("a line of it\r\n", mib<<20/14)}
+	}
+	first, second := f.schedule(t, at, text(6)), f.schedule(t, at.Add(time.Second), text(2))
+	canceled, later := f.schedule(t, at.Add(time.Hour), text(6)), f.schedule(t, at.Add(2*time.Hour), text(2))
+	none := sync.OnceFunc(mailbox.SendBusyForTest())
+	defer none()
+	for _, id := range []string{canceled, later} {
+		if rec := f.post("/api/scheduled/"+id+"/cancel", nil); rec.Code != http.StatusAccepted {
+			t.Fatal(rec.Code, rec.Body)
+		}
+	}
+	none()
+	free := sync.OnceFunc(mailbox.SendBusyForTest(3 * max(f.row(t, second).Size, f.row(t, later).Size)))
+	defer free()
+	want := func(what string, now time.Time, status map[string]string) {
+		t.Helper()
+		f.srv.sweepScheduledSends(ctx, clockAt(now))
+		for id, want := range status {
+			if row := f.row(t, id); row.Status != want {
+				t.Fatalf("%s: %d bytes: %s %q, want %s", what, row.Size, row.Status, row.Reason, want)
+			}
+		}
+	}
+	at = at.Add(time.Minute)
+	for range 2 {
+		want("little memory", at, map[string]string{first: state.ScheduledWaiting, second: "sent", canceled: state.ScheduledReturning, later: "returned"})
+	}
+	free()
+	want("memory", at, map[string]string{first: "sent", canceled: "returned"})
+	if dials, _ := f.smtp.counts(); dials != 2 || len(f.fake.savedDrafts) != 2 {
+		t.Fatal(dials, "sends and", len(f.fake.savedDrafts), "drafts, want 2 and 2")
+	}
+}
+
 // One that waits for memory until it is too late returns to Drafts.
 func TestScheduledLargeSendWithoutMemoryKeepsItsDeadline(t *testing.T) {
 	f := newScheduledFixture(t, "250 queued")

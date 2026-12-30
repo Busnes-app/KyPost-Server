@@ -160,7 +160,7 @@ outside.
 | Submission to a relay (`SendingOut`) | 1.5 times the stored job while the network works | keeps what it has |
 | Delivery to a mailbox of this server | as received mail; also a small message with very many lines | given back, no attempt used |
 | Forwards (`prepareForwards`, `dispatchForward`) | large ones are kept in the encrypted file of the arrival until they are stored; sending takes 3 times the message | the arrival is tried again as a whole; a due forward stays as it is, no attempt used, and the ones behind it go on |
-| Delayed and scheduled mail (`scheduled_send.go`) | as queueing, before the row is written or read | on send as above; when due, tried again every few seconds for an hour, then it returns to Drafts |
+| Delayed and scheduled mail (`scheduled_send.go`) | as queueing, before the row is written or read | on send as above; when due, tried again every few seconds for an hour, then it returns to Drafts. Only the first large one waits for memory; smaller ones behind it go on with what is free |
 
 No message takes more than 240 MiB of these limits, however large the factor makes it.
 
@@ -217,6 +217,8 @@ worked on the message, and it counts:
 - If the server stops twice more while it does that (`stopsToAbandon`), the message is left where it
   is and never read again, and a notice that needs none of it tells the sender. This waits for neither
   memory nor the turn of a large message. The content stays in the outbox and in the mailbox's quota.
+  Before that, accepted deliveries are counted (`outbox_feedback`); if that fails, the message stays due.
+  One that everybody was sent and that is in Sent ends without a notice.
 
 If the database can't record an attempt's outcome, the process keeps the outcome in memory and
 records it once the database answers, for up to a day; nothing is sent again meanwhile. A killed

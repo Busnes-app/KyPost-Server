@@ -246,7 +246,7 @@ const (
 )
 
 func (r returnFile) abandon(id, tail, claim string, claimed int64) (unsent, unfiled, mine bool, err error) {
-	if err := r.tx.QueryRowContext(r.ctx, "SELECT EXISTS(SELECT 1 FROM outbox_deliveries d JOIN outbox o ON o.id=d.job WHERE d.job=? AND substr(d.claim,9)=? AND ("+owedWhere+" OR d.claim LIKE "+startMarks+" AND EXISTS(SELECT 1 FROM outbox_feedback f WHERE f.job=d.job AND f.sequence=d.sequence))),EXISTS(SELECT 1 FROM outbox_deliveries WHERE job=? AND state<>'accepted'),EXISTS(SELECT 1 FROM outbox WHERE id=? AND sent_reserved=1)", id, tail, claimed, id, id).Scan(&mine, &unsent, &unfiled); err != nil || !mine {
+	if err := r.tx.QueryRowContext(r.ctx, "SELECT EXISTS(SELECT 1 FROM outbox_deliveries d JOIN outbox o ON o.id=d.job WHERE d.job=? AND substr(d.claim,9)=? AND "+owedWhere+"),EXISTS(SELECT 1 FROM outbox_deliveries WHERE job=? AND state<>'accepted'),EXISTS(SELECT 1 FROM outbox WHERE id=? AND sent_reserved=1)", id, tail, claimed, id, id).Scan(&mine, &unsent, &unfiled); err != nil || !mine {
 		return false, false, false, err
 	}
 	_, err = r.tx.ExecContext(r.ctx, "UPDATE outbox_deliveries SET claim=?,next_attempt=CASE WHEN state='accepted' THEN 0 ELSE ? END,"+abandonSet+" WHERE job=? AND "+abandonStates+"?)", claim, toldFailed, id, claimed)

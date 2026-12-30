@@ -2,6 +2,7 @@ package sso
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/state"
 )
 
 // crashFixture is a message from one account to another on this server, and a server that can
@@ -174,6 +176,91 @@ func TestRecoverAbandonsOnlyTheSentCopy(t *testing.T) {
 	}
 	fx.recover()
 	fx.want("only the copy", "accepted", 0, "A message you sent isn't in Sent", "The message itself was sent", fx.id)
+}
+
+// refusingFeedback is a ledger that can't be written.
+type refusingFeedback struct{ *state.Store }
+
+func (refusingFeedback) AcceptDirectDelivery(context.Context, string) error {
+	return state.ErrDirectFeedback
+}
+
+// One that was sent and is in Sent, but isn't counted yet, is counted before nobody looks at it
+// any more, and needs no notice.
+func TestRecoverCountsWhatItAbandons(t *testing.T) {
+	fx := newCrashFixture(t, 0, crashSent)
+	dir := t.TempDir()
+	ledger, err := state.New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ledger.Close()
+	db, err := dbbackend.Open(filepath.Join(dir, "state.db"), dbbackend.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx, feedback := t.Context(), strings.Repeat("a", 48)
+	if err := ledger.RecordDirectAttempt(ctx, state.DirectDelivery{ID: feedback, UserID: fx.alice.ID, Mailbox: fx.alice.ID, Job: fx.id, Recipient: "bob@example.test"}, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	box, key, err := fx.sender.openStorage(fx.alice.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer box.Close()
+	job, _, _, err := box.ReadOutbound(ctx, key, fx.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, claim, err := box.ClaimOutbound(ctx, key, fx.id, 0, job.RelayGeneration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := box.CompleteTrackedOutbound(ctx, key, fx.id, 0, claim, nil, feedback); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.sender.FileSent(ctx, fx.alice.ID, fx.id); err != nil {
+		t.Fatal(err)
+	}
+	for range stopsToAbandon {
+		fx.crash()
+	}
+	if _, err := fx.db.Exec("UPDATE outbox SET ciphertext=? WHERE id=?", []byte("not to be read"), fx.id); err != nil {
+		t.Fatal(err)
+	}
+	counted := func() (n int) {
+		t.Helper()
+		if err := db.QueryRow("SELECT recipients FROM ses_messages WHERE message_id=?", "direct:"+feedback).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	tried := func() int {
+		t.Helper()
+		ids, err := fx.sender.Pending(ctx, fx.alice.ID, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(ids)
+	}
+	fx.sender.Feedback = refusingFeedback{ledger}
+	if err := fx.sender.Recover(ctx, fx.alice.ID, fx.id); !errors.Is(err, state.ErrDirectFeedback) {
+		t.Fatal("the ledger can't be written:", err)
+	}
+	until(t, "due again", func() bool { return tried() == 1 })
+	if n := counted(); n != 0 {
+		t.Fatal(n, "counted")
+	}
+	fx.sender.Feedback = ledger
+	fx.recover()
+	fx.recover()
+	if n, left := counted(), tried(); n != 1 || left != 0 {
+		t.Fatalf("%d counted, %d still tried", n, left)
+	}
+	if got := folderTexts(t, fx.sender, fx.alice.ID, "INBOX"); len(got) != 0 {
+		t.Fatalf("%d notices: %s", len(got), got)
+	}
 }
 
 // Large messages, and those the server stopped on, go one at a time; the others don't wait.

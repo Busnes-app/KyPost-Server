@@ -56,6 +56,7 @@ func (s *Store) PendingOutboundFeedback(ctx context.Context, id string) ([]Outbo
 
 // AcknowledgeOutboundFeedback follows the shared ledger's idempotent commit.
 // A crash before this deletion leaves accounting work, never an SMTP claim.
+// With a nil master the job isn't read, so a finished one stays whole.
 func (s *Store) AcknowledgeOutboundFeedback(ctx context.Context, master []byte, id string, sequence int, feedbackID string) error {
 	ctx, done := Sending(ctx)
 	defer done()

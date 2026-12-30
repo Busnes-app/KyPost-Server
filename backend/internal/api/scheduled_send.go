@@ -571,7 +571,7 @@ func (s *Server) workSmallScheduled(ctx context.Context, key []byte, now func() 
 	for range scheduledWorkers {
 		wg.Go(func() {
 			for ctx.Err() == nil {
-				if worked, _ := s.workScheduledSend(ctx, key, now, 0, mailbox.SmallMessage); !worked {
+				if _, worked, _ := s.workScheduledSend(ctx, key, now, 0, mailbox.SmallMessage); !worked {
 					return
 				}
 			}
@@ -599,44 +599,64 @@ func (s *Server) workSmallScheduled(ctx context.Context, key []byte, now func() 
 	wg.Wait()
 }
 
-// workLargeScheduled ends at the first row there is no memory for; the next sweep goes on.
+// workLargeScheduled works the large rows, one after the other. Only the first one there is no
+// memory for waits for it, up to a bound; after that the smaller ones go on with what is free, and
+// the next sweep starts with the one that waited again.
 func (s *Server) workLargeScheduled(ctx context.Context, key []byte, now func() time.Time) {
-	until := time.Now().Add(scheduledLargeFor)
+	free := mailbox.SendingNow(ctx)
+	sends, to, until := ctx, int64(math.MaxInt64), time.Now().Add(scheduledLargeFor)
 	for ctx.Err() == nil && time.Now().Before(until) {
-		worked, busy := s.workScheduledSend(ctx, key, now, mailbox.SmallMessage+1, math.MaxInt64)
-		if busy {
-			return
-		}
+		size, worked, busy := s.workScheduledSend(sends, key, now, mailbox.SmallMessage+1, to)
 		if !worked {
 			break
 		}
+		if busy {
+			if sends == ctx { // its wait isn't at the expense of the others
+				sends, until = free, time.Now().Add(scheduledLargeFor)
+			}
+			to = size - 1
+		}
 	}
-	returns, err := s.globalStore.ScheduledReturns(ctx, now().Unix(), mailbox.SmallMessage+1, math.MaxInt64)
-	if err != nil {
-		return
-	}
-	for _, row := range returns {
-		rowCtx, cancel := context.WithTimeout(ctx, scheduledRowTimeout)
-		saved := s.saveScheduledDraft(rowCtx, key, row, now)
-		cancel()
-		if !saved || time.Now().After(until) {
+	returns, to, until := ctx, int64(math.MaxInt64), time.Now().Add(scheduledLargeFor)
+	for {
+		rows, err := s.globalStore.ScheduledReturns(ctx, now().Unix(), mailbox.SmallMessage+1, to)
+		if err != nil {
 			return
 		}
+		below := to
+		for _, row := range rows {
+			if ctx.Err() != nil || time.Now().After(until) {
+				return
+			}
+			rowCtx, cancel := context.WithTimeout(returns, scheduledRowTimeout)
+			saved := s.saveScheduledDraft(rowCtx, key, row, now)
+			cancel()
+			if !saved {
+				if returns == ctx {
+					returns, until = free, time.Now().Add(scheduledLargeFor)
+				}
+				below = min(below, row.Size-1)
+			}
+		}
+		if below == to {
+			return
+		}
+		to = below // a person's first one may be in the way of their smaller ones
 	}
 }
 
 // workScheduledSend claims and works one due row of from..to bytes. busy: there was no memory
 // for it, and it waits.
-func (s *Server) workScheduledSend(ctx context.Context, key []byte, now func() time.Time, from, to int64) (worked, busy bool) {
+func (s *Server) workScheduledSend(ctx context.Context, key []byte, now func() time.Time, from, to int64) (size int64, worked, busy bool) {
 	row, ok, err := s.globalStore.ClaimScheduledSend(ctx, now().Unix(), s.instanceID, from, to)
 	if err != nil || !ok {
-		return false, false
+		return 0, false, false
 	}
 	// Shutdown stops new claims; a claimed row finishes under its own
 	// deadline, so a restart does not leave it uncertain.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), scheduledRowTimeout)
 	defer cancel()
-	return true, !s.runScheduled(ctx, key, row, now)
+	return row.Size, true, !s.runScheduled(ctx, key, row, now)
 }
 
 // runScheduled finishes one claimed row; it never leaves it in sending. It returns false for one

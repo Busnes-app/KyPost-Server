@@ -166,7 +166,7 @@ func (s NativeOutbound) returnCrashed(ctx context.Context, mailboxID, id string,
 }
 
 // abandon ends a message that not even returnCrashed gets through, without reading it, and tells
-// its sender. The message stays stored.
+// its sender. The message stays stored. One that was sent and is in Sent needs no word.
 func (s NativeOutbound) abandon(ctx context.Context, box *mailbox.Store, mailboxID, id string, start mailbox.OutboundStart) error {
 	if err := RequireNativeRestoreReleased(s.StateRoot); err != nil {
 		return err
@@ -179,12 +179,19 @@ func (s NativeOutbound) abandon(ctx context.Context, box *mailbox.Store, mailbox
 	if err != nil {
 		return err
 	}
+	// What was accepted is counted first: nobody looks at it afterwards. Without the key the
+	// message isn't read for that.
+	if err := s.reconcileOutboundFeedback(ctx, box, nil, id); err != nil {
+		return err
+	}
 	if s.SendLedger != nil { // nothing happens unless it is a calendar message
 		if err := s.SendLedger.NoteSealedSendEnd(ctx, id, CalendarEnd("", nil)); err != nil {
 			return err
 		}
 	}
+	told := false
 	err = box.AbandonOutbound(ctx, id, start, s.now(), func(unsent bool) []byte {
+		told = true
 		sent := "a message you sent on " + queued.UTC().Format("2 January 2006, 15:04 MST")
 		subject := "A message you sent isn't in Sent"
 		body := "This server stopped working each time it tried to put a copy of " + sent + " in Sent, so it doesn't try again. The message itself was sent."
@@ -194,7 +201,7 @@ func (s NativeOutbound) abandon(ctx context.Context, box *mailbox.Store, mailbox
 		}
 		return ownNotice(a.Address, subject, body+"\r\n\r\nThe server still keeps the message. Whoever runs the server can find it by this number: "+id+"\r\n", s.now())
 	})
-	if err == nil && s.Logger != nil {
+	if err == nil && told && s.Logger != nil {
 		s.Logger.Error("the server stopped each time it worked on a queued message; it is kept, and its sender knows", "correlation_id", id)
 	}
 	return err
