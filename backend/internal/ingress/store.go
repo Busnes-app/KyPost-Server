@@ -1006,7 +1006,7 @@ func (s *Store) get(ctx context.Context, gateway, id string, metadataOnly bool, 
 	if s.postgres {
 		opts = &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead}
 	}
-	tx, err := s.db.BeginTx(ctx, opts)
+	tx, err := s.db.BeginTx(pgdialect.ReadsOnly(ctx), opts)
 	if err != nil {
 		return Delivery{}, err
 	}
