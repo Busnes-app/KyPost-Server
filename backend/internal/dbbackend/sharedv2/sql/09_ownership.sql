@@ -120,6 +120,7 @@ GRANT SELECT (gateway, id, state) ON kypost_ingress.deliveries TO kypost_sysfn;
 GRANT SELECT (gateway, delivery, mailbox, destination, outcome, began), UPDATE (outcome), DELETE ON kypost_ingress.forward_attempts TO kypost_sysfn;
 GRANT SELECT (arrived), DELETE ON kypost_ingress.forward_receipts TO kypost_sysfn;
 -- The audit sweeps (#25 to #27) read only a row's age and place.
+-- PostgreSQL takes and enforces a column grant on the system column ctid.
 GRANT SELECT (id, at), DELETE ON kypost_state.backup_audit TO kypost_sysfn;
 GRANT SELECT (ctid, at), DELETE ON kypost_ingress.org_block_audit TO kypost_sysfn;
 GRANT SELECT (ctid, changed), DELETE ON kypost_ingress.forward_audit TO kypost_sysfn;
