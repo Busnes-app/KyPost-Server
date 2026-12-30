@@ -5,7 +5,7 @@
 -- Classes:
 --   rls     per-tenant: SELECT/INSERT/UPDATE/DELETE for kypost under FORCE RLS
 --   rls_ro  per-tenant: SELECT for kypost under FORCE RLS (writes via authority sync only)
---   rls_once per-tenant write-once bindings: SELECT/INSERT for kypost under FORCE RLS
+--   rls_once per-tenant write-once bindings and audits: SELECT/INSERT for kypost under FORCE RLS
 --   ingress raw delivery/routing/counters: no kypost access; kypost_receiving only
 --   select  governance/platform: SELECT only for kypost
 --   dml     platform, no tenant content: SELECT/INSERT/UPDATE/DELETE for kypost
@@ -179,11 +179,11 @@ FROM (VALUES
     ('kypost_ingress', 'mail_blocks', 'rls', 'ORG(org)'),
     ('kypost_ingress', 'mail_block_days', 'rls', 'ORG(org)'),
     ('kypost_ingress', 'org_block_requests', 'rls', 'ORG(org)'),
-    ('kypost_ingress', 'org_block_audit', 'rls', 'ORG(org)'),
+    ('kypost_ingress', 'org_block_audit', 'rls_once', 'ORG(org)'),
     ('kypost_ingress', 'forward_jobs', 'rls', 'ORG(org)'),
     ('kypost_ingress', 'forward_destinations', 'rls', 'USR(owner)'),
     ('kypost_ingress', 'forward_settings', 'rls', 'USR(owner)'),
-    ('kypost_ingress', 'forward_audit', 'rls', 'USR(owner)'),
+    ('kypost_ingress', 'forward_audit', 'rls_once', 'USR(owner)'),
     ('kypost_ingress', 'forward_confirmation_admissions', 'rls', 'USR(owner)'),
     ('kypost_ingress', 'forward_attempts', 'rls', 'USR(owner)'),
     ('kypost_ingress', 'forward_arrivals', 'rls', 'USR(owner)'),
@@ -725,8 +725,9 @@ BEGIN
 END
 $fn$;
 
--- #25 and #26: the retention of records of who did what, across tenants, at most
--- p_limit rows of each table a call. The cutoffs are fixed and the clock is the
+-- #25 to #27: the retention of records of who did what, across tenants, at most
+-- p_limit rows a call and never over 1,000. One table each, so that a lock on one
+-- can't keep the others. The cutoffs are fixed and the clock is the
 -- database's, so no caller can expire a row early.
 --
 -- #25: the administrators' audit (kypost_state.backup_audit), 24 hours. "at" is
@@ -745,34 +746,45 @@ BEGIN
         SELECT x.id FROM kypost_state.backup_audit AS x
         WHERE x.at COLLATE "C" < v_cutoff COLLATE "C"
            OR x.at !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
-        ORDER BY x.id LIMIT GREATEST(p_limit, 0));
+        ORDER BY x.id LIMIT LEAST(GREATEST(p_limit, 0), 1000));
     GET DIAGNOSTICS v_n = ROW_COUNT;
     RETURN v_n;
 END
 $fn$;
 
--- #26: the organizations' sender-block audit, 24 hours, and the forwarding
--- audit, 30 days. It returns the larger of the two counts: below p_limit,
--- both are done.
-CREATE OR REPLACE FUNCTION kypost_ingress.sys_expire_audits(p_limit INTEGER)
+-- #26: the organizations' sender-block audit, 24 hours.
+CREATE OR REPLACE FUNCTION kypost_ingress.sys_expire_org_block_audit(p_limit INTEGER)
 RETURNS BIGINT
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path = pg_catalog
 AS $fn$
 DECLARE
-    v_now BIGINT := pg_catalog.floor(pg_catalog.date_part('epoch', pg_catalog.statement_timestamp()))::BIGINT;
-    v_blocks BIGINT;
-    v_forwards BIGINT;
+    v_cutoff BIGINT := pg_catalog.floor(pg_catalog.date_part('epoch', pg_catalog.statement_timestamp()))::BIGINT - 86400;
+    v_n BIGINT;
 BEGIN
     DELETE FROM kypost_ingress.org_block_audit AS a WHERE a.ctid = ANY (ARRAY(
-        SELECT x.ctid FROM kypost_ingress.org_block_audit AS x WHERE x.at < v_now - 86400
-        LIMIT GREATEST(p_limit, 0)));
-    GET DIAGNOSTICS v_blocks = ROW_COUNT;
+        SELECT x.ctid FROM kypost_ingress.org_block_audit AS x WHERE x.at < v_cutoff
+        LIMIT LEAST(GREATEST(p_limit, 0), 1000)));
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    RETURN v_n;
+END
+$fn$;
+
+-- #27: the forwarding audit, 30 days.
+CREATE OR REPLACE FUNCTION kypost_ingress.sys_expire_forward_audit(p_limit INTEGER)
+RETURNS BIGINT
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+DECLARE
+    v_cutoff BIGINT := pg_catalog.floor(pg_catalog.date_part('epoch', pg_catalog.statement_timestamp()))::BIGINT - 2592000;
+    v_n BIGINT;
+BEGIN
     DELETE FROM kypost_ingress.forward_audit AS a WHERE a.ctid = ANY (ARRAY(
-        SELECT x.ctid FROM kypost_ingress.forward_audit AS x WHERE x.changed < v_now - 2592000
-        LIMIT GREATEST(p_limit, 0)));
-    GET DIAGNOSTICS v_forwards = ROW_COUNT;
-    RETURN GREATEST(v_blocks, v_forwards);
+        SELECT x.ctid FROM kypost_ingress.forward_audit AS x WHERE x.changed < v_cutoff
+        LIMIT LEAST(GREATEST(p_limit, 0), 1000)));
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    RETURN v_n;
 END
 $fn$;
 

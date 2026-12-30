@@ -649,24 +649,25 @@ func (s *Store) upsertSubscriptionShared(sub NotificationSubscription) error {
 // ExpireSharedDecisions is the cell's two-stage 24-hour decisions retention
 // (spec §2.3): one call rotates the weekly partitions (dropping every week
 // wholly past the cutoff, creating the next four), then deletes what remains
-// past the cutoff in chunks of sharedChunk, each its own transaction. now
-// may only be earlier than the database clock (tests pin it); the functions
-// never take a later one. It returns the rows deleted. A rotation refused by
+// past the cutoff, as dbbackend.Sweep. now may only be earlier than the
+// database clock (tests pin it); the functions never take a later one. It
+// returns the rows deleted and whether some may be left. A rotation refused by
 // its lock timeout does not keep the rows: they are deleted one by one then.
-func ExpireSharedDecisions(ctx context.Context, now time.Time) (int64, error) {
+func ExpireSharedDecisions(ctx context.Context, now time.Time) (int64, bool, error) {
 	err := dbbackend.SystemTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `SELECT * FROM kypost_user_state.sys_rotate_decision_partitions()`)
 		return err
 	})
-	total, e := dbbackend.SweepBatches(ctx, sharedChunk, `SELECT kypost_user_state.sys_expire_decisions($2, $1)`, now.Unix())
-	return total, errors.Join(err, e)
+	total, more, e := dbbackend.Sweep(ctx, `SELECT kypost_user_state.sys_expire_decisions($2, $1)`, now.Unix())
+	return total, more, errors.Join(err, e)
 }
 
 // ExpireSharedBackupAudit deletes the administrators' audit rows of the shared
-// layout that are over 24 hours old (kypost_state.sys_expire_backup_audit); the
-// runtime role itself may only add rows. The same actions are in the security log.
-func ExpireSharedBackupAudit(ctx context.Context) (int64, error) {
-	return dbbackend.SweepBatches(ctx, sharedChunk, `SELECT kypost_state.sys_expire_backup_audit($1)`)
+// layout that are over 24 hours old (kypost_state.sys_expire_backup_audit), as
+// dbbackend.Sweep; the runtime role itself may only add rows. The same actions
+// are in the security log.
+func ExpireSharedBackupAudit(ctx context.Context) (int64, bool, error) {
+	return dbbackend.Sweep(ctx, `SELECT kypost_state.sys_expire_backup_audit($1)`)
 }
 
 // redactedPullData is a pull notification's data reduced to its message

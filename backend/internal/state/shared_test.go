@@ -553,7 +553,7 @@ func TestDecisionsExact24HourCutoffAcrossWeeklyPartition(t *testing.T) {
 	if cutoff%week == 0 { // keep cutoff-1 and cutoff in one week
 		now, cutoff = now.Add(-2*time.Second), cutoff-2
 	}
-	if _, err := state.ExpireSharedDecisions(ctx, now); err != nil {
+	if _, _, err := state.ExpireSharedDecisions(ctx, now); err != nil {
 		t.Fatal(err)
 	}
 	straddle := fmt.Sprint("decisions_w", cutoff/week)
@@ -607,7 +607,7 @@ func TestDecisionsExact24HourCutoffAcrossWeeklyPartition(t *testing.T) {
 			t.Errorf("runtime role ran %q", q)
 		}
 	}
-	deleted, err := state.ExpireSharedDecisions(ctx, now)
+	deleted, _, err := state.ExpireSharedDecisions(ctx, now)
 	must(t, err)
 	var left []string
 	rows, err := e.Super.Query(ctx, `SELECT message_id FROM kypost_user_state.decisions ORDER BY message_id`)
@@ -626,7 +626,7 @@ func TestDecisionsExact24HourCutoffAcrossWeeklyPartition(t *testing.T) {
 
 	// Negative: a later now cannot expire a row before its 24 hours (the
 	// database clock bounds it; the cutoff rows are past that by now).
-	if _, err := state.ExpireSharedDecisions(ctx, now.AddDate(0, 3, 0)); err != nil {
+	if _, _, err := state.ExpireSharedDecisions(ctx, now.AddDate(0, 3, 0)); err != nil {
 		t.Fatal(err)
 	}
 	if n := e.Int(t, `SELECT count(*) FROM kypost_user_state.decisions WHERE message_id IN ('recent', 'undated')`); n != 2 {
@@ -841,7 +841,7 @@ func TestDecisionRotationWaitsForAWriter(t *testing.T) {
 	_, err = tx.Exec(ctx, `UPDATE kypost_user_state.scopes SET next_decision_id = next_decision_id + 1 WHERE scope_id = 'u1'`)
 	ck(err)
 	rotated := make(chan error, 1)
-	go func() { _, err := state.ExpireSharedDecisions(ctx, time.Now()); rotated <- err }()
+	go func() { _, _, err := state.ExpireSharedDecisions(ctx, time.Now()); rotated <- err }()
 	time.Sleep(300 * time.Millisecond)
 	_, err = tx.Exec(ctx, `INSERT INTO kypost_user_state.decisions (org_id, scope_id, id, at_unix) VALUES ('orgA', 'u1', 1, $1)`, time.Now().Unix())
 	ck(err)

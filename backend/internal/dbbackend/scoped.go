@@ -261,21 +261,30 @@ func SystemTx(ctx context.Context, fn func(context.Context, pgx.Tx) error) error
 	}, fn)
 }
 
-// SweepBatches runs query, a tenant-wide sys_* function that deletes at most $1
-// rows and returns how many it deleted, in one SystemTx a batch until a batch
-// is not full. args follow from $2. It returns the rows deleted.
-func SweepBatches(ctx context.Context, batch int64, query string, args ...any) (total int64, err error) {
-	for {
+// Sweep's batch, which the sys_expire_* functions cap at the same number, and how many
+// batches one call runs.
+const (
+	sweepBatch  = 1000
+	sweepRounds = 20
+)
+
+// Sweep runs query, a tenant-wide sys_* function that deletes at most $1 rows and returns how
+// many it deleted, in one SystemTx a batch until a batch is not full. args follow from $2.
+// After sweepRounds batches it stops, so that one table's backlog can't keep the next table
+// waiting: more says that rows may be left.
+func Sweep(ctx context.Context, query string, args ...any) (total int64, more bool, err error) {
+	for range sweepRounds {
 		var n int64
 		if err := SystemTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
-			return tx.QueryRow(ctx, query, append([]any{batch}, args...)...).Scan(&n)
+			return tx.QueryRow(ctx, query, append([]any{sweepBatch}, args...)...).Scan(&n)
 		}); err != nil {
-			return total, err
+			return total, false, err
 		}
-		if total += n; n < batch {
-			return total, nil
+		if total += n; n < sweepBatch {
+			return total, false, nil
 		}
 	}
+	return total, true, nil
 }
 
 func sharedTx(ctx context.Context, url, mark string, begin func(*pgx.Conn) (string, error), fn func(context.Context, pgx.Tx) error) error {

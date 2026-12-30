@@ -119,7 +119,7 @@ GRANT SELECT (gateway, delivery, mailbox, destination, expires), DELETE ON kypos
 GRANT SELECT (gateway, id, state) ON kypost_ingress.deliveries TO kypost_sysfn;
 GRANT SELECT (gateway, delivery, mailbox, destination, outcome, began), UPDATE (outcome), DELETE ON kypost_ingress.forward_attempts TO kypost_sysfn;
 GRANT SELECT (arrived), DELETE ON kypost_ingress.forward_receipts TO kypost_sysfn;
--- The audit sweeps (#25, #26) read only a row's age and place.
+-- The audit sweeps (#25 to #27) read only a row's age and place.
 GRANT SELECT (id, at), DELETE ON kypost_state.backup_audit TO kypost_sysfn;
 GRANT SELECT (ctid, at), DELETE ON kypost_ingress.org_block_audit TO kypost_sysfn;
 GRANT SELECT (ctid, changed), DELETE ON kypost_ingress.forward_audit TO kypost_sysfn;
@@ -157,7 +157,8 @@ GRANT EXECUTE ON FUNCTION
     kypost_user_state.sys_rotate_decision_partitions(),
     kypost_user_state.sys_expire_decisions(BIGINT, INTEGER),
     kypost_state.sys_expire_backup_audit(INTEGER),
-    kypost_ingress.sys_expire_audits(INTEGER),
+    kypost_ingress.sys_expire_org_block_audit(INTEGER),
+    kypost_ingress.sys_expire_forward_audit(INTEGER),
     kypost_state.sys_resolve_session(TEXT, BIGINT, TEXT),
     kypost_volumes.sys_resolve_login(TEXT, TEXT, TEXT, TEXT, BIGINT, TEXT),
     kypost_native_authority.sys_resolve_address(TEXT, TEXT),

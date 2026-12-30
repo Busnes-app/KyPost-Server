@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -332,6 +333,57 @@ func TestRuntimeCannotWriteSiblingAccountRows(t *testing.T) {
 	_ = tx.Rollback(ctx)
 	if n := count(t, e.super, `SELECT count(*) FROM kypost_ingress.forward_jobs WHERE owner = 'userA2' AND destination = 'dest'`); n != 1 {
 		t.Error("the sibling's forward job changed")
+	}
+}
+
+// A record of who did what can be added under the account's own capability, and only a sweep
+// takes it away: no more than 1,000 rows a call, whatever limit is asked for.
+func TestRuntimeAddsRecordsAndOnlySweepsDelete(t *testing.T) {
+	e := setup(t)
+	ctx := t.Context()
+	c := e.connect(t, "kypost")
+	tx := e.capTx(t, c, "scope", "orgA", "userA", soon(), "")
+	for table, add := range map[string]string{
+		"kypost_user_state.decisions":    `INSERT INTO kypost_user_state.decisions (org_id, scope_id, at_unix, id) VALUES ('orgA', 'userA', 2, 2)`,
+		"kypost_ingress.org_block_audit": `INSERT INTO kypost_ingress.org_block_audit (org, account, operation_id, action, block_id, at) VALUES ('orgA', 'userA', 'o', 'add', 'b', 1)`,
+		"kypost_ingress.forward_audit":   `INSERT INTO kypost_ingress.forward_audit (owner, destination, action, revision, changed) VALUES ('userA', 'x@example.test', 'confirm', 1, 1)`,
+	} {
+		if _, err := tx.Exec(ctx, add); err != nil {
+			t.Errorf("%s: %v", add, err)
+		}
+		if count(t, tx, `SELECT count(*) FROM `+table) == 0 {
+			t.Errorf("the account can't read its rows of %s", table)
+		}
+		wantDenied(t, tx, "42501", `DELETE FROM `+table)
+	}
+	wantDenied(t, tx, "42501", `UPDATE kypost_ingress.org_block_audit SET at = 0`)
+	wantDenied(t, tx, "42501", `UPDATE kypost_ingress.forward_audit SET changed = 0`)
+	_ = tx.Rollback(ctx)
+
+	for _, q := range []string{
+		`DELETE FROM kypost_user_state.decisions`,
+		`INSERT INTO kypost_user_state.decisions (org_id, scope_id, at_unix, id) SELECT 'orgA', 'userA', 1, i FROM generate_series(1, 700) AS i`,
+		`INSERT INTO kypost_user_state.decisions (org_id, scope_id, at_unix, id, inserted_at) SELECT 'orgA', 'userA', 0, i, 1 FROM generate_series(701, 1200) AS i`,
+		`INSERT INTO kypost_state.backup_audit (at, action, actor, target, outcome, details) SELECT '2020-01-01T00:00:00Z', 'a', 'b', 'c', 'ok', '{}' FROM generate_series(1, 1200)`,
+		`INSERT INTO kypost_ingress.org_block_audit (org, account, operation_id, action, block_id, at) SELECT 'orgA', 'userA', i::text, 'add', 'b', 1 FROM generate_series(1, 1200) AS i`,
+		`INSERT INTO kypost_ingress.forward_audit (owner, destination, action, revision, changed) SELECT 'userA', 'x@example.test', 'confirm', 1, 1 FROM generate_series(1, 1200)`,
+	} {
+		if _, err := e.super.Exec(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	for _, sweep := range []string{
+		`kypost_user_state.sys_expire_decisions(9223372036854775807, %s)`, `kypost_state.sys_expire_backup_audit(%s)`,
+		`kypost_ingress.sys_expire_org_block_audit(%s)`, `kypost_ingress.sys_expire_forward_audit(%s)`,
+	} {
+		for _, step := range []struct {
+			limit string
+			want  int
+		}{{"-1", 0}, {"NULL", 0}, {"2147483647", 1000}, {"2147483647", 200}, {"2147483647", 0}} {
+			if n := count(t, c, `SELECT `+fmt.Sprintf(sweep, step.limit)); n != step.want {
+				t.Errorf(sweep+" deleted %d rows, want %d", step.limit, n, step.want)
+			}
+		}
 	}
 }
 

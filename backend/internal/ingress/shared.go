@@ -23,12 +23,16 @@ func PruneForwardJobsShared(ctx context.Context) (int64, error) {
 	return pruneShared(ctx, `SELECT kypost_ingress.sys_prune_forward_jobs()`)
 }
 
-// ExpireAuditsShared deletes what is over its time in the shared layout's two
-// ingress audits (kypost_ingress.sys_expire_audits): 24 hours for the sender
-// blocks of an organization, 30 days for forwarding.
-func ExpireAuditsShared(ctx context.Context) error {
-	_, err := dbbackend.SweepBatches(ctx, 1000, `SELECT kypost_ingress.sys_expire_audits($1)`)
-	return err
+// ExpireOrgBlockAuditShared deletes what is over 24 hours old in the shared layout's audit of
+// the organizations' sender blocks (kypost_ingress.sys_expire_org_block_audit), as dbbackend.Sweep.
+func ExpireOrgBlockAuditShared(ctx context.Context) (int64, bool, error) {
+	return dbbackend.Sweep(ctx, `SELECT kypost_ingress.sys_expire_org_block_audit($1)`)
+}
+
+// ExpireForwardAuditShared is the same for the forwarding audit, after 30 days
+// (kypost_ingress.sys_expire_forward_audit).
+func ExpireForwardAuditShared(ctx context.Context) (int64, bool, error) {
+	return dbbackend.Sweep(ctx, `SELECT kypost_ingress.sys_expire_forward_audit($1)`)
 }
 
 func pruneShared(ctx context.Context, q string) (n int64, err error) {

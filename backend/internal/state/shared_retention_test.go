@@ -40,7 +40,7 @@ func TestSharedBackupAuditExpires(t *testing.T) {
 
 	done := make(chan error, 2)
 	for range 2 {
-		go func() { _, err := state.ExpireSharedBackupAudit(ctx); done <- err }()
+		go func() { _, _, err := state.ExpireSharedBackupAudit(ctx); done <- err }()
 	}
 	must(t, <-done)
 	must(t, <-done)
@@ -74,7 +74,7 @@ func TestSharedFailureStaysReportedAfterItsDecision(t *testing.T) {
 	old := time.Now().Add(-25 * time.Hour).UTC().Format(time.RFC3339)
 	must(t, a.AddDecision(state.Decision{MessageID: "m1", Status: "failed", AtUTC: old}))
 	reported(a, "m1", true)
-	if n, err := state.ExpireSharedDecisions(ctx, time.Now()); err != nil || n != 1 {
+	if n, _, err := state.ExpireSharedDecisions(ctx, time.Now()); err != nil || n != 1 {
 		t.Fatalf("expired %d decisions, %v; want 1", n, err)
 	}
 	_, err := a.RecordDeferral("m1")

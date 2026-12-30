@@ -982,7 +982,7 @@ BEGIN
 END
 $fn$;
 
--- #12 deletes at most p_limit decisions older than 24 hours, tenant-wide:
+-- #12 deletes at most p_limit (and never over 1,000) decisions older than 24 hours, tenant-wide:
 -- first rows whose own at_unix is past the cutoff (in practice the one
 -- weekly partition straddling it, #11 having dropped the older ones, plus
 -- any dated rows in decisions_default), then decisions_default rows inserted
@@ -996,6 +996,7 @@ AS $fn$
 DECLARE
     v_cutoff BIGINT := LEAST(p_now,
         pg_catalog.floor(pg_catalog.date_part('epoch', pg_catalog.statement_timestamp()))::BIGINT) - 86400;
+    v_limit INTEGER := LEAST(GREATEST(p_limit, 0), 1000);
     v_n BIGINT;
     v_m BIGINT;
 BEGIN
@@ -1003,13 +1004,13 @@ BEGIN
     WHERE (d.org_id, d.scope_id, d.at_unix, d.id) IN (
         SELECT x.org_id, x.scope_id, x.at_unix, x.id FROM kypost_user_state.decisions AS x
         WHERE x.at_unix > 0 AND x.at_unix < v_cutoff
-        LIMIT GREATEST(p_limit, 0));
+        LIMIT v_limit);
     GET DIAGNOSTICS v_n = ROW_COUNT;
     DELETE FROM kypost_user_state.decisions_default AS d
     WHERE (d.org_id, d.scope_id, d.at_unix, d.id) IN (
         SELECT x.org_id, x.scope_id, x.at_unix, x.id FROM kypost_user_state.decisions_default AS x
         WHERE x.inserted_at < v_cutoff
-        LIMIT GREATEST(p_limit - v_n, 0));
+        LIMIT v_limit - v_n);
     GET DIAGNOSTICS v_m = ROW_COUNT;
     RETURN v_n + v_m;
 END

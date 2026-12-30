@@ -26,11 +26,12 @@ func TestIngressAuditsExpireShared(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	done := make(chan error, 2)
+	done := make(chan error, 4)
 	for range 2 { // two servers at once
-		go func() { done <- ingress.ExpireAuditsShared(ctx) }()
+		go func() { _, _, err := ingress.ExpireOrgBlockAuditShared(ctx); done <- err }()
+		go func() { _, _, err := ingress.ExpireForwardAuditShared(ctx); done <- err }()
 	}
-	for range 2 {
+	for range 4 {
 		if err := <-done; err != nil {
 			t.Fatal(err)
 		}
