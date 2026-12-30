@@ -282,7 +282,7 @@ func TestReleasedLockIsFreeAtOnce(t *testing.T) {
 	a.unlocked = func() {
 		var n int
 		if err := b.db.QueryRowContext(ctx, `SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND objsubid=2
- AND classid=3 AND objid=hashtext(current_schema() || ':' || 'backup-run')::oid`).Scan(&n); err != nil || n != 0 {
+ AND classid IN (3, 4) AND objid=hashtext(current_schema() || ':' || 'backup-run')::oid`).Scan(&n); err != nil || n != 0 {
 			t.Errorf("lock connection discarded with the lock still held: %d %v", n, err)
 		}
 		discards++
@@ -295,8 +295,12 @@ func TestReleasedLockIsFreeAtOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	release()
-	if discards != 2 {
-		t.Fatalf("%d lock connections discarded, want 2", discards)
+	if release, err = a.RegisterInstance(ctx, Instance{ID: "backup-run"}); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if discards != 3 {
+		t.Fatalf("%d lock connections unlocked and discarded, want 3", discards)
 	}
 }
 
@@ -394,6 +398,61 @@ func TestInstancesAreLiveWhileRegistered(t *testing.T) {
 	}
 	if live, _ := b.LiveInstances(ctx); len(live) != 0 {
 		t.Fatalf("live after release = %+v", live)
+	}
+}
+
+// The context a replica starts with ends at the stop signal, and it still answers requests and
+// finishes its work after that: it is live until its release.
+func TestStoppingInstanceIsLiveUntilItsRelease(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	a, b := twoReplicas(t)
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	release, err := a.RegisterInstance(ctx, Instance{ID: "i-stops", BootID: "boot", VolumeID: "vol", Role: "api", Started: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop()
+	for end := time.Now().Add(300 * time.Millisecond); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		if ok, err := b.InstanceLive(context.Background(), "i-stops"); err != nil || !ok {
+			t.Fatalf("a stopping instance reads as live=%v, %v before its release", ok, err)
+		}
+	}
+	release()
+	if ok, err := b.InstanceLive(context.Background(), "i-stops"); err != nil || ok {
+		t.Fatalf("live=%v, %v after the release", ok, err)
+	}
+}
+
+// A release while the ping that watches the lock is on its way lets it be answered, as
+// WithLock's does: cancelling it would close the connection before the unlock.
+func TestInstanceReleasedDuringAPingIsGoneAtOnce(t *testing.T) {
+	dbbackend.RequirePostgres(t)
+	shortProbe(t, 10*time.Second)
+	old := instanceRelock
+	instanceRelock = 10 * time.Millisecond
+	t.Cleanup(func() { instanceRelock = old })
+	dir := t.TempDir()
+	b, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	a, relay := relayedStore(t, dir)
+	release, err := a.RegisterInstance(context.Background(), Instance{ID: "i-pings", BootID: "boot", VolumeID: "vol", Role: "api", Started: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlocked := false
+	a.unlocked = func() {
+		ok, err := b.InstanceLive(context.Background(), "i-pings")
+		unlocked = err == nil && !ok
+	}
+	<-relay.Freeze() // a ping is on its way and stays unanswered
+	time.AfterFunc(200*time.Millisecond, relay.Thaw)
+	release()
+	if !unlocked {
+		t.Fatal("the lock's connection was closed with the lock still held")
 	}
 }
 

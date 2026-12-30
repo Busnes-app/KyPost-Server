@@ -88,7 +88,7 @@ targets in a migrated install. Org, region and receiving-tier rules stay multi-o
 | Maddy receiver | `replica/topology.go:33-34`, `:62-64` | `KYPOST_NATIVE_RECEIVER` on PostgreSQL | Unchanged. RX replaces it with MX hosts in multi mode. |
 | Shared settings fingerprint | `app/replica.go:46-47` (`replica.CheckConfig`) | A replica whose shared settings differ | Unchanged. It is already a database record, so it works across hosts. |
 | Proof-of-work key | `app/replica.go:50` (`api.CheckSharedPoWKey`, `api/pow_handlers.go:90`) | A `pow.key` that cannot be kept in `SECRET_DIR` | Covered by the key rule (MH5): provisioned and read-only. |
-| Instance liveness | `state/instances.go:35-36` (`RegisterInstance`, a session advisory lock), `:107-135` (`LiveInstances`) | Nothing alone. It feeds the boot-ID and volume checks. | Unchanged. It is a PostgreSQL lock, so it works across hosts. The `boot_id` and `volume_id` columns are still written (multi mode writes the record's volume ID), so `replica_instances` keeps one schema. |
+| Instance liveness | `state/instances.go:35-36` (`RegisterInstance`, a session advisory lock), `:107-135` (`LiveInstances`) | Nothing alone. It feeds the boot-ID and volume checks. | Unchanged. It is a PostgreSQL lock, so it works across hosts. It is held until the process's work has ended, not only until its stop signal. The `boot_id` and `volume_id` columns are still written (multi mode writes the record's volume ID), so `replica_instances` keeps one schema. |
 
 **The volume-free assertion** (MH7). At startup, before any listener or worker starts, a multi
 replica checks that every store it opens for writing resolves to PostgreSQL. It checks this against
