@@ -18,6 +18,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/cryptutil"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 	"github.com/Busnes-app/kypost-server/backend/internal/kycalendar"
 	"github.com/Busnes-app/kypost-server/backend/internal/logging"
 	"github.com/Busnes-app/kypost-server/backend/internal/replica"
@@ -157,12 +158,27 @@ func cleanCoordination(ctx context.Context, st *state.Store, report func(error))
 		if err := st.CleanExpiredCoordination(ctx); err != nil && ctx.Err() == nil {
 			report(err)
 		}
+		if err := expireSharedRecords(ctx); err != nil && ctx.Err() == nil {
+			report(err)
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 		}
 	}
+}
+
+// expireSharedRecords is the retention of the shared layout's records of who did what: sorting
+// decisions, the administrators' and the sender blocks' audit for 24 hours, forwarding's for 30
+// days. Each sweep runs even if another fails. A row outlives its time by one interval at most.
+func expireSharedRecords(ctx context.Context) error {
+	if shared, err := dbbackend.ServesShared(ctx); err != nil || !shared {
+		return err
+	}
+	_, decisions := state.ExpireSharedDecisions(ctx, time.Now())
+	_, audit := state.ExpireSharedBackupAudit(ctx)
+	return errors.Join(decisions, audit, ingress.ExpireAuditsShared(ctx))
 }
 
 // holdSQLiteInstance takes the shared server-instance lock beside the global state.db, so

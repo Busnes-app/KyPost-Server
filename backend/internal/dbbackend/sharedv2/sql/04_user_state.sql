@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS kypost_user_state.scope_meta (
 
 -- Weekly RANGE(at_unix) partitions are created and dropped by
 -- sys_rotate_decision_partitions (07_sysfn.sql #11); a row no week covers
--- lands in decisions_default, whose inserted_at index bounds the 30-day
+-- lands in decisions_default, whose inserted_at index bounds the 24-hour
 -- sweep of late or malformed timestamps (#12).
 CREATE TABLE IF NOT EXISTS kypost_user_state.decisions (
     org_id      TEXT   NOT NULL,
@@ -193,6 +193,11 @@ CREATE TABLE IF NOT EXISTS kypost_user_state.deferrals (
     PRIMARY KEY (org_id, scope_id, message_id),
     FOREIGN KEY (org_id, scope_id) REFERENCES kypost_user_state.scopes (org_id, scope_id) ON DELETE RESTRICT
 );
+-- Whether the failure was reported to the user: the decision that says so goes after 24 hours
+-- (07_sysfn.sql #12), while the message may be tried again for longer. Rows from before the
+-- column were reported when they were made.
+ALTER TABLE kypost_user_state.deferrals ADD COLUMN IF NOT EXISTS reported BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE kypost_user_state.deferrals ALTER COLUMN reported SET DEFAULT FALSE;
 CREATE INDEX IF NOT EXISTS deferrals_first_at ON kypost_user_state.deferrals (org_id, scope_id, first_at);
 CREATE TABLE IF NOT EXISTS kypost_user_state.sorter_predictions (
     org_id     TEXT   NOT NULL,

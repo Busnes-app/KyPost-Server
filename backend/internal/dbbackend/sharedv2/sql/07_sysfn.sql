@@ -922,11 +922,11 @@ BEGIN
 END
 $fn$;
 
--- #11 and #12 (PR 3): the two-stage 30-day decisions retention of spec §2.3,
+-- #11 and #12 (PR 3): the two-stage 24-hour decisions retention (spec §2.3),
 -- one tenant-wide sweep per cell. Weekly partitions are named
 -- decisions_w<N> and hold at_unix in [N * 604800, (N + 1) * 604800).
 --
--- #11 drops every weekly partition wholly older than 30 days and creates the
+-- #11 drops every weekly partition wholly older than 24 hours and creates the
 -- weeks from the one holding the cutoff to four ahead. It is the one function
 -- owned by kypost_owner, since only the table's owner may run partition DDL;
 -- it reads no tenant row (the default-partition check is EXISTS only). A week
@@ -944,7 +944,7 @@ AS $fn$
 DECLARE
     c_week  CONSTANT BIGINT := 604800;
     v_now   BIGINT := pg_catalog.floor(pg_catalog.date_part('epoch', pg_catalog.statement_timestamp()))::BIGINT;
-    v_first BIGINT := (v_now - 2592000) / c_week;
+    v_first BIGINT := (v_now - 86400) / c_week;
     v_w     BIGINT;
     v_name  TEXT;
     r       record;
@@ -982,12 +982,12 @@ BEGIN
 END
 $fn$;
 
--- #12 deletes at most p_limit decisions older than 30 days, tenant-wide:
+-- #12 deletes at most p_limit decisions older than 24 hours, tenant-wide:
 -- first rows whose own at_unix is past the cutoff (in practice the one
 -- weekly partition straddling it, #11 having dropped the older ones, plus
--- any dated rows in decisions_default), then decisions_default rows with no
--- usable timestamp (at_unix <= 0) inserted before it. p_now only moves the
--- cutoff earlier: a caller cannot expire a row before its 30 days.
+-- any dated rows in decisions_default), then decisions_default rows inserted
+-- before it whose own time is missing or ahead of the clock. p_now only moves
+-- the cutoff earlier: a caller cannot expire a row before its 24 hours.
 CREATE OR REPLACE FUNCTION kypost_user_state.sys_expire_decisions(p_now BIGINT, p_limit INTEGER)
 RETURNS BIGINT
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
@@ -995,7 +995,7 @@ SET search_path = pg_catalog
 AS $fn$
 DECLARE
     v_cutoff BIGINT := LEAST(p_now,
-        pg_catalog.floor(pg_catalog.date_part('epoch', pg_catalog.statement_timestamp()))::BIGINT) - 2592000;
+        pg_catalog.floor(pg_catalog.date_part('epoch', pg_catalog.statement_timestamp()))::BIGINT) - 86400;
     v_n BIGINT;
     v_m BIGINT;
 BEGIN
@@ -1008,7 +1008,7 @@ BEGIN
     DELETE FROM kypost_user_state.decisions_default AS d
     WHERE (d.org_id, d.scope_id, d.at_unix, d.id) IN (
         SELECT x.org_id, x.scope_id, x.at_unix, x.id FROM kypost_user_state.decisions_default AS x
-        WHERE x.at_unix <= 0 AND x.inserted_at < v_cutoff
+        WHERE x.inserted_at < v_cutoff
         LIMIT GREATEST(p_limit - v_n, 0));
     GET DIAGNOSTICS v_m = ROW_COUNT;
     RETURN v_n + v_m;

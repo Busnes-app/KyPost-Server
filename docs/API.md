@@ -151,7 +151,7 @@ Config and data:
 - `GET|PUT /api/config` (GET omits `redaction.patterns` for non-admins; PUT is admin only)
 - `GET /api/labels`
 - `GET|PUT /api/labels/preferences` (the caller's own label list, auto-apply preference and optional label descriptions for the embedding sorter. `PUT` replaces the whole block.)
-- `GET /api/decisions` (the caller's own decisions)
+- `GET /api/decisions` (the caller's own decisions; the shared-table layout keeps them for 24 hours, other installs for 30 days)
 - `GET|PUT /api/tuning` (the caller's own tuning prompt)
 - `GET /api/mail-defaults` (any user) / `PUT /api/mail-defaults` (admin): instance-wide host and port defaults, no credentials (404 in multi-tenant mode)
 

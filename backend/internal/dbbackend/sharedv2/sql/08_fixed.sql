@@ -725,6 +725,57 @@ BEGIN
 END
 $fn$;
 
+-- #25 and #26: the retention of records of who did what, across tenants, at most
+-- p_limit rows of each table a call. The cutoffs are fixed and the clock is the
+-- database's, so no caller can expire a row early.
+--
+-- #25: the administrators' audit (kypost_state.backup_audit), 24 hours. "at" is
+-- UTC RFC 3339 text of one length, so it compares as text; anything else in it
+-- has no usable age and goes.
+CREATE OR REPLACE FUNCTION kypost_state.sys_expire_backup_audit(p_limit INTEGER)
+RETURNS BIGINT
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+DECLARE
+    v_cutoff TEXT := pg_catalog.to_char((pg_catalog.statement_timestamp() - INTERVAL '24 hours') AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"');
+    v_n BIGINT;
+BEGIN
+    DELETE FROM kypost_state.backup_audit AS a WHERE a.id IN (
+        SELECT x.id FROM kypost_state.backup_audit AS x
+        WHERE x.at COLLATE "C" < v_cutoff COLLATE "C"
+           OR x.at !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+        ORDER BY x.id LIMIT GREATEST(p_limit, 0));
+    GET DIAGNOSTICS v_n = ROW_COUNT;
+    RETURN v_n;
+END
+$fn$;
+
+-- #26: the organizations' sender-block audit, 24 hours, and the forwarding
+-- audit, 30 days. It returns the larger of the two counts: below p_limit,
+-- both are done.
+CREATE OR REPLACE FUNCTION kypost_ingress.sys_expire_audits(p_limit INTEGER)
+RETURNS BIGINT
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+DECLARE
+    v_now BIGINT := pg_catalog.floor(pg_catalog.date_part('epoch', pg_catalog.statement_timestamp()))::BIGINT;
+    v_blocks BIGINT;
+    v_forwards BIGINT;
+BEGIN
+    DELETE FROM kypost_ingress.org_block_audit AS a WHERE a.ctid = ANY (ARRAY(
+        SELECT x.ctid FROM kypost_ingress.org_block_audit AS x WHERE x.at < v_now - 86400
+        LIMIT GREATEST(p_limit, 0)));
+    GET DIAGNOSTICS v_blocks = ROW_COUNT;
+    DELETE FROM kypost_ingress.forward_audit AS a WHERE a.ctid = ANY (ARRAY(
+        SELECT x.ctid FROM kypost_ingress.forward_audit AS x WHERE x.changed < v_now - 2592000
+        LIMIT GREATEST(p_limit, 0)));
+    GET DIAGNOSTICS v_forwards = ROW_COUNT;
+    RETURN GREATEST(v_blocks, v_forwards);
+END
+$fn$;
+
 -- #17 and #18 (PR 3c): the dispatch resolvers. Local delivery and
 -- out-of-office hold only an address, and relay feedback only the relay's
 -- message ID; each returns the opaque (org, owner) to sign a capability for,
