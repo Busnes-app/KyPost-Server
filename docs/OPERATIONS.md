@@ -189,6 +189,11 @@ While the older release runs, records that 21 deleted stay gone, and two things 
 - a message that has been retried for more than 24 hours can be reported as failed a second time;
 - the erasure of a person or an organization stops after their access has ended, and finishes once 21 runs again.
 
+##### Going back from release 22
+
+Release 22 changes no table and no right, only the list of code that uses them. A database provisioned with 21 and then 22 goes
+back to 21: stop every KyPost process and start the image of 21. Past 21, the section above applies.
+
 ##### Going back past the masked address table
 
 The release that adds `kypost_user_state.masked_addresses` moves each account's masked addresses out of its settings
