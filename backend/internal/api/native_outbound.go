@@ -85,7 +85,6 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 		return
 	}
 	hasSent := len(sent) > 0
-	deliveries, sent = nil, nil // Send stores the message, and what follows reads it from there
 	ctx, done := mailbox.Sending(r.Context())
 	defer done()
 	r = r.WithContext(ctx)
@@ -224,7 +223,7 @@ func writeTooLarge(w http.ResponseWriter, err error) bool {
 	if refused := (*sso.TooLargeError)(nil); errors.As(err, &refused) {
 		message = refused.Error()
 	}
-	writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": message, "ok": false})
+	http.Error(w, message, http.StatusRequestEntityTooLarge) // plain: some clients show the body as it is
 	return true
 }
 

@@ -222,7 +222,7 @@ func TestRecoverWithoutMemoryWaits(t *testing.T) {
 		Deliveries: []mailbox.OutboundDelivery{{Recipients: []string{"bob@example.test"}, Raw: raw}}})
 	free := sync.OnceFunc(mailbox.SendBusyForTest())
 	defer free()
-	attempts := func(fx crashFixture) (n, due int) {
+	attempts := func(fx crashFixture) (n int, due bool) {
 		t.Helper()
 		if err := fx.db.QueryRow("SELECT attempts, next_attempt<=? FROM outbox_deliveries WHERE job=?", time.Now().Unix()+60, fx.id).Scan(&n, &due); err != nil {
 			t.Fatal(err)
@@ -234,7 +234,7 @@ func TestRecoverWithoutMemoryWaits(t *testing.T) {
 			if err := fx.sender.Recover(t.Context(), fx.alice.ID, fx.id); !errors.Is(err, imapadapter.ErrOpenBusy) {
 				t.Fatalf("%s: %v", name, err)
 			}
-			until(t, name+" given back", func() bool { n, due := attempts(fx); return n == 0 && due == 1 })
+			until(t, name+" given back", func() bool { n, due := attempts(fx); return n == 0 && due })
 			fx.want(name, "queued", 0)
 			fx.lapse()
 		}

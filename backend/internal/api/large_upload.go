@@ -27,7 +27,7 @@ func writeSendBusy(w http.ResponseWriter, err error) bool {
 		return false
 	}
 	w.Header().Set("Retry-After", openRetryAfter)
-	writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": sendBusyText})
+	http.Error(w, sendBusyText, http.StatusServiceUnavailable) // plain: some clients show the body as it is
 	return true
 }
 

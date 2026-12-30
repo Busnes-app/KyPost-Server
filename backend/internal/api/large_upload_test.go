@@ -2,7 +2,6 @@ package api
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -98,11 +97,7 @@ func TestLargeMailWaitsForMemoryOnceItIsThere(t *testing.T) {
 		t.Errorf("a small message: %d", w.Code)
 	}
 	w := serve(mailbox.SmallMessage + 1)
-	var answer struct {
-		OK    *bool
-		Error string
-	}
-	if err := json.Unmarshal(w.Body.Bytes(), &answer); err != nil || w.Code != 503 || w.Header().Get("Retry-After") == "" || answer.OK == nil || *answer.OK || answer.Error != sendBusyText || served != 1 {
+	if w.Code != 503 || w.Header().Get("Retry-After") == "" || strings.TrimSpace(w.Body.String()) != sendBusyText || served != 1 {
 		t.Errorf("without memory: %d %s", w.Code, w.Body)
 	}
 	restore()
