@@ -1420,8 +1420,8 @@ func (s *Server) Run() error {
 
 // Shutdown gracefully stops the HTTP server: it stops accepting new connections
 // immediately and drains ordinary requests up to ctx's deadline, then waits
-// for the canceled imports (importStopWait) and, separately, for detached backups (including
-// audit) for at most depositBudget.
+// for detached backups (including audit) for at most depositBudget and, beside
+// that, for the canceled imports for at most importStopWait.
 // Safe to call even if Prepare was never invoked (a no-op) or before Serve's
 // goroutine has started — the eventual Serve call observes the server is
 // already shutting down and returns promptly instead of blocking on Accept.
@@ -1433,11 +1433,17 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	httpErr := s.httpServer.Shutdown(ctx)
 	s.cancelImports()
 	s.stopNameChecks()
-	importCtx, stopped := context.WithTimeout(context.Background(), importStopWait)
-	if !s.waitForImports(importCtx) {
-		s.logger.Warn("mail import still running at shutdown")
-	}
-	stopped()
+	// Beside the two waits below, not before them: together they must stay within the api's
+	// stopwaitsecs (supervisord.conf).
+	var imports sync.WaitGroup
+	imports.Go(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), importStopWait)
+		defer cancel()
+		if !s.waitForImports(ctx) {
+			s.logger.Warn("mail import still running at shutdown")
+		}
+	})
+	defer imports.Wait()
 	provisionCtx, stopped := context.WithTimeout(context.Background(), provisionStopWait)
 	s.stopProvisioning(provisionCtx)
 	stopped()
