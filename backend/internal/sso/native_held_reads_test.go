@@ -100,7 +100,7 @@ func TestReadsBesideTheDomainFenceComeFirst(t *testing.T) {
 			}
 			stack := debug.Stack()
 			if bytes.Contains(stack, []byte("dbbackend.payOwed")) {
-				return // an earlier test's claim, given back in the background
+				return // an earlier test's claim, given back in the background: it holds no fence
 			}
 			beside.Add(1)
 			if !first {
