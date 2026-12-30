@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
@@ -47,6 +48,23 @@ func TestSharedMaskedAddressesMove(t *testing.T) {
 	pausedOne.State, resumed.State = "paused", "active"
 	must(t, a.MoveMaskedAddresses(ctx, []config.MaskedAddress{pausedOne, two, resumed, five}))
 	wantMasked(t, a, pausedOne, two, three, four, five)
+
+	// Paused as it was moved and resumed by the older release: active. Paused here since: paused,
+	// unless the older release deleted it. The merge can be repeated.
+	d := openScope(t, e, "orgA", "userD")
+	list := []config.MaskedAddress{masked("p@example.test", "paused", 1), masked("q@example.test", "active", 2), masked("r@example.test", "active", 3)}
+	must(t, d.MoveMaskedAddresses(ctx, list))
+	since := slices.Clone(list)
+	since[1].State, since[2].State = "paused", "paused"
+	must(t, d.SaveMaskedAddresses(ctx, list, since))
+	older := slices.Clone(list)
+	older[0].State, older[2].State = "active", "deleted"
+	merged := slices.Clone(older)
+	merged[1].State = "paused"
+	for range 2 {
+		must(t, d.MoveMaskedAddresses(ctx, older))
+		wantMasked(t, d, merged...)
+	}
 
 	// Another member and another organisation have none of it, and none is an answer too.
 	for _, s := range []*state.Store{b, c} {

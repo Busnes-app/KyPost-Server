@@ -26,7 +26,7 @@ func TestAdmitMaskedCreation(t *testing.T) {
 	t.Cleanup(func() { _ = db.Close() })
 	ctx, now := t.Context(), time.Now()
 	const orgA, orgB, orgC = "00000000-0000-4000-8000-00000000000a", "00000000-0000-4000-8000-00000000000b", "00000000-0000-4000-8000-00000000000c"
-	g := &Gate{DB: db, StaffOrg: "staff"}
+	g := &Gate{DB: db, StaffOrg: "staff", Now: func() time.Time { return now }}
 	fine := func(Quotas) error { return nil }
 	for org, quotas := range map[string]string{orgA: `{"maskedPerOrg":5}`, orgB: `{"maskedPerOrg":1,"maskedPerUser":7}`, orgC: `{"maskedPerOrg":0}`} {
 		if err := ApplyOrg(ctx, db, suitedir.Org{ID: org, Status: suitedir.OrgActive, Revision: 1, Enabled: true, HomeRegion: "test-1", Quotas: json.RawMessage(quotas)}, now); err != nil {
@@ -38,7 +38,7 @@ func TestAdmitMaskedCreation(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 16 {
 		wg.Go(func() {
-			err := g.AdmitMaskedCreation(ctx, orgA, now, fine)
+			err := g.AdmitMaskedCreation(ctx, orgA, fine)
 			mu.Lock()
 			defer mu.Unlock()
 			switch {
@@ -57,7 +57,7 @@ func TestAdmitMaskedCreation(t *testing.T) {
 	}
 	// The member's own check sees the org's quotas, and its refusal spends nothing.
 	refused := errors.New("member's limit")
-	if err := g.AdmitMaskedCreation(ctx, orgB, now, func(q Quotas) error {
+	if err := g.AdmitMaskedCreation(ctx, orgB, func(q Quotas) error {
 		if q.MaskedPerUser == nil || *q.MaskedPerUser != 7 {
 			t.Errorf("quotas %+v", q)
 		}
@@ -65,16 +65,20 @@ func TestAdmitMaskedCreation(t *testing.T) {
 	}); !errors.Is(err, refused) {
 		t.Fatal("member's refusal:", err)
 	}
-	if err := g.AdmitMaskedCreation(ctx, orgB, now, fine); err != nil {
+	if err := g.AdmitMaskedCreation(ctx, orgB, fine); err != nil {
 		t.Fatal("org B spent by org A:", err)
 	}
-	if err := g.AdmitMaskedCreation(ctx, orgB, now, fine); !errors.Is(err, ErrMaskedOrgQuota) {
+	if err := g.AdmitMaskedCreation(ctx, orgB, fine); !errors.Is(err, ErrMaskedOrgQuota) {
 		t.Fatal("org B past its cap:", err)
 	}
-	if err := g.AdmitMaskedCreation(ctx, orgC, now, fine); !errors.Is(err, ErrMaskedOrgQuota) {
+	if err := g.AdmitMaskedCreation(ctx, orgC, fine); !errors.Is(err, ErrMaskedOrgQuota) {
 		t.Fatal("a cap of 0 admitted:", err)
 	}
-	if err := g.AdmitMaskedCreation(ctx, orgA, now.Add(24*time.Hour+time.Second), fine); err != nil {
+	later := now.Add(24*time.Hour + time.Second)
+	if err := ApplyOrg(ctx, db, suitedir.Org{ID: orgA, Status: suitedir.OrgActive, Revision: 2, Enabled: true, HomeRegion: "test-1", Quotas: json.RawMessage(`{"maskedPerOrg":5}`)}, later); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&Gate{DB: db, StaffOrg: "staff", Now: func() time.Time { return later }}).AdmitMaskedCreation(ctx, orgA, fine); err != nil {
 		t.Fatal("a day-old creation still counts:", err)
 	}
 
@@ -83,11 +87,11 @@ func TestAdmitMaskedCreation(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, org := range []string{orgB, "missing", ""} {
-		if err := g.AdmitMaskedCreation(ctx, org, now, fine); !errors.Is(err, ErrNotServed) {
+		if err := g.AdmitMaskedCreation(ctx, org, fine); !errors.Is(err, ErrNotServed) {
 			t.Errorf("org %q: %v, want ErrNotServed", org, err)
 		}
 	}
-	if err := g.AdmitMaskedCreation(ctx, "staff", now, fine); err != nil {
+	if err := g.AdmitMaskedCreation(ctx, "staff", fine); err != nil {
 		t.Error("staff org:", err)
 	}
 	var n int
@@ -122,7 +126,8 @@ func TestAdmitMaskedCreationPlatform(t *testing.T) {
 	g, orgs := maskedGate(t, 7)
 	ctx, now := t.Context(), time.Now()
 	admit := func(org string, at time.Time) error {
-		return g.AdmitMaskedCreation(ctx, org, at, func(Quotas) error { return nil })
+		g := &Gate{DB: g.DB, StaffOrg: g.StaffOrg, Now: func() time.Time { return at }}
+		return g.AdmitMaskedCreation(ctx, org, func(Quotas) error { return nil })
 	}
 	for i, want := range []error{nil, nil, ErrMaskedOrgHour} {
 		if err := admit(orgs[0], now); !errors.Is(err, want) {
@@ -177,7 +182,7 @@ func TestAdmitMaskedCreationPlatform(t *testing.T) {
 }
 
 func TestMaskedOrgShare(t *testing.T) {
-	for platform, want := range map[int64]int64{1: 1, 4: 1, 5: 1, 10: 2, 500: 100, 5000: 1000} {
+	for platform, want := range map[int64]int64{int64(config.MaskedCreationsPerHour.Min): 1, 9: 1, 10: 2, 500: 100, 5000: 1000} {
 		if got := maskedOrgShare(platform); got != want {
 			t.Errorf("share of %d: %d, want %d", platform, got, want)
 		}
@@ -190,9 +195,8 @@ func TestMaskedRefusalsDontWaitForThePlatform(t *testing.T) {
 	dbbackend.RequirePostgres(t)
 	t.Setenv(config.MaskedCreationsPerHour.Key, "5")
 	g, orgs := maskedGate(t, 2)
-	now := time.Now()
 	fine := func(Quotas) error { return nil }
-	if err := g.AdmitMaskedCreation(t.Context(), orgs[0], now, fine); err != nil {
+	if err := g.AdmitMaskedCreation(t.Context(), orgs[0], fine); err != nil {
 		t.Fatal(err)
 	}
 	tx, err := g.DB.BeginTx(pgdialect.ScopedWrite(t.Context(), pgdialect.MaskedOrg.Key("another org")), nil)
@@ -206,7 +210,7 @@ func TestMaskedRefusalsDontWaitForThePlatform(t *testing.T) {
 	within := func(d time.Duration, org string, member func(Quotas) error) error {
 		ctx, cancel := context.WithTimeout(t.Context(), d)
 		defer cancel()
-		return g.AdmitMaskedCreation(ctx, org, now, member)
+		return g.AdmitMaskedCreation(ctx, org, member)
 	}
 	if err := within(20*time.Second, orgs[0], fine); !errors.Is(err, ErrMaskedOrgHour) {
 		t.Fatal("an org at its share:", err)
@@ -218,10 +222,25 @@ func TestMaskedRefusalsDontWaitForThePlatform(t *testing.T) {
 	if err := within(time.Second, orgs[1], fine); err == nil {
 		t.Fatal("admitted while another request held the platform's lock")
 	}
+	// One that waits is recorded, and counted, at the time it got the lock.
+	waited := make(chan error, 1)
+	go func() { waited <- within(20*time.Second, orgs[1], fine) }()
+	select {
+	case err := <-waited:
+		t.Fatal("didn't wait for the platform's lock:", err)
+	case <-time.After(2100 * time.Millisecond):
+	}
+	var freed, at int64
+	if err := g.DB.QueryRow(`SELECT floor(extract(epoch FROM clock_timestamp()))::bigint`).Scan(&freed); err != nil {
+		t.Fatal(err)
+	}
 	if err := tx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
-	if err := within(20*time.Second, orgs[1], fine); err != nil {
+	if err := <-waited; err != nil {
 		t.Fatal("after the lock was free:", err)
+	}
+	if err := g.DB.QueryRow(`SELECT at FROM masked_creations WHERE org_id = ?`, orgs[1]).Scan(&at); err != nil || at < freed {
+		t.Fatalf("recorded %d seconds before it was admitted, %v", freed-at, err)
 	}
 }

@@ -131,7 +131,7 @@ func TestMaskedCreationsPerHourSetting(t *testing.T) {
 	if n, err := v.Get(); err != nil || n != 500 {
 		t.Fatal(n, err)
 	}
-	for _, bad := range []string{"0", "-1", "1000001", "many"} {
+	for _, bad := range []string{"0", "4", "-1", "1000001", "many"} {
 		t.Setenv(v.Key, bad)
 		if err := CheckEnv(); err == nil || !strings.Contains(err.Error(), v.Key) {
 			t.Fatal(bad, err)

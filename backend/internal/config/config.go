@@ -108,7 +108,7 @@ var (
 	ExternalCellRecipientsPerDay = IntEnv{"KYPOST_EXTERNAL_CELL_RECIPIENTS_PER_DAY", 500, 1, 10_000_000}
 	// Operator-only: masked addresses all organisations together may make in any hour
 	// (tenancy.Gate.AdmitMaskedCreation), a fifth of it by one of them.
-	MaskedCreationsPerHour = IntEnv{"KYPOST_MASKED_CREATIONS_PER_HOUR", 500, 1, 1_000_000}
+	MaskedCreationsPerHour = IntEnv{"KYPOST_MASKED_CREATIONS_PER_HOUR", 500, 5, 1_000_000}
 )
 
 const HostedRecipientLimit = 100
@@ -752,30 +752,30 @@ func LoadUserSettings(path string) (UserSettings, error) {
 
 func LoadUserSettingsContext(ctx context.Context, path string) (UserSettings, error) {
 	s, err := readUserSettings(ctx, vol.OpenDocument(path))
-	if err != nil || !s.MaskedInTable {
+	if err != nil {
 		return s, err
 	}
 	if maskedTable == nil {
-		return UserSettings{}, errors.New("masked addresses are in a table this process can't read")
+		if s.MaskedInTable {
+			return UserSettings{}, errors.New("masked addresses are in a table this process can't read")
+		}
+		return s, nil
 	}
-	list, moved, err := maskedTable(ctx, filepath.Base(filepath.Dir(path)))
+	list, err := maskedTable(ctx, filepath.Base(filepath.Dir(path)), s.KeptMasked(), s.MaskedInTable)
 	if err != nil {
 		return UserSettings{}, fmt.Errorf("masked addresses: %w", err)
 	}
-	if !moved { // stopped between the document's mark and the rows: the document still counts
-		list = s.maskedKept
-	}
-	s.MaskedAddresses, s.maskedUnread = slices.Clone(list), false
+	s.MaskedAddresses, s.maskedUnread = list, false
 	return s, nil
 }
 
-// maskedTable reads a user's masked addresses from their table, without notes; moved is false
-// while the user's settings document still holds them. Package state sets it (this package
-// can't import it).
-var maskedTable func(ctx context.Context, userID string) (list []MaskedAddress, moved bool, err error)
+// maskedTable returns the masked addresses that count for a user whose settings document has
+// the list kept, and says (named) or doesn't say that the table holds them. Those from the
+// table come without notes. Package state sets it (this package can't import it).
+var maskedTable func(ctx context.Context, userID string, kept []MaskedAddress, named bool) ([]MaskedAddress, error)
 
 // SetMaskedTable installs the reader of the masked address table. Only for package state's init.
-func SetMaskedTable(read func(ctx context.Context, userID string) ([]MaskedAddress, bool, error)) {
+func SetMaskedTable(read func(ctx context.Context, userID string, kept []MaskedAddress, named bool) ([]MaskedAddress, error)) {
 	maskedTable = read
 }
 

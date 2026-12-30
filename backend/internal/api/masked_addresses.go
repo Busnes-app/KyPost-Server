@@ -221,7 +221,9 @@ func (s *Server) maskedGate(w http.ResponseWriter, r *http.Request) (userID, mai
 // On the shared_v2 layout st's masked addresses come from their table and save writes only
 // them, back into it. An account's own list moves there on the first call that finds one or
 // saves: first the settings say so, then the rows and their mark follow in one transaction,
-// so at any stop between the two exactly one of them counts.
+// so at any stop between the two exactly one of them counts. Where the mark is there already
+// (an older release rewrote the settings), the rows are merged first: once the settings say so,
+// their own list is no longer read.
 func (s *Server) withMaskedSettings(ctx context.Context, userID string, fn func(ctx context.Context, st *config.UserSettings, save func() error) error) error {
 	s.maskedIdle.Delete(userID)
 	path := s.userSettingsPath(userID)
@@ -244,18 +246,26 @@ func (s *Server) withMaskedSettings(ctx context.Context, userID string, fn func(
 	if !store.Shared() {
 		return fn(ctx, &st, func() error { return save(st) })
 	}
+	// Read even when the settings don't name the table: an older release may have rewritten them.
+	list, moved, err := store.MaskedAddresses(ctx)
+	if err != nil {
+		return err
+	}
 	move := func(ctx context.Context) error {
+		if moved {
+			if err := store.MoveMaskedAddresses(ctx, st.KeptMasked()); err != nil {
+				return err
+			}
+		}
 		if st.MarkMaskedInTable() {
 			if err := save(st); err != nil {
 				return err
 			}
 		}
+		if moved {
+			return nil
+		}
 		return store.MoveMaskedAddresses(ctx, st.KeptMasked())
-	}
-	// Read even when the settings don't name the table: an older release may have rewritten them.
-	list, moved, err := store.MaskedAddresses(ctx)
-	if err != nil {
-		return err
 	}
 	counts := st.MaskedInTable && moved // whether the table counts for this account
 	if !counts && (moved || len(st.KeptMasked()) > 0) {
@@ -456,6 +466,9 @@ func maskedNote(note string) (string, bool) {
 func (s *Server) answerMasked(w http.ResponseWriter, userID, action string, err error) bool {
 	result := "committed"
 	defer func() {
+		if result == "" {
+			return
+		}
 		s.logger.Info("masked address change", "actor", userID, "action", action, "target", userID, "result", result)
 	}()
 	if err == nil {
@@ -469,6 +482,7 @@ func (s *Server) answerMasked(w http.ResponseWriter, userID, action string, err 
 			scope = "platform"
 		}
 		s.logger.Warn("masked address hourly limit reached", "detail", scope)
+		result = "" // no line that names them
 	}
 	if writeNameRefusal(w, err) {
 		return true
@@ -570,7 +584,7 @@ func (s *Server) handleMaskedCreate(w http.ResponseWriter, r *http.Request) {
 		// The org's cap last, so a member's own refusal spends none of it. It also refuses an
 		// org switched off since maskedRelayCode.
 		if s.multiTenant() {
-			err := s.orgGate().AdmitMaskedCreation(r.Context(), ac.OrgID, now, func(q tenancy.Quotas) error { return member(maskedCapsOf(q)) })
+			err := s.orgGate().AdmitMaskedCreation(r.Context(), ac.OrgID, func(q tenancy.Quotas) error { return member(maskedCapsOf(q)) })
 			if err != nil {
 				return err
 			}

@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
@@ -35,7 +34,8 @@ var ErrMaskedPlatform = errors.New("too many new addresses are being made right 
 
 // maskedOrgShare is what one org may use of the platform's hourly limit, whatever its own
 // quotas say: a fifth, so no org alone can stop the others from making addresses.
-func maskedOrgShare(platform int64) int64 { return max(platform/5, 1) }
+// The setting is at least 5, so it is at least 1.
+func maskedOrgShare(platform int64) int64 { return platform / 5 }
 
 // AdmitMaskedCreation records one masked-address creation for org unless org isn't served now
 // (ServeErr), member refuses the org's quotas as they are now, the org already made its
@@ -44,9 +44,11 @@ func maskedOrgShare(platform int64) int64 { return max(platform/5, 1) }
 // are one transaction, under a per-org lock on PostgreSQL and SQLite's single writer: concurrent
 // creations by any members on any replica never pass a cap together, and an org switched off or
 // given a lower cap before the commit gets nothing. The platform's lock is taken last, so
-// requests the org's own limits refuse never wait for it. A refusal records nothing.
+// requests the org's own limits refuse never wait for it. "Now" is read under the lock whose
+// count it is for, from the database's clock on PostgreSQL: neither a wait for the lock nor a
+// replica's own clock moves a creation out of its hour. A refusal records nothing.
 // ponytail: a creation that then fails keeps its charge; the caps count attempts.
-func (g *Gate) AdmitMaskedCreation(ctx context.Context, org string, now time.Time, member func(Quotas) error) error {
+func (g *Gate) AdmitMaskedCreation(ctx context.Context, org string, member func(Quotas) error) error {
 	if g == nil || g.DB == nil || org == "" {
 		return ErrNotServed
 	}
@@ -55,7 +57,6 @@ func (g *Gate) AdmitMaskedCreation(ctx context.Context, org string, now time.Tim
 		return err
 	}
 	platform := int64(perHour)
-	day, hour := now.Add(-24*time.Hour).Unix(), now.Add(-time.Hour).Unix()
 	tx, err := g.DB.BeginTx(pgdialect.ScopedWrite(ctx, pgdialect.MaskedOrg.Key(org)), nil)
 	if err != nil {
 		return err
@@ -79,11 +80,15 @@ func (g *Gate) AdmitMaskedCreation(ctx context.Context, org string, now time.Tim
 	if err := member(o.Quotas); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM masked_creations WHERE org_id = ? AND at <= ?`, org, day); err != nil {
+	now, err := g.maskedNow(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM masked_creations WHERE org_id = ? AND at <= ?`, org, now-maskedDay); err != nil {
 		return err
 	}
 	var today, lastHour int64
-	if err := tx.QueryRowContext(ctx, `SELECT count(*), count(CASE WHEN at > ? THEN 1 END) FROM masked_creations WHERE org_id = ?`, hour, org).Scan(&today, &lastHour); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT count(*), count(CASE WHEN at > ? THEN 1 END) FROM masked_creations WHERE org_id = ?`, now-maskedHour, org).Scan(&today, &lastHour); err != nil {
 		return err
 	}
 	if limit := o.Quotas.MaskedOrgPerDay(); today >= limit {
@@ -96,18 +101,36 @@ func (g *Gate) AdmitMaskedCreation(ctx context.Context, org string, now time.Tim
 		if err := pgdialect.LockWriteKey(ctx, tx, pgdialect.MaskedPlatform.Key()); err != nil {
 			return err
 		}
+		if now, err = g.maskedNow(ctx, tx); err != nil {
+			return err
+		}
 	}
-	made, err := maskedCreationsSince(ctx, tx, hour)
+	made, err := maskedCreationsSince(ctx, tx, now-maskedHour)
 	if err != nil {
 		return err
 	}
 	if made >= platform {
 		return ErrMaskedPlatform
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO masked_creations(org_id, at) VALUES(?, ?)`, org, now.Unix()); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO masked_creations(org_id, at) VALUES(?, ?)`, org, now); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+const maskedHour, maskedDay = 60 * 60, 24 * 60 * 60 // seconds
+
+// maskedNow is the current time in unix seconds by the clock all replicas share.
+func (g *Gate) maskedNow(ctx context.Context, q rowQuerier) (now int64, err error) {
+	if g.Now != nil || !dbbackend.Postgres() {
+		return g.now().Unix(), nil
+	}
+	err = q.QueryRowContext(ctx, `SELECT floor(extract(epoch FROM clock_timestamp()))::bigint`).Scan(&now)
+	return now, err
+}
+
+type rowQuerier interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
 // MaskedUsage is how much of the platform's hourly limit all orgs together have used.
@@ -122,13 +145,15 @@ func (g *Gate) MaskedCreations(ctx context.Context) (MaskedUsage, error) {
 	if err != nil {
 		return MaskedUsage{}, err
 	}
-	n, err := maskedCreationsSince(ctx, g.DB, g.now().Add(-time.Hour).Unix())
+	now, err := g.maskedNow(ctx, g.DB)
+	if err != nil {
+		return MaskedUsage{}, err
+	}
+	n, err := maskedCreationsSince(ctx, g.DB, now-maskedHour)
 	return MaskedUsage{LastHour: n, PerHour: int64(perHour)}, err
 }
 
-func maskedCreationsSince(ctx context.Context, q interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}, since int64) (n int64, err error) {
+func maskedCreationsSince(ctx context.Context, q rowQuerier, since int64) (n int64, err error) {
 	err = q.QueryRowContext(ctx, `SELECT count(*) FROM masked_creations WHERE at > ?`, since).Scan(&n)
 	return n, err
 }

@@ -625,7 +625,11 @@ domain belongs to; the platform's own domain set above never holds one.
   exactly one of them in force. The old list stays in the settings, unread and
   unchanged, for [going back](OPERATIONS.md#going-back-past-the-masked-address-table).
   When an older release has rewritten the settings since, the next change or pass
-  merges its list into the table; a deleted address stays deleted. Notes are sealed under the
+  merges its list into the table, here the rows first and the settings last. What the
+  older release changed counts, but an address deleted in either stays deleted, and one
+  paused in the table since the move stays paused; mail follows the same rule before the
+  merge. A process looks once for the mark of an account whose settings don't name the
+  table, so an older release never runs beside this one. Notes are sealed under the
   organization's key, as in the settings. The rows go with the account; its
   addresses stay blocked by the ledger and `kypost_tenancy.address_tombstones`.
 - **Keys of masked addresses** (hosted, with user state in the shared layout). Each
