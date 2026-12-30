@@ -63,7 +63,11 @@ func OpenNativeContext(ctx context.Context, baseDir, source string) (*Store, err
 	if s, shared, err := openTenant(ctx, baseDir, false); err != nil {
 		return nil, fmt.Errorf("existing native state unavailable; restore acknowledged storage: %w", err)
 	} else if shared {
-		if err := s.bindMailSource(ctx, source); err != nil {
+		current, err := s.metaGetContext(ctx, metaMailSource)
+		if err == nil && current != source {
+			err = ErrMailSource
+		}
+		if err != nil {
 			_ = s.Close()
 			return nil, err
 		}
@@ -75,17 +79,13 @@ func OpenNativeContext(ctx context.Context, baseDir, source string) (*Store, err
 // BindMailSource admits only the source initialized at account creation/open.
 // Old and recreated unbound state defaults to IMAP, even when it is empty.
 func (s *Store) BindMailSource(source string) error {
-	return s.bindMailSource(context.Background(), source)
-}
-
-func (s *Store) bindMailSource(ctx context.Context, source string) error {
 	if !validMailSource(source) {
 		return ErrMailSource
 	}
 	var current string
 	if s.shared != nil {
 		var err error
-		if current, err = s.metaGetContext(ctx, metaMailSource); err != nil {
+		if current, err = s.metaGet(metaMailSource); err != nil {
 			return err
 		}
 	} else if err := s.db.QueryRow("SELECT value FROM meta WHERE key='mail_source'").Scan(&current); err != nil {

@@ -1,6 +1,7 @@
 package dbbackend
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -526,6 +528,20 @@ func WatchBorrowsForTest(t testing.TB, saw func(ctx context.Context, first bool)
 		saw(ctx, first)
 		return nil
 	}))
+}
+
+// EndsAtBorrowForTest is a context that is cancelled when the function frame names in a stack
+// trace asks for a connection, such as an upgrade that its caller doesn't wait for.
+func EndsAtBorrowForTest(t testing.TB, frame string) context.Context {
+	t.Helper()
+	ctx, end := context.WithCancel(t.Context())
+	t.Cleanup(end)
+	WatchBorrowsForTest(t, func(context.Context, bool) {
+		if bytes.Contains(debug.Stack(), []byte(frame)) {
+			end()
+		}
+	})
+	return ctx
 }
 
 // FillPoolForTest borrows every free connection of the shared pool but free, until the test ends.

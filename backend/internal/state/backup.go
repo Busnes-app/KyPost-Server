@@ -27,12 +27,8 @@ const MaskedDomainsSetting = "masked_address_domains"
 
 // Setting reads one install-wide key from meta.
 func (s *Store) Setting(key string) (string, error) {
-	return s.setting(context.Background(), key)
-}
-
-func (s *Store) setting(ctx context.Context, key string) (string, error) {
 	var v string
-	err := s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, key).Scan(&v)
+	err := s.db.QueryRow(`SELECT value FROM meta WHERE key = ?`, key).Scan(&v)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", ErrNotFound
 	}
@@ -209,7 +205,7 @@ func (s *Store) IncomingEncryptionOffContext(ctx context.Context) bool {
 	if mode, _, err := config.Tenancy(); err != nil || mode == config.TenancyMulti {
 		return false
 	}
-	raw, err := s.setting(ctx, EncryptionPolicySetting)
+	raw, err := metaString(within{ctx, s.db}, EncryptionPolicySetting)
 	var p struct{ Key, Incoming string }
 	return err == nil && json.Unmarshal([]byte(raw), &p) == nil && p.Incoming == "off" && (p.Key == "required" || p.Key == "optional")
 }

@@ -284,8 +284,8 @@ func TestCatalogAndExists(t *testing.T) {
 	}
 }
 
-// A caller's deadline ends Open's reads, not the upgrade it began: one that outlasts the
-// deadline would be rolled back and start again at every open.
+// The end of a caller ends Open's reads, not the upgrade it began: one that takes longer than
+// the caller waits would be rolled back and start again at every open.
 func TestOpenFinishesItsUpgrade(t *testing.T) {
 	RequirePostgres(t)
 	path := filepath.Join(t.TempDir(), "users", "x", "mailbox.db")
@@ -295,20 +295,19 @@ func TestOpenFinishesItsUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	ctx, end := context.WithTimeout(t.Context(), 500*time.Millisecond)
-	defer end()
-	again, err := Open(path, Options{Kind: "mailbox", DDL: ddl + `; SELECT pg_sleep(1); CREATE TABLE added (id TEXT)`, Context: ctx})
+	ctx := EndsAtBorrowForTest(t, ".ensureSchema(")
+	again, err := Open(path, Options{Kind: "mailbox", DDL: ddl + `; CREATE TABLE added (id TEXT)`, Context: ctx})
 	if err != nil {
 		t.Fatal("the upgrade was cut off:", err)
 	}
 	defer again.Close()
 	if ctx.Err() == nil {
-		t.Fatal("the upgrade did not outlast its caller")
+		t.Fatal("the upgrade never began")
 	}
 	if _, err := again.Exec(`INSERT INTO added VALUES ('kept')`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Open(path, Options{Kind: "mailbox", Context: ctx}); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := Open(path, Options{Kind: "mailbox", Context: ctx}); !errors.Is(err, context.Canceled) {
 		t.Fatal("an ended caller still reads the catalog:", err)
 	}
 }
