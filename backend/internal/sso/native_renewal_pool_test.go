@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -36,8 +37,9 @@ func heldRenewal(t *testing.T, s *NativeDomainStore, url, domain string) (done c
 		done <- renewalAnswer{proof, err, time.Since(start)}
 	}()
 	until(t, "the renewal's fence", func() bool {
-		return other.QueryRow(t.Context(), `SELECT (classid::bigint << 32) | objid::bigint FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 1
- AND mode = 'ExclusiveLock' AND granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`).Scan(&key) == nil
+		return other.QueryRow(t.Context(), `SELECT f.key FROM pg_locks l JOIN (SELECT ('x' || left(encode(sha256(convert_to(schema || ':' || $1, 'UTF8')), 'hex'), 16))::bit(64)::bigint AS key
+ FROM kypost_catalog.stores) f ON f.key = (l.classid::bigint << 32) | l.objid::bigint WHERE l.locktype = 'advisory' AND l.objsubid = 1
+ AND l.mode = 'ExclusiveLock' AND l.granted AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())`, vol.FenceNativeDomains).Scan(&key) == nil
 	})
 	return done, giveOne, other, key
 }
@@ -54,7 +56,7 @@ func TestRenewalWithoutAConnectionFreesTheFence(t *testing.T) {
 			if _, err := other.Exec(t.Context(), `SELECT pg_advisory_lock_shared($1)`, key); err != nil {
 				t.Fatal(err)
 			}
-			if took := time.Since(start); took > nativeRenewalHold+time.Second {
+			if took := time.Since(start); took > nativeRenewalHold+time.Second { // with one ping of the fence's session
 				t.Error("another sender waited for the fence", took)
 			}
 			got := <-done

@@ -45,7 +45,8 @@ const nativeProofMargin = time.Minute
 const nativeRenewalWait = 3 * time.Second
 
 // nativeRenewalHold bounds how long a renewal holds the fence in table mode, where its reads and
-// its save need a connection beside the fence's: every send of the cell waits behind it.
+// its save need a connection beside the fence's: every send of the cell waits behind it. The
+// release can add one running ping of the fence's session, at most about a second.
 const nativeRenewalHold = 2 * time.Second
 
 // proofRenewal lets one caller per process renew a domain's proof early. due is how much of the
