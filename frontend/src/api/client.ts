@@ -1,4 +1,5 @@
 import { reloadPage } from "../lib/reloadHold";
+import { STORAGE_SLOW } from "../lib/slowStorage";
 
 export function toErrorMessage(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback;
@@ -13,12 +14,15 @@ export function toErrorMessage(error: unknown, fallback: string): string {
 export class HttpError extends Error {
   readonly status: number;
   readonly body: unknown;
+  /** Storage did not answer in time: see lib/slowStorage.ts. */
+  readonly storageSlow: boolean;
 
-  constructor(message: string, status: number, body: unknown) {
+  constructor(message: string, status: number, body: unknown, storageSlow = false) {
     super(message);
     this.name = "HttpError";
     this.status = status;
     this.body = body;
+    this.storageSlow = storageSlow;
   }
 }
 
@@ -268,8 +272,10 @@ async function requestResponse(path: string, init?: RequestInit, capturedCsrfTok
     if (response.status === 404 && mailbox && detail === "mailbox not found") {
       mailboxGone(mailbox);
     }
-    const message = detail ? `request failed: ${response.status} - ${detail}` : `request failed: ${response.status}`;
-    const error = new HttpError(message, response.status, body);
+    const slow = response.headers.get("X-KyPost-Storage") === "slow";
+    const message = slow ? `${STORAGE_SLOW} Try again in a few minutes.`
+      : detail ? `request failed: ${response.status} - ${detail}` : `request failed: ${response.status}`;
+    const error = new HttpError(message, response.status, body, slow);
     if (isSessionChanged(error)) markSessionMoved();
     throw error;
   }

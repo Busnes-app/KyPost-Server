@@ -61,6 +61,16 @@ describe("requestJSON error handling", () => {
     expect((caught as HttpError).status).toBe(500);
     expect((caught as HttpError).body).toBeUndefined();
     expect((caught as Error).message).toBe("request failed: 500 - boom");
+    expect((caught as HttpError).storageSlow).toBe(false);
+  });
+
+  it("says in plain words that storage is slow", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
+      new Response("failed to fetch message\n", { status: 502, headers: { "X-KyPost-Storage": "slow" } })
+    ));
+    const caught = await postJSON("/api/whatever", {}).catch((e: unknown) => e);
+    expect(caught).toMatchObject({ status: 502, storageSlow: true });
+    expect((caught as Error).message).toContain("Your message is safe.");
   });
 });
 

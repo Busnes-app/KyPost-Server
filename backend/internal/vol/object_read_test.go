@@ -14,13 +14,13 @@ import (
 	"github.com/Busnes-app/ky-primitives/s3"
 )
 
-// A stalled or broken-off read is asked once more; an answer is final, and so is a caller
+// A stalled or broken-off read is asked once more, for a patient caller twice; an answer is final, and so is a caller
 // that left.
 func TestReadBodyAsksOnceMore(t *testing.T) {
 	const body = "stored bytes"
 	tries := readTries
 	t.Cleanup(func() { readTries = tries })
-	readTries[0].base, readTries[1].base = 400*time.Millisecond, 2*time.Second
+	readTries[0].base, readTries[1].base, readTries[2].base = 400*time.Millisecond, 2*time.Second, 2*time.Second
 	type answers func(try int32, w http.ResponseWriter, r *http.Request)
 	// Its own server for each case: a try that was cut short may still be in its handler.
 	bucket := func(t *testing.T, answer answers) (*Object, *atomic.Int32) {
@@ -48,18 +48,19 @@ func TestReadBodyAsksOnceMore(t *testing.T) {
 		}
 	}
 	for name, tc := range map[string]struct {
-		answer answers
-		asked  int32
-		fails  error // nil: the body is read
-		silent bool  // NoAnswer
+		answer  answers
+		asked   int32
+		fails   error // nil: the body is read
+		silent  bool  // NoAnswer
+		patient bool
 	}{
-		"at once": {func(_ int32, w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(body)) }, 1, nil, false},
+		"at once": {func(_ int32, w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(body)) }, 1, nil, false, false},
 		"the first stalls": {func(try int32, w http.ResponseWriter, r *http.Request) {
 			if try == 1 {
 				stall(r, 5*time.Second)
 			}
 			_, _ = w.Write([]byte(body))
-		}, 2, nil, false},
+		}, 2, nil, false, false},
 		"the first stalls in the body": {func(try int32, w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Length", "12")
 			_, _ = w.Write([]byte(body[:3]))
@@ -68,7 +69,7 @@ func TestReadBodyAsksOnceMore(t *testing.T) {
 				stall(r, 5*time.Second)
 			}
 			_, _ = w.Write([]byte(body[3:]))
-		}, 2, nil, false},
+		}, 2, nil, false, false},
 		"the first breaks off": {func(try int32, w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Length", "12")
 			if try == 1 {
@@ -76,19 +77,28 @@ func TestReadBodyAsksOnceMore(t *testing.T) {
 				panic(http.ErrAbortHandler)
 			}
 			_, _ = w.Write([]byte(body))
-		}, 2, nil, false},
+		}, 2, nil, false, false},
 		"slow, but in time for the second": {func(_ int32, w http.ResponseWriter, r *http.Request) {
 			stall(r, 700*time.Millisecond)
 			_, _ = w.Write([]byte(body))
-		}, 2, nil, false},
-		"both stall":     {func(_ int32, _ http.ResponseWriter, r *http.Request) { stall(r, 5*time.Second) }, 2, context.DeadlineExceeded, true},
-		"missing":        {func(_ int32, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotFound) }, 1, fs.ErrNotExist, false},
-		"refused":        {func(_ int32, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusForbidden) }, 1, s3.ErrFailure, false},
-		"a server error": {func(_ int32, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotImplemented) }, 1, s3.ErrFailure, true},
+		}, 2, nil, false, false},
+		"both stall":     {func(_ int32, _ http.ResponseWriter, r *http.Request) { stall(r, 5*time.Second) }, 2, context.DeadlineExceeded, true, false},
+		"missing":        {func(_ int32, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotFound) }, 1, fs.ErrNotExist, false, false},
+		"refused":        {func(_ int32, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusForbidden) }, 1, s3.ErrFailure, false, false},
+		"a server error": {func(_ int32, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotImplemented) }, 1, s3.ErrFailure, true, false},
+		"the third answers": {func(try int32, w http.ResponseWriter, r *http.Request) {
+			if try < 3 {
+				stall(r, 5*time.Second)
+			}
+			_, _ = w.Write([]byte(body))
+		}, 3, nil, false, true},
+		"all three stall":           {func(_ int32, _ http.ResponseWriter, r *http.Request) { stall(r, 5*time.Second) }, 3, context.DeadlineExceeded, true, true},
+		"missing for a patient one": {func(_ int32, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotFound) }, 1, fs.ErrNotExist, false, true},
+		"refused to a patient one":  {func(_ int32, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusForbidden) }, 1, s3.ErrFailure, false, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			o, asked := bucket(t, tc.answer)
-			got, err := o.ReadBody(context.Background(), "kypost/cells/cell-a/probe/x", int64(len(body)))
+			got, err := o.ReadBody(context.Background(), "kypost/cells/cell-a/probe/x", int64(len(body)), tc.patient)
 			if tc.fails == nil && (err != nil || string(got) != body) || !errors.Is(err, tc.fails) {
 				t.Fatalf("read %q: %v, want %v", got, err, tc.fails)
 			}
@@ -103,9 +113,11 @@ func TestReadBodyAsksOnceMore(t *testing.T) {
 	o, asked := bucket(t, func(_ int32, _ http.ResponseWriter, r *http.Request) { stall(r, 5*time.Second) })
 	gone, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
-	if _, err := o.ReadBody(gone, "kypost/cells/cell-a/probe/x", 12); !errors.Is(err, context.DeadlineExceeded) || asked.Load() != 1 {
+	if _, err := o.ReadBody(gone, "kypost/cells/cell-a/probe/x", 12, true); !errors.Is(err, context.DeadlineExceeded) || asked.Load() != 1 {
 		t.Fatalf("a caller that left: asked %d times: %v", asked.Load(), err)
 	}
+
+	readTries[1].base, readTries[2].base = 600*time.Millisecond, 600*time.Millisecond
 
 	// The key service reports a time-out in its own words. That is asked again too, but not
 	// its refusal, nor a body that isn't authentic.
@@ -126,8 +138,35 @@ func TestReadBodyAsksOnceMore(t *testing.T) {
 			}
 			return nil, errKey
 		}
-		if _, err := o.ReadBody(context.Background(), sealed, int64(len(body))); !errors.Is(err, tc.fails) || asked.Load() != tc.asked || NoAnswer(err) != errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("%s: asked %d times: %v", name, asked.Load(), err)
+		// Patient or not: the bucket gave the body each time, so it is neither asked a third time nor blamed.
+		for _, patient := range []bool{false, true} {
+			asked.Store(0)
+			if _, err := o.ReadBody(context.Background(), sealed, int64(len(body)), patient); !errors.Is(err, tc.fails) || asked.Load() != tc.asked || NoAnswer(err) != errors.Is(err, context.DeadlineExceeded) || Silent(err) {
+				t.Fatalf("%s, patient %v: asked %d times: %v", name, patient, asked.Load(), err)
+			}
+		}
+	}
+
+	// With every place for a third try taken a read ends after its second, and gives back none
+	// that isn't its own.
+	places := thirdTries
+	t.Cleanup(func() { thirdTries = places })
+	thirdTries = make(chan struct{}, 1)
+	for _, free := range []bool{true, false, true} {
+		want := int32(3)
+		if !free {
+			want = 2
+			thirdTries <- struct{}{}
+		}
+		o, asked := bucket(t, func(_ int32, _ http.ResponseWriter, r *http.Request) { stall(r, 5*time.Second) })
+		if _, err := o.ReadBody(context.Background(), "kypost/cells/cell-a/probe/x", 12, true); !Silent(err) || asked.Load() != want {
+			t.Fatalf("free %v: asked %d times, want %d: %v", free, asked.Load(), want, err)
+		}
+		if held := len(thirdTries); held != 0 == free {
+			t.Fatalf("free %v: %d places taken afterwards", free, held)
+		}
+		if !free {
+			<-thirdTries
 		}
 	}
 }

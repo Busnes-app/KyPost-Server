@@ -570,6 +570,19 @@ Stored mail that is encrypted later, once the person has a key, is stepped over 
 the same way: a lost message is logged once, the rest is encrypted, and the lost
 one is encrypted when the hourly check has found it again.
 
+#### Slow object storage
+
+When a message body doesn't arrive from the bucket, the server logs `object storage did not
+give a message body`, at most once every 10 seconds. `skipped` is how many more there were
+since the line before. The mail itself is not lost, and the person who opened it is told so.
+
+| Field | Meaning |
+|---|---|
+| `phase` | Where the last try stopped: `connect`, `first_byte`, `body`, or `error_answer` (the storage answered with an error) |
+| `status` | The storage's HTTP status, 0 if there was none |
+| `duration_ms`, `attempts` | The time all tries took together, and how many there were |
+| `storage_request_id` | The storage's own number for the last request, for its support; empty if it never answered |
+
 ### PostgreSQL failover
 
 Run a cell's PostgreSQL with a synchronous standby, and promote only that one. When a

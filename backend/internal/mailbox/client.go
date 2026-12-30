@@ -359,7 +359,7 @@ func (c *Client) EachMessageBody(ctx context.Context, folder string, uids []int,
 		}
 		// One body the bucket does not give must not cost the caller the others.
 		if errors.Is(err, errUnavailable) && ctx.Err() == nil {
-			if !fn(uid, imapadapter.MessageContent{Unavailable: true, Lost: c.bodyLost(ctx, int64(uid), err)}) {
+			if !fn(uid, imapadapter.MessageContent{Unavailable: true, Silent: StorageSilent(err), Lost: c.bodyLost(ctx, int64(uid), err)}) {
 				return nil
 			}
 			continue
