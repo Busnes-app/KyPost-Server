@@ -20,10 +20,19 @@ import (
 const (
 	sendCost = 3
 	hugeSend = hugeOpen * openCost
+
+	// A request with a message is read, made into the message and its copy for Sent, and those
+	// are stored as a job or, with a draft, for later: that takes loadCost times its size. Until
+	// then the largest take only loadMax, which leaves room to open the message they answer.
+	loadCost = 15
+	loadMax  = openBytesMax - accountOpenMax
 )
 
 // sendWait is how long a send waits for its memory; a variable for the tests.
 var sendWait = 30 * time.Second
+
+// loadedWait is held by the request that waits for hugeBytes while it holds some.
+var loadedWait sync.Mutex
 
 type sendingKey struct{}
 
@@ -34,6 +43,7 @@ type sending struct {
 	mu         sync.Mutex
 	held, huge int64
 	closed     bool
+	loaded     bool   // SendingLoaded
 	id         string // namespace and ID of the job held here; "" without one
 	head       []byte // of its envelope, with the nonce no other sealing has
 	size       int64
@@ -55,6 +65,43 @@ func Sending(ctx context.Context) (_ context.Context, done func()) {
 	}
 }
 
+// SendingLoaded is Sending for a request that is about to read a message of size bytes, as its
+// client sent it, into memory and to store what it makes of it. It waits, up to sendWait, for the
+// memory of that, and holds it until SendingBack or done, as the message is there until then.
+func SendingLoaded(ctx context.Context, size int64) (_ context.Context, done func(), err error) {
+	ctx, done = Sending(ctx)
+	if size <= largeOpen {
+		return ctx, done, nil
+	}
+	o := ctx.Value(sendingKey{}).(*sending)
+	n := min(size*loadCost, hugeBytesMax)
+	huge := int64(0)
+	if n > hugeSend {
+		huge = n
+	}
+	o.mu.Lock()
+	err = o.wait(ctx, min(n, loadMax), huge)
+	o.loaded = err == nil
+	o.mu.Unlock()
+	if err != nil {
+		done()
+		return nil, nil, err
+	}
+	return ctx, done, nil
+}
+
+// loadedHuge reports whether ctx's request has a large message in memory, for which it took
+// its part of hugeBytes: a message it opens needs none of its own.
+func loadedHuge(ctx context.Context) bool {
+	o, ok := ctx.Value(sendingKey{}).(*sending)
+	if !ok {
+		return false
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.loaded && o.huge > 0
+}
+
 // SendingNow marks ctx as one in which nothing waits for memory: under locks others wait for,
 // and where other mail goes first.
 func SendingNow(ctx context.Context) context.Context {
@@ -62,8 +109,9 @@ func SendingNow(ctx context.Context) context.Context {
 }
 
 // SendingRoom waits until there is memory for a job of size bytes, sealed. Whoever holds some
-// for a smaller one gives it back first, so that nobody waits for memory with memory. The error
-// is imapadapter.ErrOpenBusy when there is none, or ctx's.
+// for a smaller one gives it back first, so that nobody waits for memory with memory, but for
+// a request of SendingLoaded, whose part of hugeBytes is there already, or one of them at a
+// time. The error is imapadapter.ErrOpenBusy when there is none, or ctx's.
 func SendingRoom(ctx context.Context, size int64) error {
 	o, ok := ctx.Value(sendingKey{}).(*sending)
 	if !ok {
@@ -80,22 +128,38 @@ func SendingRoom(ctx context.Context, size int64) error {
 	if ctx.Value(sendingNowKey{}) != nil {
 		return needsRoom{size}
 	}
-	o.keep(0)
+	n := sendRoom(size)
+	if !o.loaded {
+		o.keep(0)
+	} else if n > hugeSend && n > o.huge { // more than SendingLoaded expected: many recipients
+		if !loadedWait.TryLock() {
+			return imapadapter.ErrOpenBusy // so that the other one gets this one's memory
+		}
+		defer loadedWait.Unlock()
+	}
+	huge := int64(0)
+	if n > hugeSend {
+		huge = n
+	}
+	return o.wait(ctx, n, huge)
+}
+
+// wait waits until o holds n bytes, huge of them from hugeBytes.
+func (o *sending) wait(ctx context.Context, n, huge int64) error {
 	wait, cancel := context.WithTimeout(ctx, sendWait)
 	defer cancel()
-	n := sendRoom(size)
-	if n > hugeSend {
-		if hugeBytes.Acquire(wait, n) != nil {
-			return busyOr(ctx)
-		}
-		o.huge = n
-	}
-	if openBytes.Acquire(wait, n) != nil {
-		hugeBytes.Release(o.huge)
-		o.huge = 0
+	huge = max(huge-o.huge, 0)
+	if huge > 0 && hugeBytes.Acquire(wait, huge) != nil {
 		return busyOr(ctx)
 	}
-	o.held = n
+	if n > o.held {
+		if openBytes.Acquire(wait, n-o.held) != nil {
+			hugeBytes.Release(huge)
+			return busyOr(ctx)
+		}
+		o.held = n
+	}
+	o.huge += huge
 	return nil
 }
 
@@ -125,6 +189,10 @@ func SendingBack(ctx context.Context) error {
 	}
 	o.mu.Lock()
 	size := o.size
+	if o.loaded {
+		o.loaded = false
+		o.keepRoom(sendRoom(size))
+	}
 	o.mu.Unlock()
 	return SendingRoom(ctx, size)
 }
@@ -148,13 +216,15 @@ func (o *sending) take(size int64) bool {
 	}
 	huge := int64(0)
 	if n > hugeSend {
-		huge = n - o.huge
+		huge = max(n-o.huge, 0)
 	}
-	if !hugeBytes.TryAcquire(huge) {
+	if huge > 0 && !hugeBytes.TryAcquire(huge) {
 		return false
 	}
 	if !openBytes.TryAcquire(n - o.held) {
-		hugeBytes.Release(huge)
+		if huge > 0 {
+			hugeBytes.Release(huge)
+		}
 		return false
 	}
 	o.held, o.huge = n, o.huge+huge

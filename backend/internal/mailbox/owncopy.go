@@ -190,6 +190,26 @@ func sealGrowth(n int) int64 { return int64(n)*14/10 + 64<<10 }
 // own copy for this owner at all, before anything is left out of a large one.
 var ownCopyProbe = []byte("Subject: probe\r\n\r\nprobe\r\n")
 
+// SealedFits is how many bytes a message may have for its sealed form to fit limit: armor
+// makes 65 bytes, with the line break, of 48.
+func SealedFits(limit int64) int64 { return limit / 65 * 48 }
+
+// NeverFits reports whether owner's mailbox, with room for messages of limit bytes, is sure to
+// refuse raw for its size. It asks the seal only about a message whose sealed form is too large;
+// one nobody can tell about now isn't sure to be refused.
+func NeverFits(ctx context.Context, owner Owner, raw []byte, limit int64) bool {
+	n := int64(len(raw))
+	if n > limit {
+		return true
+	}
+	if n <= SealedFits(limit) || pgpBody(raw) {
+		return false
+	}
+	sealed, _, _, release, err := SealFor(ctx, owner, ownCopyProbe)
+	release()
+	return err == nil && sealed
+}
+
 // sealOwnCopy seals raw as the account's own copy so it fits limit. Whether it is
 // sealed at all is decided first: a copy already encrypted (PGP/MIME, as a client
 // stores it), or one the seal leaves as it is (an account without a key), stays

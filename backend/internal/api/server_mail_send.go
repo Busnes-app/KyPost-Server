@@ -1273,6 +1273,16 @@ func (s *Server) handleMailDraft(w http.ResponseWriter, r *http.Request) {
 	s.serveDraftSave(w, r, mailClient)
 }
 
+func writeDraftNotSaved(w http.ResponseWriter, err error) {
+	switch {
+	case writeSendBusy(w, err):
+	case errors.Is(err, mailmsg.ErrMessageTooLarge):
+		http.Error(w, "the message is too large to save", http.StatusRequestEntityTooLarge)
+	default:
+		http.Error(w, "failed to save draft", http.StatusBadGateway)
+	}
+}
+
 // serveDraftSave is handleMailDraft after the mail client is resolved, so a
 // test can hand it a fake.
 func (s *Server) serveDraftSave(w http.ResponseWriter, r *http.Request, mailClient imapadapter.Client) {
@@ -1299,7 +1309,7 @@ func (s *Server) serveDraftSave(w http.ResponseWriter, r *http.Request, mailClie
 			Subject: pgpmail.OuterPlaceholderSubject,
 			Raw:     raw,
 		}); err != nil {
-			http.Error(w, "failed to save draft", http.StatusBadGateway)
+			writeDraftNotSaved(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -1340,7 +1350,7 @@ func (s *Server) serveDraftSave(w http.ResponseWriter, r *http.Request, mailClie
 		return
 	}
 	if err := mailClient.SaveDraft(r.Context(), readableDraft(req, from)); err != nil {
-		http.Error(w, "failed to save draft", http.StatusBadGateway)
+		writeDraftNotSaved(w, err)
 		return
 	}
 

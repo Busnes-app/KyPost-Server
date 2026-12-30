@@ -703,6 +703,41 @@ func (s NativeOutbound) spendCellBudget(ctx context.Context, org, id string, seq
 	return err
 }
 
+// TooLargeError refuses, before anything is stored or sent, a message that the mailbox of
+// Recipient, on this server, would never take. Fits is the size that it takes.
+type TooLargeError struct {
+	Recipient string
+	Fits      int64
+}
+
+func (e *TooLargeError) Error() string {
+	// Files are a third larger inside a message.
+	return fmt.Sprintf("This message is too large for %s. Nothing was sent. Files of up to about %d MB in total fit.", e.Recipient, e.Fits/4*3>>20)
+}
+func (e *TooLargeError) Unwrap() error { return mailmsg.ErrMessageTooLarge }
+
+// CheckSize returns a TooLargeError for a job that a recipient on this server can't get. What
+// it can't find out is left to the delivery.
+func (s NativeOutbound) CheckSize(ctx context.Context, job mailbox.OutboundJob) error {
+	life := NewLifecycleStore(s.ConfigDir)
+	for _, delivery := range job.Deliveries {
+		if len(delivery.Raw) <= mailbox.SmallMessage {
+			continue
+		}
+		for _, recipient := range delivery.Recipients {
+			address, _, err := life.NativeAddressForContext(ctx, strings.ToLower(strings.TrimSpace(recipient)))
+			if err != nil || address.Mailbox == "" {
+				continue
+			}
+			a, ok, err := life.NativeMailboxAssignmentContext(ctx, address.Mailbox)
+			if err == nil && ok && mailbox.NeverFits(ctx, a.Owner, delivery.Raw, a.Limits.MessageBytes) {
+				return &TooLargeError{Recipient: recipient, Fits: mailbox.SealedFits(a.Limits.MessageBytes)}
+			}
+		}
+	}
+	return nil
+}
+
 // Queue persists intent without contacting the provider. It is never a send
 // success response. Internal callers supply a server-generated immutable ID.
 // Every mailboxID below names the sending mailbox; a primary's is its user ID.
@@ -722,6 +757,9 @@ func (s NativeOutbound) queueRoom(ctx context.Context, mailboxID, id string, job
 	// And what queue adds. If that is more, as when each recipient gets a delivery of their own,
 	// SendingPass asks again.
 	if err := mailbox.SendingRoom(ctx, size+4<<10); err != nil {
+		return claim, err
+	}
+	if err := s.CheckSize(ctx, job); err != nil {
 		return claim, err
 	}
 	stored := false

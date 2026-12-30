@@ -55,6 +55,7 @@ const (
 	refusedSomeText = "Some recipients' mail servers refused this message. A notice in the Inbox will name them. Send it again only to those."
 	refusedMailText = "the receiving server refused this message. It wasn't delivered and isn't tried again."
 	notStoredText   = "Mail can't send right now. Nothing was sent, so try again later."
+	tooLargeText    = "This message is too large for so many recipients. Nothing was sent. Send it to fewer people at a time, or make it smaller."
 	domainWaitsText = "Your organisation's own domain can't send right now. Nothing was sent. Try again later, or choose another From address."
 	domainGoneText  = "This From address's domain no longer belongs to your organisation. Nothing was sent. Choose another From address."
 )
@@ -145,6 +146,9 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 		if s.logger != nil && sendErr != nil {
 			s.logger.Error("native outbound submission not confirmed", "correlation_id", id, "reason", nativeSendErrorReason(sendErr))
 		}
+		if first.NotStored && (writeSendBusy(w, sendErr) || writeTooLarge(w, sendErr)) {
+			return
+		}
 		message := unsureText
 		if first.NotStored {
 			message = notStoredText
@@ -208,6 +212,20 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 		response["message"] = "Some recipients are queued until outside sending capacity is available; other recipients may already have received this message."
 	}
 	writeJSON(w, http.StatusOK, withCalendarReplyAck(r, response))
+}
+
+// writeTooLarge answers for a message refused for its size before it was stored, and says
+// whether err was that.
+func writeTooLarge(w http.ResponseWriter, err error) bool {
+	if !errors.Is(err, mailmsg.ErrMessageTooLarge) {
+		return false
+	}
+	message := tooLargeText
+	if refused := (*sso.TooLargeError)(nil); errors.As(err, &refused) {
+		message = refused.Error()
+	}
+	writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": message, "ok": false})
+	return true
 }
 
 // openText names what became of the recipients who don't have the message.
