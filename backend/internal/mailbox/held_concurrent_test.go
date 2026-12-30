@@ -22,7 +22,7 @@ func TestHeldCheckIsSafeConcurrently(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 16 {
 		wg.Go(func() {
-			if _, err := held.ValidatePreparedMailbox(parent, owner, "one@example.test", limits); err != nil {
+			if _, err := held.ValidatePreparedMailbox(t.Context(), parent, owner, "one@example.test", limits); err != nil {
 				t.Error(err)
 			}
 		})

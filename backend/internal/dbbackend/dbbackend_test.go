@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -85,6 +86,20 @@ func TestConnectionErrorHidesURL(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "127.0.0.1/kypost") {
 		t.Fatalf("error %q does not name the server", err)
+	}
+}
+
+// A wait that ran out keeps its kind and loses the URL: what ends work on a refusal asks for it.
+func TestScrubKeepsTheKindOfAWait(t *testing.T) {
+	const raw = "postgres://kypost:hunter2@db.test/kypost"
+	for _, kind := range []error{ErrPoolWait, context.DeadlineExceeded, context.Canceled} {
+		if err := scrub(fmt.Errorf("%s: %w", raw, kind), raw); !errors.Is(err, kind) || strings.Contains(err.Error(), "hunter2") {
+			t.Error(kind, "became", err)
+		}
+	}
+	quoted := errors.New(raw)
+	if err := scrub(fmt.Errorf("refused: %w", quoted), raw); errors.Is(err, quoted) || strings.Contains(err.Error(), "hunter2") {
+		t.Error("the driver's error is still reachable:", err)
 	}
 }
 

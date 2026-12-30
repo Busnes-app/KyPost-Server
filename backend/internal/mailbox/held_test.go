@@ -32,7 +32,7 @@ func heldClient(t testing.TB) (c *Client, account string, admitAs *Owner) {
 	}
 	admitAs = &owner
 	c, err = OpenClient(filepath.Join(root, "users", owner.Mailbox, "mailbox"), owner, limits, "one@example.test", source, func(_ context.Context, held *Prepared) error {
-		got, err := held.ValidatePreparedMailbox(filepath.Join(root, "users"), *admitAs, "one@example.test", limits)
+		got, err := held.ValidatePreparedMailbox(t.Context(), filepath.Join(root, "users"), *admitAs, "one@example.test", limits)
 		if err == nil && got != source {
 			err = ErrPreparation
 		}
@@ -167,11 +167,11 @@ func BenchmarkAdmissionStorage(b *testing.B) {
 	b.Run("held", func(b *testing.B) {
 		held := &Prepared{dir: filepath.Join(parent, owner.Mailbox)}
 		defer held.Close()
-		if _, err := held.check(owner, "one@example.test", limits); err != nil {
+		if _, err := held.check(context.Background(), owner, "one@example.test", limits); err != nil {
 			b.Fatal(err)
 		}
 		for b.Loop() {
-			if _, err := held.ValidatePreparedMailbox(parent, owner, "one@example.test", limits); err != nil {
+			if _, err := held.ValidatePreparedMailbox(context.Background(), parent, owner, "one@example.test", limits); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -189,7 +189,7 @@ func pooledAccount(t *testing.T, max int) (account string, admit func() (string,
 	source, err := PrepareAccount(root, owner, "one@example.test", limits)
 	must(t, err)
 	admit = func() (string, error) {
-		got, err := (*Prepared)(nil).ValidatePreparedMailbox(filepath.Join(root, "users"), owner, "one@example.test", limits)
+		got, err := (*Prepared)(nil).ValidatePreparedMailbox(t.Context(), filepath.Join(root, "users"), owner, "one@example.test", limits)
 		if err == nil && got != source {
 			err = ErrPreparation
 		}
@@ -320,7 +320,7 @@ func TestPooledAdmissionBounds(t *testing.T) {
 	account, admit := pooledAccount(t, 1)
 	other := filepath.Join(filepath.Dir(account), "other")
 	copyAccount(t, account, other)
-	if _, err := checkHeld(other, preparationOwner(), "one@example.test", preparationLimits()); err != nil {
+	if _, err := checkHeld(t.Context(), other, preparationOwner(), "one@example.test", preparationLimits()); err != nil {
 		t.Fatal(err)
 	}
 	if heldCount() != 1 || heldAdmissions.m[other] != nil {
@@ -336,7 +336,7 @@ func TestPooledAdmissionBounds(t *testing.T) {
 	if replaced {
 		t.Fatal("a second handle replaced the held one")
 	}
-	_, err = checkHeld(other, preparationOwner(), "one@example.test", preparationLimits())
+	_, err = checkHeld(t.Context(), other, preparationOwner(), "one@example.test", preparationLimits())
 	must(t, err)
 	heldAdmissions.Lock()
 	idle := heldAdmissions.m[other]
@@ -395,7 +395,7 @@ func TestOpenClientSharesHeldAdmission(t *testing.T) {
 	pooled := heldAdmissions.m[account]
 	heldAdmissions.Unlock()
 	c, err := OpenClient(filepath.Join(account, "mailbox"), owner, limits, "one@example.test", source, func(_ context.Context, held *Prepared) error {
-		_, err := held.ValidatePreparedMailbox(filepath.Dir(account), owner, "one@example.test", limits)
+		_, err := held.ValidatePreparedMailbox(t.Context(), filepath.Dir(account), owner, "one@example.test", limits)
 		return err
 	})
 	must(t, err)
@@ -453,7 +453,7 @@ func TestOpenClientSharesHeldAdmission(t *testing.T) {
 	second := heldAdmissions.m[account]
 	heldAdmissions.Unlock()
 	c2, err := OpenClient(filepath.Join(account, "mailbox"), owner, limits, "one@example.test", source, func(_ context.Context, held *Prepared) error {
-		_, err := held.ValidatePreparedMailbox(filepath.Dir(account), owner, "one@example.test", limits)
+		_, err := held.ValidatePreparedMailbox(t.Context(), filepath.Dir(account), owner, "one@example.test", limits)
 		return err
 	})
 	must(t, err)
@@ -508,7 +508,7 @@ func BenchmarkOpenClient(b *testing.B) {
 			}
 			parent := filepath.Join(root, "users")
 			admit := func(_ context.Context, held *Prepared) error {
-				_, err := held.ValidatePreparedMailbox(parent, owner, "one@example.test", limits)
+				_, err := held.ValidatePreparedMailbox(context.Background(), parent, owner, "one@example.test", limits)
 				return err
 			}
 			for b.Loop() {
@@ -535,7 +535,7 @@ func TestClientRefusalEvictsHeldEntry(t *testing.T) {
 	source, err := admit()
 	must(t, err)
 	c, err := OpenClient(filepath.Join(account, "mailbox"), owner, limits, "one@example.test", source, func(_ context.Context, held *Prepared) error {
-		_, err := held.ValidatePreparedMailbox(filepath.Dir(account), owner, "one@example.test", limits)
+		_, err := held.ValidatePreparedMailbox(t.Context(), filepath.Dir(account), owner, "one@example.test", limits)
 		return err
 	})
 	must(t, err)

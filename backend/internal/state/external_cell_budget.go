@@ -81,11 +81,11 @@ func (s *Store) EnsureExternalCellBudget(ctx context.Context, ordinary time.Time
 	if s == nil {
 		return errors.New("outside sending budget unavailable")
 	}
-	seeded, err := metaString(s.db, "external_cell_budget_seeded")
+	seeded, err := metaUint(ctx, s.db, "external_cell_budget_seeded")
 	if err != nil {
 		return err
 	}
-	if seeded == "1" {
+	if seeded == 1 {
 		return nil
 	}
 	tx, err := s.db.BeginTx(ctx, nil)

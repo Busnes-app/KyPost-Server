@@ -120,8 +120,10 @@ func NewLifecycleStore(configDir string) *LifecycleStore {
 	return &LifecycleStore{path: filepath.Join(configDir, "sso-lifecycle.json")}
 }
 
-func (s *LifecycleStore) load() (f lifecycleFile, err error) {
-	err = s.authority().View(context.Background(), func(r authorityReader) error {
+func (s *LifecycleStore) load() (lifecycleFile, error) { return s.loadContext(context.Background()) }
+
+func (s *LifecycleStore) loadContext(ctx context.Context) (f lifecycleFile, err error) {
+	err = s.authority().View(ctx, func(r authorityReader) error {
 		f, err = r.Lifecycle()
 		return err
 	})

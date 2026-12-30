@@ -167,6 +167,8 @@ func (s *Server) handleMailForwarding(w http.ResponseWriter, r *http.Request) {
 		err = s.forwardConfirmation.deliver(r.Context(), u.ID, origin, confirmation)
 	}
 	switch {
+	case sso.Temporary(err): // a failed read is also a provisioning error
+		writeUnavailable(w)
 	case errors.Is(err, ingress.ErrForwardDestination), errors.Is(err, sso.ErrNativeProvisioning):
 		http.NotFound(w, r)
 	case errors.Is(err, ingress.ErrCapacity), errors.Is(err, ingress.ErrForwardRevision):

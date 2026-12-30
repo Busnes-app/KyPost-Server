@@ -206,7 +206,7 @@ func TestNativeRestoreReleaseAppliesEvidence(t *testing.T) {
 	if RequireNativeRestoreReleased(fx.root) != nil {
 		t.Fatal("hold remains")
 	}
-	if epoch, err := readRestoreEpoch(filepath.Join(fx.root, NativeRestoreReleasedFile)); err != nil || epoch != releaseEpoch {
+	if epoch, err := readRestoreEpoch(t.Context(), filepath.Join(fx.root, NativeRestoreReleasedFile)); err != nil || epoch != releaseEpoch {
 		t.Fatal("released marker", epoch, err)
 	}
 	record, released, err := fx.life.NativeRestoreReleased(fx.root)

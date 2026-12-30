@@ -1245,9 +1245,12 @@ func (s *Store) withIndexedUsers(index func(userIndex) (int, bool), fn func(u Us
 // api.currentUser calls this on every authenticated request, so re-parsing
 // every account's armored key material to answer "is this account still
 // active?" was the hottest avoidable cost in the request path.
-func (s *Store) Get(id string) (User, error) {
+func (s *Store) Get(id string) (User, error) { return s.GetContext(context.Background(), id) }
+
+// GetContext is Get within ctx, for a caller that may hold a fence.
+func (s *Store) GetContext(ctx context.Context, id string) (User, error) {
 	if s.accounts != nil {
-		return s.accountLookup("WHERE id=?", id)
+		return s.accountLookup(ctx, "WHERE id=?", id)
 	}
 
 	found := false
@@ -1269,7 +1272,7 @@ func (s *Store) Get(id string) (User, error) {
 // see NormalizeUsername.
 func (s *Store) GetByUsername(username string) (User, error) {
 	if s.accounts != nil {
-		return s.accountLookup("WHERE username=?", NormalizeUsername(username))
+		return s.accountLookup(context.Background(), "WHERE username=?", NormalizeUsername(username))
 	}
 
 	want := NormalizeUsername(username)
@@ -1295,7 +1298,7 @@ func (s *Store) GetBySSOSub(ssoSub string) (User, error) {
 		return User{}, ErrNotFound
 	}
 	if s.accounts != nil {
-		return s.accountLookup("WHERE subject=?", sub)
+		return s.accountLookup(context.Background(), "WHERE subject=?", sub)
 	}
 	found := false
 	var out User
@@ -1318,7 +1321,7 @@ func (s *Store) GetBySSOSub(ssoSub string) (User, error) {
 // BindUnboundSSOLinks adopts it.
 func (s *Store) GetBySSOSubIssuer(issuer, sub string) (User, error) {
 	if s.accounts != nil {
-		u, err := s.accountLookup("WHERE issuer=? AND subject=?", issuer, strings.TrimSpace(sub))
+		u, err := s.accountLookup(context.Background(), "WHERE issuer=? AND subject=?", issuer, strings.TrimSpace(sub))
 		if err == nil && u.NativeMailboxSource != "" && u.NativeMailboxIssuer != issuer {
 			return User{}, ErrNativeAccountConflict
 		}

@@ -298,7 +298,7 @@ type stateFile struct {
 // Serving shared_v2 an account's store is its user-state scope, which a first
 // open without a mailbox creates (openTenant).
 func New(baseDir string) (*Store, error) {
-	if s, shared, err := openTenant(baseDir, true); shared || err != nil {
+	if s, shared, err := openTenant(context.Background(), baseDir, true); shared || err != nil {
 		return s, err
 	}
 	return newWithMailSource(baseDir, "imap", false)

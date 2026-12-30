@@ -229,7 +229,7 @@ func (s *LifecycleStore) settleHoldHeld(ctx context.Context, root string, hold r
 // settleOpenHoldHeld comes before a run's progress goes back: no release that has checked the
 // finished one can end the hold any more.
 func (s *LifecycleStore) settleOpenHoldHeld(ctx context.Context, root string) error {
-	hold, err := readRestoreHold(filepath.Join(root, NativeRestoreHoldFile))
+	hold, err := readRestoreHold(context.Background(), filepath.Join(root, NativeRestoreHoldFile))
 	if err != nil {
 		return err
 	}
@@ -240,7 +240,7 @@ func (s *LifecycleStore) settleOpenHoldHeld(ctx context.Context, root string) er
 // status uses, under the caller's settings -> directory -> users fences, and
 // writes nothing. P5, P6 and P8 belong to the caller.
 func (s *LifecycleStore) PlanNativeRestoreReleaseHeld(root string, settings SSOSettings, key []byte, accounts []users.User, attempt *NativeRestoreReleaseAttempt, actor string, now time.Time) (*NativeRestoreReleasePlan, error) {
-	hold, holdErr := readRestoreHold(filepath.Join(root, NativeRestoreHoldFile))
+	hold, holdErr := readRestoreHold(context.Background(), filepath.Join(root, NativeRestoreHoldFile))
 	current, revisions, _, inputErr := s.nativeRecoveryInputs(root, settings, key, accounts)
 	if errors.Is(inputErr, errNativeRecoveryNoSubjects) {
 		return nil, &NativeRestoreRefusedError{[]string{"P9: zero-subject hold: its release path is not available yet"}}
@@ -467,14 +467,22 @@ func (s *LifecycleStore) NativeRestoreReleased(root string) (NativeRestoreReleas
 	if exists, err := vol.Exists(filepath.Join(root, NativeRestoreHoldFile)); err != nil || exists {
 		return NativeRestoreReleaseRecord{}, false, nil
 	}
-	if exists, err := vol.Exists(filepath.Join(root, NativeRestoreReleasedFile)); err == nil && !exists {
+	return s.restoreReleaseRecord(context.Background(), root)
+}
+
+// restoreReleaseRecord is NativeRestoreReleased for a caller that found no hold
+// (RequireNativeRestoreReleased): the recorded release, none when nothing was ever released.
+func (s *LifecycleStore) restoreReleaseRecord(ctx context.Context, root string) (NativeRestoreReleaseRecord, bool, error) {
+	if exists, err := vol.ExistsContext(ctx, filepath.Join(root, NativeRestoreReleasedFile)); err == nil && !exists {
 		return NativeRestoreReleaseRecord{}, false, nil
+	} else if Temporary(err) {
+		return NativeRestoreReleaseRecord{}, false, err
 	}
-	epoch, err := readRestoreEpoch(filepath.Join(root, NativeRestoreReleasedFile))
+	epoch, err := readRestoreEpoch(ctx, filepath.Join(root, NativeRestoreReleasedFile))
 	if err != nil {
 		return NativeRestoreReleaseRecord{}, false, err
 	}
-	f, err := s.load()
+	f, err := s.loadContext(ctx)
 	if err != nil {
 		return NativeRestoreReleaseRecord{}, false, err
 	}

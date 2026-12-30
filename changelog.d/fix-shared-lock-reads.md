@@ -1,0 +1,3 @@
+Fixed
+
+- **A busy database holds up less mail.** On PostgreSQL every send and every delivery shares one lock on the mail domains, and some of their reads under it waited up to ten seconds for a free database connection, behind everybody else. These reads now go first and mostly give up after two seconds. A message that can't be checked in that time is refused for now or tried again; it isn't lost and isn't sent twice. A forward that couldn't be checked because the server was busy used to be cancelled, and a report about a failed forward could be dropped. Both now wait for the next try. Saving a forwarding address on a busy server now says so, where it used to say "not found".

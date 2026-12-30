@@ -638,7 +638,13 @@ func (s *LifecycleStore) NativeAssignmentForAddress(issuer, address string) (a N
 // NativeMailboxAssignment reads one mailbox, primary or extra: ownership, not
 // permission. Import uses it to open frozen owners' storage.
 func (s *LifecycleStore) NativeMailboxAssignment(mailboxID string) (a NativeAssignment, ok bool, err error) {
-	err = s.authority().View(context.Background(), func(r authorityReader) error {
+	return s.NativeMailboxAssignmentContext(context.Background(), mailboxID)
+}
+
+// NativeMailboxAssignmentContext is NativeMailboxAssignment within ctx, for a caller that holds
+// a fence.
+func (s *LifecycleStore) NativeMailboxAssignmentContext(ctx context.Context, mailboxID string) (a NativeAssignment, ok bool, err error) {
+	err = s.authority().View(ctx, func(r authorityReader) error {
 		a, _, ok, err = r.Mailbox(mailboxID)
 		return err
 	})

@@ -92,7 +92,7 @@ func TestOpenersFollowTheServedLayout(t *testing.T) {
 		t.Fatalf("another source: %v", err)
 	}
 	c, err := mailbox.OpenClient(filepath.Join(dir, "mailbox"), o, limits, address, source, func(_ context.Context, held *mailbox.Prepared) error {
-		got, err := held.ValidatePreparedMailbox(filepath.Join(root, "users"), o, address, limits)
+		got, err := held.ValidatePreparedMailbox(t.Context(), filepath.Join(root, "users"), o, address, limits)
 		if err == nil && got != source {
 			err = errors.New("another source")
 		}

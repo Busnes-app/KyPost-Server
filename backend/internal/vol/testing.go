@@ -1,7 +1,9 @@
 package vol
 
 import (
+	"context"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -31,4 +33,34 @@ func FenceRootForTest(t testing.TB, root string, fence FenceFunc) {
 			}
 		}
 	})
+}
+
+// WatchFencesForTest tells saw when a hold under any mount of now begins and when it has
+// ended, until the test ends. Mount first, and lock nothing while it is set or taken away.
+func WatchFencesForTest(t testing.TB, saw func(name string, held bool)) {
+	t.Helper()
+	if !testing.Testing() {
+		panic("vol: test hook called outside a test binary")
+	}
+	mounts.Lock()
+	defer mounts.Unlock()
+	for _, m := range mounts.entries {
+		fence := m.fence
+		if fence == nil {
+			continue
+		}
+		m.fence = func(ctx context.Context, name string, shared bool) (context.Context, func(), error) {
+			ctx, release, err := fence(ctx, name, shared)
+			if err != nil {
+				return ctx, release, err
+			}
+			saw(name, true)
+			return ctx, sync.OnceFunc(func() { release(); saw(name, false) }), nil
+		}
+		t.Cleanup(func() {
+			mounts.Lock()
+			defer mounts.Unlock()
+			m.fence = fence
+		})
+	}
 }

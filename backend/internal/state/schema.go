@@ -757,8 +757,23 @@ func OpenReadOnly(baseDir string, holder ...context.Context) (*Store, error) {
 	if len(holder) > 0 {
 		ctx = dbbackend.SameTurn(holder[0])
 	}
-	if s, shared, err := openTenant(baseDir, false); err != nil {
-		return nil, errors.New("existing instance state unavailable")
+	return OpenReadOnlyContext(ctx, baseDir)
+}
+
+// unread keeps why a read didn't answer when the wait ran out, which says nothing about the state.
+func unread(text string, err error) error {
+	for _, cause := range []error{dbbackend.ErrPoolWait, context.DeadlineExceeded, context.Canceled} {
+		if errors.Is(err, cause) {
+			return fmt.Errorf("%s: %w", text, cause)
+		}
+	}
+	return errors.New(text)
+}
+
+// OpenReadOnlyContext is OpenReadOnly whose reads end with ctx, for a caller that others wait for.
+func OpenReadOnlyContext(ctx context.Context, baseDir string) (*Store, error) {
+	if s, shared, err := openTenant(ctx, baseDir, false); err != nil {
+		return nil, unread("existing instance state unavailable", err)
 	} else if shared {
 		return s, nil
 	}
@@ -767,11 +782,11 @@ func OpenReadOnly(baseDir string, holder ...context.Context) (*Store, error) {
 	var err error
 	pg, err := dbbackend.Held(path)
 	if err != nil {
-		return nil, errors.New("existing instance state unavailable")
+		return nil, unread("existing instance state unavailable", err)
 	}
 	if pg {
 		if db, err = dbbackend.Open(path, dbbackend.Options{Kind: Kind, ReadOnly: true, Context: ctx}); err != nil {
-			return nil, errors.New("existing instance state unavailable")
+			return nil, unread("existing instance state unavailable", err)
 		}
 	} else {
 		info, err := os.Lstat(path)
@@ -794,7 +809,7 @@ func OpenReadOnly(baseDir string, holder ...context.Context) (*Store, error) {
 	}
 	if err != nil || source == "" {
 		_ = db.Close()
-		return nil, errors.New("existing bootstrapped state schema unavailable")
+		return nil, unread("existing bootstrapped state schema unavailable", err)
 	}
 	return &Store{baseDir: baseDir, db: db}, nil
 }

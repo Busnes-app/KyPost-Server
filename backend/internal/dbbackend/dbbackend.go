@@ -302,6 +302,16 @@ func root(ctx context.Context) (*sql.DB, error) {
 	return catalog, nil
 }
 
+// scrubbedError is a driver error without its secrets that still says what kind it was: a wait
+// that ran out, or a caller that ended, tells nothing about the data asked for.
+type scrubbedError struct {
+	msg   string
+	cause error
+}
+
+func (e *scrubbedError) Error() string { return e.msg }
+func (e *scrubbedError) Unwrap() error { return e.cause }
+
 // scrub removes the URL and its password from a driver error, which may quote a DSN.
 func scrub(err error, rawURL string) error {
 	msg := err.Error()
@@ -312,6 +322,11 @@ func scrub(err error, rawURL string) error {
 	}
 	if strings.Contains(msg, rawURL) {
 		msg = strings.ReplaceAll(msg, rawURL, "(database URL)")
+	}
+	for _, cause := range []error{ErrPoolWait, context.DeadlineExceeded, context.Canceled} {
+		if errors.Is(err, cause) {
+			return &scrubbedError{msg: msg, cause: cause}
+		}
 	}
 	return errors.New(msg)
 }
@@ -866,10 +881,18 @@ func Begin(ctx context.Context) (*sql.Tx, error) {
 // DiskUsageBytes on Postgres, without the tables named in except. Zero when unreadable, as a missing
 // file is on SQLite.
 func SchemaBytes(db *sql.DB, except ...string) int64 {
-	var n int64
-	_ = db.QueryRow(`SELECT COALESCE(sum(pg_total_relation_size(c.oid)), 0)::bigint FROM pg_class c
- WHERE c.relnamespace = current_schema()::regnamespace AND c.relkind = 'r' AND NOT (c.relname::text = ANY(string_to_array(?, ',')))`, strings.Join(except, ",")).Scan(&n)
+	n, _ := ReadSchemaBytes(context.Background(), db, except...)
 	return n
+}
+
+// ReadSchemaBytes is SchemaBytes on q, a pool or an open transaction, within ctx.
+func ReadSchemaBytes(ctx context.Context, q interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}, except ...string) (int64, error) {
+	var n int64
+	err := q.QueryRowContext(ctx, `SELECT COALESCE(sum(pg_total_relation_size(c.oid)), 0)::bigint FROM pg_class c
+ WHERE c.relnamespace = current_schema()::regnamespace AND c.relkind = 'r' AND NOT (c.relname::text = ANY(string_to_array(?, ',')))`, strings.Join(except, ",")).Scan(&n)
+	return n, err
 }
 
 // SQL picks a statement's text for the backend: the SQLite text unchanged, or a Postgres

@@ -500,12 +500,12 @@ func removePreparation(ctx context.Context, dir string) error {
 // and verifies their schema, owner, limits, namespace, reference generation and source
 // binding, without reading native-mailbox.json.
 func validatePreparedDatabases(dir string, owner Owner, limits Limits) (string, error) {
-	stateDB, _, err := openHeld(filepath.Join(dir, "state.db"))
+	stateDB, _, err := openHeld(context.Background(), filepath.Join(dir, "state.db"))
 	if err != nil {
 		return "", err
 	}
 	defer stateDB.Close()
-	mailDB, _, err := openHeld(filepath.Join(dir, "mailbox", "mailbox.db"))
+	mailDB, _, err := openHeld(context.Background(), filepath.Join(dir, "mailbox", "mailbox.db"))
 	if err != nil {
 		return "", err
 	}
@@ -514,10 +514,10 @@ func validatePreparedDatabases(dir string, owner Owner, limits Limits) (string, 
 	var storedOwner Owner
 	var namespace string
 	if stateDB.pg && mailDB.pg {
-		if source, err = checkPreparedStatePG(stateDB); err != nil {
+		if source, err = checkPreparedStatePG(context.Background(), stateDB); err != nil {
 			return "", ErrPreparation
 		}
-		if storedOwner, namespace, err = checkPreparedMailPG(mailDB, owner, limits); err != nil {
+		if storedOwner, namespace, err = checkPreparedMailPG(context.Background(), mailDB, owner, limits); err != nil {
 			return "", ErrPreparation
 		}
 	} else {
@@ -575,7 +575,7 @@ func ValidatePreparedMailbox(parent string, owner Owner, address string, limits 
 func preparedSource(dir string, owner Owner, address string, limits Limits) (string, error) {
 	p := &Prepared{dir: dir}
 	defer p.Close()
-	source, err := p.check(owner, address, limits)
+	source, err := p.check(context.Background(), owner, address, limits)
 	if err != nil {
 		return "", err
 	}
@@ -609,13 +609,13 @@ type Prepared struct {
 
 // ValidatePreparedMailbox is the package function; for p's own mailbox it
 // reuses p's handles. A nil p or another mailbox uses checkHeld.
-func (p *Prepared) ValidatePreparedMailbox(parent string, owner Owner, address string, limits Limits) (string, error) {
+func (p *Prepared) ValidatePreparedMailbox(ctx context.Context, parent string, owner Owner, address string, limits Limits) (string, error) {
 	dir, err := filepath.Abs(filepath.Join(parent, owner.Mailbox))
 	if err != nil || !fsutil.SafePathComponent(owner.Mailbox) {
 		return ValidatePreparedMailbox(parent, owner, address, limits)
 	}
 	if p != nil && dir == p.dir {
-		source, err := p.check(owner, address, limits)
+		source, err := p.check(ctx, owner, address, limits)
 		heldAdmissions.Lock()
 		if heldAdmissions.m[dir] == p { // a client's check keeps its pool entry fresh, or evicts it
 			if err != nil {
@@ -627,7 +627,7 @@ func (p *Prepared) ValidatePreparedMailbox(parent string, owner Owner, address s
 		heldAdmissions.Unlock()
 		return source, err
 	}
-	return checkHeld(dir, owner, address, limits)
+	return checkHeld(ctx, dir, owner, address, limits)
 }
 
 // MaxHeldAdmissions is the bound the api and daemon pass to
@@ -714,9 +714,9 @@ func HoldAdmissionHandles(max int) {
 // any. A handle opened here repairs a lost parent sync, as preparedSource
 // does; a held one did so when it opened (the #571 rule). A failed check
 // drops the handles from the pool, so the next admission reopens.
-func checkHeld(dir string, owner Owner, address string, limits Limits) (string, error) {
+func checkHeld(ctx context.Context, dir string, owner Owner, address string, limits Limits) (string, error) {
 	p, opened := useHeld(dir)
-	source, err := p.check(owner, address, limits)
+	source, err := p.check(ctx, owner, address, limits)
 	if err == nil && opened && !vol.OpenDocument(filepath.Join(dir, preparationFile)).IsTable() {
 		err = fsutil.SyncDir(filepath.Dir(dir))
 	}
@@ -830,13 +830,17 @@ type heldDB struct {
 }
 
 func (h *heldDB) QueryRow(query string, args ...any) *sql.Row {
+	return h.QueryRowContext(context.Background(), query, args...)
+}
+
+func (h *heldDB) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
 	h.mu.Lock()
 	s := h.stmts[query]
 	h.mu.Unlock()
 	if s == nil {
 		var err error
-		if s, err = h.Prepare(query); err != nil {
-			return h.DB.QueryRow(query, args...) // reports the error on Scan
+		if s, err = h.PrepareContext(ctx, query); err != nil {
+			return h.DB.QueryRowContext(ctx, query, args...) // reports the error on Scan
 		}
 		h.mu.Lock()
 		if old := h.stmts[query]; old != nil {
@@ -847,7 +851,7 @@ func (h *heldDB) QueryRow(query string, args ...any) *sql.Row {
 		}
 		h.mu.Unlock()
 	}
-	return s.QueryRow(args...)
+	return s.QueryRowContext(ctx, args...)
 }
 
 func (h *heldDB) Close() {
@@ -861,7 +865,7 @@ func (h *heldDB) Close() {
 
 // check opens the handles on first use, recording each file before its first
 // connection; a file still in place after the queries is the one they read.
-func (p *Prepared) check(owner Owner, address string, limits Limits) (string, error) {
+func (p *Prepared) check(ctx context.Context, owner Owner, address string, limits Limits) (string, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	dir := p.dir
@@ -879,7 +883,7 @@ func (p *Prepared) check(owner Owner, address string, limits Limits) (string, er
 			return "", ErrPreparation
 		}
 	}
-	raw, err := document.Read()
+	raw, err := document.ReadContext(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -897,10 +901,10 @@ func (p *Prepared) check(owner Owner, address string, limits Limits) (string, er
 	if pa.Owner != owner || pa.Address != address || pa.Limits != limits {
 		return "", ErrPreparation
 	}
-	if org, shared, err := ownerTenant(context.Background(), owner); err != nil {
+	if org, shared, err := ownerTenant(ctx, owner); err != nil {
 		return "", err
 	} else if shared {
-		source, err := preparedShared(context.Background(), org, owner, limits)
+		source, err := preparedShared(ctx, org, owner, limits)
 		if err == nil && source != pa.Source {
 			err = ErrPreparation
 		}
@@ -911,21 +915,24 @@ func (p *Prepared) check(owner Owner, address string, limits Limits) (string, er
 	}
 	statePath, mailPath := filepath.Join(dir, "state.db"), filepath.Join(dir, "mailbox", "mailbox.db")
 	if p.state == nil {
-		if p.state, p.stateFile, err = openHeld(statePath); err != nil {
+		if p.state, p.stateFile, err = openHeld(ctx, statePath); err != nil {
 			return "", err
 		}
-		if p.mail, p.mailFile, err = openHeld(mailPath); err != nil {
+		if p.mail, p.mailFile, err = openHeld(ctx, mailPath); err != nil {
 			return "", err
 		}
 	}
 	if p.state.pg && p.mail.pg {
-		source, err := checkPreparedStatePG(p.state)
-		if err != nil || source != pa.Source {
+		source, err := checkPreparedStatePG(ctx, p.state)
+		if err != nil {
+			return "", err
+		}
+		if source != pa.Source {
 			return "", ErrPreparation
 		}
-		storedOwner, namespace, err := checkPreparedMailPG(p.mail, owner, limits)
+		storedOwner, namespace, err := checkPreparedMailPG(ctx, p.mail, owner, limits)
 		if err != nil {
-			return "", ErrPreparation
+			return "", err
 		}
 		client := &Client{store: &Store{owner: storedOwner, namespace: namespace}}
 		if client.MailSourceIdentity() != source {
@@ -990,10 +997,24 @@ FROM meta WHERE key='mail_source'`
 FROM identity i JOIN namespace n ON n.id=i.id WHERE i.id=1`
 )
 
-func checkPreparedStatePG(db *heldDB) (string, error) {
+// preparationUnread is the refusal when a check could not read. Only a temporary cause is
+// kept, so that a caller out of time or connections tries again instead of refusing for good.
+func preparationUnread(err error) error {
+	for _, temporary := range []error{dbbackend.ErrPoolWait, context.DeadlineExceeded, context.Canceled} {
+		if errors.Is(err, temporary) {
+			return fmt.Errorf("%w: %w", ErrPreparation, err)
+		}
+	}
+	return ErrPreparation
+}
+
+func checkPreparedStatePG(ctx context.Context, db *heldDB) (string, error) {
 	var tables int
 	var source string
-	if err := db.QueryRow(pgStateCheckSQL).Scan(&tables, &source); err != nil || tables != 10 || source == "" {
+	if err := db.QueryRowContext(ctx, pgStateCheckSQL).Scan(&tables, &source); err != nil {
+		return "", preparationUnread(err)
+	}
+	if tables != 10 || source == "" {
 		return "", ErrPreparation
 	}
 	return source, nil
@@ -1083,19 +1104,22 @@ func ValidatePreparedPGResult(rawDoc []byte, got PreparedPGCheck, owner Owner, a
 	return got.Source, nil
 }
 
-func checkPreparedMailPG(db *heldDB, owner Owner, limits Limits) (Owner, string, error) {
+func checkPreparedMailPG(ctx context.Context, db *heldDB, owner Owner, limits Limits) (Owner, string, error) {
 	var tables int
 	var storedOwner Owner
 	var storedLimits Limits
 	var namespace string
 	var refCount, refID int
 	var refToken string
-	if err := db.QueryRow(pgMailCheckSQL).Scan(
+	if err := db.QueryRowContext(ctx, pgMailCheckSQL).Scan(
 		&tables,
 		&storedOwner.Issuer, &storedOwner.Subject, &storedOwner.Mailbox,
 		&storedLimits.MessageBytes, &storedLimits.PayloadBytes, &storedLimits.Records,
 		&namespace, &refCount, &refToken, &refID,
-	); err != nil || tables != 9 {
+	); err != nil {
+		return Owner{}, "", preparationUnread(err)
+	}
+	if tables != 9 {
 		return Owner{}, "", ErrPreparation
 	}
 	if storedOwner != owner || storedLimits != limits || namespace == "" {
@@ -1107,7 +1131,7 @@ func checkPreparedMailPG(db *heldDB, owner Owner, limits Limits) (Owner, string,
 	return storedOwner, namespace, nil
 }
 
-func openHeld(path string) (*heldDB, os.FileInfo, error) {
+func openHeld(ctx context.Context, path string) (*heldDB, os.FileInfo, error) {
 	var info os.FileInfo
 	var err error
 	pg, err := dbbackend.Held(path)
@@ -1119,7 +1143,7 @@ func openHeld(path string) (*heldDB, os.FileInfo, error) {
 			return nil, nil, ErrPreparation
 		}
 	}
-	db, err := openReadOnly(path)
+	db, err := openReadOnlyContext(ctx, path)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1129,12 +1153,16 @@ func openHeld(path string) (*heldDB, os.FileInfo, error) {
 // openSQLite opens an existing regular database file, never creating one.
 // A path the Postgres catalog holds opens its schema instead, read-only for mode=ro.
 func openSQLite(path, query string) (*sql.DB, error) {
+	return openSQLiteContext(context.Background(), path, query)
+}
+
+func openSQLiteContext(ctx context.Context, path, query string) (*sql.DB, error) {
 	if pg, err := dbbackend.Held(path); err != nil {
 		return nil, err
 	} else if pg {
-		db, err := dbbackend.Open(path, dbbackend.Options{ReadOnly: strings.Contains(query, "mode=ro")})
+		db, err := dbbackend.Open(path, dbbackend.Options{ReadOnly: strings.Contains(query, "mode=ro"), Context: ctx})
 		if err != nil {
-			return nil, ErrPreparation
+			return nil, preparationUnread(err)
 		}
 		return db, nil
 	}
@@ -1158,25 +1186,32 @@ func openSQLite(path, query string) (*sql.DB, error) {
 // Another process's open or close of the same idle database holds its lock
 // briefly; wait as writers do instead of reporting the mailbox unprepared.
 func openReadOnly(path string) (*sql.DB, error) {
-	return openSQLite(path, "mode=ro&_pragma=busy_timeout(5000)")
+	return openReadOnlyContext(context.Background(), path)
+}
+
+func openReadOnlyContext(ctx context.Context, path string) (*sql.DB, error) {
+	return openSQLiteContext(ctx, path, "mode=ro&_pragma=busy_timeout(5000)")
 }
 
 // ReadUsage reads the usage counters of the mailbox database in dir without
 // a writer, for admission and display.
-func ReadUsage(dir string) (Usage, error) {
+func ReadUsage(dir string) (Usage, error) { return ReadUsageContext(context.Background(), dir) }
+
+// ReadUsageContext is ReadUsage within ctx, for a caller that holds a fence.
+func ReadUsageContext(ctx context.Context, dir string) (Usage, error) {
 	path := filepath.Join(dir, "mailbox.db")
-	if org, id, shared, err := dbbackend.Tenant(context.Background(), path); err != nil {
+	if org, id, shared, err := dbbackend.Tenant(ctx, path); err != nil {
 		return Usage{}, err
 	} else if shared {
-		return ReadUsageShared(context.Background(), org, id)
+		return ReadUsageShared(ctx, org, id)
 	}
-	db, err := openReadOnly(path)
+	db, err := openReadOnlyContext(ctx, path)
 	if err != nil {
 		return Usage{}, err
 	}
 	defer func() { _ = db.Close() }()
 	var u Usage
-	err = db.QueryRow("SELECT payload_bytes,records FROM usage WHERE id=1").Scan(&u.Bytes, &u.Records)
+	err = db.QueryRowContext(ctx, "SELECT payload_bytes,records FROM usage WHERE id=1").Scan(&u.Bytes, &u.Records)
 	return u, err
 }
 
