@@ -241,6 +241,7 @@ func (o *Object) Read(ctx context.Context, path string) ([]byte, int64, error) {
 	if org == "" { // a probe or a restore mark is not sealed
 		return sealed, 1, nil
 	}
+	progress(ctx).at(phaseKey)
 	aead, err := o.aead(ctx, org)
 	if err != nil {
 		return nil, 0, err
@@ -255,23 +256,32 @@ func (o *Object) Read(ctx context.Context, path string) ([]byte, int64, error) {
 	return body, 1, nil
 }
 
-// readTries are ReadBody's two attempts: base plus the body's size at rate bytes a second.
+// readTries are ReadBody's attempts: base plus the body's size at rate bytes a second.
 // From a hosted cell a read takes under 0.1 s at the 95th percentile, but one in a few
 // hundred stalls for seconds, so the first try is cut short and a second one asked; that
-// one waits long enough for a bucket that is only slow. Variables for tests.
-var readTries = [2]struct {
+// one waits long enough for a bucket that is only slow. The third is for a patient caller:
+// single objects have been seen to answer after more than eight seconds. Variables for tests.
+var readTries = [3]struct {
 	base time.Duration
 	rate int64
-}{{time.Second, 4 << 20}, {5 * time.Second, 1 << 20}}
+}{{time.Second, 4 << 20}, {5 * time.Second, 1 << 20}, {15 * time.Second, 1 << 20}}
 
 // ReadBody is Read for a body of size bytes under a time limit, asked once more if the
 // first try ran out of time, whatever it reported, or broke off. An answer (missing,
 // refused, not authentic) is final: the client has already repeated those that are worth it.
-func (o *Object) ReadBody(ctx context.Context, path string, size int64) ([]byte, error) {
+// patient asks a third time, for a person who waits for this one body: only from a caller that
+// holds nothing others need, as it can take 23 seconds in all for a body of 1 MiB.
+func (o *Object) ReadBody(ctx context.Context, path string, size int64, patient bool) ([]byte, error) {
 	var body []byte
 	var err error
-	for _, try := range readTries {
-		tctx, cancel := context.WithTimeout(ctx, try.base+time.Duration(size)*time.Second/time.Duration(try.rate))
+	tries := readTries[:2]
+	if patient {
+		tries = readTries[:]
+	}
+	began := time.Now()
+	for i, try := range tries {
+		p := &readProgress{phase: phaseConnect}
+		tctx, cancel := context.WithTimeout(context.WithValue(ctx, progressKey{}, p), try.base+time.Duration(size)*time.Second/time.Duration(try.rate))
 		body, _, err = o.Read(tctx, path)
 		ranOut := tctx.Err() != nil
 		cancel()
@@ -281,7 +291,11 @@ func (o *Object) ReadBody(ctx context.Context, path string, size int64) ([]byte,
 		if ranOut && !final && !errors.Is(err, context.DeadlineExceeded) {
 			err = fmt.Errorf("%w: %w", context.DeadlineExceeded, err)
 		}
-		if final || !ranOut && !fromS3 || ctx.Err() != nil {
+		last := final || !ranOut && !fromS3 || i == len(tries)-1
+		if last && NoAnswer(err) && ctx.Err() == nil {
+			logSilent(p, i+1, time.Since(began))
+		}
+		if last || ctx.Err() != nil {
 			break
 		}
 	}

@@ -57,7 +57,7 @@ func (s *Server) handleMailBody(w http.ResponseWriter, r *http.Request) {
 	// this body whenever the window is warm, but exposing a by-UID getter is
 	// only worth it if opening a message measures slow — add mailcache.Store.Body
 	// and try it here first if it does.
-	contents, err := mailClient.GetMessageBodies(r.Context(), mailbox, []int{uid})
+	contents, err := mailClient.GetMessageBodies(openingOne(r.Context()), mailbox, []int{uid})
 	if writeOpenBusy(w, err) {
 		return
 	}
@@ -76,8 +76,7 @@ func (s *Server) handleMailBody(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if content.Unavailable {
-		s.logger.Error("message body unavailable", "uid", strconv.Itoa(uid))
-		http.Error(w, "failed to fetch message", http.StatusBadGateway)
+		s.writeBodyUnavailable(w, uid, content.Silent)
 		return
 	}
 	if content.ParseError {

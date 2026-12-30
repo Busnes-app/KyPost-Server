@@ -289,12 +289,26 @@ func (s *Store) replaceableObjects(ctx context.Context, id int64) ([]storedBody,
 }
 
 // maxUnanswered is how many reads a page lets a silent bucket leave unanswered before it
-// asks for no more: each can take ReadBody's two full tries. A missing or damaged object is
+// asks for no more: each can take all of ReadBody's tries. A missing or damaged object is
 // an answer and does not count.
 const maxUnanswered = 4
 
 // bucketSilent marks a context whose reads take bodies from the row only.
 type bucketSilent struct{}
+
+// patientKey marks a context that opens one message for a person who waits for it.
+type patientKey struct{}
+
+// Patient marks ctx as the opening of one message, whose body the bucket gets a third, longer
+// try for if it is at most largeBody: such a read holds no transaction, connection, memory or
+// turn while it waits. No list, search, export or sending may be marked: they read many.
+func Patient(ctx context.Context) context.Context {
+	return context.WithValue(ctx, patientKey{}, true)
+}
+
+// StorageSilent reports whether a read failed because the bucket did not answer in time or
+// answered with a server error: the message is there and may open the next time.
+func StorageSilent(err error) bool { return errors.Is(err, errUnavailable) && vol.NoAnswer(err) }
 
 // readObject reads a body object and checks it against its row's size and SHA-256.
 func (s *Store) readObject(ctx context.Context, object string, size int64, sum []byte) ([]byte, error) {
@@ -313,7 +327,12 @@ func (s *Store) readObject(ctx context.Context, object string, size int64, sum [
 		}
 		defer func() { <-largeReads }()
 	}
-	b, err := s.objects.ReadBody(ctx, s.bodyPrefix+object, size)
+	patient, _ := ctx.Value(patientKey{}).(bool)
+	began := time.Now()
+	b, err := s.objects.ReadBody(ctx, s.bodyPrefix+object, size, patient && size <= largeBody)
+	if patient && time.Since(began) > openWait {
+		waitEnded(ctx) // whoever asked may have lost access by now
+	}
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errUnavailable, err)
 	}

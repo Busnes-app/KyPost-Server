@@ -66,7 +66,7 @@ func (s *Server) handlePGPPayload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	contents, err := mailClient.GetMessageBodies(r.Context(), mailbox, []int{uid})
+	contents, err := mailClient.GetMessageBodies(openingOne(r.Context()), mailbox, []int{uid})
 	if writeOpenBusy(w, err) {
 		return
 	}
@@ -85,8 +85,7 @@ func (s *Server) handlePGPPayload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if content.Unavailable {
-		s.logger.Error("message body unavailable", "uid", strconv.Itoa(uid))
-		http.Error(w, "failed to fetch message", http.StatusBadGateway)
+		s.writeBodyUnavailable(w, uid, content.Silent)
 		return
 	}
 	if content.TooLarge {
