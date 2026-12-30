@@ -760,20 +760,6 @@ const (
 	metaMailSource       = "mail_source"
 )
 
-// OpenReadOnly inspects an existing bootstrapped database without migrations,
-// imports, metadata writes or creating instance storage. SQLite may maintain
-// existing live WAL shared-memory companions, as for other advisory inspectors.
-//
-// A caller that may hold a fence passes its context: the reads keep the holder's place in the
-// queue for connections. The end of that context does not stop them.
-func OpenReadOnly(baseDir string, holder ...context.Context) (*Store, error) {
-	ctx := context.Background()
-	if len(holder) > 0 {
-		ctx = dbbackend.SameTurn(holder[0])
-	}
-	return OpenReadOnlyContext(ctx, baseDir)
-}
-
 // unread keeps why a read didn't answer when the wait ran out, which says nothing about the state.
 func unread(text string, err error) error {
 	for _, cause := range []error{dbbackend.ErrPoolWait, context.DeadlineExceeded, context.Canceled} {
@@ -784,8 +770,17 @@ func unread(text string, err error) error {
 	return errors.New(text)
 }
 
-// OpenReadOnlyContext is OpenReadOnly whose reads end with ctx, for a caller that others wait for.
-func OpenReadOnlyContext(ctx context.Context, baseDir string) (*Store, error) {
+// OpenReadOnly inspects an existing bootstrapped database without migrations,
+// imports, metadata writes or creating instance storage. SQLite may maintain
+// existing live WAL shared-memory companions, as for other advisory inspectors.
+//
+// A caller that may hold a fence passes its context: the reads keep the holder's place in the
+// queue for connections, and end with it.
+func OpenReadOnly(baseDir string, caller ...context.Context) (*Store, error) {
+	ctx := context.Background()
+	if len(caller) > 0 {
+		ctx = caller[0]
+	}
 	if s, shared, err := openTenant(ctx, baseDir, false); err != nil {
 		return nil, unread("existing instance state unavailable", err)
 	} else if shared {

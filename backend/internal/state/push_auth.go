@@ -358,16 +358,18 @@ func PreflightPushAuthKey(ctx context.Context, baseDir string) error {
 // UPDATE (it matches only the plaintext it read), so a rerun after a crash seals
 // what is left and never double-seals, and a concurrent re-registration wins.
 //
-// Nearly always there is nothing to do, and that question ends with ctx. An upgrade only keeps
+// Nearly always there is nothing to do, and those reads end with ctx. An upgrade only keeps
 // ctx's turn: cut off, it would start again at every open.
 func sealStoredPushAuth(ctx context.Context, db *sql.DB) error {
 	if shared, err := dbbackend.ServesShared(ctx); err != nil || shared {
 		return err
 	}
 	const plain = ` WHERE auth <> '' AND auth NOT LIKE '` + pushAuthPrefix + `%')`
-	var todo bool
-	err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM meta WHERE key = ? AND value <> '')
- OR EXISTS (SELECT 1 FROM notifications`+plain+` OR EXISTS (SELECT 1 FROM native_devices`+plain, metaPushAuthScrubPending).Scan(&todo)
+	pending, err := metaString(within{ctx, db}, metaPushAuthScrubPending)
+	todo := pending != ""
+	if err == nil && !todo {
+		err = db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM notifications`+plain+` OR EXISTS (SELECT 1 FROM native_devices`+plain).Scan(&todo)
+	}
 	if dbbackend.IsLockWait(err) || err == nil && !todo {
 		return nil
 	}

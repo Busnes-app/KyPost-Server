@@ -99,8 +99,8 @@ func (s *Store) openDevicesShared(ctx context.Context, tx pgx.Tx, where string, 
 	return out, err
 }
 
-func (s *Store) devicesShared(where string, args ...any) (out []NativeDevice, err error) {
-	err = s.stx(context.Background(), true, false, func(ctx context.Context, tx pgx.Tx) error {
+func (s *Store) devicesShared(ctx context.Context, where string, args ...any) (out []NativeDevice, err error) {
+	err = s.stx(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
 		out, err = s.openDevicesShared(ctx, tx, where, args...)
 		return err
 	})

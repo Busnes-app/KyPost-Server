@@ -144,7 +144,7 @@ func (p *Poller) encryptIncomingMessage(ctx context.Context, uc userCtx, msg ima
 	if err != nil {
 		return err
 	}
-	publicKey, err := IncomingPublicKey(u, func() (*state.Store, error) { return uc.store, nil })
+	publicKey, err := IncomingPublicKey(ctx, u, func(context.Context) (*state.Store, error) { return uc.store, nil })
 	if err != nil {
 		return err
 	}

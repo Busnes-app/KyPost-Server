@@ -148,24 +148,17 @@ func TestPushAuthUpgradeOutlivesItsCaller(t *testing.T) {
 	if _, err := s.db.Exec(`INSERT INTO notifications(endpoint, auth, p256dh, seq) VALUES('e1','plain-1','p',0)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.db.Exec(`CREATE FUNCTION slowly() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM pg_sleep(1); RETURN NEW; END'`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.db.Exec(`CREATE TRIGGER slowly BEFORE UPDATE ON notifications FOR EACH ROW EXECUTE FUNCTION slowly()`); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
-	defer cancel()
+	ctx := dbbackend.EndsAtBorrowForTest(t, ".sealStoredPushAuthDB(")
 	if err := sealStoredPushAuth(ctx, s.db); err != nil {
 		t.Fatalf("the upgrade was cut off: %v", err)
 	}
 	if ctx.Err() == nil {
-		t.Fatal("the upgrade was not slower than its caller")
+		t.Fatal("the upgrade never began")
 	}
 	if got := rawAuth(t, s, "notifications", "endpoint", "e1"); !strings.HasPrefix(got, pushAuthPrefix) {
 		t.Fatalf("auth is %q", got)
 	}
-	if err := sealStoredPushAuth(ctx, s.db); !errors.Is(err, context.DeadlineExceeded) {
+	if err := sealStoredPushAuth(ctx, s.db); !errors.Is(err, context.Canceled) {
 		t.Fatalf("the question outlived its caller: %v", err)
 	}
 }

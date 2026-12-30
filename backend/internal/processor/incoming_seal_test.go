@@ -92,7 +92,7 @@ func TestArrivalSealProvenance(t *testing.T) {
 		if arrival {
 			ctx = mailbox.SealAtArrival(ctx)
 		}
-		sealed, _, err := sealTo(ctx, u, raw, func(string) func() (*state.Store, error) { return nil }, nil)
+		sealed, _, err := sealTo(ctx, u, raw, func(string) func(context.Context) (*state.Store, error) { return nil }, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -131,7 +131,7 @@ func TestOwnCopySealNamesItsReaders(t *testing.T) {
 	const name = "X-KyPost-Readable-Recipients: "
 	open := func(ctx context.Context, headers string) string {
 		t.Helper()
-		sealed, _, err := sealTo(ctx, u, []byte("From: alice@example.com\r\n"+headers+"\r\nSent body.\r\n"), func(string) func() (*state.Store, error) { return nil }, nil)
+		sealed, _, err := sealTo(ctx, u, []byte("From: alice@example.com\r\n"+headers+"\r\nSent body.\r\n"), func(string) func(context.Context) (*state.Store, error) { return nil }, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

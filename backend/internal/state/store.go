@@ -1574,10 +1574,14 @@ func (s *Store) RenewNativeDeviceExpiry(ctx context.Context, deviceID, secretHas
 
 // ListNativeDevicesStrict distinguishes an empty device set from a failed read.
 func (s *Store) ListNativeDevicesStrict() ([]NativeDevice, error) {
+	return s.listNativeDevices(context.Background())
+}
+
+func (s *Store) listNativeDevices(ctx context.Context) ([]NativeDevice, error) {
 	if s.shared != nil {
-		return s.devicesShared(`ORDER BY seq`)
+		return s.devicesShared(ctx, `ORDER BY seq`)
 	}
-	rows, err := s.db.Query(`SELECT ` + deviceColumns + ` FROM native_devices ORDER BY seq`)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+deviceColumns+` FROM native_devices ORDER BY seq`)
 	if err != nil {
 		return nil, err
 	}
@@ -1598,7 +1602,7 @@ func (s *Store) ListNativeDevicesStrict() ([]NativeDevice, error) {
 		return nil, err
 	}
 	if hasSealed {
-		scope, err := loadPushAuthScope(s.db)
+		scope, err := loadPushAuthScope(within{ctx, s.db})
 		if err != nil {
 			return nil, err
 		}
@@ -1617,7 +1621,7 @@ func (s *Store) GetNativeDevice(deviceID string) (NativeDevice, bool, error) {
 		return NativeDevice{}, false, nil
 	}
 	if s.shared != nil {
-		d, err := s.devicesShared(`AND device_id = $3`, deviceID)
+		d, err := s.devicesShared(context.Background(), `AND device_id = $3`, deviceID)
 		if err != nil || len(d) == 0 {
 			return NativeDevice{}, false, err
 		}
