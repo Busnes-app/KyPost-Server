@@ -302,6 +302,8 @@ func TestPoolLoad(t *testing.T) {
 			_, _ = io.WriteString(w, `{"domains":["example.test"]}`)
 		case "/api/suite/orgs":
 			_, _ = io.WriteString(w, `{"orgs":[]}`)
+		case "/api/suite/erased":
+			_, _ = io.WriteString(w, `{"subjects":[]}`)
 		case "/api/suite/storage":
 			var body struct{ Reports []tenancy.StorageReport }
 			_ = json.NewDecoder(r.Body).Decode(&body)

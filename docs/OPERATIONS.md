@@ -240,6 +240,19 @@ When KyIdentity deletes an organisation or erases a member, the web server ends
 their access and stops receiving for them. Their stored mail is erased by the
 daemon, and only with an order that KyIdentity signed for exactly that erasure:
 
+- KyIdentity tells the web server about an erased member with a signed message. If that
+  message is lost for good, the erasure starts all the same: one replica also asks for
+  KyIdentity's list of erased people (`GET /api/suite/erased`) every minute, for what is
+  new, and reads the whole list once a day and after each start. Only somebody on the
+  list is ever erased.
+- The log line `an erased person's purge cannot start; the next poll tries again` has the
+  `revision` of the first entry in KyIdentity's list that waits; the entries after it
+  don't wait for it. One line can come from an organisation this server has not
+  heard of yet. If it returns every minute, find out why: for example,
+  KyIdentity and KyPost name different organisations for the same person
+  (then `org binding refused` stands in the log too), or the person's account or binding here
+  belongs to another sign-in provider (issuer). That person is not erased until it is settled.
+  `the list of erased people not read` means that KyIdentity or the database did not answer.
 - Provisioning creates a third login role, `kypost_purge`, the only one that may
   erase mail. Give its URL to the daemon alone, with
   `KYPOST_PURGE_DATABASE_URL_FILE`; a web server that finds it refuses to start.

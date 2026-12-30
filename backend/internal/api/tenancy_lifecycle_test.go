@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -666,8 +667,9 @@ type orgsIdP struct {
 	orgs   []suitedir.Org
 	status int
 	sinces []string
-	page   int // orgs per page; 0 lists everything on one page
-	erased []erasedSubject
+	page   int // orgs or erased people per page; 0 lists as many as asked for
+	erased []suitedir.ErasedSubject
+	asked  []string // since of every request for the erased list
 }
 
 func newOrgsIdP(t *testing.T) *orgsIdP {
@@ -680,11 +682,30 @@ func newOrgsIdP(t *testing.T) *orgsIdP {
 		idp.mu.Lock()
 		defer idp.mu.Unlock()
 		if r.URL.Path == "/api/suite/erased" {
+			idp.asked = append(idp.asked, r.URL.Query().Get("since"))
 			if idp.status != 0 {
 				http.Error(w, "down", idp.status)
 				return
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"subjects": append([]erasedSubject{}, idp.erased...)})
+			since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
+			limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+			if idp.page != 0 {
+				limit = min(limit, idp.page)
+			}
+			list := []suitedir.ErasedSubject{}
+			for _, e := range idp.erased {
+				if len(list) > limit {
+					break // one more than the page says that there is a next one
+				}
+				if e.Revision > since {
+					list = append(list, e)
+				}
+			}
+			answer := map[string]any{"subjects": list}
+			if len(list) > limit {
+				answer["subjects"], answer["next"] = list[:limit], strconv.FormatInt(list[limit-1].Revision, 10)
+			}
+			_ = json.NewEncoder(w).Encode(answer)
 			return
 		}
 		idp.sinces = append(idp.sinces, r.URL.Query().Get("since"))
@@ -720,6 +741,21 @@ func (idp *orgsIdP) set(status int, orgs ...suitedir.Org) {
 	idp.status, idp.orgs = status, orgs
 }
 
+func (idp *orgsIdP) setErased(list ...suitedir.ErasedSubject) {
+	idp.mu.Lock()
+	defer idp.mu.Unlock()
+	idp.erased = list
+}
+
+// takeAsked returns since of every request for the erased list and forgets them.
+func (idp *orgsIdP) takeAsked() string {
+	idp.mu.Lock()
+	defer idp.mu.Unlock()
+	asked := strings.Join(idp.asked, " ")
+	idp.asked = nil
+	return asked
+}
+
 func (idp *orgsIdP) lastSince() string {
 	idp.mu.Lock()
 	defer idp.mu.Unlock()
@@ -734,11 +770,38 @@ func listed(id, status string, rev int64, quotas ...string) suitedir.Org {
 	return suitedir.Org{ID: id, Status: status, Revision: rev, Enabled: true, Quotas: json.RawMessage(q), HomeRegion: testCell}
 }
 
+// pointAtOrgs makes idp answer the suite directory reads of srv's issuer, which stays the one
+// that srv's accounts belong to. A server without an issuer gets idp itself.
 func pointAtOrgs(t *testing.T, srv *Server, idp *orgsIdP, secret string) {
 	t.Helper()
-	if err := srv.ssoStore.Save(sso.SSOSettings{Enabled: true, IssuerURL: idp.URL, ClientID: "kypost", ClientSecret: secret}); err != nil {
+	settings := srv.ssoStore.Load()
+	settings.Enabled, settings.ClientID, settings.ClientSecret = true, "kypost", secret
+	if settings.IssuerURL == "" {
+		settings.IssuerURL = idp.URL
+	}
+	issuer, err := url.Parse(settings.IssuerURL)
+	if err != nil {
 		t.Fatal(err)
 	}
+	if err := srv.ssoStore.Save(settings); err != nil {
+		t.Fatal(err)
+	}
+	was := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = was })
+	http.DefaultTransport = orgsTransport{was, issuer.Host, strings.TrimPrefix(idp.URL, "http://")}
+}
+
+type orgsTransport struct {
+	http.RoundTripper
+	issuer, idp string // hosts
+}
+
+func (o orgsTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Host == o.issuer && (r.URL.Path == "/api/suite/orgs" || r.URL.Path == "/api/suite/erased") {
+		r = r.Clone(r.Context())
+		r.URL.Scheme, r.URL.Host = "http", o.idp
+	}
+	return o.RoundTripper.RoundTrip(r)
 }
 
 func orgRow(t *testing.T, db *sql.DB, org string) tenancy.Org {
@@ -1053,8 +1116,8 @@ func TestSingleTenantHasNoLifecycle(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	srv.StartOrgPoller(ctx)
-	if len(idp.sinces) != 0 {
-		t.Fatal("a single-tenant install polled /api/suite/orgs")
+	if len(idp.sinces) != 0 || len(idp.asked) != 0 {
+		t.Fatal("a single-tenant install polled KyIdentity")
 	}
 	if err := srv.orgServe(context.Background(), ""); err != nil {
 		t.Fatal(err)

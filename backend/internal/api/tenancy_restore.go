@@ -2,20 +2,17 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kypost-server/backend/internal/backup"
-	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
@@ -28,20 +25,9 @@ import (
 // for; once both succeed for this hold, restore_reads records it, and only then may staff
 // release the hold.
 
-// erasedSubject is one entry of KyIdentity's GET /api/suite/erased.
-type erasedSubject struct {
-	Sub      string `json:"sub"`
-	OrgID    string `json:"org_id"`
-	Revision int64  `json:"revision"`
-}
-
-// maxErasedPages bounds one read: 100 pages of 500, as suitedir.Orgs bounds its own.
-// ponytail: past 50,000 erased subjects the read fails and the hold cannot be released;
-// page it across polls with a stored cursor before any install nears that.
-const maxErasedPages = 100
-
-// erasedPurgeError is an erased subject whose purge cannot start, so the restore read is not
-// recorded and the hold stays. It names the entry by its revision, never by subject or org.
+// erasedPurgeError is an erased subject whose purge cannot start: a restore read is not
+// recorded and the hold stays; every poll tries it again. It names the entry by its
+// revision, never by subject or org.
 type erasedPurgeError struct {
 	revision int64
 	err      error
@@ -52,55 +38,6 @@ func (e *erasedPurgeError) Error() string {
 }
 
 func (e *erasedPurgeError) Unwrap() error { return e.err }
-
-// errErasedMalformed refuses a whole answer with any entry KyPost would not apply. It
-// quotes no entry: a subject or org ID is not logged.
-var errErasedMalformed = errors.New("suite directory: erased: malformed answer")
-
-// suiteErased reads every erased subject from revision 0, page by page, with the app's
-// client credentials (suiteCall); a malformed entry fails the whole read.
-// ponytail: suitedir has no Erased method yet; this moves there when it does.
-func suiteErased(ctx context.Context, dir suitedir.Client) ([]erasedSubject, error) {
-	var out []erasedSubject
-	since := int64(0)
-	for page := 0; page < maxErasedPages; page++ {
-		raw, status, err := suiteCall(ctx, dir, http.MethodGet, []string{"api", "suite", "erased"},
-			url.Values{"since": {strconv.FormatInt(since, 10)}, "limit": {"500"}}, nil, 10*time.Second)
-		switch {
-		case errors.Is(err, errSuiteAnswerTooLong):
-			return nil, errErasedMalformed
-		case errors.Is(err, suitedir.ErrInsecureIssuer):
-			return nil, err
-		case err != nil:
-			return nil, fmt.Errorf("suite directory: erased: %w", err)
-		case status == http.StatusUnauthorized:
-			return nil, suitedir.ErrUnauthorized
-		case status != http.StatusOK:
-			return nil, fmt.Errorf("suite directory: erased: status %d", status)
-		}
-		var body struct {
-			Subjects []erasedSubject `json:"subjects"`
-			Next     string          `json:"next"`
-		}
-		if json.Unmarshal(raw, &body) != nil || body.Subjects == nil {
-			return nil, errErasedMalformed
-		}
-		for _, e := range body.Subjects {
-			if e.Sub == "" || len(e.Sub) > 255 || !config.ValidOrgID(e.OrgID) || e.Revision <= since {
-				return nil, errErasedMalformed
-			}
-			since = e.Revision
-		}
-		out = append(out, body.Subjects...)
-		if body.Next == "" || len(body.Subjects) == 0 {
-			return out, nil
-		}
-		if next, err := strconv.ParseInt(body.Next, 10, 64); err != nil || next != since {
-			return nil, errErasedMalformed
-		}
-	}
-	return nil, errors.New("suite directory: erased: more pages than one read allows")
-}
 
 var errSuiteAnswerTooLong = errors.New("the answer is longer than 1 MiB")
 
@@ -152,19 +89,22 @@ func loopbackHost(host string) bool {
 
 // restoreReads runs while a restore hold stands: a poll of every org from revision 0, then
 // every erased subject, each starting the purge it calls for (a deleted org's by the purge
-// runner, an erased member's here). Only when both succeed is the hold's epoch recorded;
-// after that the ordinary incremental poll resumes, and later erasures arrive as events.
+// runner, an erased member's here). at is how far this hold's polls have read the list. Only
+// when both have succeeded to the end is the hold's epoch recorded; after that the ordinary
+// incremental polls resume, of the orgs and from at of the list, also while the hold stays.
 //
 // Without an epoch (heldEpoch could not read the hold) there is nothing to record the reads
 // under: it reads nothing, and the next tick asks again.
-func (s *Server) restoreReads(ctx context.Context, epoch string, now time.Time) error {
+func (s *Server) restoreReads(ctx context.Context, epoch string, at *erasedPosition, now time.Time) error {
 	if epoch == "" {
 		return errors.New("the restore hold cannot be read")
 	}
 	if read, err := tenancy.RestoreRead(ctx, s.tenancy, epoch); err != nil {
 		return err
 	} else if read {
-		return s.pollOrgs(ctx, now)
+		err := s.pollOrgs(ctx, now)
+		s.pollErased(ctx, at, now)
+		return err
 	}
 	dir, ok := s.ssoStore.Load().SuiteDirectory()
 	if !ok {
@@ -173,22 +113,16 @@ func (s *Server) restoreReads(ctx context.Context, epoch string, now time.Time) 
 	if err := s.pollOrgsFrom(ctx, dir, 0, now); err != nil {
 		return err
 	}
-	erased, err := suiteErased(ctx, dir)
-	if err != nil {
-		return err
-	}
-	var waits error
-	for _, e := range erased {
-		if err := s.beginPurge(ctx, tenancy.PurgeScope{Org: e.OrgID, Subject: e.Sub}, now); errors.Is(err, errMembersUnconfirmed) {
-			waits = &erasedPurgeError{revision: e.Revision, err: err} // go on: name every such mailbox at once
-		} else if err != nil {
-			return &erasedPurgeError{revision: e.Revision, err: err}
+	// One call for the next part of the list, and one to see that nothing comes after it. A
+	// longer list goes on from at with the next poll.
+	for range 2 {
+		if more, err := s.readErased(ctx, at, now); err != nil {
+			return err
+		} else if !more {
+			return tenancy.RecordRestoreRead(ctx, s.tenancy, epoch, now)
 		}
 	}
-	if waits != nil {
-		return waits
-	}
-	return tenancy.RecordRestoreRead(ctx, s.tenancy, epoch, now)
+	return nil
 }
 
 // purgedMailboxes is LifecycleStore.Purged. A single install has no purges.

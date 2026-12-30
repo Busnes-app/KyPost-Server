@@ -99,7 +99,7 @@ func TestRestoreReleaseWaitsForKyIdentity(t *testing.T) {
 
 	// KyIdentity unreachable: no read recorded, the hold cannot be released, sign-in is
 	// refused and receiving answers a temporary refusal.
-	if err := srv.restoreReads(ctx, epoch, time.Now()); err == nil {
+	if err := srv.restoreReads(ctx, epoch, new(erasedPosition), time.Now()); err == nil {
 		t.Fatal("restore reads passed with KyIdentity down")
 	}
 	if read, err := tenancy.RestoreRead(ctx, px.db, epoch); err != nil || read {
@@ -117,7 +117,7 @@ func TestRestoreReleaseWaitsForKyIdentity(t *testing.T) {
 
 	// A hold that can't be read has no epoch: nothing is asked and nothing recorded.
 	asked := idp.lastSince()
-	if err := srv.restoreReads(ctx, "", time.Now()); err == nil || idp.lastSince() != asked {
+	if err := srv.restoreReads(ctx, "", new(erasedPosition), time.Now()); err == nil || idp.lastSince() != asked {
 		t.Fatal("a restore read ran without the hold's epoch", err)
 	}
 	if read, err := tenancy.RestoreRead(ctx, px.db, ""); err != nil || read {
@@ -126,14 +126,14 @@ func TestRestoreReleaseWaitsForKyIdentity(t *testing.T) {
 
 	// KyIdentity answers: org A was deleted and B's member erased after the backup.
 	idp.mu.Lock()
-	idp.erased = []erasedSubject{{Sub: "member-b", OrgID: orgB, Revision: 1}}
+	idp.erased = []suitedir.ErasedSubject{{Sub: "member-b", OrgID: orgB, Revision: 1}}
 	idp.mu.Unlock()
 	idp.set(0, listed(orgA, suitedir.OrgDeleted, 5), listed(orgB, suitedir.OrgActive, 6))
 	// Staff confirmed that nobody but the erased member had access to their other mailbox.
 	if err := tenancy.SetMailboxMembers(ctx, px.db, px.b.extra, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := srv.restoreReads(ctx, epoch, time.Now()); err != nil {
+	if err := srv.restoreReads(ctx, epoch, new(erasedPosition), time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if idp.lastSince() != "0" {
@@ -143,7 +143,7 @@ func TestRestoreReleaseWaitsForKyIdentity(t *testing.T) {
 		t.Fatal("the restore read was not recorded", err)
 	}
 	// Once recorded, the hold's polls are the ordinary incremental ones again.
-	if err := srv.restoreReads(ctx, epoch, time.Now()); err != nil {
+	if err := srv.restoreReads(ctx, epoch, new(erasedPosition), time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if since := idp.lastSince(); since == "0" {
@@ -217,50 +217,6 @@ func TestRestoreReleaseWaitsForKyIdentity(t *testing.T) {
 	}
 	if w := release(); !strings.Contains(w.Body.String(), gate) {
 		t.Fatalf("a forgotten read still released: %d %s", w.Code, w.Body)
-	}
-}
-
-// TestSuiteErasedRefusesMalformedAnswers: one bad entry, a cursor that does not match, a
-// refused credential, an oversize body, a redirect or a non-HTTPS issuer fails the read.
-func TestSuiteErasedRefusesMalformedAnswers(t *testing.T) {
-	ctx := context.Background()
-	for name, body := range map[string]string{
-		"bad org":         `{"subjects":[{"sub":"s1","org_id":"ORG","revision":1}]}`,
-		"empty sub":       `{"subjects":[{"sub":"","org_id":"` + orgA + `","revision":1}]}`,
-		"no progress":     `{"subjects":[{"sub":"s1","org_id":"` + orgA + `","revision":2},{"sub":"s2","org_id":"` + orgA + `","revision":2}]}`,
-		"no list":         `{}`,
-		"cursor mismatch": `{"subjects":[{"sub":"s1","org_id":"` + orgA + `","revision":1}],"next":"9"}`,
-		"oversize":        `{"subjects":[],"pad":"` + strings.Repeat("x", 1<<20) + `"}`,
-	} {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(body)) }))
-		if _, err := suiteErased(ctx, suitedir.Client{Issuer: srv.URL, ClientID: "kypost", ClientSecret: "s"}); err == nil {
-			t.Errorf("%s: accepted", name)
-		}
-		srv.Close()
-	}
-	refused := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusUnauthorized) }))
-	defer refused.Close()
-	if _, err := suiteErased(ctx, suitedir.Client{Issuer: refused.URL}); !errors.Is(err, suitedir.ErrUnauthorized) {
-		t.Error("401:", err)
-	}
-	redirect := httptest.NewServer(http.RedirectHandler("http://127.0.0.1:1/", http.StatusFound))
-	defer redirect.Close()
-	if _, err := suiteErased(ctx, suitedir.Client{Issuer: redirect.URL}); err == nil {
-		t.Error("followed a redirect")
-	}
-	if _, err := suiteErased(ctx, suitedir.Client{Issuer: "http://identity.example"}); !errors.Is(err, suitedir.ErrInsecureIssuer) {
-		t.Error("plain HTTP issuer:", err)
-	}
-	two := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("since") == "0" {
-			_, _ = w.Write([]byte(`{"subjects":[{"sub":"s1","org_id":"` + orgA + `","revision":3}],"next":"3"}`))
-			return
-		}
-		_, _ = w.Write([]byte(`{"subjects":[{"sub":"s2","org_id":"` + orgB + `","revision":4}]}`))
-	}))
-	defer two.Close()
-	if got, err := suiteErased(ctx, suitedir.Client{Issuer: two.URL}); err != nil || len(got) != 2 || got[1].Sub != "s2" {
-		t.Fatal("two pages:", got, err)
 	}
 }
 
