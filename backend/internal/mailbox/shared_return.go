@@ -2,6 +2,8 @@ package mailbox
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -77,12 +79,30 @@ func (s *Store) unfinishedShared(ctx context.Context, now, claimed int64) (ids [
 	return ids, err
 }
 
-func (r returnShared) abandon(id, tail, claim string) (unsent, mine bool, err error) {
-	if err := r.tx.QueryRow(r.ctx, `SELECT EXISTS (SELECT 1 FROM kypost_mail.outbox_deliveries WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND substr(claim, 9) = $4 AND `+startStates+`),
+func (r returnShared) abandon(id, tail, claim string, claimed int64) (unsent, mine bool, err error) {
+	if err := r.tx.QueryRow(r.ctx, `SELECT EXISTS (SELECT 1 FROM kypost_mail.outbox_deliveries WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND substr(claim, 9) = $4),
  EXISTS (SELECT 1 FROM kypost_mail.outbox_deliveries WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND state <> 'accepted')`, r.s.org(), r.s.mbx(), id, tail).Scan(&mine, &unsent); err != nil || !mine {
 		return false, false, err
 	}
 	_, err = r.tx.Exec(r.ctx, `UPDATE kypost_mail.outbox_deliveries SET claim = $4, next_attempt = CASE WHEN state = 'accepted' THEN 0 ELSE $5 END, `+abandonSet+`
- WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND `+abandonStates, r.s.org(), r.s.mbx(), id, claim, toldFailed)
+ WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND `+abandonStates+`$6)`, r.s.org(), r.s.mbx(), id, claim, toldFailed, claimed)
 	return unsent, mine, err
+}
+
+func (r returnShared) finishRow(id string, claimed int64) (*finishRow, int64, error) {
+	var row finishRow
+	var size int64
+	err := r.tx.QueryRow(r.ctx, `SELECT d.sequence, d.claim, octet_length(o.ciphertext)
+ FROM kypost_mail.outbox AS o JOIN kypost_mail.outbox_deliveries AS d ON d.org_id = o.org_id AND d.mailbox_id = o.mailbox_id AND d.job = o.id
+ WHERE o.org_id = $1 AND o.mailbox_id = $2 AND o.id = $3 AND (`+strings.Replace(unfinishedWhere, "?", "$4", 1)+`)
+ ORDER BY d.sequence LIMIT 1`, r.s.org(), r.s.mbx(), id, claimed).Scan(&row.sequence, &row.claim, &size)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, 0, nil
+	}
+	return &row, size, err
+}
+
+func (r returnShared) reclaim(id, from, to string) error {
+	_, err := r.tx.Exec(r.ctx, `UPDATE kypost_mail.outbox_deliveries SET claim = $5 WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND claim = $4`, r.s.org(), r.s.mbx(), id, from, to)
+	return err
 }

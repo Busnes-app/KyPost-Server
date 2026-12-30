@@ -181,7 +181,7 @@ func TestFenceRestoredScheduledSends(t *testing.T) {
 	if waiting.Status != ScheduledReturning || waiting.Reason != ScheduledRestored || waiting.Size != 3 || sending.Status != "uncertain" {
 		t.Fatalf("restored rows: %+v %+v", waiting, sending)
 	}
-	if returns, _ := s.ScheduledReturns(ctx, 0); len(returns) != 1 {
+	if returns, _ := s.ScheduledReturns(ctx, 0, 0, 1<<30); len(returns) != 1 {
 		t.Fatal("restored row not due for its draft", returns)
 	}
 }

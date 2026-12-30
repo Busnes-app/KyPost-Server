@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,8 +15,11 @@ import (
 	"testing/iotest"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
+	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 )
 
@@ -149,5 +153,41 @@ func TestRefusedForSizeOrMemoryIsSaidClearly(t *testing.T) {
 		if writeDraftNotSaved(w, err); w.Code != want {
 			t.Errorf("draft, %v: %d %s", err, w.Code, w.Body)
 		}
+	}
+}
+
+// Each recipient in Bcc gets a copy of their own, and all of them are in memory at once.
+func TestCopiesForManyRecipientsAreCounted(t *testing.T) {
+	f := newNativeScheduled(t)
+	store := must1(f.s.userContactsStore(f.u.ID))
+	var bcc []string
+	for i := range 14 {
+		address := fmt.Sprintf("r%d@outside.test", i)
+		key := must1(pgpmailtest.GenerateIdentity("R", address)).ArmoredPublicKey
+		must1(store.Upsert(contacts.Contact{FormattedName: "R", Emails: []contacts.ContactValue{{Value: address}}, PGPKey: key, PGPKeySource: contacts.PGPSourceManual, PGPKeyVerified: true}))
+		bcc = append(bcc, address)
+	}
+	must1(f.s.users.SetSendQuota(f.u.ID, &config.SendQuota{MessagesPerHour: 1, RecipientsPerDay: 100}))
+	send := func(size int, to ...string) *httptest.ResponseRecorder {
+		body := `{"to":"` + to[0] + `","bcc":"` + strings.Join(to[1:], ",") + `","subject":"s","encrypt":true,"body":"` + strings.Repeat("a", size) + `"}`
+		return requestBodyAs(f.s, f.u.ID, http.MethodPost, "/api/mail/send", body)
+	}
+	if w := send(3<<20, bcc...); w.Code != 413 || strings.TrimSpace(w.Body.String()) != tooLargeText {
+		t.Errorf("more than a job may hold: %d %.200s", w.Code, w.Body)
+	}
+	restore := mailbox.SendBusyForTest()
+	w := send(900<<10, bcc...)
+	restore()
+	if w.Code != 503 || strings.TrimSpace(w.Body.String()) != sendBusyText {
+		t.Errorf("without memory: %d %.200s", w.Code, w.Body)
+	}
+	// Neither was charged: the one message of this hour is left.
+	w = send(900<<10, bcc...)
+	var queued struct{ OutboxID string }
+	if err := json.Unmarshal(w.Body.Bytes(), &queued); err != nil || queued.OutboxID == "" { // the relay doesn't answer
+		t.Fatalf("with memory: %d %.200s (%v)", w.Code, w.Body, err)
+	}
+	if job, _, _, err := f.box.ReadOutbound(t.Context(), f.key, queued.OutboxID); err != nil || len(job.Deliveries) != len(bcc) {
+		t.Errorf("queued %d copies (%v)", len(job.Deliveries), err)
 	}
 }

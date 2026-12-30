@@ -578,7 +578,7 @@ func (s *Server) workSmallScheduled(ctx context.Context, key []byte, now func() 
 		})
 	}
 	wg.Wait()
-	returns, err := s.globalStore.ScheduledReturns(ctx, now().Unix())
+	returns, err := s.globalStore.ScheduledReturns(ctx, now().Unix(), 0, mailbox.SmallMessage)
 	if err != nil {
 		return
 	}
@@ -593,9 +593,7 @@ func (s *Server) workSmallScheduled(ctx context.Context, key []byte, now func() 
 		})
 	}
 	for _, row := range returns {
-		if row.Size <= mailbox.SmallMessage {
-			work <- row
-		}
+		work <- row
 	}
 	close(work)
 	wg.Wait()
@@ -613,14 +611,11 @@ func (s *Server) workLargeScheduled(ctx context.Context, key []byte, now func() 
 			break
 		}
 	}
-	returns, err := s.globalStore.ScheduledReturns(ctx, now().Unix())
+	returns, err := s.globalStore.ScheduledReturns(ctx, now().Unix(), mailbox.SmallMessage+1, math.MaxInt64)
 	if err != nil {
 		return
 	}
 	for _, row := range returns {
-		if row.Size <= mailbox.SmallMessage {
-			continue
-		}
 		rowCtx, cancel := context.WithTimeout(ctx, scheduledRowTimeout)
 		saved := s.saveScheduledDraft(rowCtx, key, row, now)
 		cancel()

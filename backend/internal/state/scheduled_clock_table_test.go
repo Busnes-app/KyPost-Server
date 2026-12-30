@@ -93,13 +93,13 @@ func TestTableScheduledClaimsUseDatabaseClock(t *testing.T) {
 	if moved, err := s.DelayScheduledSend(t.Context(), "future", ScheduledWaiting, ScheduledReturning, "cancelled", 2*time.Minute, time.Unix(1, 0)); err != nil || !moved {
 		t.Fatal(moved, err)
 	}
-	if rows, err := other.ScheduledReturns(t.Context(), now+3600); err != nil || len(rows) != 0 {
+	if rows, err := other.ScheduledReturns(t.Context(), now+3600, 0, 1<<30); err != nil || len(rows) != 0 {
 		t.Fatal("fast host discovered future draft", rows, err)
 	}
 	if _, err := s.db.Exec(`UPDATE scheduled_sends SET next_attempt=unixepoch()-1 WHERE id='future'`); err != nil {
 		t.Fatal(err)
 	}
-	if rows, err := other.ScheduledReturns(t.Context(), 1); err != nil || len(rows) != 1 || rows[0].ID != "future" {
+	if rows, err := other.ScheduledReturns(t.Context(), 1, 0, 1<<30); err != nil || len(rows) != 1 || rows[0].ID != "future" {
 		t.Fatal("slow host hid due draft", rows, err)
 	}
 	current, err := s.ScheduledNow(t.Context(), time.Unix(1, 0))

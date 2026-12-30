@@ -799,6 +799,7 @@ func TestScheduledJobIsItsJSON(t *testing.T) {
 			Sent:  &imapadapter.DraftMessage{To: []string{"Content"}, Body: string(big("t")), Attachments: attachments, Raw: big("r")},
 			Draft: imapadapter.DraftMessage{Body: `"Content":"` + string(big("u")), Attachments: attachments, Raw: []byte("raw")}},
 		{ID: "one", UserID: "u", Mailbox: "m", Draft: imapadapter.DraftMessage{Attachments: attachments, Raw: big("q")}},
+		{ID: "one", UserID: "u", Mailbox: "m", Draft: imapadapter.DraftMessage{Subject: `"\`, Body: `\"Raw":"\\"` + strings.Repeat("a\n\"\\", 1<<20) + `\\`, Raw: big("q")}},
 	}
 	for i, j := range jobs {
 		want, err := json.Marshal(j)

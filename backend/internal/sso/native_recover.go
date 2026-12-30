@@ -168,7 +168,7 @@ func (s NativeOutbound) abandon(ctx context.Context, box *mailbox.Store, mailbox
 			return err
 		}
 	}
-	err = box.AbandonOutbound(ctx, id, start, func(unsent bool) []byte {
+	err = box.AbandonOutbound(ctx, id, start, s.now(), func(unsent bool) []byte {
 		sent := "a message you sent on " + queued.UTC().Format("2 January 2006, 15:04 MST")
 		subject := "A message you sent isn't in Sent"
 		body := "This server stopped working each time it tried to put a copy of " + sent + " in Sent, so it doesn't try again. The message itself was sent."
@@ -193,16 +193,21 @@ func (s NativeOutbound) stopRecovery(mailboxID, id string, start mailbox.Outboun
 			return
 		}
 		stopped = true
-		dbbackend.Owe(func(ctx context.Context) error {
-			box, _, err := s.openStorage(mailboxID)
-			if errors.Is(err, ErrNativeProvisioning) && !Temporary(err) {
-				return nil // the mailbox is gone
-			}
-			if err != nil {
-				return err
-			}
-			defer box.Close()
-			return box.StopOutbound(ctx, id, start)
-		})
+		s.oweOutbox(mailboxID, func(ctx context.Context, box *mailbox.Store) error { return box.StopOutbound(ctx, id, start) })
 	}
+}
+
+// oweOutbox runs fn on the mailbox until it succeeds.
+func (s NativeOutbound) oweOutbox(mailboxID string, fn func(context.Context, *mailbox.Store) error) {
+	dbbackend.Owe(func(ctx context.Context) error {
+		box, _, err := s.openStorage(mailboxID)
+		if errors.Is(err, ErrNativeProvisioning) && !Temporary(err) {
+			return nil // the mailbox is gone
+		}
+		if err != nil {
+			return err
+		}
+		defer box.Close()
+		return fn(ctx, box)
+	})
 }

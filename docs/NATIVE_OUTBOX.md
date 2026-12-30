@@ -155,10 +155,14 @@ outside.
 | Path | Takes | Without room |
 |---|---|---|
 | Request with a message: send, `send-pgp`, draft, re-encryption, pickup (`Server.takesMail`) | 15 times the body, once it is completely received into a file encrypted under a key that only the request has | waits 30 s, then 503 with `Retry-After`; nothing was sent or saved |
+| Encrypting one copy per recipient (`handleMailSend`) | 3 times all copies and the one for Sent, before the first is made and before the send is charged | as a request; more than one job may hold (64 MiB) is refused with 413 on a mailbox of this server |
 | Queue, claim, complete, file in Sent, return, notices (`mailbox.Sending`) | 3 times the stored job | a request waits 30 s, then as above; the worker gives the message back, no attempt used |
 | Submission to a relay (`SendingOut`) | 1.5 times the stored job while the network works | keeps what it has |
 | Delivery to a mailbox of this server | as received mail; also a small message with very many lines | given back, no attempt used |
+| Forwards (`prepareForwards`, `dispatchForward`) | large ones are kept in the encrypted file of the arrival until they are stored; sending takes 3 times the message | the arrival is tried again as a whole; a due forward stays as it is, no attempt used, and the ones behind it go on |
 | Delayed and scheduled mail (`scheduled_send.go`) | as queueing, before the row is written or read | on send as above; when due, tried again every few seconds for an hour, then it returns to Drafts |
+
+No message takes more than 240 MiB of these limits, however large the factor makes it.
 
 Small messages take nothing and wait for nobody. Large ones that are due are worked on by one worker
 of their own, beside those for small ones.
@@ -250,7 +254,11 @@ Once an hour the recovery loop ends what no attempt will end, and tells the send
   message, for a server restored from a backup.
 - Draft, notice and the smaller job are one transaction. The job then holds no text and no
   recipients.
-- If the copy can't be in Drafts whole, or not encrypted although the account's mail is, the outbox
+- If even an empty mailbox couldn't keep the whole copy encrypted, because the account's message limit
+  is too small for that, the message ends at the first pass: what fits of it goes to Drafts, a note
+  there names what is missing, and the notice says why. This also ends messages that an older
+  version kept.
+- If the copy can't be in Drafts whole for another reason, or not encrypted although the account's mail is, the outbox
   keeps it for at least 30 days and each pass tries again, at most every six hours. The notice names
   the earliest last day and what helps. The days are counted in the sealed job: one pass adds one at
   most, and only 24 hours after the last, so a clock that jumps or a long stop ends nothing early.
@@ -261,6 +269,12 @@ Once an hour the recovery loop ends what no attempt will end, and tells the send
 - A restored server does none of this before the hold is released. While an account is disabled or
   paused, or its organisation isn't served, its messages wait: nothing ends, nothing is told and no
   day is counted.
+- The pass takes memory for a large message before it reads it, and handles large ones one at a time,
+  after the others. Without memory a message waits for the next pass.
+- Before it reads a message it notes that in the delivery's `claim` (`StartFinish`, `StopFinish`), as
+  [the recovery loop does](#delivery-and-sent-states). After the third stop (`stopsToReturn`) the message is left
+  where it is and never read again, with a notice to the sender. An attempt that may still be under
+  way at that time ends in the same way, 24 hours after it began.
 - One mailbox gets five minutes of a pass; what is left waits for the next one.
 - Automatic replies and system mail end without a word. Mail with an end of its own (`ExpiresAt`,
   KyCalendar) keeps it.

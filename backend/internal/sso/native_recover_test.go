@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -222,20 +223,19 @@ func TestRecoverWithoutMemoryWaits(t *testing.T) {
 		Deliveries: []mailbox.OutboundDelivery{{Recipients: []string{"bob@example.test"}, Raw: raw}}})
 	free := sync.OnceFunc(mailbox.SendBusyForTest())
 	defer free()
-	attempts := func(fx crashFixture) (n int, due bool) {
+	waits := func(fx crashFixture) (due bool) { // Status would need memory, too
 		t.Helper()
-		if err := fx.db.QueryRow("SELECT attempts, next_attempt<=? FROM outbox_deliveries WHERE job=?", time.Now().Unix()+60, fx.id).Scan(&n, &due); err != nil {
+		if err := fx.db.QueryRow("SELECT state='queued' AND attempts=0 AND claim='' AND next_attempt<=? FROM outbox_deliveries WHERE job=?", time.Now().Unix()+60, fx.id).Scan(&due); err != nil {
 			t.Fatal(err)
 		}
-		return n, due
+		return due
 	}
 	for range stopsToAbandon + 1 {
 		for name, fx := range map[string]crashFixture{"large": large, "many lines": lines} {
 			if err := fx.sender.Recover(t.Context(), fx.alice.ID, fx.id); !errors.Is(err, imapadapter.ErrOpenBusy) {
 				t.Fatalf("%s: %v", name, err)
 			}
-			until(t, name+" given back", func() bool { n, due := attempts(fx); return n == 0 && due })
-			fx.want(name, "queued", 0)
+			until(t, name+" given back", func() bool { return waits(fx) })
 			fx.lapse()
 		}
 	}
@@ -249,5 +249,85 @@ func TestRecoverWithoutMemoryWaits(t *testing.T) {
 	}
 	if statuses, _, err := lines.sender.Status(t.Context(), lines.alice.ID, lines.id); err != nil || statuses[0].State != "accepted" {
 		t.Fatal("many lines, with memory:", statuses, err)
+	}
+}
+
+// dies is a server that stops while it ends the message, as often as said.
+func (fx crashFixture) dies(times int) {
+	fx.t.Helper()
+	box := openBox(fx.t, fx.stateRoot, fx.aliceBox)
+	for i := range times {
+		start, err := box.StartFinish(fx.t.Context(), fx.id, time.Now().Add(time.Duration(i-times)*time.Hour), true)
+		if err != nil || len(start.Due) != 1 {
+			fx.t.Fatalf("%+v %v", start, err)
+		}
+	}
+}
+
+// ends stops the message for good, so that Finish has to end it.
+func (fx crashFixture) ends() {
+	fx.t.Helper()
+	if err := fx.sender.Quarantine(fx.t.Context(), fx.alice.ID, fx.id, 0); err != nil {
+		fx.t.Fatal(err)
+	}
+}
+
+func (fx crashFixture) finish() error { return fx.sender.Finish(fx.t.Context(), fx.alice.ID) }
+
+// A server that stopped while it ended a message tries again, and then ends it unread.
+func TestFinishAfterStops(t *testing.T) {
+	for _, stops := range []int{1, stopsToReturn - 1, stopsToReturn} {
+		t.Run(strconv.Itoa(stops), func(t *testing.T) {
+			fx := newCrashFixture(t, 0, crashSent)
+			fx.ends()
+			fx.dies(stops)
+			notice, drafts := "back in Drafts", 1
+			if stops == stopsToReturn {
+				notice, drafts = fx.id, 0
+				if _, err := fx.db.Exec("UPDATE outbox SET ciphertext=? WHERE id=?", []byte("not to be read"), fx.id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for range 2 {
+				if err := fx.finish(); err != nil {
+					t.Fatal(err)
+				}
+				if got := folderTexts(t, fx.sender, fx.alice.ID, "INBOX"); len(got) != 1 || !strings.Contains(got[0], notice) {
+					t.Fatalf("%d notices: %s", len(got), strings.Join(got, "\n---\n"))
+				}
+			}
+			if got := folderTexts(t, fx.sender, fx.alice.ID, "Drafts"); len(got) != drafts {
+				t.Fatalf("%d drafts, want %d", len(got), drafts)
+			}
+		})
+	}
+}
+
+// Without memory for it a large message waits for a later pass, which counts as no stop; the
+// small ones end meanwhile.
+func TestFinishWithoutMemoryWaits(t *testing.T) {
+	fx := newCrashFixture(t, 2<<20, crashSent)
+	fx.ends()
+	small := queueSend(t, fx.sender, fx.alice, mailbox.OutboundJob{From: "alice@example.test", NativeSendEpoch: fx.alice.NativeSendEpoch, PGPRevision: fx.alice.PGPRevision,
+		Sent: crashSent, Deliveries: []mailbox.OutboundDelivery{{Recipients: []string{"bob@example.test"}, Raw: crashSent}}})
+	if err := fx.sender.Quarantine(t.Context(), fx.alice.ID, small, 0); err != nil {
+		t.Fatal(err)
+	}
+	free := sync.OnceFunc(mailbox.SendBusyForTest())
+	defer free()
+	for range stopsToReturn + 1 {
+		if err := fx.finish(); !errors.Is(err, imapadapter.ErrOpenBusy) {
+			t.Fatal(err)
+		}
+		if got := folderTexts(t, fx.sender, fx.alice.ID, "Drafts"); len(got) != 1 {
+			t.Fatalf("%d drafts", len(got))
+		}
+	}
+	free()
+	if err := fx.finish(); err != nil {
+		t.Fatal(err)
+	}
+	if got := folderTexts(t, fx.sender, fx.alice.ID, "Drafts"); len(got) != 2 {
+		t.Fatalf("%d drafts", len(got))
 	}
 }

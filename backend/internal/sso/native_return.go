@@ -199,21 +199,92 @@ func (s NativeOutbound) Finish(ctx context.Context, mailboxID string) error {
 	if err != nil {
 		return err
 	}
-	for more := len(ids) > aFew; more; {
-		if more, err = box.TellUnsent(ctx, key, ids, s.now(), func(jobs []mailbox.OutboundJob, r []mailbox.Returned) []byte {
+	// Large messages, and those the server stopped on, come last, one at a time.
+	var few, alone []string
+	started := map[string]mailbox.OutboundStart{}
+	survived := map[string]bool{}
+	defer func() {
+		for id, start := range started {
+			s.stopFinish(mailboxID, id, start, survived[id])
+		}
+	}()
+	for _, id := range ids {
+		start, err := box.StartFinish(ctx, id, s.now(), false)
+		started[id] = start // even after an error the note may be stored
+		if err != nil {
+			return err
+		}
+		if start.Alone {
+			alone = append(alone, id)
+		} else if len(start.Due) > 0 {
+			few = append(few, id)
+		}
+	}
+	for more := len(few) > aFew; more; {
+		if more, err = box.TellUnsent(ctx, key, few, s.now(), func(jobs []mailbox.OutboundJob, r []mailbox.Returned) []byte {
 			return returnList(jobs, r, s.now())
 		}); err != nil {
 			return err
 		}
 	}
 	var failed error
-	for _, id := range ids {
+	for _, id := range few {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		failed = errors.Join(failed, s.returnJob(ctx, box, key, id, nil))
+		err := s.returnJob(ctx, box, key, id, nil)
+		survived[id] = err == nil
+		failed = errors.Join(failed, err)
+	}
+	for _, id := range alone {
+		if ctx.Err() != nil {
+			return errors.Join(failed, ctx.Err())
+		}
+		failed = errors.Join(failed, s.finishAlone(ctx, box, key, mailboxID, id))
 	}
 	return failed
+}
+
+// finishAlone is Finish for a message that is large or that the server stopped on: it waits for
+// its turn and its memory first, like Recover, and after stopsToReturn stops it ends unread.
+func (s NativeOutbound) finishAlone(ctx context.Context, box *mailbox.Store, key []byte, mailboxID, id string) error {
+	ctx, done := mailbox.Sending(ctx)
+	defer done()
+	leave, err := largeRecovery(ctx)
+	if err != nil {
+		return err
+	}
+	defer leave()
+	start, err := box.StartFinish(ctx, id, s.now(), false)
+	if err != nil || !start.Alone {
+		return err // another process works on it; a note of ours ends below
+	}
+	if err := mailbox.SendingRoom(ctx, start.Size); err != nil {
+		return err
+	}
+	start, err = box.StartFinish(ctx, id, s.now(), true)
+	survived := false
+	defer func() { s.stopFinish(mailboxID, id, start, survived) }()
+	if err != nil || len(start.Due) == 0 {
+		return err
+	}
+	if start.Stops > 0 && s.Logger != nil {
+		s.Logger.Warn("the server stopped while it finished this message", "correlation_id", id, "count", strconv.Itoa(start.Stops))
+	}
+	if start.Stops >= stopsToReturn {
+		return s.abandon(ctx, box, mailboxID, id, start)
+	}
+	err = s.returnJob(ctx, box, key, id, nil)
+	survived = err == nil
+	return err
+}
+
+// stopFinish ends start, as stopRecovery does.
+func (s NativeOutbound) stopFinish(mailboxID, id string, start mailbox.OutboundStart, survived bool) {
+	if len(start.Due) == 0 {
+		return
+	}
+	s.oweOutbox(mailboxID, func(ctx context.Context, box *mailbox.Store) error { return box.StopFinish(ctx, id, start, survived) })
 }
 
 // held reports whether u's mail waits: the account is paused, or its organisation isn't served.
@@ -267,12 +338,16 @@ func returnNotice(job mailbox.OutboundJob, missed map[returnReason][]string, r m
 		next = "This changes nothing for the other recipients. Your mailbox has no copy of it."
 	case r.Others:
 		next = "This changes nothing for the other recipients. Once one of them has it, your copy is in Sent: open it there to send it to the people above again."
+	case r.Cut && r.TooLarge:
+		next = nobody + "It's too large to be kept encrypted in your mailbox as a whole. What fits is in Drafts, and what is missing is named there. Send it in smaller parts."
 	case r.Cut:
 		next = nobody + "It's back in Drafts, but your mailbox had no room for all of it: what is missing is named there."
 	case r.Draft:
 		next = nobody + "It's back in Drafts: open it and send it again. Compose says so if someone can't be written to yet."
 	case !r.Kept.IsZero():
 		next = nobody + "It can't be put in Drafts yet. " + notDraft + " It's kept at least until " + r.Kept.Format("2 January 2006") + " and then deleted."
+	case r.Gone && r.TooLarge:
+		next = nobody + "It's too large to be kept encrypted in your mailbox, so it's deleted now. Send it again in smaller parts."
 	case r.Gone:
 		next = nobody + "It couldn't be put in Drafts for thirty days, so it's deleted now."
 	}

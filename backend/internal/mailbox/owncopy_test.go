@@ -127,7 +127,7 @@ func TestFitOwnCopyLeavesOutLargestFilesFirst(t *testing.T) {
 		t.Fatal("headers changed")
 	}
 	body := string(fitted)
-	for _, want := range []string{"The files are attached.", `filename="report.pdf"`, `filename="small.txt"`, "video.mp4 (9 MB) was sent, but isn't kept in this copy."} {
+	for _, want := range []string{"The files are attached.", `filename="report.pdf"`, `filename="small.txt"`, "video.mp4 (9 MB) isn't kept in this copy."} {
 		if !strings.Contains(body, want) {
 			t.Errorf("fitted copy lacks %q", want)
 		}

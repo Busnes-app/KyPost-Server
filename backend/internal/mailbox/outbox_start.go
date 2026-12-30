@@ -2,8 +2,11 @@ package mailbox
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
@@ -11,7 +14,8 @@ import (
 )
 
 // startHold is how long a started job is left alone. After a stop of the server nothing else
-// ends it, so it is also the pause before the next try.
+// ends it, so it is also the pause before the next try. It is far longer than a server that runs
+// works on one: Recover begins no delivery after five minutes, and one ends within about two.
 const startHold = 15 * time.Minute
 
 // A started delivery that isn't claimed yet has a claim of its own: "start-", what it was ("q"
@@ -25,6 +29,9 @@ const (
 	startMarks = "'start-%'"
 	// endedMarks are deliveries AbandonOutbound ended: no pass reads their job again.
 	endedMarks = "'ended-%'"
+	// finishMark begins the claim of a delivery whose job StartFinish noted. The count of stops
+	// follows it, and the claim ends with when that was (12 digits, Unix seconds; 0: it is over).
+	finishMark = "final-f"
 )
 
 // OutboundStart is a job StartOutbound has started, or found.
@@ -197,7 +204,7 @@ func (s *Store) StopOutbound(ctx context.Context, id string, start OutboundStart
 // AbandonOutbound ends a job that not even its return to the sender survives, without reading it,
 // and stores notice in the Inbox. The job stays as it is, but no pass looks at it again. unsent
 // says that some of it wasn't sent, or that nobody knows.
-func (s *Store) AbandonOutbound(ctx context.Context, id string, start OutboundStart, notice func(unsent bool) []byte) error {
+func (s *Store) AbandonOutbound(ctx context.Context, id string, start OutboundStart, now time.Time, notice func(unsent bool) []byte) error {
 	if start.tail == "" {
 		return ErrOutbound
 	}
@@ -207,7 +214,7 @@ func (s *Store) AbandonOutbound(ctx context.Context, id string, start OutboundSt
 	}
 	claim = "ended-r0" + claim[startTail:]
 	return s.returnTx(ctx, nil, func(tx returnTx) (*pendingBody, error) {
-		unsent, mine, err := tx.abandon(id, start.tail, claim)
+		unsent, mine, err := tx.abandon(id, start.tail, claim, now.Add(-unconfirmedLimit).Unix())
 		if err != nil {
 			return nil, err
 		}
@@ -220,20 +227,117 @@ func (s *Store) AbandonOutbound(ctx context.Context, id string, start OutboundSt
 	})
 }
 
-// abandonSet ends what may still be sent, or was and has something left to do. An attempt that is
-// under way keeps its claim.
+// abandonSet ends what may still be sent, or was and has something left to do, and what the
+// finishing pass would look at. An attempt that may be under way keeps its claim.
 const abandonSet = "state=CASE WHEN state='accepted' THEN state ELSE 'failed' END,attempts=CASE WHEN attempts=0 THEN 1 ELSE attempts END"
 
-// startStates are the states of a delivery that a start holds; abandonStates those it can end.
+// startStates are the states of a delivery that a start holds; abandonStates what it can end, with
+// attempts from before the parameter.
 const (
 	startStates   = "state IN ('retryable','accepted') AND claim LIKE " + startMarks
-	abandonStates = "state IN ('queued','retryable','uncertain','quarantined','accepted')"
+	abandonStates = "(state IN ('queued','retryable','uncertain','quarantined','accepted','failed') OR state='submitting' AND next_attempt BETWEEN 1 AND "
 )
 
-func (r returnFile) abandon(id, tail, claim string) (unsent, mine bool, err error) {
-	if err := r.tx.QueryRowContext(r.ctx, "SELECT EXISTS(SELECT 1 FROM outbox_deliveries WHERE job=? AND "+startStates+" AND substr(claim,9)=?),EXISTS(SELECT 1 FROM outbox_deliveries WHERE job=? AND state<>'accepted')", id, tail, id).Scan(&mine, &unsent); err != nil || !mine {
+func (r returnFile) abandon(id, tail, claim string, claimed int64) (unsent, mine bool, err error) {
+	if err := r.tx.QueryRowContext(r.ctx, "SELECT EXISTS(SELECT 1 FROM outbox_deliveries WHERE job=? AND substr(claim,9)=?),EXISTS(SELECT 1 FROM outbox_deliveries WHERE job=? AND state<>'accepted')", id, tail, id).Scan(&mine, &unsent); err != nil || !mine {
 		return false, false, err
 	}
-	_, err = r.tx.ExecContext(r.ctx, "UPDATE outbox_deliveries SET claim=?,next_attempt=CASE WHEN state='accepted' THEN 0 ELSE ? END,"+abandonSet+" WHERE job=? AND "+abandonStates, claim, toldFailed, id)
+	_, err = r.tx.ExecContext(r.ctx, "UPDATE outbox_deliveries SET claim=?,next_attempt=CASE WHEN state='accepted' THEN 0 ELSE ? END,"+abandonSet+" WHERE job=? AND "+abandonStates+"?)", claim, toldFailed, id, claimed)
 	return unsent, mine, err
+}
+
+// finishClaim is a claim that notes the n-th stop on a job at the time at.
+func finishClaim(n int, at int64) (string, error) {
+	id, err := fsutil.NewUUIDv4()
+	return fmt.Sprintf("%s%s%s%012d", finishMark, stops(n), id[startTail:24], at), err
+}
+
+// finishRow is the first delivery the finishing pass has to do with: its claim holds the note.
+type finishRow struct {
+	sequence int
+	claim    string
+}
+
+// note reads row into start and answers the claim that replaces its own; "" when nobody may
+// start: there is no such row, another process works on the job, or alone is needed.
+func (o *OutboundStart) note(row *finishRow, now time.Time, alone bool) (string, error) {
+	if row == nil {
+		return "", nil
+	}
+	if rest, ok := strings.CutPrefix(row.claim, finishMark); ok && len(row.claim) == 36 {
+		o.Stops = int(rest[0] - '0')
+		at, err := strconv.ParseInt(row.claim[24:], 10, 64)
+		if err == nil && at > 0 && now.Sub(time.Unix(at, 0)).Abs() < startHold {
+			return "", nil
+		}
+	}
+	if o.Alone = !alone && (o.Size > largeOpen || o.Stops > 0); o.Alone {
+		return "", nil
+	}
+	claim, err := finishClaim(o.Stops+1, now.Unix())
+	if err != nil {
+		return "", err
+	}
+	o.Due, o.tail = map[int]bool{row.sequence: true}, claim[startTail:]
+	return claim, nil
+}
+
+// StartFinish is StartOutbound for a job that UnfinishedOutbound listed: it notes that this
+// process begins to end it, before it reads it. The note changes nothing but a claim that no
+// submission holds any more. No Due and not Alone: another process works on it, or it is done.
+func (s *Store) StartFinish(ctx context.Context, id string, now time.Time, alone bool) (start OutboundStart, err error) {
+	if !outboundID(id) {
+		return start, ErrOutbound
+	}
+	err = s.returnTx(ctx, nil, func(tx returnTx) (*pendingBody, error) {
+		start = OutboundStart{}
+		row, size, err := tx.finishRow(id, now.Add(-unconfirmedLimit).Unix())
+		if err != nil {
+			return nil, err
+		}
+		start.Size = size
+		claim, err := start.note(row, now, alone)
+		if err != nil {
+			return nil, err
+		}
+		if claim == "" {
+			return nil, errNothingToReturn
+		}
+		return nil, tx.reclaim(id, row.claim, claim)
+	})
+	return start, err
+}
+
+// StopFinish ends what StartFinish started: survived says that the job was read and dealt with,
+// so what the server stopped on before says nothing about it any more. It is safe to repeat.
+func (s *Store) StopFinish(ctx context.Context, id string, start OutboundStart, survived bool) error {
+	if start.tail == "" {
+		return nil
+	}
+	n := start.Stops
+	if survived {
+		n = 0
+	}
+	claim, err := finishClaim(n, 0)
+	if err != nil {
+		return err
+	}
+	return s.returnTx(ctx, nil, func(tx returnTx) (*pendingBody, error) {
+		return nil, tx.reclaim(id, finishMark+stops(start.Stops+1)+start.tail, claim)
+	})
+}
+
+func (r returnFile) finishRow(id string, claimed int64) (*finishRow, int64, error) {
+	var row finishRow
+	var size int64
+	err := r.tx.QueryRowContext(r.ctx, "SELECT d.sequence,d.claim,length(o.ciphertext) FROM outbox o JOIN outbox_deliveries d ON d.job=o.id WHERE o.id=? AND ("+unfinishedWhere+") ORDER BY d.sequence LIMIT 1", id, claimed).Scan(&row.sequence, &row.claim, &size)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, 0, nil
+	}
+	return &row, size, err
+}
+
+func (r returnFile) reclaim(id, from, to string) error {
+	_, err := r.tx.ExecContext(r.ctx, "UPDATE outbox_deliveries SET claim=? WHERE job=? AND claim=?", to, id, from)
+	return err
 }

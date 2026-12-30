@@ -167,7 +167,7 @@ func TestSealedCopiesWaitInAFile(t *testing.T) {
 		}
 		return size
 	}
-	if n := inMemory(current); n > spillAbove {
+	if n := inMemory(current); int64(n) > spillAbove {
 		t.Errorf("two copies hold %d bytes in memory", n)
 	}
 	t.Setenv("TMPDIR", filepath.Join(temp, "none"))

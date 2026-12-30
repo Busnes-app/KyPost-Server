@@ -518,3 +518,23 @@ func TestEncryptMIMERefusesMixedV4AndV6Keys(t *testing.T) {
 		})
 	}
 }
+
+// What mailbox.SealedFits calculates with, so that a message is refused for its size at once
+// only when it can't be stored: the text doesn't get smaller, whatever is in it.
+func TestEncryptedMailIsNotCompressed(t *testing.T) {
+	identity, err := pgpmailtest.GenerateIdentity("Alice", "alice@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := append([]byte("From: bob@example.com\r\nSubject: same\r\n\r\n"), bytes.Repeat([]byte("the same line\r\n"), 128<<10)...)
+	for name, encrypt := range map[string]func([]byte, string, ...string) ([]byte, error){
+		"stored":  pgpmail.EncryptStoredMIME,
+		"arrival": pgpmail.EncryptArrivalMIME,
+		"own":     pgpmail.EncryptOwnCopyMIME,
+	} {
+		sealed, err := encrypt(original, identity.ArmoredPublicKey)
+		if err != nil || len(sealed) < len(original)/48*65 {
+			t.Errorf("%s: %d bytes of %d: %v", name, len(sealed), len(original), err)
+		}
+	}
+}

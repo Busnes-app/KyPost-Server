@@ -726,7 +726,7 @@ func (s NativeOutbound) CheckSize(ctx context.Context, job mailbox.OutboundJob) 
 		}
 		for _, recipient := range delivery.Recipients {
 			address, _, err := life.NativeAddressForContext(ctx, strings.ToLower(strings.TrimSpace(recipient)))
-			if err != nil || address.Mailbox == "" {
+			if err != nil || address.Mailbox == "" || address.State != "active" {
 				continue
 			}
 			a, ok, err := life.NativeMailboxAssignmentContext(ctx, address.Mailbox)

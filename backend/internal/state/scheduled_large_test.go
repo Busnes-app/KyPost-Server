@@ -62,8 +62,12 @@ func TestScheduledLargeRows(t *testing.T) {
 		}
 	}
 	now := time.Now().Unix()
-	if rows, err := s.ScheduledReturns(ctx, now); err != nil || len(rows) == 0 || rows[0].ID != "large" || rows[0].Size != int64(len(sealed)) {
-		t.Fatal("returns", rows, err)
+	if rows, err := s.ScheduledReturns(ctx, now, small+1, all); err != nil || len(rows) != 1 || rows[0].ID != "large" || rows[0].Size != int64(len(sealed)) {
+		t.Fatal("large returns", rows, err)
+	}
+	// Both are due for the same user: the large one doesn't stand before the small one.
+	if rows, err := s.ScheduledReturns(ctx, now, 0, small); err != nil || len(rows) != 1 || rows[0].ID != "small" {
+		t.Fatal("small returns", rows, err)
 	}
 	for _, id := range []string{"small", "large"} {
 		if ok, err := s.ClaimScheduledReturn(ctx, id, ""); err != nil || !ok {
@@ -73,7 +77,7 @@ func TestScheduledLargeRows(t *testing.T) {
 	if err := s.InterruptScheduledSends(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
-	if rows, err := s.ScheduledReturns(ctx, now+60); err != nil || len(rows) != 1 || rows[0].ID != "small" {
+	if rows, err := s.ScheduledReturns(ctx, now+60, 0, all); err != nil || len(rows) != 1 || rows[0].ID != "small" {
 		t.Fatal("after a stop", rows, err)
 	}
 	if ok, err := s.ClaimScheduledReturn(ctx, "large", ""); err != nil || !ok { // as a cancel does

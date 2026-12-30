@@ -31,7 +31,7 @@ func eachStartBox(t *testing.T, test func(t *testing.T, b startBox)) {
 		if len(claim) > 8 {
 			claim = claim[:8]
 		}
-		if !strings.HasPrefix(claim, "start-") && !strings.HasPrefix(claim, "taken-") && !strings.HasPrefix(claim, "ended-") && claim != "" {
+		if !strings.HasPrefix(claim, "start-") && !strings.HasPrefix(claim, "taken-") && !strings.HasPrefix(claim, "ended-") && !strings.HasPrefix(claim, "final-") && claim != "" {
 			claim = "own"
 		}
 		due := "later"
@@ -290,12 +290,12 @@ func TestAbandonOutbound(t *testing.T) {
 			}
 			return msg("ended", "body")
 		}
-		if err := b.AbandonOutbound(t.Context(), mailbox.OutboxTestID, mailbox.OutboundStart{}, told); !errors.Is(err, mailbox.ErrOutbound) {
+		if err := b.AbandonOutbound(t.Context(), mailbox.OutboxTestID, mailbox.OutboundStart{}, time.Now(), told); !errors.Is(err, mailbox.ErrOutbound) {
 			t.Fatalf("without a start: %v", err)
 		}
 		start := b.start(t, true)
 		for range 2 {
-			if err := b.AbandonOutbound(t.Context(), mailbox.OutboxTestID, start, told); err != nil {
+			if err := b.AbandonOutbound(t.Context(), mailbox.OutboxTestID, start, time.Now(), told); err != nil {
 				t.Fatal(err)
 			}
 			inbox(1)
@@ -311,6 +311,124 @@ func TestAbandonOutbound(t *testing.T) {
 		}
 		if job, _, _, err := b.ReadOutbound(t.Context(), mailbox.OutboxMaster, mailbox.OutboxTestID); err != nil || len(job.Deliveries) != 3 {
 			t.Fatalf("it isn't kept: %v", err)
+		}
+	})
+}
+
+// The finishing pass notes that it works on a job, and counts when the server stopped on it.
+func TestFinishStartAndStop(t *testing.T) {
+	eachStartBox(t, func(t *testing.T, b startBox) {
+		id, now := mailbox.OutboxTestID, time.Now()
+		start := func(alone bool) mailbox.OutboundStart {
+			t.Helper()
+			start, err := b.StartFinish(t.Context(), id, now, alone)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return start
+		}
+		stop := func(start mailbox.OutboundStart, survived bool) {
+			t.Helper()
+			for range 2 {
+				if err := b.StopFinish(t.Context(), id, start, survived); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		b.three(t)
+		if none := start(true); len(none.Due) != 0 || none.Alone {
+			t.Fatalf("still to be sent: %+v", none)
+		}
+		if err := b.QuarantineOutbound(t.Context(), id, 2); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.StopFinish(t.Context(), id, mailbox.OutboundStart{}, true); err != nil {
+			t.Fatal(err)
+		}
+		b.want(t, "before", `accepted "own" 1 due`, `retryable "own" 1 due`, `quarantined "" 0 due`)
+		first := start(false)
+		if len(first.Due) != 1 || first.Stops != 0 || first.Alone || first.Size == 0 {
+			t.Fatalf("%+v", first)
+		}
+		if none := start(true); len(none.Due) != 0 || none.Alone {
+			t.Fatalf("two at once: %+v", none)
+		}
+		stop(first, false)
+
+		for stops := range 12 {
+			now = now.Add(time.Hour)
+			if again := start(false); again.Alone != (stops > 0) || again.Stops != min(stops, 9) {
+				t.Fatalf("after %d stops: %+v", stops, again)
+			} else if stops > 0 {
+				if again = start(true); len(again.Due) != 1 || again.Stops != min(stops, 9) {
+					t.Fatalf("after %d stops, alone: %+v", stops, again)
+				}
+			}
+		}
+		if ids, err := b.UnfinishedOutbound(t.Context(), now); err != nil || len(ids) != 1 {
+			t.Fatalf("a pass doesn't find it: %q %v", ids, err)
+		}
+		if _, _, _, err := b.ReadOutbound(t.Context(), mailbox.OutboxMaster, id); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(time.Hour)
+		last := start(true)
+		stop(first, true) // of long ago
+		stop(last, false)
+		if again := start(false); !again.Alone || again.Stops != 9 {
+			t.Fatalf("given back: %+v", again)
+		}
+		last = start(true)
+		stop(last, true)
+		if again := start(false); again.Alone || len(again.Due) != 1 || again.Stops != 0 {
+			t.Fatalf("survived: %+v", again)
+		}
+	})
+}
+
+// If nothing that is left can be read, an ended delivery and an attempt nobody ended end with it;
+// one that may be under way doesn't.
+func TestAbandonFinish(t *testing.T) {
+	eachStartBox(t, func(t *testing.T, b startBox) {
+		job := mailbox.OutboxTestJob()
+		for _, to := range []string{"second@outside.test", "third@outside.test"} {
+			job.Deliveries = append(job.Deliveries, mailbox.OutboundDelivery{Recipients: []string{to}, Raw: job.Deliveries[0].Raw})
+		}
+		id := mailbox.OutboxTestID
+		if err := b.QueueOutbound(t.Context(), mailbox.OutboxMaster, id, job); err != nil {
+			t.Fatal(err)
+		}
+		b.send(t.Context(), t, 0, &textproto.Error{Code: 552})
+		if _, _, err := b.ClaimOutbound(t.Context(), mailbox.OutboxMaster, id, 1, mailbox.OutboxGeneration); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.QuarantineOutbound(t.Context(), id, 2); err != nil {
+			t.Fatal(err)
+		}
+		told := func(bool) []byte { return msg("ended", "body") }
+		abandon := func(now time.Time) {
+			t.Helper()
+			start, err := b.StartFinish(t.Context(), id, now, true)
+			if err != nil || len(start.Due) != 1 {
+				t.Fatalf("%+v %v", start, err)
+			}
+			if err := b.AbandonOutbound(t.Context(), id, start, now, told); err != nil {
+				t.Fatal(err)
+			}
+		}
+		now := time.Now()
+		abandon(now)
+		rows := b.rows(id)
+		if rows[0] != `failed "ended-r0" 1 due` || !strings.HasPrefix(rows[1], `submitting "own" 1`) || rows[2] != rows[0] {
+			t.Fatalf("%q", rows)
+		}
+		if ids, err := b.UnfinishedOutbound(t.Context(), now); err != nil || len(ids) != 0 {
+			t.Fatalf("looked at again: %q %v", ids, err)
+		}
+		abandon(now.Add(48 * time.Hour))
+		b.want(t, "a day later", rows[0], rows[0], rows[0])
+		if ids, err := b.UnfinishedOutbound(t.Context(), now.Add(365*24*time.Hour)); err != nil || len(ids) != 0 {
+			t.Fatalf("looked at again: %q %v", ids, err)
 		}
 	})
 }

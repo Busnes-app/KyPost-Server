@@ -132,6 +132,9 @@ type OutboundStatus struct {
 
 const maxOutboundBytes = 128 << 20
 
+// MaxOutbound is how many bytes the messages of one job may have together.
+const MaxOutbound = 64 << 20
+
 func outboundID(id string) bool { return len(id) == 36 && fsutil.SafePathComponent(id) }
 
 func (s *Store) outboundKey(master []byte, id string) ([]byte, error) {
@@ -201,7 +204,7 @@ func (s *Store) validateOutbound(job OutboundJob) error {
 		}
 		total += len(delivery.Raw)
 	}
-	if total > 64<<20 {
+	if total > MaxOutbound {
 		return mailmsg.ErrMessageTooLarge
 	}
 	return nil
@@ -1056,6 +1059,7 @@ type readySent struct {
 	held        int64 // what the job held for it
 	releaseKey  func()
 	cut         bool // its largest files were left out, for want of room
+	never       bool // and no room in the mailbox would be enough
 }
 
 // prepareSent seals job id's Sent copy and uploads it if it belongs in object storage,
@@ -1081,8 +1085,13 @@ func (s *Store) prepareCopy(ctx context.Context, id string, job OutboundJob) (*r
 	if err != nil {
 		return nil, err
 	}
-	sealed, raw, releaseKey, dropped, err := s.sealOwnCopy(ctx, job.Sent, s.copyRoom(ctx, len(job.Sent), held, used))
+	room := s.copyRoom(ctx, len(job.Sent), held, used)
+	never := room == s.sealedBound(len(job.Sent)) // more room in the mailbox changes nothing
+	sealed, raw, releaseKey, dropped, err := s.sealOwnCopy(ctx, job.Sent, room)
 	if err != nil {
+		if never && errors.Is(err, ErrSealTooLarge) {
+			err = errors.Join(errNeverWhole, err)
+		}
 		return nil, ownCopyFailed(created, err)
 	}
 	stored, pending, err := s.stash(ctx, raw, false)
@@ -1090,7 +1099,7 @@ func (s *Store) prepareCopy(ctx context.Context, id string, job OutboundJob) (*r
 		releaseKey()
 		return nil, err
 	}
-	return &readySent{plain: sha256.Sum256(job.Sent), raw: raw, stored: stored, sealed: sealed, pending: pending, held: held, releaseKey: releaseKey, cut: len(dropped) > 0}, nil
+	return &readySent{plain: sha256.Sum256(job.Sent), raw: raw, stored: stored, sealed: sealed, pending: pending, held: held, releaseKey: releaseKey, cut: len(dropped) > 0, never: never && len(dropped) > 0}, nil
 }
 
 // OutboundQueuedAt is when job id was queued.

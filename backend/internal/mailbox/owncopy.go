@@ -45,6 +45,9 @@ var errNoticeOwed = errors.New("the notice about a Sent copy that was not kept h
 // the failure it is joined with says why.
 var errOwnCopyEnds = errors.New("the Sent copy is past its last retry")
 
+// errNeverWhole says that a copy which can't be sealed couldn't be in an empty mailbox either.
+var errNeverWhole = errors.New("the account's message limit is too small for the copy")
+
 // ownCopyKeepFor is how long after queueing a Sent copy that cannot be kept sealed
 // (no usable key, or no room even for a note) is retried before it ends.
 const ownCopyKeepFor = 7 * 24 * time.Hour
@@ -191,8 +194,12 @@ func sealGrowth(n int) int64 { return int64(n)*14/10 + 64<<10 }
 var ownCopyProbe = []byte("Subject: probe\r\n\r\nprobe\r\n")
 
 // SealedFits is how many bytes a message may have for its sealed form to fit limit: armor
-// makes 65 bytes, with the line break, of 48.
+// makes 65 bytes, with the line break, of 48, and nothing is compressed before
+// (pgpmail.TestEncryptedMailIsNotCompressed).
 func SealedFits(limit int64) int64 { return limit / 65 * 48 }
+
+// SealedSize is about how many bytes the sealed form of a message of size bytes has.
+func SealedSize(size int64) int64 { return size / 48 * 65 }
 
 // NeverFits reports whether owner's mailbox, with room for messages of limit bytes, is sure to
 // refuse raw for its size. It asks the seal only about a message whose sealed form is too large;
@@ -402,7 +409,7 @@ func (p *mimePart) drop() {
 	if name == "" {
 		name = "An attachment"
 	}
-	p.note = fmt.Sprintf("%s (%s) was sent, but isn't kept in this copy.", name, approxSize(decodedSize(p)))
+	p.note = fmt.Sprintf("%s (%s) isn't kept in this copy.", name, approxSize(decodedSize(p)))
 	p.header = textproto.MIMEHeader{"Content-Type": {"text/plain; charset=utf-8"}, "Content-Transfer-Encoding": {"quoted-printable"}}
 	p.body = []byte(qpEncode(p.note) + "\r\n")
 }
@@ -509,7 +516,7 @@ func routingHeaders(raw []byte) []byte {
 func bodyNotice(raw []byte, dropped []string) []byte {
 	var keep bytes.Buffer
 	keep.Write(routingHeaders(raw))
-	text := "This message was sent, but it was too large to keep in this copy."
+	text := "This message was too large to keep in this copy."
 	if len(dropped) > 0 {
 		text += "\r\n\r\n" + strings.Join(dropped, "\r\n")
 	}

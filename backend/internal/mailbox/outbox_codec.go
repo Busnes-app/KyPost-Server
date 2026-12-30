@@ -271,17 +271,17 @@ func ParseLargeJSON(plain []byte, v any, keys []string, places func(put func(*[]
 			continue
 		}
 		start := i + 1
-		for i = start; i < len(plain) && plain[i] != '"'; i++ {
-			if n := bytes.IndexByte(plain[i:], '"'); n < 0 {
+		for escaped := true; escaped; {
+			n := bytes.IndexByte(plain[i+1:], '"')
+			if n < 0 {
 				return io.ErrUnexpectedEOF
-			} else if e := bytes.IndexByte(plain[i:i+n], '\\'); e >= 0 {
-				i += e + 1 // the character after it belongs to the string
-			} else {
-				i += n - 1
 			}
-		}
-		if i >= len(plain) {
-			return io.ErrUnexpectedEOF
+			i += 1 + n
+			// A quote after an odd number of backslashes belongs to the string.
+			escaped = false
+			for at := i - 1; at >= start && plain[at] == '\\'; at-- {
+				escaped = !escaped
+			}
 		}
 		if i+1 < len(plain) && plain[i+1] == ':' {
 			key = string(plain[start:min(i, start+16)])

@@ -984,6 +984,23 @@ func (s *Server) handleMailSend(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	// Each copy below is as large as the message, and they are all in memory at once.
+	if copies := min(len(plan.toCCEmails), 1) + len(plan.bccEmails); copies > 0 {
+		size := mailbox.SealedSize(int64(len(msg))) * int64(copies+1) // and Sent
+		if native && size > mailbox.MaxOutbound {
+			http.Error(w, tooLargeText, http.StatusRequestEntityTooLarge)
+			return
+		}
+		ctx, done := mailbox.Sending(r.Context())
+		defer done()
+		if err := mailbox.SendingRoom(ctx, size); err != nil {
+			if !writeSendBusy(w, err) {
+				http.Error(w, notStoredText, http.StatusServiceUnavailable)
+			}
+			return
+		}
+		r = r.WithContext(ctx)
+	}
 	// Charged after every refusal above, which a client answers by sending
 	// again; a scheduled send is charged when it goes out.
 	if req.SendAt.IsZero() && !s.admitSend(w, r.Context(), ac.UserID, recipients) {
