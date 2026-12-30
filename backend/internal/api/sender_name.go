@@ -87,7 +87,7 @@ func (s *Server) handleSenderName(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		st, err := config.LoadUserSettings(path)
 		if err != nil {
-			http.Error(w, "failed to read your sender name", http.StatusInternalServerError)
+			http.Error(w, "failed to read your sender name", failed(w, err))
 			return
 		}
 		writeJSON(w, http.StatusOK, newSenderNameView(st, s.personalAddress(r.Context(), ac.UserID)))
@@ -133,7 +133,7 @@ func (s *Server) handleSenderName(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
-		http.Error(w, "failed to save your sender name", http.StatusInternalServerError)
+		http.Error(w, "failed to save your sender name", failed(w, err))
 		return
 	}
 	s.auditNameDecision(decision, "sender_name", ac.UserID)

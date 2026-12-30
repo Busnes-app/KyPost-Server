@@ -19,6 +19,9 @@ func documentStatus(w http.ResponseWriter, err error, fallback int) int {
 	if errors.Is(err, vol.ErrTooLarge) {
 		return http.StatusRequestEntityTooLarge
 	}
+	if fallback == http.StatusInternalServerError {
+		return failed(w, err)
+	}
 	return fallback
 }
 

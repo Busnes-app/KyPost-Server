@@ -150,7 +150,7 @@ func outboundConfigError(w http.ResponseWriter, err error) {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
-	http.Error(w, "failed to read mail configuration", http.StatusInternalServerError)
+	http.Error(w, "failed to read mail configuration", failed(w, err))
 }
 
 func (s *Server) nativeMailAssignment(ctx context.Context, userID string) (sso.NativeAssignment, bool, error) {

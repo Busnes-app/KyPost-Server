@@ -36,7 +36,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	target := filepath.Join(logDir, filename)
 	out, err := tailLines(target, lines)
 	if err != nil {
-		http.Error(w, "failed to read logs", http.StatusInternalServerError)
+		http.Error(w, "failed to read logs", failed(w, err))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"lines": out, "file": filename})
@@ -46,7 +46,7 @@ func (s *Server) handleLogsList(w http.ResponseWriter, r *http.Request) {
 	logDir := config.LogDir()
 	entries, err := os.ReadDir(logDir)
 	if err != nil {
-		http.Error(w, "failed to list logs", http.StatusInternalServerError)
+		http.Error(w, "failed to list logs", failed(w, err))
 		return
 	}
 	var files []string
@@ -68,7 +68,7 @@ func (s *Server) handleLogsList(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	all, err := s.users.List()
 	if err != nil {
-		http.Error(w, "failed to read setup state", http.StatusInternalServerError)
+		http.Error(w, "failed to read setup state", failed(w, err))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"configured": len(all) > 0})

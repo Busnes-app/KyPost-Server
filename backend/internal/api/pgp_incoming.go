@@ -28,17 +28,17 @@ func (s *Server) handlePGPIncoming(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		settings, err := config.LoadUserSettings(path)
 		if err != nil {
-			http.Error(w, "cannot read incoming encryption preference", http.StatusInternalServerError)
+			http.Error(w, "cannot read incoming encryption preference", failed(w, err))
 			return
 		}
 		_, err = os.Stat(filepath.Join(s.userStateDir(ac.UserID), "incoming-encryption.json"))
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			http.Error(w, "cannot read incoming encryption status", http.StatusInternalServerError)
+			http.Error(w, "cannot read incoming encryption status", failed(w, err))
 			return
 		}
 		sealed, sealErr := s.sealsAtImport(r, ac.UserID)
 		if sealErr != nil {
-			http.Error(w, "cannot read incoming encryption status", http.StatusInternalServerError)
+			http.Error(w, "cannot read incoming encryption status", failed(w, sealErr))
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"enabled": settings.EncryptIncoming || sealed, "pending": err == nil, "atImport": sealed})
@@ -88,7 +88,7 @@ func (s *Server) handlePGPIncoming(w http.ResponseWriter, r *http.Request) {
 			}
 			u, err := s.users.Get(ac.UserID)
 			if err != nil {
-				http.Error(w, "cannot read PGP identity", http.StatusInternalServerError)
+				http.Error(w, "cannot read PGP identity", failed(w, err))
 				return
 			}
 			if req.ExpectedRevision == nil || *req.ExpectedRevision != u.PGPRevision {
@@ -108,7 +108,7 @@ func (s *Server) handlePGPIncoming(w http.ResponseWriter, r *http.Request) {
 			if !native {
 				mailbox, exists, err := mailmsg.ReadIMAPConfigPayload(s.userIMAPConfigPath(ac.UserID), s.imapConfigKeyPath)
 				if err != nil {
-					http.Error(w, "cannot verify polling mailbox; repair IMAP configuration before enabling", http.StatusInternalServerError)
+					http.Error(w, "cannot verify polling mailbox; repair IMAP configuration before enabling", failed(w, err))
 					return
 				}
 				if exists && !strings.EqualFold(strings.TrimSpace(mailmsg.NormalizeIMAPPayload(mailbox).Mailbox), "INBOX") {
@@ -118,13 +118,13 @@ func (s *Server) handlePGPIncoming(w http.ResponseWriter, r *http.Request) {
 			}
 			cache, err := s.userMailCacheStore(ac.UserID)
 			if err != nil {
-				http.Error(w, "cannot open mail cache", http.StatusInternalServerError)
+				http.Error(w, "cannot open mail cache", failed(w, err))
 				return
 			}
 			// Commit the cache policy before the preference: a partial failure can only
 			// leave fewer plaintext copies, never enable encryption with body caching.
 			if err := cache.OmitBodies(); err != nil {
-				http.Error(w, "cannot clear plaintext mail cache; encryption was not enabled", http.StatusInternalServerError)
+				http.Error(w, "cannot clear plaintext mail cache; encryption was not enabled", failed(w, err))
 				return
 			}
 		}
@@ -143,7 +143,7 @@ func (s *Server) handlePGPIncoming(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err != nil {
-			http.Error(w, "cannot save incoming encryption preference", http.StatusInternalServerError)
+			http.Error(w, "cannot save incoming encryption preference", failed(w, err))
 			return
 		}
 		s.logger.Info("incoming encryption preference updated", "user_id", ac.UserID, "detail", "enabled="+strconv.FormatBool(req.Enabled))

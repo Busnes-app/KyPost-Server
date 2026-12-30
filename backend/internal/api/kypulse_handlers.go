@@ -600,7 +600,7 @@ var kypulseConfirmTemplate = template.Must(template.New("kypulseConfirm").Parse(
 func (s *Server) renderKyPulseConfirm(w http.ResponseWriter, status int, token, message string) {
 	var buf bytes.Buffer
 	if err := kypulseConfirmTemplate.Execute(&buf, struct{ Token, Message string }{token, message}); err != nil {
-		http.Error(w, "failed to render page", http.StatusInternalServerError)
+		http.Error(w, "failed to render page", failed(w, err))
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

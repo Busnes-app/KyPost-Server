@@ -81,7 +81,7 @@ func (s *Server) handleSnoozes(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := store.ListSnoozes()
 	if err != nil {
-		http.Error(w, "failed to read snoozes", http.StatusInternalServerError)
+		http.Error(w, "failed to read snoozes", failed(w, err))
 		return
 	}
 	type snoozed struct {

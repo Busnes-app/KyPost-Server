@@ -202,7 +202,7 @@ func (s *Server) handlePGPRecipientsCheck(w http.ResponseWriter, r *http.Request
 		}
 		c, ok, err := findKeyedContact(contactsStore, addr)
 		if err != nil {
-			http.Error(w, "failed to read contacts", http.StatusInternalServerError)
+			http.Error(w, "failed to read contacts", failed(w, err))
 			return
 		}
 		if ok {

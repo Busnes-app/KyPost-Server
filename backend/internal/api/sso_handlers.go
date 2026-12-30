@@ -869,7 +869,7 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 		writeSignInChanged(w)
 		return
 	} else if err != nil {
-		http.Error(w, "failed to initialize session", http.StatusInternalServerError)
+		http.Error(w, "failed to initialize session", failed(w, err))
 		return
 	}
 	signedIn = user.ID
