@@ -269,3 +269,12 @@ func TestFullPoolIsNoUnpaidAddress(t *testing.T) {
 		t.Error("the check waited too long", took)
 	}
 }
+
+// Only a read that needs a pool connection is limited. The files' own stores have their limits.
+func TestHeldReadLimitsOnlyPostgres(t *testing.T) {
+	ctx, end := HeldRead(t.Context())
+	defer end()
+	if _, limited := ctx.Deadline(); limited != dbbackend.Postgres() {
+		t.Error("limited:", limited)
+	}
+}

@@ -398,7 +398,7 @@ func (l *cfLoop) buildRoutes(ctx context.Context) ([]cfreceiving.Route, error) {
 				}
 				// A failed read publishes no fresh route for this mailbox, so
 				// all keep their previous one.
-				read, end := context.WithTimeout(ctx, sso.HeldReadWait)
+				read, end := sso.HeldRead(ctx)
 				settings, err := config.LoadUserSettingsContext(read, config.UserSettingsPath(r.configDir, a.UserID()))
 				end()
 				if err != nil {
@@ -406,7 +406,7 @@ func (l *cfLoop) buildRoutes(ctx context.Context) ([]cfreceiving.Route, error) {
 				}
 				admitted := []cfreceiving.Route{}
 				for _, address := range fresh {
-					read, end := context.WithTimeout(ctx, sso.HeldReadWait)
+					read, end := sso.HeldRead(ctx)
 					x, err := r.life.NativeAddressContext(read, address)
 					end()
 					if err != nil {

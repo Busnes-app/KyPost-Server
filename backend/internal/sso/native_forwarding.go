@@ -29,7 +29,7 @@ func (s *LifecycleStore) WithNativeForwardingAccess(ctx context.Context, stateDi
 		return err
 	}
 	defer releaseDirectory()
-	read, end := context.WithTimeout(ctx, HeldReadWait)
+	read, end := HeldRead(ctx)
 	defer end()
 	if err := requireNativeRestoreReleased(read, stateDir); err != nil {
 		return err

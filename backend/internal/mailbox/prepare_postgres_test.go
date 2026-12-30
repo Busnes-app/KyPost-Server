@@ -383,11 +383,13 @@ func TestOpenExistingMigratesPrePRIndexesAndStampTrigger(t *testing.T) {
 
 	var initCalls atomic.Int64
 	prevInitHook := initializeHook
-	initializeHook = func() { initCalls.Add(1) }
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	initializeHook = func() { initCalls.Add(1); cancel() } // an upgrade outlives its caller's limit
 	t.Cleanup(func() { initializeHook = prevInitHook })
 
 	// First OpenExisting on pre-PR schema must fall through to initialize().
-	s1, err := OpenExisting(dir, owner, limits, source)
+	s1, err := OpenExistingContext(ctx, dir, owner, limits, source)
 	if err != nil {
 		t.Fatalf("OpenExisting(pre-PR): %v", err)
 	}
@@ -550,7 +552,7 @@ func TestInitializeNoMessagesAccessExclusiveLock(t *testing.T) {
 		// Connection B: initialize() must complete promptly without blocking on Connection A.
 		initDone := make(chan error, 1)
 		go func() {
-			initDone <- s.initialize()
+			initDone <- s.initialize(t.Context())
 		}()
 		select {
 		case err := <-initDone:

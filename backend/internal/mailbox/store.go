@@ -197,7 +197,7 @@ func OpenExisting(dir string, owner Owner, limits Limits, source string) (*Store
 }
 
 // OpenExistingContext is OpenExisting for a caller that holds a fence: it reads
-// a table-backed mailbox within ctx. The store does not keep ctx.
+// a table-backed mailbox within ctx, and an upgrade it finds missing keeps ctx's turn. The store does not keep ctx.
 func OpenExistingContext(ctx context.Context, dir string, owner Owner, limits Limits, source string) (*Store, error) {
 	if !strings.HasPrefix(source, "native:") {
 		return nil, ErrPreparation
@@ -326,7 +326,7 @@ FROM identity i JOIN namespace n ON n.id=i.id WHERE i.id=1`).Scan(
 		}
 	}
 	if !initialized {
-		if err := s.initialize(); err != nil {
+		if err := s.initialize(ctx); err != nil {
 			_ = db.Close()
 			return nil, err
 		}
@@ -390,11 +390,13 @@ func ensurePGSchemaPatch(tx *sql.Tx) error {
 	return nil
 }
 
-func (s *Store) initialize() error {
+// initialize keeps ctx's turn for a connection but not its end: cut off, a longer upgrade would
+// start again at every open.
+func (s *Store) initialize(ctx context.Context) error {
 	if initializeHook != nil {
 		initializeHook()
 	}
-	tx, err := s.db.Begin()
+	tx, err := s.db.BeginTx(dbbackend.SameTurn(ctx), nil)
 	if err != nil {
 		return err
 	}

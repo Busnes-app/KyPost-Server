@@ -290,7 +290,7 @@ type admissionCheck func(context.Context) (NativeAssignment, error)
 
 // run bounds the check by HeldReadWait.
 func (c admissionCheck) run(ctx context.Context) (NativeAssignment, error) {
-	ctx, end := context.WithTimeout(ctx, HeldReadWait)
+	ctx, end := HeldRead(ctx)
 	defer end()
 	return c(ctx)
 }

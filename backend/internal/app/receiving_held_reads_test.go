@@ -101,7 +101,7 @@ func TestReceivingBesideTheDomainFence(t *testing.T) {
 	})
 	ended := func(t *testing.T, err error, since time.Time) {
 		t.Helper()
-		if err == nil || receivingExit(err) != 1 {
+		if receivingExit(err) != 1 || !sso.Temporary(err) {
 			t.Error("not a temporary failure:", err)
 		}
 		if took := freed.Load().Sub(since); took > sso.HeldReadWait+2*time.Second {

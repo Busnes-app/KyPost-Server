@@ -377,9 +377,9 @@ func (r *receivingRuntime) dispatchForward(ctx context.Context, k ingress.Forwar
 			if forwardBeginHook != nil {
 				forwardBeginHook()
 			}
-			read, end := context.WithTimeout(ctx, sso.HeldReadWait)
-			defer end()
+			read, end := sso.HeldRead(ctx)
 			a, found, err := r.life.NativeMailboxAssignmentContext(read, k.Mailbox)
+			end()
 			if err != nil {
 				return err
 			}
@@ -390,7 +390,9 @@ func (r *receivingRuntime) dispatchForward(ctx context.Context, k ingress.Forwar
 				if b.Mailbox != k.Mailbox {
 					continue
 				}
+				read, end := sso.HeldRead(ctx)
 				x, err := r.life.NativeAddressContext(read, b.Address)
+				end()
 				if err != nil {
 					return err
 				}

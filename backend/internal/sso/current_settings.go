@@ -39,7 +39,7 @@ func (s *Store) withCurrentSettings(ctx context.Context, shared bool, action fun
 			read := doc.Read
 			if shared {
 				read = func() ([]byte, error) {
-					ctx, end := context.WithTimeout(owned, HeldReadWait)
+					ctx, end := HeldRead(owned)
 					defer end()
 					return doc.ReadContext(ctx)
 				}
@@ -71,7 +71,7 @@ func (s *Store) withSettingsFence(ctx context.Context, shared bool, action func(
 	open := func() (*state.Store, error) { return state.OpenReadOnly(s.stateDir, ctx) }
 	if shared {
 		open = func() (*state.Store, error) {
-			read, end := context.WithTimeout(ctx, HeldReadWait)
+			read, end := HeldRead(ctx)
 			defer end()
 			return state.OpenReadOnlyContext(read, s.stateDir)
 		}

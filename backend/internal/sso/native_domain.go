@@ -55,6 +55,15 @@ const nativeRenewalHold = 2 * time.Second
 // so that connection comes before other callers'; at the end the error is temporary (Temporary).
 const HeldReadWait = 2 * time.Second
 
+// HeldRead is the context of one such group. File mode has no connection to wait for, and its
+// stores have their own time limits.
+func HeldRead(ctx context.Context) (context.Context, context.CancelFunc) {
+	if !dbbackend.Postgres() {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, HeldReadWait)
+}
+
 // proofRenewal lets one caller per process renew a domain's proof early. due is how much of the
 // proof is left when the next early renewal starts; it differs between processes, so whichever
 // comes first renews for all of them.

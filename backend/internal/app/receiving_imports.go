@@ -408,7 +408,7 @@ func (r *receivingRuntime) writeMailboxWithBatch(ctx context.Context, holder str
 			return errBindingRetired
 		}
 		for _, b := range mine {
-			read, end := context.WithTimeout(ctx, sso.HeldReadWait)
+			read, end := sso.HeldRead(ctx)
 			x, err := r.life.NativeAddressContext(read, b.Address)
 			if err != nil {
 				end()

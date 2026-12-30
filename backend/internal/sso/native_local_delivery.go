@@ -126,7 +126,7 @@ func (s NativeOutbound) storeLocal(ctx context.Context, c nativeOutboundClaim, r
 		return nil, &textproto.Error{Code: 451, Msg: "domain lock unavailable"}
 	}
 	defer releaseDomains()
-	read, end := context.WithTimeout(deliverCtx, HeldReadWait)
+	read, end := HeldRead(deliverCtx)
 	current, err := s.Domains.ReadSetContext(read)
 	end()
 	if err != nil {
@@ -265,7 +265,7 @@ func (s NativeOutbound) storeLocal(ctx context.Context, c nativeOutboundClaim, r
 			if s.Now != nil {
 				now = s.Now()
 			}
-			read, end := context.WithTimeout(ctx, HeldReadWait)
+			read, end := HeldRead(ctx)
 			userSettings, err := config.LoadUserSettingsContext(read, config.UserSettingsPath(s.ConfigDir, ru.ID))
 			end()
 			if err != nil {
@@ -293,7 +293,7 @@ func (s NativeOutbound) storeLocal(ctx context.Context, c nativeOutboundClaim, r
 			if blocked {
 				return nil // silently accepted without storing, matching receiving.go
 			}
-			read, end = context.WithTimeout(ctx, HeldReadWait)
+			read, end = HeldRead(ctx)
 			defer end()
 			if err := requireNativeRestoreReleased(read, s.StateRoot); err != nil {
 				result = &textproto.Error{Code: 451, Msg: "local delivery temporarily held"}
@@ -388,7 +388,7 @@ func (s NativeOutbound) checkLocalMailBlock(ctx context.Context, recipient Nativ
 	if resolve == nil && orgID != "" {
 		return false, ErrNativeProvisioning
 	}
-	read, end := context.WithTimeout(ctx, HeldReadWait)
+	read, end := HeldRead(ctx)
 	defer end()
 	// Before the store is looked for: on a hosted server a recipient without an organisation is
 	// refused, as mail from outside is.

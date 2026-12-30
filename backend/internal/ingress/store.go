@@ -206,6 +206,7 @@ func migrateArchive(ctx context.Context, db *sql.DB, pg bool) error {
 		if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM deliveries WHERE state='imported'").Scan(&legacy); err != nil || legacy == 0 {
 			return err
 		}
+		ctx = dbbackend.SameTurn(ctx) // as openingDB.Begin
 		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
 			return err
@@ -270,8 +271,8 @@ func OpenExisting(dir string, limits Limits) (*Store, error) {
 	return OpenExistingContext(context.Background(), dir, limits)
 }
 
-// OpenExistingContext is OpenExisting for a caller that holds a fence: on PostgreSQL its reads,
-// and an upgrade they find missing, stay within ctx. The store does not keep ctx.
+// OpenExistingContext is OpenExisting for a caller that holds a fence: on PostgreSQL its reads
+// stay within ctx, and an upgrade they find missing keeps ctx's turn. The store does not keep ctx.
 func OpenExistingContext(ctx context.Context, dir string, limits Limits) (*Store, error) {
 	pg, err := dbbackend.Held(filepath.Join(dir, "ingress.db"))
 	if err != nil {
@@ -293,7 +294,8 @@ func uninitialised(db openingDB) error {
 	return fmt.Errorf("receiving storage holds nothing yet: %w", os.ErrNotExist)
 }
 
-// openingDB is a store's database while openStore works on it: all of it ends with ctx.
+// openingDB is a store's database while openStore works on it. Its reads end with ctx. An upgrade
+// that they find missing only keeps ctx's turn: cut off, it would start again at the next open.
 type openingDB struct {
 	*sql.DB
 	ctx context.Context
@@ -303,7 +305,7 @@ func (db openingDB) QueryRow(query string, args ...any) *sql.Row {
 	return db.QueryRowContext(db.ctx, query, args...)
 }
 
-func (db openingDB) Begin() (*sql.Tx, error) { return db.BeginTx(db.ctx, nil) }
+func (db openingDB) Begin() (*sql.Tx, error) { return db.BeginTx(dbbackend.SameTurn(db.ctx), nil) }
 
 func openStore(ctx context.Context, dir string, limits Limits, existing, pg bool) (*Store, error) {
 	if limits.MessageBytes <= 0 || limits.MessageBytes > 64<<20 || limits.PayloadBytes < limits.MessageBytes || limits.Records <= 0 || limits.PayloadBytes > math.MaxInt64/4 || int64(limits.Records) > (math.MaxInt64-4*limits.PayloadBytes)/(32<<10) {

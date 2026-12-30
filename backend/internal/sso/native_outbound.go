@@ -156,7 +156,7 @@ func (s NativeOutbound) withAuthority(ctx context.Context, mailboxID, from strin
 		return err
 	}
 	defer release()
-	read, end := context.WithTimeout(ctx, HeldReadWait)
+	read, end := HeldRead(ctx)
 	current, err := s.Domains.ReadSetContext(read)
 	end()
 	if err != nil {
@@ -205,7 +205,7 @@ func (s NativeOutbound) withAuthority(ctx context.Context, mailboxID, from strin
 				var grant CustomerGrant
 				if custom {
 					// A read of this server's own store: the network's part is done.
-					read, end := context.WithTimeout(ctx, HeldReadWait)
+					read, end := HeldRead(ctx)
 					grant, err = s.customerGrant(read, domain, u.OrgID)
 					end()
 					if errors.Is(err, ErrCustomerDomainWaits) {
@@ -285,7 +285,7 @@ func (s NativeOutbound) withAuthority(ctx context.Context, mailboxID, from strin
 				if err != nil {
 					return err
 				}
-				read, end := context.WithTimeout(ctx, HeldReadWait)
+				read, end := HeldRead(ctx)
 				defer end()
 				relay, exists, readErr := mailmsg.ReadDomainRelayContext(read, filepath.Join(s.ConfigDir, "native-relay.json"), s.keyPath())
 				if Temporary(readErr) {
@@ -389,7 +389,7 @@ func (s NativeOutbound) withJobAuthority(ctx context.Context, u users.User, a Na
 		return commit()
 	}
 	// Devices live only in the owner's primary state, under its source.
-	read, end := context.WithTimeout(ctx, HeldReadWait)
+	read, end := HeldRead(ctx)
 	devices, err := state.OpenNativeContext(read, filepath.Join(s.StateRoot, "users", u.ID), u.NativeMailboxSource)
 	end()
 	if err != nil {
@@ -596,7 +596,7 @@ func (s NativeOutbound) checkExternal(ctx context.Context, org string, recipient
 	if s.Now != nil {
 		now = s.Now()
 	}
-	read, end := context.WithTimeout(ctx, HeldReadWait)
+	read, end := HeldRead(ctx)
 	defer end()
 	local, err := s.Domains.InternalSendDomainsContext(read)
 	if err != nil {
@@ -637,7 +637,7 @@ func (s NativeOutbound) admitHostedJob(ctx context.Context, u users.User, id, ca
 	if s.Now != nil {
 		now = s.Now()
 	}
-	read, end := context.WithTimeout(ctx, HeldReadWait) // it writes once in a cell's life, all or nothing
+	read, end := HeldRead(ctx) // it writes once in a cell's life, all or nothing
 	err := s.SendLedger.EnsureExternalCellBudget(read, now)
 	end()
 	if err != nil {
@@ -672,7 +672,7 @@ func (s NativeOutbound) spendCellBudget(ctx context.Context, org, id string, seq
 	if s.Now != nil {
 		now = s.Now()
 	}
-	read, end := context.WithTimeout(ctx, HeldReadWait)
+	read, end := HeldRead(ctx)
 	defer end()
 	local, err := s.Domains.InternalSendDomainsContext(read)
 	if err != nil {
