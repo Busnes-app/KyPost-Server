@@ -32,9 +32,9 @@ x-receiving: &receiving
     - kypost_config:/kypost/config
     - kypost_private:/kypost/private
     - kypost_state:/kypost/state
+    # On disk: sealed copies of large mail wait here until they are stored.
+    - /tmp
   read_only: true
-  tmpfs:
-    - /tmp:rw,noexec,nosuid,size=32m,uid=1000,gid=1000,mode=0700
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
   pids_limit: 128

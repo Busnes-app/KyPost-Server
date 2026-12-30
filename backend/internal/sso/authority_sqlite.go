@@ -65,7 +65,7 @@ func judgeStub(raw []byte, err error, stub map[string]any) (int, error) {
 // detectAuthority is the format table of section 5 plus the domain
 // tombstone rule: any mix outside the table refuses with ErrNativeMigration.
 func detectAuthority(dir string) (authorityFormat, error) {
-	format, _, err := detectAuthorityDocs(dir)
+	format, _, err := detectAuthorityDocs(context.Background(), dir)
 	return format, err
 }
 
@@ -79,22 +79,22 @@ func formatUnread(err error) error {
 }
 
 // detectAuthorityDocs also returns the documents it judged, the domain set's among them.
-func detectAuthorityDocs(dir string) (authorityFormat, *vol.PlatformSet, error) {
-	docs, err := vol.ReadPlatformSet(context.Background(), dir, legacyNativeDomainFile, nativeLifecycleFile, nativeProvisioningFile, NativeDomainsFile)
+func detectAuthorityDocs(ctx context.Context, dir string) (authorityFormat, *vol.PlatformSet, error) {
+	docs, err := vol.ReadPlatformSet(ctx, dir, legacyNativeDomainFile, nativeLifecycleFile, nativeProvisioningFile, NativeDomainsFile)
 	if err != nil {
 		return 0, nil, formatUnread(err)
 	}
-	format, err := judgeAuthority(dir, docs)
+	format, err := judgeAuthority(ctx, dir, docs)
 	return format, docs, err
 }
 
-func judgeAuthority(dir string, docs *vol.PlatformSet) (authorityFormat, error) {
+func judgeAuthority(ctx context.Context, dir string, docs *vol.PlatformSet) (authorityFormat, error) {
 	raw, err := docs.Read(legacyNativeDomainFile)
 	tombstone, data, err := judgeLegacyDomain(raw, err)
 	if err != nil || data {
 		return 0, ErrNativeMigration
 	}
-	db, err := authorityExists(filepath.Join(dir, NativeAuthorityFile))
+	db, err := authorityExists(ctx, filepath.Join(dir, NativeAuthorityFile))
 	if err != nil {
 		return 0, formatUnread(err)
 	}

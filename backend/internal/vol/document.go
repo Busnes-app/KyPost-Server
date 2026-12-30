@@ -248,13 +248,20 @@ func (d *Document) OpenTableUserBytes(body, wrapped []byte, own, org string) ([]
 	return tbl.openUserBytes(d.path, body, wrapped, own, org)
 }
 
-func (d *Document) Write(body []byte) error {
+func (d *Document) Write(body []byte) error { return d.WriteContext(context.Background(), body) }
+
+// WriteContext is Write within ctx, for the holder of a lock: it waits no longer than ctx, and
+// under state.HoldFences' context its connection comes before other callers'. An error can leave
+// open whether the document was saved.
+func (d *Document) WriteContext(ctx context.Context, body []byte) error {
 	if d.file != "" {
 		return fsutil.AtomicWriteFile(d.file, body, 0o600)
 	}
-	rev, err := d.volume.Write(context.Background(), d.path, body, d.revision)
+	rev, err := d.volume.Write(ctx, d.path, body, d.revision)
 	if err == nil {
 		d.revision = rev
+	} else if ctx.Err() != nil && errors.Is(err, sql.ErrTxDone) {
+		return ctx.Err() // what database/sql answers once ctx has ended the transaction
 	}
 	return err
 }
@@ -291,10 +298,15 @@ func Retry(operation func() error) error {
 // LoadJSON preserves file-mode initialization and refresh behavior. A table document
 // removed by another replica clears its cache, so an old record cannot remain served.
 func LoadJSON[V any](d *Document, apply func(V), onMissing func() error) error {
+	return LoadJSONContext(context.Background(), d, apply, onMissing)
+}
+
+// LoadJSONContext is LoadJSON within ctx (Document.WriteContext).
+func LoadJSONContext[V any](ctx context.Context, d *Document, apply func(V), onMissing func() error) error {
 	if d.file != "" {
 		return fsutil.LoadJSONFile(d.file, apply, onMissing)
 	}
-	b, err := d.Read()
+	b, err := d.ReadContext(ctx)
 	if errors.Is(err, os.ErrNotExist) {
 		if onMissing != nil {
 			return onMissing()
@@ -315,6 +327,11 @@ func LoadJSON[V any](d *Document, apply func(V), onMissing func() error) error {
 }
 
 func PersistJSON[V any](d *Document, value V) error {
+	return PersistJSONContext(context.Background(), d, value)
+}
+
+// PersistJSONContext is PersistJSON within ctx (Document.WriteContext).
+func PersistJSONContext[V any](ctx context.Context, d *Document, value V) error {
 	if d.file != "" {
 		return fsutil.PersistJSONFile(d.file, value)
 	}
@@ -322,7 +339,7 @@ func PersistJSON[V any](d *Document, value V) error {
 	if err != nil {
 		return err
 	}
-	return d.Write(b)
+	return d.WriteContext(ctx, b)
 }
 
 // Replace applies a whole-document replacement at this attempt's revision.

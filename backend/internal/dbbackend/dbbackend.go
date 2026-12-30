@@ -730,8 +730,11 @@ func CreateSchemaTx(ctx context.Context, tx *sql.Tx, schema, rel, kind, ddl stri
 
 // Exists reports whether the catalog holds the database for path: the Postgres answer to
 // "does the file exist".
-func Exists(path string) (bool, error) {
-	kind, err := catalogKind(path)
+func Exists(path string) (bool, error) { return ExistsContext(context.Background(), path) }
+
+// ExistsContext is Exists within ctx, for a caller that holds a fence.
+func ExistsContext(ctx context.Context, path string) (bool, error) {
+	kind, err := catalogKind(ctx, path)
 	return kind != "", err
 }
 
@@ -753,13 +756,12 @@ func Used(path, table string) (bool, error) {
 
 // Settled is Exists without a pending database, which nobody can have opened or used yet.
 func Settled(path string) (bool, error) {
-	kind, err := catalogKind(path)
+	kind, err := catalogKind(context.Background(), path)
 	return kind != "" && !strings.HasPrefix(kind, pendingPrefix), err
 }
 
 // catalogKind is the catalog's kind of the database for path, "" when it has none.
-func catalogKind(path string) (string, error) {
-	ctx := context.Background()
+func catalogKind(ctx context.Context, path string) (string, error) {
 	cat, err := root(ctx)
 	if err != nil {
 		return "", err

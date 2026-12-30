@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -21,6 +22,17 @@ func nativeMigrationRefused(w http.ResponseWriter, err error) bool {
 	}
 	http.Error(w, "native mail storage migration is pending or failed, so native mail is refused; read the kypost-server migrate-native error in the container log, fix it and restart, or restore the pre-upgrade backup (docs/RESTORE.md#storage-format-migration)", http.StatusServiceUnavailable)
 	return true
+}
+
+// nativeVerifyRefused tells a server that was too busy to check or save a proof from a refusal
+// with something to correct. A DNS server that didn't answer in time stays with the second.
+func nativeVerifyRefused(w http.ResponseWriter, err error, refusal string) {
+	var dns *net.DNSError
+	if sso.Temporary(err) && !errors.As(err, &dns) {
+		http.Error(w, "the server was too busy to finish the check of this mail domain; try again", http.StatusServiceUnavailable)
+		return
+	}
+	http.Error(w, refusal, http.StatusConflict)
 }
 
 func (s *Server) handleNativeMailDomain(w http.ResponseWriter, r *http.Request) {
@@ -84,7 +96,7 @@ func (s *Server) handleNativeMailDomainVerify(w http.ResponseWriter, r *http.Req
 	}
 	d, err := store.Verify(r.Context())
 	if err != nil {
-		http.Error(w, "mail domain verification failed; check the exact TXT record, challenge expiry and DNS availability", http.StatusConflict)
+		nativeVerifyRefused(w, err, "mail domain verification failed; check the exact TXT record, challenge expiry and DNS availability")
 		return
 	}
 	if err := store.AdvanceGeneration(r.Context(), priorSet.Generation); err != nil {
@@ -172,7 +184,7 @@ func (s *Server) handleNativeMailDomainsVerify(w http.ResponseWriter, r *http.Re
 	}
 	d, err := s.nativeDomains.VerifyDomain(r.Context(), r.PathValue("domain"))
 	if err != nil {
-		http.Error(w, "mail domain verification failed; check the domain is configured, the exact TXT record, challenge expiry and DNS availability", http.StatusConflict)
+		nativeVerifyRefused(w, err, "mail domain verification failed; check the domain is configured, the exact TXT record, challenge expiry and DNS availability")
 		return
 	}
 	if err := s.nativeDomains.AdvanceGeneration(r.Context(), set.Generation); err != nil {
