@@ -1,9 +1,8 @@
 package mailbox
 
 import (
+	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"slices"
 	"strconv"
@@ -40,9 +39,10 @@ type Returned struct {
 	Was map[int]string
 	// Others: someone else got the message, or still may. Draft: the account's copy is in
 	// Drafts; Cut: without its largest files, for want of room. Kept: until when at least the
-	// outbox keeps the message, because it can't be in Drafts yet. Gone: it was kept that long.
-	Others, Draft, Cut, Gone bool
-	Kept                     time.Time
+	// outbox keeps the message, because it can't be in Drafts yet. Gone: it was kept that long, or
+	// TooLarge. TooLarge: not even an empty mailbox could keep all of it encrypted.
+	Others, Draft, Cut, Gone, TooLarge bool
+	Kept                               time.Time
 }
 
 // ReturnNotice writes the message that tells the account what became of job, or nil if there is
@@ -57,6 +57,9 @@ type returnTx interface {
 	insert(folder string, raw, stored []byte, pending *pendingBody, digest string, sealed, draft bool, labels string) (message int64, err error)
 	compact(id string) error
 	used() (int64, error)
+	abandon(id, tail, claim string, claimed int64) (unsent, unfiled, mine bool, err error)
+	finishRow(id string, claimed int64) (*finishRow, int64, error)
+	reclaim(id string, sequence int, from, to string) error
 }
 
 // ReturnOutbound ends the deliveries of a message that won't be sent and tells the account, in
@@ -65,18 +68,25 @@ type returnTx interface {
 // if nobody is known to have the message or still may get it, its Sent copy has moved to Drafts.
 // So nothing ends untold, nothing told is sent later, and of two workers one finds nothing left
 // to end. A copy that can't be in Drafts, whole and sealed as the account's rule says, stays in
-// the outbox for UnsentKeepFor at least; each later call tries again. The notice asks for no room: it is
+// the outbox for UnsentKeepFor at least; each later call tries again. One that never can ends at
+// once, with what fits of it in Drafts. The notice asks for no room: it is
 // small, and the job gives up more. Nothing left to do is no error.
 func (s *Store) ReturnOutbound(ctx context.Context, master []byte, id string, refused []int, now time.Time, notice ReturnNotice) error {
+	return SendingPass(ctx, func(ctx context.Context) error { return s.returnOutbound(ctx, master, id, refused, now, notice) })
+}
+
+func (s *Store) returnOutbound(ctx context.Context, master []byte, id string, refused []int, now time.Time, notice ReturnNotice) error {
 	job, statuses, sent, err := s.ReadOutbound(ctx, master, id)
 	if err != nil {
 		return err
 	}
 	var draft *readySent
+	never := false
 	if _, others := returned(job, statuses, sent, refused, now); !others && len(job.Sent) > 0 && !job.unwritten() {
 		if draft, err = s.prepareCopy(ctx, id, job); err != nil && !errors.Is(err, ErrOwnCopyUnsealable) && !errors.Is(err, ErrSealTooLarge) {
 			return err
 		}
+		never = draft != nil && draft.never || errors.Is(err, errNeverWhole)
 	}
 	defer draft.release(ctx, s)
 	return s.returnTx(ctx, master, func(tx returnTx) (*pendingBody, error) {
@@ -94,13 +104,13 @@ func (s *Store) ReturnOutbound(ctx context.Context, master []byte, id string, re
 			return nil, s.endUnsent(tx, id, ending, notice(job, r), 0)
 		}
 		first := job.Told == 0
-		if whole := draft != nil && !draft.cut; !job.unwritten() && !whole {
+		if whole := draft != nil && !draft.cut; !job.unwritten() && !whole && !never {
 			if counted := job.countDay(now); job.Days < unsentKeepDays {
 				s.pauseOwnCopy(id)
 				if !counted {
 					return nil, errNothingToReturn
 				}
-				_, sealed, err := s.sealOutbound(master, id, job)
+				sealed, err := s.sealOutbound(master, id, job)
 				if err != nil {
 					return nil, err
 				}
@@ -111,7 +121,7 @@ func (s *Store) ReturnOutbound(ctx context.Context, master []byte, id string, re
 				return nil, s.endUnsent(tx, id, ending, notice(job, r), 0)
 			}
 		}
-		r.Draft, r.Cut, r.Gone = draft != nil, draft != nil && draft.cut, draft == nil
+		r.Draft, r.Cut, r.Gone, r.TooLarge = draft != nil, draft != nil && draft.cut, draft == nil, never
 		used, err := tx.used()
 		if err != nil {
 			return nil, err
@@ -142,9 +152,9 @@ func (s *Store) ReturnOutbound(ctx context.Context, master []byte, id string, re
 // UnsentList writes the one message about several jobs; r[i] belongs to jobs[i].
 type UnsentList func(jobs []OutboundJob, r []Returned) []byte
 
-// maxListed and maxListedBytes bound what one TellUnsent ends and seals again.
+// MaxListed and maxListedBytes bound what one TellUnsent ends and seals again.
 const (
-	maxListed      = 50
+	MaxListed      = 50
 	maxListedBytes = 64 << 20
 )
 
@@ -153,6 +163,14 @@ const (
 // nobody has to Drafts, one by one and without a notice of their own; a stop in between loses
 // nothing. It answers whether anything is left to tell.
 func (s *Store) TellUnsent(ctx context.Context, master []byte, ids []string, now time.Time, notice UnsentList) (more bool, err error) {
+	err = SendingPass(ctx, func(ctx context.Context) error {
+		more, err = s.tellUnsent(ctx, master, ids, now, notice)
+		return err
+	})
+	return more, err
+}
+
+func (s *Store) tellUnsent(ctx context.Context, master []byte, ids []string, now time.Time, notice UnsentList) (more bool, err error) {
 	err = s.returnTx(ctx, master, func(tx returnTx) (*pendingBody, error) {
 		var jobs []OutboundJob
 		var results []Returned
@@ -169,13 +187,13 @@ func (s *Store) TellUnsent(ctx context.Context, master []byte, ids []string, now
 			if job.unwritten() || job.Told > 0 || !leaves && len(ending) == 0 {
 				continue
 			}
-			if size += len(job.Sent); len(jobs) == maxListed || len(jobs) > 0 && size > maxListedBytes {
+			if size += len(job.Sent); len(jobs) == MaxListed || len(jobs) > 0 && size > maxListedBytes {
 				more = true
 				break
 			}
 			if leaves {
 				job.Told, job.Listed = now.Unix(), true
-				_, sealed, err := s.sealOutbound(master, id, job)
+				sealed, err := s.sealOutbound(master, id, job)
 				if err != nil {
 					return nil, err
 				}
@@ -189,7 +207,10 @@ func (s *Store) TellUnsent(ctx context.Context, master []byte, ids []string, now
 				}
 			}
 			last = id
-			job.Sent = rawHeader(job.Sent) // all the notice reads
+			job.Sent = bytes.Clone(rawHeader(job.Sent)) // all the notice reads
+			for i := range job.Deliveries {
+				job.Deliveries[i].Raw = nil
+			}
 			jobs, results = append(jobs, job), append(results, Returned{Was: was, Others: others})
 		}
 		if last == "" {
@@ -350,14 +371,12 @@ func (s *Store) withoutSent(master []byte, id string, job OutboundJob, draft *re
 		}
 	}
 	job = job.asQueued()
-	queued, err := json.Marshal(job)
+	intent, err := intentDigest(job)
 	if err != nil {
 		return nil, err
 	}
-	intent := sha256.Sum256(queued)
-	job.Sent, job.Ended = nil, &endedCopy{Intent: intent[:], Told: true}
-	_, sealed, err := s.sealOutbound(master, id, job)
-	return sealed, err
+	job.Sent, job.Ended = nil, &endedCopy{Intent: intent, Told: true}
+	return s.sealOutbound(master, id, job)
 }
 
 // returnTx runs fn in one write transaction and commits what it names.
@@ -414,7 +433,7 @@ func (s *Store) UnfinishedOutbound(ctx context.Context, now time.Time) ([]string
 }
 
 // unfinishedWhere picks them; d is the delivery, o its job.
-const unfinishedWhere = `d.state='quarantined' OR (d.state IN ('submitting','uncertain') AND d.next_attempt<=?) OR (d.state='failed' AND (o.sent_reserved=1 OR d.next_attempt=2))` // owedFailed
+const unfinishedWhere = `d.state='quarantined' OR (d.state IN ('submitting','uncertain') AND d.next_attempt<=?) OR (d.state='failed' AND d.claim NOT LIKE ` + endedMarks + ` AND (o.sent_reserved=1 OR d.next_attempt=2))` // owedFailed
 
 func (s *Store) unfinishedFile(ctx context.Context, now, claimed int64) ([]string, error) {
 	const unnoted = " FROM outbox_deliveries WHERE state IN ('submitting','uncertain') AND next_attempt=0"

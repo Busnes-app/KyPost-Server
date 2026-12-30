@@ -69,7 +69,8 @@ func (s NativeOutbound) deliverLocal(ctx context.Context, c nativeOutboundClaim,
 // recipient's mailbox without external SMTP or MX reachability. All sender
 // authority locks have already been released before deliver() calls this, so
 // self-send cannot deadlock. Every refusal returns a bounded *textproto.Error
-// (4xx retryable in the outbox, 5xx definite refusal).
+// (4xx retryable in the outbox, 5xx definite refusal), or ErrOpenBusy
+// before anything was done.
 func (s NativeOutbound) storeLocal(ctx context.Context, c nativeOutboundClaim, raw []byte) (arrived *LocalArrival, result error) {
 	if len(c.delivery.Recipients) != 1 {
 		return nil, &textproto.Error{Code: 550, Msg: "invalid local recipient"}
@@ -81,6 +82,15 @@ func (s NativeOutbound) storeLocal(ctx context.Context, c nativeOutboundClaim, r
 	rcptDomain := AddressDomain(rcpt)
 	if rcptDomain == "" || !strings.Contains(rcpt, "@") || directfeedback.InNamespace(rcptDomain) {
 		return nil, &textproto.Error{Code: 550, Msg: "unknown recipient"}
+	}
+
+	// A large one has the memory of its job.
+	if lines := mailbox.ManyLines(raw); lines > 0 {
+		release, err := mailbox.ImportingNow(ctx, c.owner, lines)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 	}
 
 	// Fresh live DNS proof of the recipient domain before acquiring any lock.

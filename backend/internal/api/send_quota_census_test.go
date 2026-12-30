@@ -35,6 +35,7 @@ var sendCallers = map[string]string{
 	"api.handleMailSendPGP":         "admitSend",
 	"api.handleSendAsCreate":        "admitSend; the per-address cooldown alone resets on delete and re-add",
 	"api.dispatchScheduled":         "chargeSend",
+	"api.runScheduled":              "delivers what dispatchScheduled charged and queued",
 	"api.scheduleSend":              "checks safety only; no outbox enqueue, claim or SMTP; dispatchScheduled charges when due",
 	"api.sendITIP":                  "chargeSend, keyed by the KyCalendar event ID",
 	"api.sendNativeITIP":            "a sink, reached only from sendITIP and sendKyPulseMail after chargeSend",

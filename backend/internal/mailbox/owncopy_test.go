@@ -127,7 +127,7 @@ func TestFitOwnCopyLeavesOutLargestFilesFirst(t *testing.T) {
 		t.Fatal("headers changed")
 	}
 	body := string(fitted)
-	for _, want := range []string{"The files are attached.", `filename="report.pdf"`, `filename="small.txt"`, "video.mp4 (9 MB) was sent, but isn't kept in this copy."} {
+	for _, want := range []string{"The files are attached.", `filename="report.pdf"`, `filename="small.txt"`, "video.mp4 (9 MB) isn't kept in this copy."} {
 		if !strings.Contains(body, want) {
 			t.Errorf("fitted copy lacks %q", want)
 		}
@@ -575,7 +575,7 @@ func TestOwnCopyWithoutRoomStaysInThePoolAndEnds(t *testing.T) {
 	t.Cleanup(func() { SetPoolCheck(nil) })
 	job := outboxTestJob()
 	job.Sent = []byte("From: alice@example.test\r\nTo: visible@outside.test\r\nSubject: Short\r\n\r\nHi.\r\n")
-	_, sealed, err := s.sealOutbound(outboxMaster, outboxTestID, job)
+	sealed, err := s.sealOutbound(outboxMaster, outboxTestID, job)
 	must(t, err)
 	plainOnly = int64(len(sealed)+len(job.Sent)) + 64 // the plain copy fits, its sealed bound does not
 	must(t, s.QueueOutbound(ctx, outboxMaster, outboxTestID, job))

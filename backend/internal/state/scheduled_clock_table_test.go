@@ -44,13 +44,13 @@ func TestTableScheduledClaimsUseDatabaseClock(t *testing.T) {
 	if row, ok, err := s.GetScheduledSend(t.Context(), "future"); err != nil || !ok || row.CreatedAt < now {
 		t.Fatal("table creation timestamp used host value", row, ok, err)
 	}
-	if row, ok, err := s.ClaimScheduledSend(t.Context(), now+3600, "fast-host"); err != nil || ok {
+	if row, ok, err := s.ClaimScheduledSend(t.Context(), now+3600, "fast-host", 0, 1<<30); err != nil || ok {
 		t.Fatal("fast host claimed future mail", row, ok, err)
 	}
 	if _, err := s.db.Exec(`UPDATE scheduled_sends SET send_at=unixepoch()-1,next_attempt=unixepoch()+600 WHERE id='future'`); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := s.ClaimScheduledSend(t.Context(), now+3600, "fast-host"); err != nil || ok {
+	if _, ok, err := s.ClaimScheduledSend(t.Context(), now+3600, "fast-host", 0, 1<<30); err != nil || ok {
 		t.Fatal("fast host crossed retry deadline", ok, err)
 	}
 	if _, err := s.db.Exec(`UPDATE scheduled_sends SET next_attempt=unixepoch()-1 WHERE id='future'`); err != nil {
@@ -65,7 +65,7 @@ func TestTableScheduledClaimsUseDatabaseClock(t *testing.T) {
 	var winners atomic.Int32
 	for _, store := range []*Store{s, other} {
 		wg.Go(func() {
-			if _, ok, err := store.ClaimScheduledSend(t.Context(), 1, "slow-host"); err != nil {
+			if _, ok, err := store.ClaimScheduledSend(t.Context(), 1, "slow-host", 0, 1<<30); err != nil {
 				t.Error(err)
 			} else if ok {
 				winners.Add(1)
@@ -93,13 +93,13 @@ func TestTableScheduledClaimsUseDatabaseClock(t *testing.T) {
 	if moved, err := s.DelayScheduledSend(t.Context(), "future", ScheduledWaiting, ScheduledReturning, "cancelled", 2*time.Minute, time.Unix(1, 0)); err != nil || !moved {
 		t.Fatal(moved, err)
 	}
-	if rows, err := other.ScheduledReturns(t.Context(), now+3600); err != nil || len(rows) != 0 {
+	if rows, err := other.ScheduledReturns(t.Context(), now+3600, 0, 1<<30); err != nil || len(rows) != 0 {
 		t.Fatal("fast host discovered future draft", rows, err)
 	}
 	if _, err := s.db.Exec(`UPDATE scheduled_sends SET next_attempt=unixepoch()-1 WHERE id='future'`); err != nil {
 		t.Fatal(err)
 	}
-	if rows, err := other.ScheduledReturns(t.Context(), 1); err != nil || len(rows) != 1 || rows[0].ID != "future" {
+	if rows, err := other.ScheduledReturns(t.Context(), 1, 0, 1<<30); err != nil || len(rows) != 1 || rows[0].ID != "future" {
 		t.Fatal("slow host hid due draft", rows, err)
 	}
 	current, err := s.ScheduledNow(t.Context(), time.Unix(1, 0))

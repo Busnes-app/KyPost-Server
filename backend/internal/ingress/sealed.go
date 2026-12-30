@@ -41,16 +41,23 @@ type Copy struct {
 // Spill moves c's bytes to the end of file, from where AcceptStamped reads them when it stores c.
 // After an error c still has its bytes.
 func (c *Copy) Spill(file *os.File) error {
-	at, err := file.Seek(0, io.SeekEnd)
+	at, err := spill(file, c.Raw)
 	if err != nil {
-		return err
-	}
-	if _, err := file.Write(c.Raw); err != nil {
-		_ = file.Truncate(at)
 		return err
 	}
 	c.spilled, c.at, c.size, c.Raw = file, at, int64(len(c.Raw)), nil
 	return nil
+}
+
+func spill(file *os.File, b []byte) (at int64, err error) {
+	if at, err = file.Seek(0, io.SeekEnd); err != nil {
+		return 0, err
+	}
+	if _, err := file.Write(b); err != nil {
+		_ = file.Truncate(at)
+		return 0, err
+	}
+	return at, nil
 }
 
 func (c Copy) length() int64 {

@@ -55,6 +55,7 @@ const (
 	refusedSomeText = "Some recipients' mail servers refused this message. A notice in the Inbox will name them. Send it again only to those."
 	refusedMailText = "the receiving server refused this message. It wasn't delivered and isn't tried again."
 	notStoredText   = "Mail can't send right now. Nothing was sent, so try again later."
+	tooLargeText    = "This message is too large for so many recipients. Nothing was sent. Send it to fewer people at a time, or make it smaller."
 	domainWaitsText = "Your organisation's own domain can't send right now. Nothing was sent. Try again later, or choose another From address."
 	domainGoneText  = "This From address's domain no longer belongs to your organisation. Nothing was sent. Choose another From address."
 )
@@ -83,6 +84,10 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 	if !ok {
 		return
 	}
+	hasSent := len(sent) > 0
+	ctx, done := mailbox.Sending(r.Context())
+	defer done()
+	r = r.WithContext(ctx)
 	id, err := fsutil.NewUUIDv4()
 	if err != nil {
 		http.Error(w, "cannot create native delivery intent; retry later", http.StatusServiceUnavailable)
@@ -111,7 +116,7 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 		return
 	}
 	if first.Independent {
-		s.finishNativeDirectSend(w, r, sendCtx, sender, mailboxID, id, first, sendErr, len(sent) > 0, warning)
+		s.finishNativeDirectSend(w, r, sendCtx, sender, mailboxID, id, first, sendErr, hasSent, warning)
 		return
 	}
 	if !first.Accepted {
@@ -139,6 +144,9 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 		}
 		if s.logger != nil && sendErr != nil {
 			s.logger.Error("native outbound submission not confirmed", "correlation_id", id, "reason", nativeSendErrorReason(sendErr))
+		}
+		if first.NotStored && (writeSendBusy(w, sendErr) || writeTooLarge(w, sendErr)) {
+			return
 		}
 		message := unsureText
 		if first.NotStored {
@@ -186,12 +194,12 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 		missed = refused
 		warning = joinWarnings(warning, openText(waiting, refused, unsure, err))
 	}
-	if !first.SentSaved && len(sent) > 0 {
+	if !first.SentSaved && hasSent {
 		finish, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Second)
 		first.SentSaved = sender.FileSent(finish, mailboxID, id) == nil
 		cancel()
 	}
-	if !first.SentSaved && len(sent) > 0 {
+	if !first.SentSaved && hasSent {
 		warning = joinWarnings(warning, "email accepted but Sent filing remains pending; sending it again will not repair Sent")
 	}
 	if missed > 0 {
@@ -203,6 +211,20 @@ func (s *Server) finishNativeSend(w http.ResponseWriter, r *http.Request, ac Aut
 		response["message"] = "Some recipients are queued until outside sending capacity is available; other recipients may already have received this message."
 	}
 	writeJSON(w, http.StatusOK, withCalendarReplyAck(r, response))
+}
+
+// writeTooLarge answers for a message refused for its size before it was stored, and says
+// whether err was that.
+func writeTooLarge(w http.ResponseWriter, err error) bool {
+	if !errors.Is(err, mailmsg.ErrMessageTooLarge) {
+		return false
+	}
+	message := tooLargeText
+	if refused := (*sso.TooLargeError)(nil); errors.As(err, &refused) {
+		message = refused.Error()
+	}
+	http.Error(w, message, http.StatusRequestEntityTooLarge) // plain: some clients show the body as it is
+	return true
 }
 
 // openText names what became of the recipients who don't have the message.

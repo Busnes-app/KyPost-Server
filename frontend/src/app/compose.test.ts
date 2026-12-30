@@ -218,6 +218,9 @@ describe("mailSendErrorMessage", () => {
     ] satisfies [number, unknown][]) {
       expect(mailSendErrorMessage(new HttpError("original failure", status, body))).toBe("original failure");
     }
+    for (const status of [413, 503]) {
+      expect(mailSendErrorMessage(new HttpError(`request failed: ${status} - Nothing was sent.`, status, undefined))).toBe("Nothing was sent.");
+    }
     expect(mailSendErrorMessage(new Error("smtp: acceptance uncertain"))).toBe("smtp: acceptance uncertain");
     expect(mailSendErrorMessage(null)).toBe("failed to send email");
   });

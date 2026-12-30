@@ -141,7 +141,7 @@ func CheckFilingMarksPoolDirty(t *testing.T, s *Store, stored func() int64) {
 	}))
 	report()
 	job := ownCopyJob()
-	_, sealed, err := s.sealOutbound(outboxMaster, outboxTestID, job)
+	sealed, err := s.sealOutbound(outboxMaster, outboxTestID, job)
 	must(t, err)
 	pool.size = pool.reported + int64(len(sealed)+len(job.Sent)) // the plain copy, not its sealed bound
 	acceptedOwnCopy(t, s, job)

@@ -49,7 +49,7 @@ func TestScheduledClaimIsExclusive(t *testing.T) {
 		wg.Add(1)
 		go func(store *Store) {
 			defer wg.Done()
-			if _, ok, err := store.ClaimScheduledSend(context.Background(), 100, ""); err != nil {
+			if _, ok, err := store.ClaimScheduledSend(context.Background(), 100, "", 0, 1<<30); err != nil {
 				t.Error(err)
 			} else if ok {
 				wins.Add(1)
@@ -70,20 +70,20 @@ func TestScheduledClaimWaitsForSendTimeAndRetry(t *testing.T) {
 	defer s.Close()
 	ctx := context.Background()
 	addScheduled(t, s, "row", "u1", 100)
-	if _, ok, _ := s.ClaimScheduledSend(ctx, 99, ""); ok {
+	if _, ok, _ := s.ClaimScheduledSend(ctx, 99, "", 0, 1<<30); ok {
 		t.Fatal("claimed before send time")
 	}
-	row, ok, err := s.ClaimScheduledSend(ctx, 100, "")
-	if err != nil || !ok || string(row.Sealed) != "job" {
+	row, ok, err := s.ClaimScheduledSend(ctx, 100, "", 0, 1<<30)
+	if err != nil || !ok || row.Size != 3 {
 		t.Fatal(row, ok, err)
 	}
 	if moved, _ := s.DelayScheduledSend(ctx, "row", ScheduledSending, ScheduledWaiting, "", 300*time.Second, time.Unix(100, 0)); !moved {
 		t.Fatal("retry not recorded")
 	}
-	if _, ok, _ := s.ClaimScheduledSend(ctx, 399, ""); ok {
+	if _, ok, _ := s.ClaimScheduledSend(ctx, 399, "", 0, 1<<30); ok {
 		t.Fatal("claimed before the retry time")
 	}
-	if _, ok, _ := s.ClaimScheduledSend(ctx, 400, ""); !ok {
+	if _, ok, _ := s.ClaimScheduledSend(ctx, 400, "", 0, 1<<30); !ok {
 		t.Fatal("retry not claimed")
 	}
 	if moved, _ := s.DelayScheduledSend(ctx, "row", ScheduledWaiting, "returning", "late", 0, time.Time{}); moved {
@@ -93,7 +93,7 @@ func TestScheduledClaimWaitsForSendTimeAndRetry(t *testing.T) {
 		t.Fatal("not finished")
 	}
 	got, _, _ := s.GetScheduledSend(ctx, "row")
-	if got.Status != "sent" || got.Sealed != nil {
+	if got.Status != "sent" || got.Size != 0 {
 		t.Fatalf("final row kept its job: %+v", got)
 	}
 }
@@ -107,20 +107,20 @@ func TestScheduledInterruptedSendsBecomeUncertain(t *testing.T) {
 	ctx := context.Background()
 	addScheduled(t, s, "sending", "u1", 100)
 	addScheduled(t, s, "waiting", "u1", 900)
-	if _, ok, _ := s.ClaimScheduledSend(ctx, 100, ""); !ok {
+	if _, ok, _ := s.ClaimScheduledSend(ctx, 100, "", 0, 1<<30); !ok {
 		t.Fatal("no claim")
 	}
 	if err := s.InterruptScheduledSends(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
 	got, _, _ := s.GetScheduledSend(ctx, "sending")
-	if got.Status != "uncertain" || got.Sealed != nil {
+	if got.Status != "uncertain" || got.Size != 0 {
 		t.Fatalf("interrupted send: %+v", got)
 	}
-	if _, ok, _ := s.ClaimScheduledSend(ctx, 1000, ""); !ok {
+	if _, ok, _ := s.ClaimScheduledSend(ctx, 1000, "", 0, 1<<30); !ok {
 		t.Fatal("waiting row lost")
 	}
-	if _, ok, _ := s.ClaimScheduledSend(ctx, 1000, ""); ok {
+	if _, ok, _ := s.ClaimScheduledSend(ctx, 1000, "", 0, 1<<30); ok {
 		t.Fatal("uncertain row claimed again")
 	}
 }
@@ -164,7 +164,7 @@ func TestFenceRestoredScheduledSends(t *testing.T) {
 	ctx := context.Background()
 	addScheduled(t, s, "waiting", "u1", 900)
 	addScheduled(t, s, "sending", "u1", 100)
-	if _, ok, _ := s.ClaimScheduledSend(ctx, 100, ""); !ok {
+	if _, ok, _ := s.ClaimScheduledSend(ctx, 100, "", 0, 1<<30); !ok {
 		t.Fatal("no claim")
 	}
 	_ = s.Close()
@@ -178,10 +178,10 @@ func TestFenceRestoredScheduledSends(t *testing.T) {
 	defer s.Close()
 	waiting, _, _ := s.GetScheduledSend(ctx, "waiting")
 	sending, _, _ := s.GetScheduledSend(ctx, "sending")
-	if waiting.Status != ScheduledReturning || waiting.Reason != ScheduledRestored || string(waiting.Sealed) != "job" || sending.Status != "uncertain" {
+	if waiting.Status != ScheduledReturning || waiting.Reason != ScheduledRestored || waiting.Size != 3 || sending.Status != "uncertain" {
 		t.Fatalf("restored rows: %+v %+v", waiting, sending)
 	}
-	if returns, _ := s.ScheduledReturns(ctx, 0); len(returns) != 1 {
+	if returns, _ := s.ScheduledReturns(ctx, 0, 0, 1<<30); len(returns) != 1 {
 		t.Fatal("restored row not due for its draft", returns)
 	}
 }
@@ -200,15 +200,15 @@ func TestClaimScheduledSendIsFairAcrossUsers(t *testing.T) {
 	if _, err := s.db.ExecContext(ctx, `UPDATE scheduled_sends SET next_attempt=50 WHERE id='a2'`); err != nil {
 		t.Fatal(err)
 	}
-	first, ok, err := s.ClaimScheduledSend(ctx, 200, "")
+	first, ok, err := s.ClaimScheduledSend(ctx, 200, "", 0, 1<<30)
 	if err != nil || !ok || first.ID == "a2" {
 		t.Fatalf("first claim = %+v, %v, %v; a retry must not go before fresh rows", first, ok, err)
 	}
-	second, ok, err := s.ClaimScheduledSend(ctx, 200, "")
+	second, ok, err := s.ClaimScheduledSend(ctx, 200, "", 0, 1<<30)
 	if err != nil || !ok || second.UserID == first.UserID {
 		t.Fatalf("second claim = %+v, %v, %v; want the other user while %s is sending", second, ok, err, first.UserID)
 	}
-	if third, ok, _ := s.ClaimScheduledSend(ctx, 200, ""); ok {
+	if third, ok, _ := s.ClaimScheduledSend(ctx, 200, "", 0, 1<<30); ok {
 		t.Fatalf("third claim = %+v; both users already have a row sending", third)
 	}
 }
@@ -245,7 +245,7 @@ func TestInterruptionSparesLiveClaimants(t *testing.T) {
 		t.Fatal(err)
 	}
 	addScheduled(t, a, "row-a", "u1", 100)
-	if _, ok, _ := a.ClaimScheduledSend(ctx, 100, "api-a"); !ok {
+	if _, ok, _ := a.ClaimScheduledSend(ctx, 100, "api-a", 0, 1<<30); !ok {
 		t.Fatal("no claim")
 	}
 	addScheduled(t, a, "row-draft", "u2", 100)

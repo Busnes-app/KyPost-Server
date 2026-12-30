@@ -874,6 +874,7 @@ func nativeQueuedFromDomains(ctx context.Context, f nativeAssignments, stateRoot
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
+	ctx = mailbox.SendingNow(ctx) // the caller holds locks
 	domains := map[string]bool{}
 	for _, a := range f.mailboxes() {
 		if a.Source == "" {

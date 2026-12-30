@@ -93,7 +93,7 @@ func TestHostedScheduledWakeReadsNewWorkAndRecoversOnlyDeadClaims(t *testing.T) 
 	}
 	for _, claimant := range []string{"alive", "dead"} {
 		add(claimant, now.Unix())
-		if row, ok, err := other.ClaimScheduledSend(ctx, 0, claimant); err != nil || !ok || row.ID != claimant {
+		if row, ok, err := other.ClaimScheduledSend(ctx, 0, claimant, 0, 1<<30); err != nil || !ok || row.ID != claimant {
 			t.Fatal("fixture claim", row.ID, ok, err)
 		}
 	}
@@ -123,7 +123,7 @@ func TestTableScheduledClockFailurePreservesHeldReason(t *testing.T) {
 				if _, err := db.Exec(`UPDATE scheduled_sends SET send_at=unixepoch()-1,reason=? WHERE id=?`, reason, id); err != nil {
 					t.Fatal(err)
 				}
-				row, ok, err := f.srv.globalStore.ClaimScheduledSend(t.Context(), 0, "clock-test")
+				row, ok, err := f.srv.globalStore.ClaimScheduledSend(t.Context(), 0, "clock-test", 0, 1<<30)
 				if err != nil || !ok {
 					t.Fatal(ok, err)
 				}
@@ -150,8 +150,8 @@ func TestTableScheduledClockFailurePreservesHeldReason(t *testing.T) {
 					t.Fatal("clock failure injection was not reached", calls, cancelAt)
 				}
 				got := f.row(t, id)
-				if got.Status != state.ScheduledWaiting || got.Reason != reason || !bytes.Equal(got.Sealed, row.Sealed) || !bytes.Equal(got.Summary, row.Summary) {
-					t.Fatal("clock failure lost retained retry reason or sealed mail", got.Status, got.Reason, len(got.Sealed))
+				if got.Status != state.ScheduledWaiting || got.Reason != reason || got.Size != row.Size || !bytes.Equal(got.Summary, row.Summary) {
+					t.Fatal("clock failure lost retained retry reason or sealed mail", got.Status, got.Reason, got.Size)
 				}
 				if dials, _ := f.smtp.counts(); dials != 0 || len(f.fake.savedDrafts) != 0 {
 					t.Fatal("clock failure submitted mail or returned draft", dials, len(f.fake.savedDrafts))

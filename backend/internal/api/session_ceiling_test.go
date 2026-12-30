@@ -987,7 +987,7 @@ func TestScheduledNativeSendRejectsExpiredLegacyDevice(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if row.Status != "returned" || row.Reason != reasonDevice || row.Sealed != nil {
+			if row.Status != "returned" || row.Reason != reasonDevice || row.Size != 0 {
 				t.Fatalf("%s: scheduled row = %+v, want returned with %q", tc.name, row, reasonDevice)
 			}
 		})
@@ -1015,7 +1015,7 @@ func TestScheduledNativeSendRejectsExpiredLegacyDevice(t *testing.T) {
 	if _, _, _, err := box.ReadOutbound(ctx, key, idFuture); err == nil {
 		t.Fatal("future scheduled send from legacy hosted device entered outbox past 14d idle limit")
 	}
-	if row, _, _ := srv.globalStore.GetScheduledSend(ctx, idFuture); row.Status != "returned" || row.Reason != reasonDevice || row.Sealed != nil {
+	if row, _, _ := srv.globalStore.GetScheduledSend(ctx, idFuture); row.Status != "returned" || row.Reason != reasonDevice || row.Size != 0 {
 		t.Fatalf("future scheduled send from legacy hosted device = %+v, want returned with %q", row, reasonDevice)
 	}
 
