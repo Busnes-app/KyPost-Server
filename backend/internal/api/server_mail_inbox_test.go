@@ -16,6 +16,7 @@ import (
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/contacts"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailcache"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
@@ -1083,9 +1084,9 @@ func TestHandleMailSearch_PopulatesKeywords(t *testing.T) {
 
 type lostSearchClient struct{ *fakeMailClient }
 
-func (c lostSearchClient) SearchCountingLost(ctx context.Context, folder, field, query string, limit, before int) ([]imapadapter.Overview, int, error) {
-	found, err := c.SearchMessages(ctx, folder, field, query, limit, before)
-	return found, 2, err
+func (c lostSearchClient) SearchFrom(ctx context.Context, folder, field, query string, limit int, _ mailbox.SearchPoint) (mailbox.SearchRun, error) {
+	found, err := c.SearchMessages(ctx, folder, field, query, limit, 0)
+	return mailbox.SearchRun{Found: found, Lost: 2}, err
 }
 
 // stuckSearchClient's search ends only with its request.

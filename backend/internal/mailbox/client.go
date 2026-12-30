@@ -610,20 +610,12 @@ func (c *Client) EachHeader(ctx context.Context, folder string, uids []int, fn f
 // SearchMessages returns the newest matches. When it cannot look at every message (one that
 // cannot be read now, its time or its byte budget), it returns what it found with an error
 // that is imapadapter.ErrIncomplete. A message whose body is lost is matched by its sender and
-// subject only, and does not make a search incomplete; SearchCountingLost says how many.
+// subject only, and does not make a search incomplete; SearchFrom says how many, and can go on.
 func (c *Client) SearchMessages(ctx context.Context, folder, field, query string, limit, before int) ([]imapadapter.Overview, error) {
-	out, _, err := c.SearchCountingLost(ctx, folder, field, query, limit, before)
-	return out, err
+	return c.search(ctx, folder, field, query, limit, &searchWalk{at: SearchPoint{Below: int64(before)}})
 }
 
-// SearchCountingLost is SearchMessages and the number of messages whose text could not be
-// searched because it is lost: searching again does not help, bringing the objects back does.
-func (c *Client) SearchCountingLost(ctx context.Context, folder, field, query string, limit, before int) (found []imapadapter.Overview, lost int, err error) {
-	found, err = c.search(ctx, folder, field, query, limit, before, &lost)
-	return found, lost, err
-}
-
-func (c *Client) search(ctx context.Context, folder, field, query string, limit, before int, lost *int) (result []imapadapter.Overview, err error) {
+func (c *Client) search(ctx context.Context, folder, field, query string, limit int, walk *searchWalk) (result []imapadapter.Overview, err error) {
 	defer runtime.KeepAlive(c)
 	caller := ctx
 	field = strings.ToLower(strings.TrimSpace(field))
@@ -664,23 +656,23 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit,
 	if limit > 200 {
 		limit = 200
 	}
+	walk.found = []imapadapter.Overview{}
 	if query == "" {
-		return []imapadapter.Overview{}, nil
+		walk.ended = true
+		return walk.found, nil
 	}
 	folder, err = normalizeFolder(folder)
 	if err != nil {
 		return nil, err
 	}
-	if limit < 1 || limit > batchCount || len(query) > 4096 || before < 0 {
+	if limit < 1 || limit > batchCount || len(query) > 4096 || !walk.at.valid() {
 		return nil, errors.New("invalid mailbox search")
 	}
 	if field != "sender" && field != "subject" && field != "body" && field != "all" {
 		return nil, errors.New("invalid search field")
 	}
 	query = strings.ToLower(query)
-	out := []imapadapter.Overview{}
 	var used int64
-	cursor := int64(before)
 	var incomplete error // the reason, once a body was left out
 	unanswered := 0
 	ctx, cancel := context.WithTimeout(ctx, searchTime)
@@ -688,7 +680,7 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit,
 	// stop ends the scan at err: with what was found if it is this search's own time or budget.
 	stop := func(err error) ([]imapadapter.Overview, error) {
 		if denied == nil && caller.Err() == nil && (ctx.Err() != nil || errors.Is(err, errSearchBudget)) {
-			return out, fmt.Errorf("%w: %w", imapadapter.ErrIncomplete, err)
+			return walk.found, fmt.Errorf("%w: %w", imapadapter.ErrIncomplete, err)
 		}
 		return nil, err
 	}
@@ -721,14 +713,9 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit,
 	}
 	// ponytail: bounded full scan, no plaintext search index. Add an index only
 	// after representative storage tests; encrypted bodies are never decrypted.
-	for {
-		messages, err := c.store.List(ctx, folder, cursor, 200)
-		if err != nil {
-			return stop(err)
-		}
-		if len(messages) == 0 {
-			break
-		}
+	// look judges messages in their order, tells the walk of each one it is done with, and
+	// reports whether the answer is full.
+	look := func(messages []Message, done func(id int64)) (full bool, err error) {
 		// Header matches first; then the bodies still needed for this page,
 		// within the remaining byte budget (searchBodies bounds how many are
 		// held at once). A body search skips OpenPGP mail, whose text never
@@ -762,14 +749,14 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit,
 				free() // others wait for it; nothing of it is left to read
 			}
 			if err := ctx.Err(); err != nil {
-				return stop(err)
+				return false, err
 			}
-			cursor = m.ID
 			o := nativeOverview(m)
 			if m.ID == short {
-				return stop(errSearchBudget)
+				return false, walk.stopAt(m.ID, done, errSearchBudget)
 			}
 			if unanswered == maxUnanswered && !found[i] {
+				walk.held = true
 				continue
 			}
 			raw, fetched, err := body(m.ID)
@@ -778,35 +765,47 @@ func (c *Client) search(ctx context.Context, folder, field, query string, limit,
 					unanswered++
 				}
 				if c.bodyLost(ctx, m.ID, err) {
-					*lost++
+					walk.lost++
+					walk.read(m.ID)
 				} else {
 					incomplete = fmt.Errorf("%w: %w", imapadapter.ErrIncomplete, err)
+					walk.unread(m.ID)
 				}
+				walk.pass(m.ID, done)
 				continue
 			}
 			if err != nil {
-				return stop(err)
+				return false, walk.stopAt(m.ID, done, err)
 			}
 			if !found[i] && fetched {
 				used += int64(len(raw))
 				if used > batchBytes {
-					return stop(errSearchBudget)
+					return false, walk.stopAt(m.ID, done, errSearchBudget)
 				}
 				ok, err := bodyMatches(ctx, raw, field, query, &used)
 				if err != nil {
-					return stop(err)
+					return false, walk.stopAt(m.ID, done, err)
 				}
 				found[i] = ok
+				walk.texts = true
 			}
+			walk.read(m.ID)
+			walk.pass(m.ID, done)
 			if found[i] {
-				out = append(out, o)
-				if len(out) == limit {
-					return out, incomplete
+				walk.add(o)
+				if len(walk.found) == limit {
+					return true, nil
 				}
 			}
 		}
+		return false, nil
 	}
-	return out, incomplete
+	full, err := c.store.walkSearch(ctx, folder, walk, look)
+	if err != nil {
+		return stop(err)
+	}
+	walk.ended = !full
+	return walk.found, incomplete
 }
 
 // Searching a message text needs several times its size in memory. So one process runs four such

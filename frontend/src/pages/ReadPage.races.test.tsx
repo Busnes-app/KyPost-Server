@@ -275,6 +275,47 @@ describe("ReadPage request ordering", () => {
       expect(screen.getByText("Older result")).toBeTruthy();
     });
 
+    it("goes on where the last search stopped, and adds what it finds", async () => {
+      const urls = () => getJSON.mock.calls.map(([url]) => String(url)).filter((url) => url.startsWith("/api/mail/search"));
+      const again = () => act(async () => { fireEvent.click(screen.getByRole("button", { name: "Search again" })); });
+      const point = (url: string) => new URL(url, "http://x").searchParams.get("continue");
+      const mail = (id: string, subject: string, day: string) => ({ ...msgA, messageId: id, subject, atUtc: `2026-01-${day}T00:00:00Z` });
+      const subjects = () => screen.getAllByText(/^Hit /).map((node) => node.textContent);
+      const runs: Record<string, unknown> = {
+        "": { results: [mail("1", "Hit one", "09"), mail("2", "Hit two", "08")], incomplete: true, lostNotSearched: 1, continue: "p 1" },
+        "p 1": { results: [mail("3", "Hit three", "07"), mail("4", "Hit new", "10"), mail("2", "Hit two, changed", "08")], continued: true, gone: ["1"], lostNotSearched: 1, continue: "p2" },
+        p2: { results: [mail("5", "Hit five", "01")], continued: true, gone: [] }
+      };
+      let failing = false;
+      routes["/api/mail/search"] = async (url) => {
+        if (failing) throw new Error("busy");
+        return runs[point(url) ?? ""];
+      };
+      await type("old");
+      await enter();
+      expect(subjects()).toEqual(["Hit one", "Hit two"]);
+      await again();
+      expect(subjects()).toEqual(["Hit new", "Hit two, changed", "Hit three"]);
+      expect(screen.getByText(/The text of 2 messages was lost/)).toBeTruthy();
+
+      // A run that fails takes nothing away, and is repeated from the same place.
+      failing = true;
+      await again();
+      expect(screen.getByRole("alert").textContent).toContain("busy");
+      expect(subjects()).toHaveLength(3);
+      failing = false;
+      await again();
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(subjects()).toEqual(["Hit new", "Hit two, changed", "Hit three", "Hit five"]);
+      expect(screen.queryByRole("button", { name: "Search again" })).toBeNull();
+      expect(urls().map(point)).toEqual([null, "p 1", "p2", "p2"]);
+
+      // Enter begins anew.
+      await enter();
+      expect(subjects()).toEqual(["Hit one", "Hit two"]);
+      expect(point(urls()[4])).toBeNull();
+    });
+
     it("searches again for a second Enter, and keeps the results", async () => {
       await type("old");
       await enter();

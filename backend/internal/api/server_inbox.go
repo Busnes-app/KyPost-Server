@@ -1576,11 +1576,6 @@ func (s *Server) handleInboxActions(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// lostCountingSearch is a mail client that knows which messages' text is lost.
-type lostCountingSearch interface {
-	SearchCountingLost(ctx context.Context, folder, field, query string, limit, before int) ([]imapadapter.Overview, int, error)
-}
-
 func (s *Server) handleMailSearch(w http.ResponseWriter, r *http.Request) {
 	mailClient, err := s.mailFor(r)
 	if err != nil {
@@ -1633,9 +1628,25 @@ func (s *Server) handleMailSearch(w http.ResponseWriter, r *http.Request) {
 	allowedKeywords := collectAllowedKeywords(s.userLabels(ac.UserID))
 
 	var results []imapadapter.Overview
-	lost := 0
-	if native, ok := mailClient.(lostCountingSearch); ok {
-		results, lost, err = native.SearchCountingLost(r.Context(), mailbox, field, q, limit, 0)
+	answer := map[string]any{}
+	if native, ok := mailClient.(continuingSearch); ok {
+		points := s.searchPointsFor(ac, mailClient, mailbox, field, q)
+		run, runErr := native.SearchFrom(r.Context(), mailbox, field, q, limit, points.point(r.URL.Query().Get("continue")))
+		results, err = run.Found, runErr
+		if run.Lost > 0 {
+			answer["lostNotSearched"] = run.Lost
+		}
+		if next := points.text(run.Next); next != "" {
+			answer["continue"] = next
+		}
+		if run.Continued {
+			answer["continued"] = true
+			gone := []string{}
+			for _, id := range run.Gone {
+				gone = append(gone, imapadapter.MessageReference(mailClient, strconv.FormatInt(id, 10)))
+			}
+			answer["gone"] = gone
+		}
 	} else {
 		results, err = mailClient.SearchMessages(r.Context(), mailbox, field, q, limit, 0)
 	}
@@ -1672,12 +1683,9 @@ func (s *Server) handleMailSearch(w http.ResponseWriter, r *http.Request) {
 		}))
 	}
 
-	answer := map[string]any{"results": out}
+	answer["results"] = out
 	if incomplete {
 		answer["incomplete"] = true
-	}
-	if lost > 0 {
-		answer["lostNotSearched"] = lost
 	}
 	writeJSON(w, http.StatusOK, answer)
 }
