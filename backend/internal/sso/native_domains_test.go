@@ -281,7 +281,7 @@ func TestNativeOutboundRecoverEndsOrRetriesByDomain(t *testing.T) {
 				}
 				delete(set.Domains, "example.test")
 				set.Retired = append(set.Retired, "example.test")
-				if err = sender.Domains.persistSetDocument(set, vol.OpenDocument(sender.Domains.path)); err != nil {
+				if err = sender.Domains.persistSetDocument(t.Context(), set, vol.OpenDocument(sender.Domains.path)); err != nil {
 					t.Fatal(err)
 				}
 			case "relay-removed":

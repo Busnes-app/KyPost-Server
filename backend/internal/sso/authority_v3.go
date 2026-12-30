@@ -627,7 +627,7 @@ func (s *LifecycleStore) historicalAuthority() (lifecycleFile, nativeAssignments
 	}
 	if pg {
 		// A Postgres install's own store, read as the runtime reads it; never a file.
-		if held, err := authorityExists(path); err != nil || !held {
+		if held, err := authorityExists(context.Background(), path); err != nil || !held {
 			if err != nil {
 				return lifecycleFile{}, nativeAssignments{}, 0, err
 			}

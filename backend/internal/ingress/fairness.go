@@ -155,7 +155,7 @@ func (s *Store) admitOrgPayload(ctx context.Context, tx *sql.Tx, gateway, id str
 		if _, ok := remaining[org]; !ok {
 			remaining[org] = max(1, s.limits.PayloadBytes/2) - held - rawSize
 		}
-		remaining[org] -= int64(len(copies[mailbox].Raw))
+		remaining[org] -= copies[mailbox].length()
 		if remaining[org] < 0 {
 			return ErrCapacity
 		}

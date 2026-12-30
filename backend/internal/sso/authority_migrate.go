@@ -176,7 +176,7 @@ func sameAuthority(configDir string, a lifecycleFile, al *nativeLedger, b lifecy
 // restore hold in place.
 func MigrateAuthority(ctx context.Context, configDir string) (bool, error) {
 	dbPath := filepath.Join(configDir, NativeAuthorityFile)
-	db, dbErr := authorityExists(dbPath)
+	db, dbErr := authorityExists(ctx, dbPath)
 	if dbErr != nil {
 		return false, dbErr
 	}
