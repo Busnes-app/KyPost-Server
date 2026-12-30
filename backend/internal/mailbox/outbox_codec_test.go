@@ -60,7 +60,7 @@ func TestOutboundCodecIsTheJSON(t *testing.T) {
 				got = append(got, p.json...)
 				got = base64.StdEncoding.AppendEncode(got, p.content)
 			}
-			if !bytes.Equal(got, want) || partsLen(parts) != len(want) {
+			if !bytes.Equal(got, want) || parts.len() != len(want) {
 				t.Fatal("not json.Marshal's bytes")
 			}
 			queued, err := json.Marshal(job.asQueued())
@@ -101,7 +101,7 @@ func TestOutboundCodecIsTheJSON(t *testing.T) {
 			}
 			for _, n := range sizes {
 				for _, from := range [][]byte{sealed, olderSealed} {
-					plain, err := openJob(key, int64(len(from)), inPieces(from, n))
+					plain, err := OpenLargeJSON(key, int64(len(from)), inPieces(from, n))
 					must(t, err)
 					if !bytes.Equal(plain, want) {
 						t.Fatalf("pieces of %d: opened something else", n)
@@ -137,7 +137,7 @@ func TestOutboundCodecRefusesDamage(t *testing.T) {
 	sealed, err := sealJob(key, codecJobs()["lifted"])
 	must(t, err)
 	open := func(sealed []byte, size int) error {
-		_, err := openJob(key, int64(size), inPieces(sealed, 1000))
+		_, err := OpenLargeJSON(key, int64(size), inPieces(sealed, 1000))
 		return err
 	}
 	must(t, open(sealed, len(sealed)))

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
@@ -310,6 +311,93 @@ func TestAbandonOutbound(t *testing.T) {
 		}
 		if job, _, _, err := b.ReadOutbound(t.Context(), mailbox.OutboxMaster, mailbox.OutboxTestID); err != nil || len(job.Deliveries) != 3 {
 			t.Fatalf("it isn't kept: %v", err)
+		}
+	})
+}
+
+// Without memory for a large job it can't be read or claimed, and stays as it was. What became of
+// a delivery is recorded all the same: only its text stays stored until a later pass.
+func TestLargeOutboundWithoutMemory(t *testing.T) {
+	eachStartBox(t, func(t *testing.T, b startBox) {
+		job := mailbox.OutboxTestJob()
+		job.Sent = nil
+		job.Deliveries[0].Raw = append(job.Deliveries[0].Raw, bytes.Repeat([]byte("a line of it\r\n"), 2<<20/14)...)
+		id := mailbox.OutboxTestID
+		busy := func(what string, want bool, do func() error) {
+			t.Helper()
+			restore := func() {}
+			if want {
+				restore = mailbox.SendBusyForTest()
+			}
+			err := do()
+			restore()
+			if errors.Is(err, imapadapter.ErrOpenBusy) != want || err != nil && !want {
+				t.Fatalf("%s, busy %v: %v", what, want, err)
+			}
+		}
+		var claim string
+		queue := func() error { return b.QueueOutbound(t.Context(), mailbox.OutboxMaster, id, job) }
+		take := func() (err error) {
+			_, claim, err = b.ClaimOutbound(t.Context(), mailbox.OutboxMaster, id, 0, mailbox.OutboxGeneration)
+			return err
+		}
+		read := func() error {
+			got, _, _, err := b.ReadOutbound(t.Context(), mailbox.OutboxMaster, id)
+			if err == nil && !bytes.Equal(got.Deliveries[0].Raw, job.Deliveries[0].Raw) {
+				t.Error("another text")
+			}
+			return err
+		}
+		busy("queue", true, queue)
+		b.want(t, "not queued")
+		busy("queue", false, queue)
+		busy("read", true, read)
+		busy("claim", true, take)
+		b.want(t, "not claimed", `queued "" 0 due`)
+		busy("read", false, read)
+		busy("claim", false, take)
+
+		restore := mailbox.SendBusyForTest()
+		err := b.CompleteOutbound(t.Context(), mailbox.OutboxMaster, id, 0, claim, nil)
+		restore()
+		if err != nil {
+			t.Fatal("the outcome:", err)
+		}
+		if got := b.rows(id); len(got) != 1 || !strings.HasPrefix(got[0], `accepted "own" 1`) {
+			t.Fatalf("the outcome: %q", got)
+		}
+		busy("read", false, read)
+	})
+}
+
+// A pass reads a job once, however often it asks for it.
+func TestPassReadsAJobOnce(t *testing.T) {
+	eachStartBox(t, func(t *testing.T, b startBox) {
+		job := mailbox.OutboxTestJob()
+		job.Deliveries[0].Raw = append(job.Deliveries[0].Raw, bytes.Repeat([]byte("a line of it\r\n"), 2<<20/14)...)
+		if err := b.QueueOutbound(t.Context(), mailbox.OutboxMaster, mailbox.OutboxTestID, job); err != nil {
+			t.Fatal(err)
+		}
+		ctx, done := mailbox.Sending(t.Context())
+		defer done()
+		text := func(ctx context.Context) *byte {
+			t.Helper()
+			got, _, _, err := b.ReadOutbound(ctx, mailbox.OutboxMaster, mailbox.OutboxTestID)
+			if err != nil || !bytes.Equal(got.Deliveries[0].Raw, job.Deliveries[0].Raw) {
+				t.Fatal("not the job", err)
+			}
+			return &got.Deliveries[0].Raw[0]
+		}
+		first := text(ctx)
+		if text(ctx) != first {
+			t.Error("the pass read it twice")
+		}
+		if text(t.Context()) == first {
+			t.Error("another pass has this one's")
+		}
+		delivery, _, err := b.ClaimOutbound(ctx, mailbox.OutboxMaster, mailbox.OutboxTestID, 0, mailbox.OutboxGeneration)
+		if err != nil || &delivery.Raw[0] != first {
+			t.Error("the claim read it again", err)
 		}
 	})
 }

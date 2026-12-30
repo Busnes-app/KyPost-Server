@@ -444,9 +444,9 @@ func (s *Store) loadOutbound(ctx context.Context, master []byte, id string, row 
 		}
 		var plain []byte
 		if r.size <= largeOpen {
-			plain, err = openJob(key, r.size, func(yield func([]byte) error) error { return yield(r.raw) })
+			plain, err = OpenLargeJSON(key, r.size, func(yield func([]byte) error) error { return yield(r.raw) })
 		} else if err = roomToRead(ctx, r.size); err == nil {
-			plain, err = openJob(key, r.size, func(yield func([]byte) error) error { return pieces(r.size, yield) })
+			plain, err = OpenLargeJSON(key, r.size, func(yield func([]byte) error) error { return pieces(r.size, yield) })
 		}
 		if errors.Is(err, ErrOutbound) && r.size > largeOpen && !bytes.Equal(r.raw, before) {
 			before = r.raw

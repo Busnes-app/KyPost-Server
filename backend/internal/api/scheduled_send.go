@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -52,13 +53,16 @@ const (
 	// up everyone else's mail.
 	scheduledWorkers    = 4
 	scheduledRowTimeout = 3 * time.Minute
+	// Large rows are worked one after the other, and a sweep begins with no more of them after
+	// this long.
+	scheduledLargeFor = 30 * time.Second
 	// A draft that cannot be saved for this long is given up as failed.
 	scheduledReturnFor = 7 * 24 * time.Hour
 )
 
 // scheduledMaxRowBytes caps one sealed job at the native outbox's job limit.
 // A var only so a test can lower it.
-var scheduledMaxRowBytes = 128 << 20
+var scheduledMaxRowBytes int64 = 128 << 20
 
 // Reasons shown with a message that was not sent.
 const (
@@ -198,15 +202,65 @@ func openJSON(key, blob []byte, v any) error {
 	return json.Unmarshal(raw, v)
 }
 
-// openScheduledRow opens a row's job and refuses one sealed for another row,
-// so a blob copied between rows or users cannot be sent as theirs.
-func openScheduledRow(key []byte, r state.ScheduledSend) (scheduledJob, error) {
-	var j scheduledJob
-	if err := openJSON(key, r.Sealed, &j); err != nil {
+// large is j's JSON, whose messages stay where they are.
+func (j scheduledJob) large() (mailbox.LargeJSON, error) {
+	return mailbox.NewLargeJSON(func(lift func([]byte) []byte) any {
+		lifted := func(m imapadapter.DraftMessage) imapadapter.DraftMessage {
+			m.Attachments = slices.Clone(m.Attachments)
+			for i := range m.Attachments {
+				m.Attachments[i].Content = lift(m.Attachments[i].Content)
+			}
+			m.Raw = lift(m.Raw)
+			return m
+		}
+		j.Job = j.Job.Lift(lift)
+		if j.Sent != nil {
+			sent := lifted(*j.Sent)
+			j.Sent = &sent
+		}
+		j.Draft = lifted(j.Draft)
+		return j
+	})
+}
+
+func (j *scheduledJob) put(put func(*[]byte)) {
+	j.Job.Put(put)
+	for _, m := range []*imapadapter.DraftMessage{j.Sent, &j.Draft} {
+		if m == nil {
+			continue
+		}
+		for i := range m.Attachments {
+			put(&m.Attachments[i].Content)
+		}
+		put(&m.Raw)
+	}
+}
+
+// errScheduledLost is a stored job that can't be opened, now or later.
+var errScheduledLost = errors.New("the scheduled job can't be opened")
+
+// readScheduled waits for the memory of a row's job, which is held as long as ctx's
+// mailbox.Sending, and reads and opens it. It refuses one sealed for another row, so a blob
+// copied between rows or users cannot be sent as theirs.
+func (s *Server) readScheduled(ctx context.Context, key []byte, r state.ScheduledSend) (j scheduledJob, err error) {
+	if err := mailbox.SendingRoom(ctx, r.Size); err != nil {
 		return j, err
 	}
-	if j.ID != r.ID || j.UserID != r.UserID || j.Mailbox != r.Mailbox {
-		return j, errors.New("scheduled job does not belong to its row")
+	plain, err := mailbox.OpenLargeJSON(key, r.Size, func(yield func([]byte) error) error {
+		_, found, err := s.globalStore.GetScheduledSend(ctx, r.ID, yield)
+		if err == nil && !found {
+			return errScheduledLost
+		}
+		return err
+	})
+	if errors.Is(err, mailbox.ErrOutbound) {
+		return j, errScheduledLost
+	}
+	if err != nil {
+		return j, err
+	}
+	if mailbox.ParseLargeJSON(plain, &j, []string{"Raw", "Sent", "Content"}, j.put) != nil || j.ID != r.ID || j.UserID != r.UserID || j.Mailbox != r.Mailbox {
+		return scheduledJob{}, errScheduledLost
 	}
 	return j, nil
 }
@@ -278,23 +332,40 @@ func (s *Server) scheduleSend(w http.ResponseWriter, r *http.Request, ac AuthCon
 		}
 		j.Job.FromGeneration = fromAddress.Generation
 	}
-	sealed, err := sealJSON(key, j)
+	job, err := j.large()
 	summary, summaryErr := sealJSON(key, scheduledSummary{Subject: subject, To: to, Delayed: j.Delayed})
 	if err != nil || summaryErr != nil {
 		http.Error(w, "scheduled send unavailable; send now or retry later", http.StatusServiceUnavailable)
 		return
 	}
-	if len(sealed) > scheduledMaxRowBytes {
+	if job.Size() > scheduledMaxRowBytes {
 		http.Error(w, "this message is too large to schedule; send it now instead", http.StatusRequestEntityTooLarge)
 		return
 	}
+	ctx, done := mailbox.Sending(r.Context())
+	defer done()
+	if err := mailbox.SendingRoom(ctx, job.Size()); err != nil {
+		writeSendBusy(w, err) // else the client is gone
+		return
+	}
+	if j.Native {
+		if err := s.nativeOutbound().CheckSize(ctx, j.Job); err != nil {
+			writeTooLarge(w, err)
+			return
+		}
+	}
 	if !dbbackend.Postgres() {
-		if err := fsutil.CheckDriveReserve(s.stateDir, int64(len(sealed))); err != nil {
+		if err := fsutil.CheckDriveReserve(s.stateDir, job.Size()); err != nil {
 			http.Error(w, "the server is low on disk space; send now or retry later", http.StatusInsufficientStorage)
 			return
 		}
 	}
-	err = s.globalStore.AddScheduledSend(r.Context(), state.ScheduledSend{ID: id, UserID: j.UserID, Mailbox: j.Mailbox, SendAt: sendAt.Unix(), CreatedAt: time.Now().Unix(), Sealed: sealed, Summary: summary}, maxScheduledPending, scheduledMaxUserBytes)
+	sealed, err := job.Seal(key)
+	if err != nil {
+		http.Error(w, "scheduled send unavailable; send now or retry later", http.StatusServiceUnavailable)
+		return
+	}
+	err = s.globalStore.AddScheduledSend(ctx, state.ScheduledSend{ID: id, UserID: j.UserID, Mailbox: j.Mailbox, SendAt: sendAt.Unix(), CreatedAt: time.Now().Unix(), Sealed: sealed, Summary: summary}, maxScheduledPending, scheduledMaxUserBytes)
 	if errors.Is(err, state.ErrScheduledFull) {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
@@ -472,61 +543,114 @@ func (s *Server) sweepScheduledSends(ctx context.Context, now func() time.Time) 
 	}
 }
 
+// workScheduledSends works what is due. Large rows wait for memory, one after the other, and
+// small ones that become due meanwhile don't wait for them.
 func (s *Server) workScheduledSends(ctx context.Context, now func() time.Time) bool {
 	key, err := s.scheduledSendKey()
 	if err != nil {
 		s.logger.Error("scheduled send key unavailable", "error", err.Error())
 		return false
 	}
+	large := make(chan struct{})
+	go func() {
+		defer close(large)
+		s.workLargeScheduled(ctx, key, now)
+	}()
+	for {
+		s.workSmallScheduled(ctx, key, now)
+		select {
+		case <-large:
+			return true
+		case <-time.After(scheduledSweepInterval):
+		}
+	}
+}
+
+func (s *Server) workSmallScheduled(ctx context.Context, key []byte, now func() time.Time) {
 	var wg sync.WaitGroup
 	for range scheduledWorkers {
 		wg.Go(func() {
 			for ctx.Err() == nil {
-				row, ok, err := s.globalStore.ClaimScheduledSend(ctx, now().Unix(), s.instanceID)
-				if err != nil || !ok {
+				if worked, _ := s.workScheduledSend(ctx, key, now, 0, mailbox.SmallMessage); !worked {
 					return
 				}
-				// Shutdown stops new claims; a claimed row finishes under its own
-				// deadline, so a restart does not leave it uncertain.
-				rowCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), scheduledRowTimeout)
-				s.runScheduled(rowCtx, key, row, now)
-				cancel()
 			}
 		})
 	}
 	wg.Wait()
 	returns, err := s.globalStore.ScheduledReturns(ctx, now().Unix())
-	if err == nil {
-		work := make(chan state.ScheduledSend)
-		for range scheduledWorkers {
-			wg.Go(func() {
-				for row := range work {
-					rowCtx, cancel := context.WithTimeout(ctx, scheduledRowTimeout)
-					s.saveScheduledDraft(rowCtx, key, row, now)
-					cancel()
-				}
-			})
-		}
-		for _, row := range returns {
+	if err != nil {
+		return
+	}
+	work := make(chan state.ScheduledSend)
+	for range scheduledWorkers {
+		wg.Go(func() {
+			for row := range work {
+				rowCtx, cancel := context.WithTimeout(ctx, scheduledRowTimeout)
+				s.saveScheduledDraft(rowCtx, key, row, now)
+				cancel()
+			}
+		})
+	}
+	for _, row := range returns {
+		if row.Size <= mailbox.SmallMessage {
 			work <- row
 		}
-		close(work)
-		wg.Wait()
 	}
-	return true
+	close(work)
+	wg.Wait()
 }
 
-// runScheduled finishes one claimed row; it never leaves it in sending.
-func (s *Server) runScheduled(ctx context.Context, key []byte, row state.ScheduledSend, now func() time.Time) {
+// workLargeScheduled ends at the first row there is no memory for; the next sweep goes on.
+func (s *Server) workLargeScheduled(ctx context.Context, key []byte, now func() time.Time) {
+	until := time.Now().Add(scheduledLargeFor)
+	for ctx.Err() == nil && time.Now().Before(until) {
+		worked, busy := s.workScheduledSend(ctx, key, now, mailbox.SmallMessage+1, math.MaxInt64)
+		if busy {
+			return
+		}
+		if !worked {
+			break
+		}
+	}
+	returns, err := s.globalStore.ScheduledReturns(ctx, now().Unix())
+	if err != nil {
+		return
+	}
+	for _, row := range returns {
+		if row.Size <= mailbox.SmallMessage {
+			continue
+		}
+		rowCtx, cancel := context.WithTimeout(ctx, scheduledRowTimeout)
+		saved := s.saveScheduledDraft(rowCtx, key, row, now)
+		cancel()
+		if !saved || time.Now().After(until) {
+			return
+		}
+	}
+}
+
+// workScheduledSend claims and works one due row of from..to bytes. busy: there was no memory
+// for it, and it waits.
+func (s *Server) workScheduledSend(ctx context.Context, key []byte, now func() time.Time, from, to int64) (worked, busy bool) {
+	row, ok, err := s.globalStore.ClaimScheduledSend(ctx, now().Unix(), s.instanceID, from, to)
+	if err != nil || !ok {
+		return false, false
+	}
+	// Shutdown stops new claims; a claimed row finishes under its own
+	// deadline, so a restart does not leave it uncertain.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), scheduledRowTimeout)
+	defer cancel()
+	return true, !s.runScheduled(ctx, key, row, now)
+}
+
+// runScheduled finishes one claimed row; it never leaves it in sending. It returns false for one
+// that waits because there is no memory for it.
+func (s *Server) runScheduled(ctx context.Context, key []byte, row state.ScheduledSend, now func() time.Time) bool {
 	move := func(to, reason string, delay time.Duration) {
 		if _, err := s.globalStore.DelayScheduledSend(context.WithoutCancel(ctx), row.ID, state.ScheduledSending, to, reason, delay, now()); err != nil {
 			s.logger.Error("scheduled send state update failed", "correlation_id", row.ID, "error", err.Error())
 		}
-	}
-	j, err := openScheduledRow(key, row)
-	if err != nil {
-		move("failed", reasonLost, 0)
-		return
 	}
 	// The waiting reason sets the window: six hours only while the last attempt
 	// found an out-of-date org cache and nothing else in the way.
@@ -550,10 +674,22 @@ func (s *Server) runScheduled(ctx context.Context, key []byte, row state.Schedul
 	current, err := s.globalStore.ScheduledNow(ctx, now())
 	if err != nil {
 		move(state.ScheduledWaiting, row.Reason, scheduledRetryDelay)
-		return
+		return true
 	}
+	deliver := false
 	if !current.After(deadline(row.Reason)) {
-		next, reason = s.dispatchScheduled(ctx, j, now)
+		next, reason, deliver, err = s.sendScheduled(ctx, key, row, now)
+		if errors.Is(err, imapadapter.ErrOpenBusy) {
+			delay := time.Duration(0) // stays the first in line, and without a failed attempt
+			if row.NextAttempt > row.SendAt {
+				delay = time.Second
+			}
+			move(state.ScheduledWaiting, row.Reason, delay)
+			return false
+		}
+		if err != nil {
+			next, reason = state.ScheduledWaiting, ""
+		}
 	}
 	if next == state.ScheduledWaiting {
 		// Another failure keeps an earlier quota or paused reason, never the
@@ -568,11 +704,11 @@ func (s *Server) runScheduled(ctx context.Context, key []byte, row state.Schedul
 		current, err := s.globalStore.ScheduledNow(ctx, now())
 		if err != nil {
 			move(state.ScheduledWaiting, reason, scheduledRetryDelay)
-			return
+			return true
 		}
 		if retry := current.Add(scheduledRetryDelay); retry.Before(deadline(reason)) {
 			move(state.ScheduledWaiting, reason, scheduledRetryDelay)
-			return
+			return true
 		}
 		next, reason = state.ScheduledReturning, late(reason)
 	}
@@ -581,6 +717,28 @@ func (s *Server) runScheduled(ctx context.Context, key []byte, row state.Schedul
 		row.Reason = reason
 		s.saveScheduledDraft(ctx, key, row, now)
 	}
+	if deliver {
+		// A held send is due now, not at the outbox worker's next pass;
+		// that pass retries whatever this attempt leaves queued.
+		_ = s.nativeOutbound().Recover(ctx, row.Mailbox, row.ID)
+	}
+	return true
+}
+
+// sendScheduled reads a row's job and dispatches it. An error says that it could not be read now.
+// deliver: the outbox has it and it is due at once. Its memory is given back before that.
+func (s *Server) sendScheduled(ctx context.Context, key []byte, row state.ScheduledSend, now func() time.Time) (next, reason string, deliver bool, err error) {
+	ctx, done := mailbox.Sending(ctx)
+	defer done()
+	j, err := s.readScheduled(ctx, key, row)
+	if errors.Is(err, errScheduledLost) {
+		return "failed", reasonLost, false, nil
+	}
+	if err != nil {
+		return "", "", false, err
+	}
+	next, reason = s.dispatchScheduled(ctx, j, now)
+	return next, reason, next == "queued" && j.Delayed, nil
 }
 
 // dispatchScheduled rechecks authority and sends, naming the row's next
@@ -621,13 +779,9 @@ func (s *Server) dispatchScheduled(ctx context.Context, j scheduledJob, now func
 		// The outbox worker delivers it and files Sent; the job ID is the row's.
 		err := s.nativeOutbound().Queue(ctx, j.Mailbox, j.ID, j.Job)
 		var unencrypted *encryptionRequired
+		var tooLarge *sso.TooLargeError
 		switch {
 		case err == nil:
-			if j.Delayed {
-				// A held send is due now, not at the outbox worker's next pass;
-				// that pass retries whatever this attempt leaves queued.
-				_ = s.nativeOutbound().Recover(ctx, j.Mailbox, j.ID)
-			}
 			return "queued", "handed to the outbox for delivery"
 		case errors.Is(err, state.ErrSendQuota):
 			return retry, reasonQuota
@@ -644,6 +798,10 @@ func (s *Server) dispatchScheduled(ctx context.Context, j scheduledJob, now func
 				return state.ScheduledReturning, reasonNoKey
 			}
 			return state.ScheduledReturning, reasonEncrypt
+		case errors.As(err, &tooLarge):
+			return state.ScheduledReturning, tooLarge.Error()
+		case errors.Is(err, mailmsg.ErrMessageTooLarge):
+			return state.ScheduledReturning, tooLargeText
 		case errors.Is(err, sso.ErrNativeOutboundStale):
 			return state.ScheduledReturning, reasonSender
 		case errors.Is(err, state.ErrNativeSendDevice):
@@ -750,8 +908,13 @@ func (s *Server) scheduledSMTPAccount(j scheduledJob) (smtpAccount, string, erro
 }
 
 // saveScheduledDraft files a returning row's draft and marks it returned. A
-// failed save keeps it returning for a later sweep; it reports success.
+// failed save keeps it returning for a later sweep, as does a lack of memory; it reports success.
 func (s *Server) saveScheduledDraft(ctx context.Context, key []byte, row state.ScheduledSend, now func() time.Time) bool {
+	ctx, done := mailbox.Sending(ctx)
+	defer done()
+	if mailbox.SendingRoom(ctx, row.Size) != nil {
+		return false
+	}
 	// Claim before saving: of two sweepers racing this row, one saves the draft.
 	if claimed, err := s.globalStore.ClaimScheduledReturn(ctx, row.ID, s.instanceID); err != nil || !claimed {
 		return false
@@ -761,9 +924,13 @@ func (s *Server) saveScheduledDraft(ctx context.Context, key []byte, row state.S
 			s.logger.Error("scheduled send state update failed", "correlation_id", row.ID, "error", err.Error())
 		}
 	}
-	j, err := openScheduledRow(key, row)
-	if err != nil {
+	j, err := s.readScheduled(ctx, key, row)
+	if errors.Is(err, errScheduledLost) {
 		move("failed", reasonLost, 0)
+		return false
+	}
+	if err != nil {
+		move(state.ScheduledReturning, row.Reason, scheduledRetryDelay)
 		return false
 	}
 	if _, err := s.users.Get(j.UserID); errors.Is(err, users.ErrNotFound) {

@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"slices"
 )
 
 // A job is stored as JSON, sealed, in an envelope that is JSON too, so its messages are base64
@@ -33,32 +34,27 @@ type jobPart struct {
 	json, content []byte
 }
 
-// jobParts is json.Marshal(job) in pieces.
-func jobParts(job OutboundJob) ([]jobPart, error) {
+// LargeJSON is the JSON of a value that holds whole messages, in pieces: it is measured and
+// sealed without a copy of them.
+type LargeJSON []jobPart
+
+// NewLargeJSON is json.Marshal(v(lift)), where v puts lift(b) in the place of each b that can be
+// large, in the order of the JSON.
+func NewLargeJSON(v func(lift func([]byte) []byte) any) (LargeJSON, error) {
 	var mark [24]byte // a string no other part of the JSON holds
 	_, _ = rand.Read(mark[:])
 	var contents [][]byte
-	lift := func(raw []byte) []byte {
+	plain, err := json.Marshal(v(func(raw []byte) []byte {
 		if len(raw) <= inlineContent {
 			return raw
 		}
 		contents = append(contents, raw)
 		return mark[:]
-	}
-	deliveries := make([]OutboundDelivery, len(job.Deliveries))
-	for i, d := range job.Deliveries {
-		d.Raw = lift(d.Raw)
-		deliveries[i] = d
-	}
-	if job.Deliveries != nil {
-		job.Deliveries = deliveries
-	}
-	job.Sent = lift(job.Sent)
-	plain, err := json.Marshal(job)
+	}))
 	if err != nil {
 		return nil, err
 	}
-	var parts []jobPart
+	var parts LargeJSON
 	at := []byte(b64.EncodeToString(mark[:]))
 	for _, content := range contents {
 		before, after, found := bytes.Cut(plain, at)
@@ -71,7 +67,34 @@ func jobParts(job OutboundJob) ([]jobPart, error) {
 	return append(parts, jobPart{json: plain}), nil
 }
 
-func partsLen(parts []jobPart) (n int) {
+// Lift is job with lift's answer for each of its messages (NewLargeJSON).
+func (job OutboundJob) Lift(lift func([]byte) []byte) OutboundJob {
+	deliveries := make([]OutboundDelivery, len(job.Deliveries))
+	for i, d := range job.Deliveries {
+		d.Raw = lift(d.Raw)
+		deliveries[i] = d
+	}
+	if job.Deliveries != nil {
+		job.Deliveries = deliveries
+	}
+	job.Sent = lift(job.Sent)
+	return job
+}
+
+// Put puts back what Lift took (ParseLargeJSON).
+func (job *OutboundJob) Put(put func(*[]byte)) {
+	for i := range job.Deliveries {
+		put(&job.Deliveries[i].Raw)
+	}
+	put(&job.Sent)
+}
+
+// jobParts is json.Marshal(job) in pieces.
+func jobParts(job OutboundJob) (LargeJSON, error) {
+	return NewLargeJSON(func(lift func([]byte) []byte) any { return job.Lift(lift) })
+}
+
+func (parts LargeJSON) len() (n int) {
 	for _, p := range parts {
 		n += len(p.json) + b64.EncodedLen(len(p.content))
 	}
@@ -100,7 +123,12 @@ func OutboundSize(job OutboundJob) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return int64(envelopeHead + b64.EncodedLen(partsLen(parts)+16) + len(envelopeEnd)), nil
+	return parts.Size(), nil
+}
+
+// Size is how long Seal's envelope is.
+func (parts LargeJSON) Size() int64 {
+	return int64(envelopeHead + b64.EncodedLen(parts.len()+16) + len(envelopeEnd))
 }
 
 func outboundGCM(key []byte) (cipher.AEAD, error) {
@@ -111,18 +139,22 @@ func outboundGCM(key []byte) (cipher.AEAD, error) {
 	return cipher.NewGCM(block)
 }
 
-// sealJob is job's envelope under key, made within the buffer it returns.
+// sealJob is job's envelope under key.
 func sealJob(key []byte, job OutboundJob) ([]byte, error) {
 	parts, err := jobParts(job)
 	if err != nil {
 		return nil, err
 	}
+	return parts.Seal(key)
+}
+
+// Seal is the envelope of the JSON under key, made within the buffer it returns.
+func (parts LargeJSON) Seal(key []byte) ([]byte, error) {
 	gcm, err := outboundGCM(key)
 	if err != nil {
 		return nil, err
 	}
-	n := partsLen(parts)
-	size := envelopeHead + b64.EncodedLen(n+gcm.Overhead()) + len(envelopeEnd)
+	n, size := parts.len(), int(parts.Size())
 	if size > maxOutboundBytes {
 		return nil, ErrOutbound
 	}
@@ -154,9 +186,9 @@ func sealJob(key []byte, job OutboundJob) ([]byte, error) {
 	return out, nil
 }
 
-// openJob opens a sealed job of size bytes as pieces reads it, one after the other, and
-// returns its JSON.
-func openJob(key []byte, size int64, pieces func(yield func([]byte) error) error) ([]byte, error) {
+// OpenLargeJSON opens an envelope of size bytes as pieces reads it, one after the other, and
+// returns its JSON. The error is pieces' own, or ErrOutbound for what is no envelope under key.
+func OpenLargeJSON(key []byte, size int64, pieces func(yield func([]byte) error) error) ([]byte, error) {
 	n := size - int64(envelopeHead+len(envelopeEnd))
 	if n <= 0 || n%4 != 0 || size > maxOutboundBytes {
 		return nil, ErrOutbound
@@ -221,8 +253,18 @@ func openJob(key []byte, size int64, pieces func(yield func([]byte) error) error
 // parseJob is json.Unmarshal(plain, &job) for what jobParts wrote. The messages of the job lie
 // within plain, which is used up.
 func parseJob(plain []byte) (job OutboundJob, err error) {
-	var slim bytes.Buffer
-	var contents [][]byte
+	err = ParseLargeJSON(plain, &job, []string{"Raw", "Sent"}, job.Put)
+	if err != nil {
+		return OutboundJob{}, err
+	}
+	return job, nil
+}
+
+// ParseLargeJSON is json.Unmarshal(plain, v) for what NewLargeJSON wrote. The large messages, the
+// strings under keys, lie within plain, which is used up; places puts them into v, in the order
+// of the JSON.
+func ParseLargeJSON(plain []byte, v any, keys []string, places func(put func(*[]byte))) error {
+	var slim, contents [][]byte
 	key, from := "", 0
 	for i := 0; i < len(plain); i++ {
 		if plain[i] != '"' {
@@ -231,7 +273,7 @@ func parseJob(plain []byte) (job OutboundJob, err error) {
 		start := i + 1
 		for i = start; i < len(plain) && plain[i] != '"'; i++ {
 			if n := bytes.IndexByte(plain[i:], '"'); n < 0 {
-				return OutboundJob{}, io.ErrUnexpectedEOF
+				return io.ErrUnexpectedEOF
 			} else if e := bytes.IndexByte(plain[i:i+n], '\\'); e >= 0 {
 				i += e + 1 // the character after it belongs to the string
 			} else {
@@ -239,41 +281,48 @@ func parseJob(plain []byte) (job OutboundJob, err error) {
 			}
 		}
 		if i >= len(plain) {
-			return OutboundJob{}, io.ErrUnexpectedEOF
+			return io.ErrUnexpectedEOF
 		}
 		if i+1 < len(plain) && plain[i+1] == ':' {
 			key = string(plain[start:min(i, start+16)])
 			continue
 		}
-		if i-start <= inlineContent || key != "Raw" && key != "Sent" {
+		if !slices.Contains(keys, key) {
 			continue
 		}
-		slim.Write(plain[from:start])
+		if i-start <= inlineContent {
+			contents = append(contents, nil) // stays where it is
+			continue
+		}
+		slim = append(slim, plain[from:start])
 		content, err := decodeInPlace(plain[start:i])
 		if err != nil {
-			return OutboundJob{}, err
+			return err
 		}
 		contents = append(contents, content)
 		from = i
 	}
-	slim.Write(plain[from:])
-	if err := json.Unmarshal(slim.Bytes(), &job); err != nil {
-		return OutboundJob{}, err
+	if err := json.Unmarshal(bytes.Join(append(slim, plain[from:]), nil), v); err != nil {
+		return err
 	}
-	// They are in the order of the JSON: the deliveries, then the Sent copy.
-	put := func(to *[]byte) {
-		if *to != nil && len(*to) == 0 && len(contents) > 0 {
-			*to, contents = contents[0], contents[1:]
+	missing := false
+	places(func(to *[]byte) {
+		if *to == nil { // null, no string
+			return
 		}
+		if len(contents) == 0 {
+			missing = true
+			return
+		}
+		if contents[0] != nil {
+			*to = contents[0]
+		}
+		contents = contents[1:]
+	})
+	if missing || len(contents) > 0 {
+		return ErrOutbound
 	}
-	for i := range job.Deliveries {
-		put(&job.Deliveries[i].Raw)
-	}
-	put(&job.Sent)
-	if len(contents) > 0 {
-		return OutboundJob{}, ErrOutbound
-	}
-	return job, nil
+	return nil
 }
 
 // decodeInPlace decodes base64 into its own memory.

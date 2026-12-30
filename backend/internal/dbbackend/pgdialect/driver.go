@@ -898,7 +898,12 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 	if err := c.borrow(ctx, false); err != nil {
 		return nil, err
 	}
-	run := func() (driver.Result, error) { return c.inner.ExecContext(ctx, Translate(query), args) }
+	run := func() (driver.Result, error) {
+		if ctx.Value(largeArgsKey{}) != nil {
+			return c.execLarge(ctx, Translate(query), args)
+		}
+		return c.inner.ExecContext(ctx, Translate(query), args)
+	}
 	if stmts, params := Split(query); len(args) > 0 && len(stmts) > 1 && c.inTx && dataOnly(stmts) {
 		run = func() (driver.Result, error) { return c.execBatch(ctx, stmts, params, args) }
 	} else if len(args) > 0 && len(stmts) > 1 {

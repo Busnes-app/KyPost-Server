@@ -7,11 +7,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,6 +22,7 @@ import (
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
@@ -207,7 +210,7 @@ func TestScheduledSendIsDatedAndSentAtSendTime(t *testing.T) {
 		t.Fatal("sent before its time")
 	}
 	f.srv.sweepScheduledSends(context.Background(), clockAt(at))
-	if row := f.row(t, id); row.Status != "sent" || row.Sealed != nil {
+	if row := f.row(t, id); row.Status != "sent" || row.Size != 0 {
 		t.Fatalf("row after send: %+v", row)
 	}
 	f.smtp.mu.Lock()
@@ -365,7 +368,7 @@ func TestScheduledSendReturnsToDraftsWhenSecurityChanges(t *testing.T) {
 func assertReturned(t *testing.T, f *scheduledFixture, id, reason string) {
 	t.Helper()
 	row := f.row(t, id)
-	if row.Status != "returned" || row.Reason != reason || row.Sealed != nil {
+	if row.Status != "returned" || row.Reason != reason || row.Size != 0 {
 		t.Fatalf("row %+v, want returned with %q", row, reason)
 	}
 	if len(f.fake.savedDrafts) != 1 || len(f.fake.savedDrafts[0].To) != 1 || f.fake.savedDrafts[0].To[0] != "bob@example.com" {
@@ -469,7 +472,7 @@ func TestScheduledSendUncertainIsNeverRetried(t *testing.T) {
 	id := f.schedule(t, at, nil)
 	ctx := context.Background()
 	f.srv.sweepScheduledSends(ctx, clockAt(at))
-	if row := f.row(t, id); row.Status != "uncertain" || row.Sealed != nil {
+	if row := f.row(t, id); row.Status != "uncertain" || row.Size != 0 {
 		t.Fatalf("lost acknowledgement: %+v", row)
 	}
 	f.srv.sweepScheduledSends(ctx, clockAt(at.Add(scheduledRetryDelay)))
@@ -483,7 +486,7 @@ func TestScheduledSweeperStartMarksInterruptedSendsUncertain(t *testing.T) {
 	f := newScheduledFixture(t, "250 queued")
 	at := sendTime()
 	id := f.schedule(t, at, nil)
-	if _, ok, err := f.srv.globalStore.ClaimScheduledSend(context.Background(), at.Unix(), ""); err != nil || !ok {
+	if _, ok, err := f.srv.globalStore.ClaimScheduledSend(context.Background(), at.Unix(), "", 0, 1<<30); err != nil || !ok {
 		t.Fatal(ok, err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -513,7 +516,7 @@ func TestScheduledCancelRacesClaim(t *testing.T) {
 		}()
 		go func() {
 			defer wg.Done()
-			row, ok, err := f.srv.globalStore.ClaimScheduledSend(context.Background(), at.Unix(), "")
+			row, ok, err := f.srv.globalStore.ClaimScheduledSend(context.Background(), at.Unix(), "", 0, 1<<30)
 			claimed = ok && err == nil && row.ID == id
 		}()
 		wg.Wait()
@@ -590,7 +593,7 @@ func TestScheduledReturnGivesUpAfterAWeek(t *testing.T) {
 	if rec := f.post("/api/scheduled/"+id+"/cancel", map[string]any{}); rec.Code != 202 {
 		t.Fatalf("cancel with a failing mailbox: %d %s", rec.Code, rec.Body.String())
 	}
-	if row := f.row(t, id); row.Status != state.ScheduledReturning || row.ReturningSince == 0 || row.Sealed == nil {
+	if row := f.row(t, id); row.Status != state.ScheduledReturning || row.ReturningSince == 0 || row.Size == 0 {
 		t.Fatalf("after failed save: %+v; want returning, stamped, job kept", row)
 	}
 	since := time.Unix(f.row(t, id).ReturningSince, 0)
@@ -600,7 +603,7 @@ func TestScheduledReturnGivesUpAfterAWeek(t *testing.T) {
 		t.Fatalf("gave up after an hour: %+v", row)
 	}
 	f.srv.sweepScheduledSends(context.Background(), clockAt(since.Add(scheduledReturnFor+time.Hour)))
-	if row := f.row(t, id); row.Status != "failed" || row.Reason != reasonNoDraft || row.Sealed != nil {
+	if row := f.row(t, id); row.Status != "failed" || row.Reason != reasonNoDraft || row.Size != 0 {
 		t.Fatalf("after a week: %+v; want failed, %q, job cleared", row, reasonNoDraft)
 	}
 	if dials, _ := f.smtp.counts(); dials != 0 {
@@ -684,7 +687,7 @@ func TestScheduledSendRefusesOversizedRow(t *testing.T) {
 	scheduledMaxRowBytes = 64 << 10
 	t.Cleanup(func() { scheduledMaxRowBytes = previous })
 	f.schedule(t, sendTime(), nil)
-	rec := f.post("/api/mail/send", map[string]any{"to": "bob@example.com", "body": strings.Repeat("x", scheduledMaxRowBytes), "sendAt": sendTime().Format(time.RFC3339)})
+	rec := f.post("/api/mail/send", map[string]any{"to": "bob@example.com", "body": strings.Repeat("x", int(scheduledMaxRowBytes)), "sendAt": sendTime().Format(time.RFC3339)})
 	if rec.Code != http.StatusRequestEntityTooLarge || !strings.Contains(rec.Body.String(), "too large to schedule") {
 		t.Fatalf("oversized schedule: %d %s", rec.Code, rec.Body.String())
 	}
@@ -779,5 +782,123 @@ func TestHostedVerifiedAliasIsRefusedForImmediateAndScheduledSends(t *testing.T)
 	}
 	if _, reason, err := f.srv.scheduledSMTPAccount(job); err != nil || reason != reasonFrom {
 		t.Fatalf("hosted scheduled job: %q %v, want %q", reason, err, reasonFrom)
+	}
+}
+
+// What is stored of a job is its JSON, and what is read is the job.
+func TestScheduledJobIsItsJSON(t *testing.T) {
+	f := newScheduledFixture(t, "250 queued")
+	key := bytes.Repeat([]byte{7}, 32)
+	big := func(c string) []byte { return bytes.Repeat([]byte(c), 9<<10) }
+	attachments := []mailmsg.Attachment{{Name: "empty", Content: []byte{}}, {Name: "a", Content: big("a")}, {Name: "none"}, {Name: "small", Content: []byte("s")}, {Name: "b", Content: big("b")}}
+	jobs := []scheduledJob{
+		{},
+		{ID: "one", UserID: "u", Mailbox: "m", Sent: &imapadapter.DraftMessage{}},
+		{ID: "one", UserID: "u", Mailbox: "m", Native: true, Delayed: true,
+			Job:   mailbox.OutboundJob{From: `"Raw":"x`, Sent: big("s"), Deliveries: []mailbox.OutboundDelivery{{Raw: big("1")}, {Raw: []byte{}}, {Raw: big("2")}}},
+			Sent:  &imapadapter.DraftMessage{To: []string{"Content"}, Body: string(big("t")), Attachments: attachments, Raw: big("r")},
+			Draft: imapadapter.DraftMessage{Body: `"Content":"` + string(big("u")), Attachments: attachments, Raw: []byte("raw")}},
+		{ID: "one", UserID: "u", Mailbox: "m", Draft: imapadapter.DraftMessage{Attachments: attachments, Raw: big("q")}},
+	}
+	for i, j := range jobs {
+		want, err := json.Marshal(j)
+		must1(t, err)
+		parts, err := j.large()
+		must1(t, err)
+		sealed, err := parts.Seal(key)
+		must1(t, err)
+		if parts.Size() != int64(len(sealed)) {
+			t.Errorf("%d: %d bytes, not %d", i, len(sealed), parts.Size())
+		}
+		var plain json.RawMessage
+		if err := openJSON(key, sealed, &plain); err != nil || !bytes.Equal(plain, want) {
+			t.Fatalf("%d: not its JSON: %v", i, err)
+		}
+		if i == 0 {
+			continue
+		}
+		// As an older version stored it.
+		if sealed, err = sealJSON(key, j); err != nil {
+			t.Fatal(err)
+		}
+		row := state.ScheduledSend{ID: fmt.Sprint("row", i), UserID: "u", Mailbox: "m", SendAt: 1, Sealed: sealed, Summary: []byte("s"), Size: int64(len(sealed))}
+		j.ID = row.ID
+		if sealed, err = sealJSON(key, j); err != nil {
+			t.Fatal(err)
+		}
+		row.Sealed, row.Size = sealed, int64(len(sealed))
+		must1(t, f.srv.globalStore.AddScheduledSend(t.Context(), row, 50, 1<<30))
+		got, err := f.srv.readScheduled(t.Context(), key, row)
+		if err != nil || !reflect.DeepEqual(got, j) {
+			t.Errorf("%d: read something else: %v", i, err)
+		}
+		other := row
+		other.UserID = "v"
+		if _, err := f.srv.readScheduled(t.Context(), key, other); !errors.Is(err, errScheduledLost) {
+			t.Errorf("%d: opened for another user: %v", i, err)
+		}
+		if _, err := f.srv.readScheduled(t.Context(), bytes.Repeat([]byte{8}, 32), row); !errors.Is(err, errScheduledLost) {
+			t.Errorf("%d: opened with another key: %v", i, err)
+		}
+	}
+}
+
+// Without memory a large message waits, sent or returned later, and small mail goes on.
+func TestScheduledLargeSendWaitsForMemory(t *testing.T) {
+	f := newScheduledFixture(t, "250 queued")
+	ctx, at := t.Context(), sendTime()
+	large := map[string]any{"body": strings.Repeat("a line of it\r\n", 2<<20/14)}
+	first, canceled, small := f.schedule(t, at, large), f.schedule(t, at.Add(time.Hour), large), f.schedule(t, at, nil)
+	if n := f.row(t, first).Size; n <= mailbox.SmallMessage {
+		t.Fatal("not large", n)
+	}
+	free := sync.OnceFunc(mailbox.SendBusyForTest())
+	defer free()
+	if rec := f.post("/api/mail/send", map[string]any{"to": "bob@example.com", "body": large["body"], "sendAt": at.Format(time.RFC3339)}); rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
+		t.Fatal("scheduled without memory", rec.Code, rec.Body)
+	}
+	for range 2 {
+		f.srv.sweepScheduledSends(ctx, clockAt(at))
+		if row := f.row(t, first); row.Status != state.ScheduledWaiting || row.Reason != "" {
+			t.Fatalf("without memory: %s %q", row.Status, row.Reason)
+		}
+		if row := f.row(t, small); row.Status != "sent" {
+			t.Fatalf("the small one: %s %q", row.Status, row.Reason)
+		}
+	}
+	if rec := f.post("/api/scheduled/"+canceled+"/cancel", nil); rec.Code != http.StatusAccepted || f.row(t, canceled).Status != state.ScheduledReturning || len(f.fake.savedDrafts) != 0 {
+		t.Fatal("canceled without memory", rec.Code, rec.Body)
+	}
+
+	free()
+	f.srv.sweepScheduledSends(ctx, clockAt(at))
+	if row := f.row(t, first); row.Status != "sent" {
+		t.Fatalf("with memory: %s %q", row.Status, row.Reason)
+	}
+	f.srv.sweepScheduledSends(ctx, clockAt(time.Now().Add(3*time.Minute)))
+	if row := f.row(t, canceled); row.Status != "returned" || len(f.fake.savedDrafts) != 1 || f.fake.savedDrafts[0].Body != large["body"] {
+		t.Fatalf("canceled, with memory: %s %q, %d drafts", row.Status, row.Reason, len(f.fake.savedDrafts))
+	}
+	if dials, _ := f.smtp.counts(); dials != 2 {
+		t.Fatal(dials, "sends, want 2")
+	}
+}
+
+// One that waits for memory until it is too late returns to Drafts.
+func TestScheduledLargeSendWithoutMemoryKeepsItsDeadline(t *testing.T) {
+	f := newScheduledFixture(t, "250 queued")
+	at := sendTime()
+	id := f.schedule(t, at, map[string]any{"body": strings.Repeat("a line of it\r\n", 2<<20/14)})
+	free := sync.OnceFunc(mailbox.SendBusyForTest())
+	defer free()
+	f.srv.sweepScheduledSends(t.Context(), clockAt(at))
+	f.srv.sweepScheduledSends(t.Context(), clockAt(at.Add(scheduledRetryWindow+time.Second)))
+	if row := f.row(t, id); row.Status != state.ScheduledReturning || row.Reason != reasonLate {
+		t.Fatalf("%s %q", row.Status, row.Reason)
+	}
+	free()
+	f.srv.sweepScheduledSends(t.Context(), clockAt(at.Add(scheduledRetryWindow+time.Second)))
+	if row := f.row(t, id); row.Status != "returned" || len(f.fake.savedDrafts) != 1 {
+		t.Fatalf("%s %q", row.Status, row.Reason)
 	}
 }

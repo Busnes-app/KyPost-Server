@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -204,5 +205,49 @@ func TestLargeRecoveriesTakeTurns(t *testing.T) {
 	large.want("its turn", "accepted", 1)
 	if leave, err = largeRecovery(t.Context()); err != nil {
 		t.Fatal("the turn wasn't given back: ", err)
+	}
+}
+
+// Without memory for it a message waits: it is due as before, has used up no attempt and counts
+// as no stop. The others are delivered meanwhile.
+func TestRecoverWithoutMemoryWaits(t *testing.T) {
+	small := newCrashFixture(t, 0, nil)
+	large := newCrashFixture(t, 2<<20, crashSent)
+	lines := newCrashFixture(t, 0, nil)
+	raw := append(makeRaw("alice@example.test", "bob@example.test", "lines", "message"), bytes.Repeat([]byte("\r\n"), 400<<10)...)
+	if mailbox.ManyLines(raw) == 0 {
+		t.Fatal("not many lines")
+	}
+	lines.id = queueSend(t, lines.sender, lines.alice, mailbox.OutboundJob{From: "alice@example.test", NativeSendEpoch: lines.alice.NativeSendEpoch, PGPRevision: lines.alice.PGPRevision,
+		Deliveries: []mailbox.OutboundDelivery{{Recipients: []string{"bob@example.test"}, Raw: raw}}})
+	free := sync.OnceFunc(mailbox.SendBusyForTest())
+	defer free()
+	attempts := func(fx crashFixture) (n, due int) {
+		t.Helper()
+		if err := fx.db.QueryRow("SELECT attempts, next_attempt<=? FROM outbox_deliveries WHERE job=?", time.Now().Unix()+60, fx.id).Scan(&n, &due); err != nil {
+			t.Fatal(err)
+		}
+		return n, due
+	}
+	for range stopsToAbandon + 1 {
+		for name, fx := range map[string]crashFixture{"large": large, "many lines": lines} {
+			if err := fx.sender.Recover(t.Context(), fx.alice.ID, fx.id); !errors.Is(err, imapadapter.ErrOpenBusy) {
+				t.Fatalf("%s: %v", name, err)
+			}
+			until(t, name+" given back", func() bool { n, due := attempts(fx); return n == 0 && due == 1 })
+			fx.want(name, "queued", 0)
+			fx.lapse()
+		}
+	}
+	small.recover()
+	small.want("small", "accepted", 1)
+	free()
+	large.recover()
+	large.want("large, with memory", "accepted", 1)
+	if err := lines.sender.Recover(t.Context(), lines.alice.ID, lines.id); err != nil {
+		t.Fatal(err)
+	}
+	if statuses, _, err := lines.sender.Status(t.Context(), lines.alice.ID, lines.id); err != nil || statuses[0].State != "accepted" {
+		t.Fatal("many lines, with memory:", statuses, err)
 	}
 }

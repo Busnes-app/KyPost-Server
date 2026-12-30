@@ -4,9 +4,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/binary"
+	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // WriteScope separates invariants that use the same identifiers. SES takes a
@@ -75,6 +80,41 @@ func LockWriteKey(ctx context.Context, tx *sql.Tx, key WriteKey) error {
 	hi, lo := key.args()
 	_, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(?::int,?::int)`, hi, lo)
 	return err
+}
+
+type largeArgsKey struct{}
+
+// LargeArgs is for a single statement with a []byte of many MiB: it is sent without the copy pgx
+// makes of each argument. The others are strings and numbers, and the statement names their types
+// where PostgreSQL can't tell.
+func LargeArgs(ctx context.Context) context.Context {
+	return context.WithValue(ctx, largeArgsKey{}, true)
+}
+
+func (c *conn) execLarge(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	params, formats := make([][]byte, len(args)), make([]int16, len(args))
+	for i, a := range args {
+		switch v := a.Value.(type) {
+		case nil:
+		case []byte:
+			params[i], formats[i] = v, pgx.BinaryFormatCode
+		case string, int, int64:
+			params[i] = fmt.Append(nil, v)
+		default:
+			return nil, fmt.Errorf("LargeArgs: unsupported argument %T", v)
+		}
+	}
+	if c.inner.Conn().IsClosed() {
+		return nil, driver.ErrBadConn
+	}
+	res := c.inner.Conn().PgConn().ExecParams(ctx, query, params, nil, formats, nil).Read()
+	if pgconn.SafeToRetry(res.Err) { // as stdlib does
+		return nil, driver.ErrBadConn
+	}
+	if res.Err != nil {
+		return nil, res.Err
+	}
+	return driver.RowsAffected(res.CommandTag.RowsAffected()), nil
 }
 
 // AtomicWrite selects a standalone statement whose SQL enforces its invariant
