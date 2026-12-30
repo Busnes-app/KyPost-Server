@@ -34,12 +34,12 @@ func provenNativeDomain(t testing.TB, config string) *NativeDomainStore {
 // persist replaces one domain's stored proof, as a restored or tampered file would.
 func (s *NativeDomainStore) persist(d NativeDomain) error {
 	doc := vol.OpenDocument(s.path)
-	set, err := s.readSetDocument(doc)
+	set, err := s.readSetDocument(context.Background(), doc)
 	if err != nil {
 		return err
 	}
 	set.Domains[d.Domain] = d
-	return s.persistSetDocument(set, doc)
+	return s.persistSetDocument(context.Background(), set, doc)
 }
 
 func TestNativeDomainProofAndFailure(t *testing.T) {

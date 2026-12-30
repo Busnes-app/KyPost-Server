@@ -379,7 +379,7 @@ func (s *LifecycleStore) loadNativeLedger(historical bool) (nativeAssignments, i
 	if s.offline && !pg {
 		_, err := os.Lstat(db)
 		exists = err == nil
-	} else if held, err := authorityExists(db); err != nil {
+	} else if held, err := authorityExists(context.Background(), db); err != nil {
 		return nativeAssignments{}, 0, err
 	} else {
 		exists = held

@@ -5,6 +5,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -60,7 +61,11 @@ func TestNativeMailDomainsAdminSetAndRelayDomains(t *testing.T) {
 	}
 	u := allocateNativeStateTestUser(t, srv, "https://idp.example", "one")
 	lapsed := map[string]bool{}
+	var lookupFails error
 	srv.nativeDomains.SetLookupForTest(func(_ context.Context, name string) ([]string, error) {
+		if lookupFails != nil {
+			return nil, lookupFails
+		}
 		set, err := srv.nativeDomains.ReadSet()
 		for _, d := range set.Domains {
 			if name == d.RecordName()+"." && !lapsed[d.Domain] {
@@ -84,6 +89,16 @@ func TestNativeMailDomainsAdminSetAndRelayDomains(t *testing.T) {
 	if w = call("POST", "/api/admin/mail-domains/unknown.test/verify", token, csrf, confirm); w.Code != 409 {
 		t.Fatal("unconfigured domain verified", w.Code, w.Body)
 	}
+	// A server too busy to finish the check says so; it is no refusal of the record.
+	for _, path := range []string{"/api/admin/mail-domains/second.test/verify", "/api/admin/mail-domain/verify"} {
+		for err, want := range map[error]int{context.DeadlineExceeded: 503, &net.DNSError{Err: "i/o timeout", IsTimeout: true}: 409} {
+			lookupFails = err
+			if w = call("POST", path, token, csrf, confirm); w.Code != want {
+				t.Fatal("verification with", err, "answered", w.Code, w.Body)
+			}
+		}
+	}
+	lookupFails = nil
 	if w = call("POST", "/api/admin/mail-domains/second.test/verify", token, csrf, confirm); w.Code != 200 || !strings.Contains(w.Body.String(), `"established":true`) {
 		t.Fatal("verify", w.Code, w.Body)
 	}

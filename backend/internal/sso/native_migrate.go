@@ -85,7 +85,7 @@ func MigrateNative(ctx context.Context, configDir, relayKeyPath string) (bool, e
 		// Only v2 files: Configure crashed between the set and the tombstone.
 		// Finish it so a v1 binary cannot configure a domain behind the set.
 		if _, err := os.Lstat(filepath.Join(configDir, NativeDomainsFile)); err == nil {
-			return false, writeNativeDomainTombstone(configDir)
+			return false, writeNativeDomainTombstone(context.Background(), configDir)
 		}
 		return false, nil
 	}
@@ -136,7 +136,7 @@ func MigrateNative(ctx context.Context, configDir, relayKeyPath string) (bool, e
 		return false, err
 	}
 	// 5. Tombstone last.
-	return true, writeNativeDomainTombstone(configDir)
+	return true, writeNativeDomainTombstone(context.Background(), configDir)
 }
 
 // nativeLimitsStep lets tests stop MigrateNativeLimits after the ledger write.
