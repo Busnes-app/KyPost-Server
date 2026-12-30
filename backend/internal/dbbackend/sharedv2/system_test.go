@@ -56,7 +56,7 @@ func TestSystemRoleReachesOnlyItsList(t *testing.T) {
 		"schemas of mail, state or keys": `SELECT count(*) FROM unnest(ARRAY['kypost_mail', 'kypost_user_state', 'kypost_rls']) AS s WHERE has_schema_privilege('kypost_system', s, 'USAGE')`,
 		"functions but an erasure's two": `SELECT count(*) FROM pg_proc AS p JOIN pg_namespace AS n ON n.oid = p.pronamespace
 			WHERE n.nspname LIKE 'kypost\_%' AND has_function_privilege('kypost_system', p.oid, 'EXECUTE')
-			AND p.oid NOT IN ('kypost_tenancy.sys_other_orgs(text, text[])'::regprocedure, 'kypost_ingress.sys_purge_audits(text, text)'::regprocedure)`,
+			AND p.oid NOT IN ('kypost_tenancy.sys_other_orgs(text, text[])'::regprocedure, 'kypost_ingress.sys_purge_audits(text, text, integer)'::regprocedure)`,
 		"places to create": `SELECT count(*) FROM pg_namespace WHERE has_schema_privilege('kypost_system', oid, 'CREATE')`,
 		"database rights":  `SELECT count(*) FROM unnest(ARRAY['CREATE', 'TEMPORARY']) AS p WHERE has_database_privilege('kypost_system', current_database(), p)`,
 		"memberships": `SELECT count(*) FROM pg_roles AS r WHERE r.rolname <> 'kypost_system'

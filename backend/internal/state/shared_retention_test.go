@@ -2,6 +2,7 @@ package state_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -84,4 +85,94 @@ func TestSharedFailureStaysReportedAfterItsDecision(t *testing.T) {
 	must(t, a.MarkProcessed("m1"))
 	must(t, a.ClearDeferral("m1"))
 	reported(a, "m1", false)
+}
+
+// The release before the column writes only the decision. Whatever removes that decision first
+// marks the deferral, in the same transaction: the sweep of a week, that of the decisions
+// without a usable time, and the dropping of a whole week.
+func TestSharedFailureIsMarkedBeforeItsDecisionGoes(t *testing.T) {
+	e := sharedv2test.Setup(t)
+	ctx := context.Background()
+	a, b := openScope(t, e, "orgA", "userA"), openScope(t, e, "orgB", "userB")
+	now := time.Now()
+	if _, _, err := state.ExpireSharedDecisions(ctx, now); err != nil { // the weeks from now on
+		t.Fatal(err)
+	}
+	gone := (now.Unix()-86400)/week - 2
+	partition := fmt.Sprint("decisions_w", gone)
+	if _, err := e.Super.Exec(ctx, fmt.Sprintf(`SET ROLE kypost_owner; CREATE TABLE kypost_user_state.%s
+ PARTITION OF kypost_user_state.decisions FOR VALUES FROM (%d) TO (%d); RESET ROLE`, partition, gone*week, (gone+1)*week)); err != nil {
+		t.Fatal(err)
+	}
+	day := now.Add(-25 * time.Hour)
+	for _, d := range []struct {
+		id, status string
+		at         time.Time
+	}{{"swept", "failed", day}, {"undated", "failed", time.Time{}}, {"dropped", "failed", time.Unix(gone*week+5, 0)}, {"sorted", "applied", day}, {"young", "failed", now}, {"quiet", "", day}} {
+		for _, s := range []*state.Store{a, b} {
+			_, err := s.RecordDeferral(d.id)
+			must(t, err)
+		}
+		if d.status == "" {
+			continue
+		}
+		at := "not a time"
+		if !d.at.IsZero() {
+			at = d.at.UTC().Format(time.RFC3339)
+		}
+		must(t, a.AddDecision(state.Decision{MessageID: d.id, Status: d.status, AtUTC: at}))
+	}
+	if _, err := e.Super.Exec(ctx, `UPDATE kypost_user_state.deferrals SET reported = FALSE`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Super.Exec(ctx, `UPDATE kypost_user_state.decisions SET inserted_at = $1 WHERE message_id = 'undated'`, day.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	marked := func() string {
+		t.Helper()
+		var got string
+		must(t, e.Super.QueryRow(ctx, `SELECT COALESCE(string_agg(scope_id || ' ' || message_id, ',' ORDER BY scope_id, message_id), '') FROM kypost_user_state.deferrals WHERE reported`).Scan(&got))
+		return got
+	}
+
+	conn, err := pgx.Connect(ctx, e.RoleURL("kypost"))
+	must(t, err)
+	defer conn.Close(ctx)
+	if _, err := conn.Exec(ctx, `SELECT kypost_user_state.sys_keep_reported(1)`); err == nil {
+		t.Error("the runtime role marked failures itself")
+	}
+	// A server that stops in between leaves the decision and no mark.
+	tx, err := conn.Begin(ctx)
+	must(t, err)
+	var weeks, rows int64
+	must(t, tx.QueryRow(ctx, `SELECT dropped FROM kypost_user_state.sys_rotate_decision_partitions()`).Scan(&weeks))
+	must(t, tx.QueryRow(ctx, `SELECT kypost_user_state.sys_expire_decisions($1, 1000)`, now.Unix()).Scan(&rows))
+	must(t, tx.Rollback(ctx))
+	if weeks != 1 || rows != 3 {
+		t.Fatalf("the sweep dropped %d weeks and %d decisions, want 1 and 3", weeks, rows)
+	}
+	if n := e.Int(t, `SELECT count(*) FROM kypost_user_state.decisions`); n != 5 || marked() != "" {
+		t.Fatalf("after a stop: %d decisions, marked %q; want 5 and none", n, marked())
+	}
+
+	if _, _, err := state.ExpireSharedDecisions(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if n := e.Int(t, `SELECT count(*) FROM pg_class WHERE relname = $1`, partition); n != 0 {
+		t.Error("the old week was not dropped")
+	}
+	if n := e.Int(t, `SELECT count(*) FROM kypost_user_state.decisions`); n != 1 {
+		t.Errorf("%d decisions left, want the young one", n)
+	}
+	if got := marked(); got != "userA dropped,userA swept,userA undated" {
+		t.Errorf("marked: %q", got)
+	}
+	for id, want := range map[string]bool{"swept": true, "undated": true, "dropped": true, "young": true, "sorted": false, "quiet": false} {
+		if got, err := a.FailureReported(id); err != nil || got != want {
+			t.Errorf("FailureReported(%s) = %v, %v; want %v", id, got, err, want)
+		}
+		if got, err := b.FailureReported(id); err != nil || got {
+			t.Errorf("the other organization's %s = %v, %v", id, got, err)
+		}
+	}
 }

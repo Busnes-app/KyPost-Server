@@ -447,6 +447,8 @@ GRANT USAGE ON SCHEMA kypost_ingress, kypost_rls TO kypost_receiving;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA kypost_ingress TO kypost_receiving;
 -- The audits are only added to: #26 to #28 delete from them.
 REVOKE UPDATE, DELETE ON kypost_ingress.org_block_audit, kypost_ingress.forward_audit FROM kypost_receiving;
+-- An erasure takes a person's records in batches (#28); org_block_audit's key begins with its own.
+CREATE INDEX IF NOT EXISTS forward_audit_owner ON kypost_ingress.forward_audit (owner);
 GRANT USAGE ON ALL SEQUENCES IN SCHEMA kypost_ingress TO kypost_receiving;
 -- The mark an accepted message's transaction leaves (pgdialect.Settled).
 GRANT USAGE ON SCHEMA kypost_catalog TO kypost_receiving;
@@ -791,15 +793,19 @@ END
 $fn$;
 
 -- #28: what the two ingress audits hold on the people of a signed erasure, and of an
--- organization's all that names it. Only the order's own entries count.
-CREATE OR REPLACE FUNCTION kypost_ingress.sys_purge_audits(p_org_id TEXT, p_subject TEXT)
+-- organization's all that names it. Only the order's own entries count. One call takes at most
+-- p_limit rows, never over 1,000, and returns how many it found: the caller commits each and goes
+-- on until one finds none. A row that another server deletes meanwhile counts as found, so
+-- neither of two stops early.
+CREATE OR REPLACE FUNCTION kypost_ingress.sys_purge_audits(p_org_id TEXT, p_subject TEXT, p_limit INTEGER)
 RETURNS BIGINT
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path = pg_catalog
 AS $fn$
 DECLARE
+    v_limit INTEGER := LEAST(GREATEST(p_limit, 0), 1000);
     v_users TEXT[];
-    v_rows  BIGINT;
+    v_rows  TID[];
     v_n     BIGINT;
 BEGIN
     PERFORM 1 FROM kypost_tenancy.org_purges AS p
@@ -810,12 +816,14 @@ BEGIN
     END IF;
     SELECT COALESCE(pg_catalog.array_agg(m.id), '{}') INTO v_users FROM kypost_tenancy.org_purge_members AS m
     WHERE m.org_id = p_org_id AND m.subject = p_subject AND m.kind = 'user';
-    DELETE FROM kypost_ingress.org_block_audit AS a
-    WHERE a.org = p_org_id AND (p_subject = '' OR a.account = ANY (v_users));
-    GET DIAGNOSTICS v_rows = ROW_COUNT;
-    DELETE FROM kypost_ingress.forward_audit AS a WHERE a.owner = ANY (v_users);
-    GET DIAGNOSTICS v_n = ROW_COUNT;
-    RETURN v_rows + v_n;
+    v_rows := ARRAY(SELECT x.ctid FROM kypost_ingress.org_block_audit AS x
+        WHERE x.org = p_org_id AND (p_subject = '' OR x.account = ANY (v_users)) LIMIT v_limit);
+    DELETE FROM kypost_ingress.org_block_audit AS a WHERE a.ctid = ANY (v_rows);
+    v_n := pg_catalog.cardinality(v_rows);
+    v_rows := ARRAY(SELECT x.ctid FROM kypost_ingress.forward_audit AS x
+        WHERE x.owner = ANY (v_users) LIMIT v_limit - v_n);
+    DELETE FROM kypost_ingress.forward_audit AS a WHERE a.ctid = ANY (v_rows);
+    RETURN v_n + pg_catalog.cardinality(v_rows);
 END
 $fn$;
 

@@ -570,8 +570,14 @@ func (s *Server) checkShared(ctx context.Context, scope tenancy.PurgeScope, snap
 		return errors.New("an account or mailbox of this purge is recorded for another org too")
 	}
 	// Step 2 can't: it runs before the order is signed.
-	_, err = s.tenancy.ExecContext(ctx, `SELECT kypost_ingress.sys_purge_audits(?, ?)`, scope.Org, scope.Subject)
-	return err
+	// Each call is a transaction of its own; one that finds nothing ends it. A pass that stops
+	// between two leaves the purge open, and the next pass goes on, on whichever server.
+	for {
+		var found int
+		if err := s.tenancy.QueryRowContext(ctx, `SELECT kypost_ingress.sys_purge_audits(?, ?, 1000)`, scope.Org, scope.Subject).Scan(&found); err != nil || found == 0 {
+			return err
+		}
+	}
 }
 
 // sweepObjects deletes the purge's objects on the shared_v2 layout and looks again. found, if

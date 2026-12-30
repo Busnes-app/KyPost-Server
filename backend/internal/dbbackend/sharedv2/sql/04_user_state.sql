@@ -194,10 +194,13 @@ CREATE TABLE IF NOT EXISTS kypost_user_state.deferrals (
     FOREIGN KEY (org_id, scope_id) REFERENCES kypost_user_state.scopes (org_id, scope_id) ON DELETE RESTRICT
 );
 -- Whether the failure was reported to the user: the decision that says so goes after 24 hours
--- (07_sysfn.sql #12), while the message may be tried again for longer. Rows from before the
--- column were reported when they were made.
-ALTER TABLE kypost_user_state.deferrals ADD COLUMN IF NOT EXISTS reported BOOLEAN NOT NULL DEFAULT TRUE;
-ALTER TABLE kypost_user_state.deferrals ALTER COLUMN reported SET DEFAULT FALSE;
+-- (07_sysfn.sql #12), while the message may be tried again for longer. The release before the
+-- column writes only the decision, so every run marks what it reported.
+ALTER TABLE kypost_user_state.deferrals ADD COLUMN IF NOT EXISTS reported BOOLEAN NOT NULL DEFAULT FALSE;
+UPDATE kypost_user_state.deferrals AS f SET reported = TRUE
+WHERE NOT f.reported AND EXISTS (
+    SELECT 1 FROM kypost_user_state.decisions AS d
+    WHERE d.org_id = f.org_id AND d.scope_id = f.scope_id AND d.message_id = f.message_id AND d.status = 'failed');
 CREATE INDEX IF NOT EXISTS deferrals_first_at ON kypost_user_state.deferrals (org_id, scope_id, first_at);
 CREATE TABLE IF NOT EXISTS kypost_user_state.sorter_predictions (
     org_id     TEXT   NOT NULL,

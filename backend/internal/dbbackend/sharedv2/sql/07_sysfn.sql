@@ -935,6 +935,22 @@ $fn$;
 -- ponytail: CREATE ... PARTITION OF and DROP take the parent's ACCESS
 -- EXCLUSIVE lock for milliseconds once a week; lock_timeout makes a busy
 -- moment fail the call instead of queueing writers, and the next run retries.
+--
+-- Before it drops a week, sys_keep_reported marks the deferrals whose failure a decision of it
+-- reported (deferrals.reported). kypost_owner is under the row policies, so that is a function
+-- of kypost_sysfn, which only kypost_owner may run.
+CREATE OR REPLACE FUNCTION kypost_user_state.sys_keep_reported(p_before BIGINT)
+RETURNS VOID
+LANGUAGE sql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+    UPDATE kypost_user_state.deferrals AS f SET reported = TRUE
+    WHERE NOT f.reported AND EXISTS (
+        SELECT 1 FROM kypost_user_state.decisions AS d
+        WHERE d.org_id = f.org_id AND d.scope_id = f.scope_id AND d.message_id = f.message_id
+          AND d.status = 'failed' AND d.at_unix < p_before);
+$fn$;
+
 CREATE OR REPLACE FUNCTION kypost_user_state.sys_rotate_decision_partitions()
 RETURNS TABLE (created INTEGER, dropped INTEGER)
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
@@ -965,6 +981,11 @@ BEGIN
           AND c.relname ~ '^decisions_w[0-9]{1,12}$'
     LOOP
         IF r.w < v_first THEN
+            IF dropped = 0 THEN
+                -- DROP takes this lock too. A writer locks decisions first, then its deferral.
+                LOCK TABLE ONLY kypost_user_state.decisions IN ACCESS EXCLUSIVE MODE;
+                PERFORM kypost_user_state.sys_keep_reported(v_first * c_week);
+            END IF;
             EXECUTE pg_catalog.format('DROP TABLE kypost_user_state.%I', r.relname);
             dropped := dropped + 1;
         END IF;
@@ -987,7 +1008,9 @@ $fn$;
 -- weekly partition straddling it, #11 having dropped the older ones, plus
 -- any dated rows in decisions_default), then decisions_default rows inserted
 -- before it whose own time is missing or ahead of the clock. p_now only moves
--- the cutoff earlier: a caller cannot expire a row before its 24 hours.
+-- the cutoff earlier: a caller cannot expire a row before its 24 hours. The
+-- statement that deletes a failed decision also marks the message's deferral
+-- as reported, so there is never one without the other.
 CREATE OR REPLACE FUNCTION kypost_user_state.sys_expire_decisions(p_now BIGINT, p_limit INTEGER)
 RETURNS BIGINT
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
@@ -1000,18 +1023,32 @@ DECLARE
     v_n BIGINT;
     v_m BIGINT;
 BEGIN
-    DELETE FROM kypost_user_state.decisions AS d
-    WHERE (d.org_id, d.scope_id, d.at_unix, d.id) IN (
-        SELECT x.org_id, x.scope_id, x.at_unix, x.id FROM kypost_user_state.decisions AS x
-        WHERE x.at_unix > 0 AND x.at_unix < v_cutoff
-        LIMIT v_limit);
-    GET DIAGNOSTICS v_n = ROW_COUNT;
-    DELETE FROM kypost_user_state.decisions_default AS d
-    WHERE (d.org_id, d.scope_id, d.at_unix, d.id) IN (
-        SELECT x.org_id, x.scope_id, x.at_unix, x.id FROM kypost_user_state.decisions_default AS x
-        WHERE x.inserted_at < v_cutoff
-        LIMIT v_limit - v_n);
-    GET DIAGNOSTICS v_m = ROW_COUNT;
+    WITH gone AS (
+        DELETE FROM kypost_user_state.decisions AS d
+        WHERE (d.org_id, d.scope_id, d.at_unix, d.id) IN (
+            SELECT x.org_id, x.scope_id, x.at_unix, x.id FROM kypost_user_state.decisions AS x
+            WHERE x.at_unix > 0 AND x.at_unix < v_cutoff
+            LIMIT v_limit)
+        RETURNING d.org_id, d.scope_id, d.message_id, d.status
+    ), kept AS (
+        UPDATE kypost_user_state.deferrals AS f SET reported = TRUE FROM gone
+        WHERE gone.status = 'failed' AND NOT f.reported
+          AND f.org_id = gone.org_id AND f.scope_id = gone.scope_id AND f.message_id = gone.message_id
+    )
+    SELECT pg_catalog.count(*) INTO v_n FROM gone;
+    WITH gone AS (
+        DELETE FROM kypost_user_state.decisions_default AS d
+        WHERE (d.org_id, d.scope_id, d.at_unix, d.id) IN (
+            SELECT x.org_id, x.scope_id, x.at_unix, x.id FROM kypost_user_state.decisions_default AS x
+            WHERE x.inserted_at < v_cutoff
+            LIMIT v_limit - v_n)
+        RETURNING d.org_id, d.scope_id, d.message_id, d.status
+    ), kept AS (
+        UPDATE kypost_user_state.deferrals AS f SET reported = TRUE FROM gone
+        WHERE gone.status = 'failed' AND NOT f.reported
+          AND f.org_id = gone.org_id AND f.scope_id = gone.scope_id AND f.message_id = gone.message_id
+    )
+    SELECT pg_catalog.count(*) INTO v_m FROM gone;
     RETURN v_n + v_m;
 END
 $fn$;

@@ -105,6 +105,9 @@ GRANT UPDATE (sender, sent_to, subject, detail) ON kypost_user_state.decisions T
 GRANT UPDATE (title, body, data) ON kypost_user_state.pull_notifications TO kypost_sysfn;
 -- sys_expire_decisions sweeps the default partition by inserted_at.
 GRANT SELECT, DELETE ON kypost_user_state.decisions_default TO kypost_sysfn;
+-- A decision that goes leaves its mark on the message's deferral (07_sysfn.sql #11, #12).
+GRANT UPDATE (reported) ON kypost_user_state.deferrals TO kypost_sysfn;
+GRANT EXECUTE ON FUNCTION kypost_user_state.sys_keep_reported(BIGINT) TO kypost_owner;
 -- The bootstrap resolvers (#13, #14) read only the columns that map a key to
 -- its (org, scope): never session data or an account record.
 GRANT USAGE ON SCHEMA kypost_state TO kypost_sysfn;
@@ -186,7 +189,7 @@ TO kypost_purge;
 -- The purge runner asks before it removes the accounts, and has the audits erased.
 GRANT EXECUTE ON FUNCTION
     kypost_tenancy.sys_other_orgs(TEXT, TEXT[]),
-    kypost_ingress.sys_purge_audits(TEXT, TEXT)
+    kypost_ingress.sys_purge_audits(TEXT, TEXT, INTEGER)
 TO kypost_system;
 -- An erasure's request names the database it is for.
 GRANT USAGE ON SCHEMA kypost_rls, kypost_native_authority TO kypost_purge;
