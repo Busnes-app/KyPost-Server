@@ -57,6 +57,8 @@ func (s *Store) PendingOutboundFeedback(ctx context.Context, id string) ([]Outbo
 // AcknowledgeOutboundFeedback follows the shared ledger's idempotent commit.
 // A crash before this deletion leaves accounting work, never an SMTP claim.
 func (s *Store) AcknowledgeOutboundFeedback(ctx context.Context, master []byte, id string, sequence int, feedbackID string) error {
+	ctx, done := Sending(ctx)
+	defer done()
 	if s.shared != nil {
 		return s.acknowledgeOutboundFeedbackShared(ctx, master, id, sequence, feedbackID)
 	}

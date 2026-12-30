@@ -713,21 +713,15 @@ func (s NativeOutbound) Queue(ctx context.Context, mailboxID, id string, job mai
 
 // queueRoom is queue with the memory for job, taken before any lock.
 func (s NativeOutbound) queueRoom(ctx context.Context, mailboxID, id string, job mailbox.OutboundJob, claimPrimary bool) (claim nativeOutboundClaim, err error) {
-	// queue may give each recipient a delivery of their own.
-	most := job
-	most.Deliveries = nil
-	for _, d := range job.Deliveries {
-		for _, recipient := range d.Recipients {
-			most.Deliveries = append(most.Deliveries, mailbox.OutboundDelivery{Recipients: []string{recipient}, Raw: d.Raw})
-		}
-	}
-	size, err := mailbox.OutboundSize(most)
+	size, err := mailbox.OutboundSize(job)
 	if err != nil {
 		return claim, err
 	}
 	ctx, done := mailbox.Sending(ctx)
 	defer done()
-	if err := mailbox.SendingRoom(ctx, size+4<<10); err != nil { // and what queue adds
+	// And what queue adds. If that is more, as when each recipient gets a delivery of their own,
+	// SendingPass asks again.
+	if err := mailbox.SendingRoom(ctx, size+4<<10); err != nil {
 		return claim, err
 	}
 	stored := false
