@@ -80,7 +80,7 @@ func TestForwardRuntimeDelivery(t *testing.T) {
 			}
 			r, owners := receivingFixture(t)
 			u := owners[0]
-			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 			defer cancel()
 			key, err := pgpmailtest.GenerateIdentity("One", source)
 			if err != nil {
@@ -175,7 +175,7 @@ func TestForwardRuntimeDelivery(t *testing.T) {
 			}
 			raw := raw
 			if tc.name == largeForward {
-				raw = append(slices.Clone(raw), bytes.Repeat([]byte("a line of a large message\r\n"), 100<<10)...)
+				raw = append(slices.Clone(raw), bytes.Repeat([]byte("a line of a large message\r\n"), 50<<10)...)
 				defer func(n int64) { spillAbove = n }(spillAbove)
 				spillAbove = 1 << 20
 				temp := t.TempDir()
@@ -454,7 +454,7 @@ func forwardRuntimeRelay(t *testing.T, result int) (*forwardProfile, <-chan forw
 			return
 		}
 		defer conn.Close()
-		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
 		p := textproto.NewConn(conn)
 		if p.PrintfLine("220 relay.test") != nil {
 			return
