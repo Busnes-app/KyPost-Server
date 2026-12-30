@@ -648,6 +648,9 @@ export function ReadPage({ onOpenDraft, onCompose, folders = [], calendarOrigin 
       if (loadId !== loadIdRef.current) return;
       const message = toErrorMessage(e, "failed to load inbox");
       setError(message);
+      // 503: no answer just now, and nothing was stored. The list shown stays, and so does
+      // its cursor; the timer asks again.
+      if (loadedFolder === mailbox && (e as { status?: unknown } | null)?.status === 503) return;
       setTabs([]);
       setByTab({});
       setActiveTab("");

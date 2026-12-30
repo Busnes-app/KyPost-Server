@@ -44,7 +44,7 @@ func (s *Server) handleContactsSearch(w http.ResponseWriter, r *http.Request) {
 
 	results, err := store.Search(q, limit)
 	if err != nil {
-		http.Error(w, "failed to read contacts", http.StatusInternalServerError)
+		http.Error(w, "failed to read contacts", failed(w, err))
 		return
 	}
 	if results == nil {

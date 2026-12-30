@@ -5,9 +5,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 )
+
+func noFailure(*http.Request, error, time.Duration) {}
 
 // A 5xx after a database pool wait (a 503 included) becomes 503 with Retry-After; any other 5xx, and a
 // busy request that still succeeds, keep their status (KyPost H6).
@@ -28,7 +31,7 @@ func TestPoolBusyIs503(t *testing.T) {
 				dbbackend.MarkBusy(r.Context())
 			}
 			http.Error(w, "failed", c.status)
-		}))
+		}), noFailure)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/inbox", nil))
 		if rec.Code != c.want || rec.Header().Get("Retry-After") != c.retryAfter {
@@ -57,7 +60,7 @@ func TestPoolBusyPreservesFlusher(t *testing.T) {
 				dbbackend.MarkBusy(r.Context())
 				w.WriteHeader(http.StatusInternalServerError)
 			}
-		}))
+		}), noFailure)
 		h.ServeHTTP(outer, httptest.NewRequest(http.MethodGet, "/stream", nil))
 		if enabled && (rec.Code != http.StatusOK || rec.Header().Get("Retry-After") != "") {
 			t.Fatal("pool-busy handling attempted to rewrite a flushed response")
@@ -77,6 +80,6 @@ func TestPoolBusyPreservesFlushError(t *testing.T) {
 		if err := http.NewResponseController(w).Flush(); !errors.Is(err, errTestPoolFlush) {
 			t.Fatalf("controller flush error = %v", err)
 		}
-	}))
+	}), noFailure)
 	h.ServeHTTP(failingPoolFlusher{httptest.NewRecorder()}, httptest.NewRequest(http.MethodGet, "/stream", nil))
 }

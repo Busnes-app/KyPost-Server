@@ -78,15 +78,29 @@ func TestAccountKeyVersions(t *testing.T) {
 	v6 := must1(s.users.SetPGPIdentityClientProtected(created.ID, info.Fingerprint, info.KeyID, info.ArmoredPublicKey, `{"v":2}`, "imported", "now", nil))
 	for _, tt := range []struct {
 		u        users.User
+		best, v4 string
+	}{{v4, "v4", "v4"}, {v6, "pq", ""}, {users.User{}, "", ""}} {
+		best, old, err := s.accountKeys(tt.u)
+		if err != nil || best.SelectedCapability != tt.best || best.Usable != (tt.best != "") || old.SelectedCapability != tt.v4 || old.Usable != (tt.v4 != "") {
+			t.Errorf("%s: %+v, %+v, %v", tt.u.Username, best, old, err)
+		}
+	}
+	// The read that hides why there is no key comes only where the caller gets none.
+	stores := 0
+	keyReadHook = func(string) { stores++ }
+	t.Cleanup(func() { keyReadHook = nil })
+	for _, tt := range []struct {
+		u        users.User
 		preferV6 bool
-		want     string
-	}{{v4, true, "v4"}, {v4, false, "v4"}, {v6, true, "pq"}, {v6, false, ""}, {users.User{}, true, ""}} {
-		if got, err := s.accountKey(tt.u, tt.preferV6); err != nil || got.SelectedCapability != tt.want || got.Usable != (tt.want != "") {
-			t.Errorf("%s, v6 %t: %+v, %v", tt.u.Username, tt.preferV6, got, err)
+		want     int
+	}{{v4, true, 0}, {v4, false, 0}, {v6, true, 0}, {v6, false, 1}, {created, true, 1}, {created, false, 1}} {
+		stores = 0
+		if _, _, err := s.recipientKeys(t.Context(), v4.ID, &tt.u, "", tt.preferV6); err != nil || stores != tt.want {
+			t.Errorf("%s, v6 %v: %d reads, want %d, %v", tt.u.Username, tt.preferV6, stores, tt.want, err)
 		}
 	}
 	v4.PGPPublicKey = "damaged"
-	if _, err := s.accountKey(v4, true); err == nil {
+	if _, _, err := s.accountKeys(v4); err == nil {
 		t.Error("a certificate that doesn't parse counts as no key")
 	}
 }

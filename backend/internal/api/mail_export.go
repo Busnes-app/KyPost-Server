@@ -193,12 +193,12 @@ func (s *Server) handleExportStart(w http.ResponseWriter, r *http.Request) {
 	}
 	token, err := sso.RandomToken(32)
 	if err != nil {
-		http.Error(w, "export unavailable", http.StatusInternalServerError)
+		http.Error(w, "export unavailable", failed(w, err))
 		return
 	}
 	correlation, err := sso.RandomToken(8)
 	if err != nil {
-		http.Error(w, "export unavailable", http.StatusInternalServerError)
+		http.Error(w, "export unavailable", failed(w, err))
 		return
 	}
 	ttl, answer := exportGrantTTL, map[string]any{"url": "/api/export/" + token, "messages": count}
@@ -365,7 +365,7 @@ func (s *Server) handleExportMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	first, err := json.Marshal(map[string]any{"left": left})
 	if err != nil {
-		http.Error(w, "export unavailable", http.StatusInternalServerError)
+		http.Error(w, "export unavailable", failed(w, err))
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")

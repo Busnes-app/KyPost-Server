@@ -510,7 +510,7 @@ func (s *Server) handleKyCalendarSettings(w http.ResponseWriter, r *http.Request
 			st.KyCalendar = req.Enabled
 			return nil
 		}); err != nil {
-			http.Error(w, "failed to save settings", http.StatusInternalServerError)
+			http.Error(w, "failed to save settings", failed(w, err))
 			return
 		}
 		if !*req.Enabled {
@@ -522,7 +522,7 @@ func (s *Server) handleKyCalendarSettings(w http.ResponseWriter, r *http.Request
 	}
 	settings, err := config.LoadUserSettings(path)
 	if err != nil {
-		http.Error(w, "failed to read settings", http.StatusInternalServerError)
+		http.Error(w, "failed to read settings", failed(w, err))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"available": s.kycal.Available(), "enabled": settings.KyCalendarOn(s.kycal.DefaultOn())})

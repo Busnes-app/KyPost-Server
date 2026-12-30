@@ -34,6 +34,8 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailcache"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailmsg"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
+	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail/pgpmailtest"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/tenancy"
@@ -53,7 +55,7 @@ func TestRequestRoundTrips(t *testing.T) {
 	count := func(byte) { trips.Add(1) }
 	dbbackend.SetURLsForTest(t, relayDatabase(t, e.RoleURL("kypost_system"), count), relayDatabase(t, e.RoleURL("kypost"), count))
 	runSharedCell(t, e, func(d runDeps, deliver func(users.User, string), members []users.User) {
-		paid := suitedir.Org{ID: "1a2b3c4d-0000-4000-8000-000000000001", Status: suitedir.OrgActive, Revision: 2, Enabled: true, Quotas: json.RawMessage(`{}`), HomeRegion: "test-1", MemberSendPerHour: 60, MemberRecipientsPerDay: 1000}
+		paid := suitedir.Org{ID: "1a2b3c4d-0000-4000-8000-000000000001", Status: suitedir.OrgActive, Revision: 2, Enabled: true, Quotas: json.RawMessage(`{"storage_bytes":1073741824}`), HomeRegion: "test-1", MemberSendPerHour: 60, MemberRecipientsPerDay: 1000}
 		if err := tenancy.ApplyOrg(t.Context(), d.tenancy, paid, time.Now(), tenancy.ExternalSend{State: "plan", PerHour: 30, Since: time.Now().Add(-30 * 24 * time.Hour).Unix()}); err != nil {
 			t.Fatal(err)
 		}
@@ -145,6 +147,7 @@ func TestRequestRoundTrips(t *testing.T) {
 				id = m.MessageID
 			}
 		}
+		sealed := sealedSend(t, e, d, members[0], members[2])
 		const page = "/api/inbox?limit=500&bodies=0&preview=1&since=0&version="
 		// measure runs each request and holds it to its budget and extra.
 		measure := func(suffix string, extra int64) {
@@ -157,6 +160,7 @@ func TestRequestRoundTrips(t *testing.T) {
 				{"the unchanged inbox", http.MethodGet, page, "", 15},
 				{"opening a message", http.MethodGet, "/api/mail/body?messageId=" + url.QueryEscape(id), "", 14},
 				{"sending", http.MethodPost, "/api/mail/send", `{"to":"friend@example.org","subject":"hi","body":"hi","mode":"plain"}`, 245}, // with the delivery behind it: 226 to 241
+				{"sending sealed to another organisation", http.MethodPost, "/api/mail/send-pgp", sealed, 370},                               // with the delivery behind it: 359 to 362
 			} {
 				c.name, c.budget = c.name+suffix, c.budget+extra
 				warm := 12 // every connection of the pools prepares the request's statements
@@ -487,6 +491,54 @@ func acceptingRelay(t *testing.T) int {
 		}
 	}()
 	return listener.Addr().(*net.TCPAddr).Port
+}
+
+// sealedSend gives from and to keys and their organisations storage, and is a message the web
+// app sealed for to, with the copy for Sent.
+func sealedSend(t *testing.T, e *sharedv2test.Env, d runDeps, from, to users.User) string {
+	t.Helper()
+	ck := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	address := func(u users.User) string { return u.Username + "@example.test" }
+	keys := map[string]string{}
+	for _, u := range []users.User{from, to} {
+		_, err := e.Super.Exec(t.Context(), `INSERT INTO kypost_tenancy.org_storage (org_id, seq, used_bytes, ceiling_bytes, pool_bytes, expires_at) VALUES ($1, 1, 0, 1073741824, 1073741824, $2)
+			ON CONFLICT (org_id) DO UPDATE SET ceiling_bytes = excluded.ceiling_bytes, pool_bytes = excluded.pool_bytes, expires_at = excluded.expires_at`, u.OrgID, time.Now().Add(time.Hour).Unix())
+		ck(err)
+		id, err := pgpmailtest.GenerateIdentity(u.Username, address(u))
+		ck(err)
+		v4, err := pgpmail.InspectPublicKey(id.ArmoredPublicKey)
+		ck(err)
+		u, err = d.users.SetPGPIdentityClientProtected(u.ID, v4.Fingerprint, v4.KeyID, v4.ArmoredPublicKey, `{"v":2}`, "generated", "now", nil)
+		ck(err)
+		armored, err := pgpmailtest.GenerateV6PublicKey(u.Username, address(u), true)
+		ck(err)
+		v6, err := pgpmail.InspectPQCKey(armored)
+		ck(err)
+		_, err = d.users.CommitPGPKeyring(t.Context(), u.ID, users.PGPKeyringUpdate{ExpectedRevision: u.PGPRevision, MaterialGeneration: 1,
+			PrimaryFingerprints: []string{u.PGPFingerprint, v6.Fingerprint}, KeyFingerprints: append(v4.KeyFingerprints, v6.KeyFingerprints...),
+			PublicKey: u.PGPPublicKey, PublicKeyV6: armored, PasswordEnvelope: `{"v":2}`, RecoveryEnvelope: `{"v":2}`, Source: "generated"})
+		ck(err)
+		keys[u.ID] = armored
+	}
+	seal := func(key string) string {
+		wire, err := pgpmail.EncryptMIME(mailmsg.Message{From: address(from), To: []string{address(to)}, Subject: "inside", Body: "inside"}.Build(), []string{key}, nil)
+		ck(err)
+		payload, err := pgpmail.ExtractPGPMIMEEncryptedPayload(wire)
+		ck(err)
+		const b = "kypost-pgp-boundary-070707070707070707070707" // as the web app writes it
+		return "From: " + address(from) + "\r\nTo: " + address(to) + "\r\nSubject: " + pgpmail.OuterPlaceholderSubject + "\r\nDate: Wed, 23 Dec 2026 10:00:00 +0000\r\nMIME-Version: 1.0\r\n" +
+			"Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=" + b + "\r\n\r\n--" + b + "\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--" + b +
+			"\r\nContent-Type: application/octet-stream\r\n\r\n" + payload + "\r\n--" + b + "--\r\n"
+	}
+	body, err := json.Marshal(map[string]any{"to": []string{address(to)}, "mode": "plain", "sentCopy": seal(keys[from.ID]), "sentCopyEncrypted": true, "materialGeneration": 1,
+		"deliveries": []map[string]any{{"recipients": []string{address(to)}, "ciphertext": seal(keys[to.ID])}}})
+	ck(err)
+	return string(body)
 }
 
 // moveMasked gives m masked addresses in their table, as a first creation does.

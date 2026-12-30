@@ -143,13 +143,13 @@ func (s *Server) handleSendDelay(w http.ResponseWriter, r *http.Request) {
 			settings.SendDelay = req.Seconds
 			return nil
 		}); err != nil {
-			http.Error(w, "failed to save the send delay", http.StatusInternalServerError)
+			http.Error(w, "failed to save the send delay", failed(w, err))
 			return
 		}
 	}
 	delay, err := s.sendDelay(ac.UserID)
 	if err != nil {
-		http.Error(w, "failed to read the send delay", http.StatusInternalServerError)
+		http.Error(w, "failed to read the send delay", failed(w, err))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"seconds": int(delay / time.Second)})
