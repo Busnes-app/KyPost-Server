@@ -19,6 +19,9 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/sync/semaphore"
+
+	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/cfreceiving"
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
@@ -456,15 +459,19 @@ func (r *receivingRuntime) run(ctx context.Context, args []string, input io.Read
 			err = r.accept(ctx, args[1], args[2], input, args[3:]...)
 		}
 	}
+	r.logOperation(args, replayed, err)
+	if err != nil {
+		return &receivingCommandError{err: err, code: receivingExit(err)}
+	}
+	return nil
+}
+
+func (r *receivingRuntime) logOperation(args []string, replayed bool, err error) {
 	actor := receivingGateway // single-tenant log lines stay as they were
 	if tenancy.ValidGatewayID(r.gateway) {
 		actor = r.gateway
 	}
 	logReceiving(actor, args, replayed, err)
-	if err != nil {
-		return &receivingCommandError{err: err, code: receivingExit(err)}
-	}
-	return nil
 }
 
 func logReceiving(gateway string, args []string, replayed bool, err error) {
@@ -1073,9 +1080,14 @@ func readReceivingMessageLimit(ctx context.Context, input io.Reader, limit int64
 			input = pipe
 		}
 	}
-	raw, err := io.ReadAll(io.LimitReader(input, limit+1))
-	if err != nil {
-		return nil, err
+	var raw []byte
+	if m, ok := input.(*receivedMessage); ok {
+		raw = m.raw // not a second time
+	} else {
+		var err error
+		if raw, err = io.ReadAll(io.LimitReader(input, limit+1)); err != nil {
+			return nil, err
+		}
 	}
 	if int64(len(raw)) > limit {
 		return nil, ingress.ErrCapacity
@@ -1299,7 +1311,9 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 			}
 			var sealed map[string]ingress.Copy
 			if r.tenancy != nil {
-				if sealed, err = r.sealCopies(ctx, d.ID, clean, current, stamps); err != nil {
+				var spill copySpill
+				defer spill.close()
+				if sealed, err = r.sealCopies(ctx, d.ID, clean, current, stamps, &spill); err != nil {
 					return err
 				}
 				for id, c := range sealed {
@@ -1368,12 +1382,12 @@ var sealOrg, openOrg = vol.SealOrg, vol.OpenOrg
 // raw, encrypted to its owner's key, or, for an owner without a usable key, under the
 // owner's org data key. Each key hold ends once its copy is sealed, so a delivery holds at
 // most one (a hold is a database session in table mode); the copy is pinned from then on.
-// ponytail: every copy is in memory at once, at most 100 mailboxes of one delivery, refused
-// past the buffer's payload budget; streaming them would seal under the writer lock.
-func (r *receivingRuntime) sealCopies(ctx context.Context, id string, raw []byte, current map[string]sso.NativeAssignment, stamps map[string]string) (map[string]ingress.Copy, error) {
+// The copies of one delivery, at most 100 and refused past the buffer's payload budget, stay in
+// memory up to spillAbove; the others wait in spill until they are stored.
+func (r *receivingRuntime) sealCopies(ctx context.Context, id string, raw []byte, current map[string]sso.NativeAssignment, stamps map[string]string, spill *copySpill) (map[string]ingress.Copy, error) {
 	ctx = mailbox.SealAtArrival(ctx)
 	copies := map[string]ingress.Copy{}
-	var size int64
+	var size, kept int64
 	for m, a := range current {
 		stamped := receipt.Prepend(raw, stamps[m])
 		encrypted, sealed, members, release, err := mailbox.SealFor(ctx, a.Owner, stamped)
@@ -1400,9 +1414,60 @@ func (r *receivingRuntime) sealCopies(ctx context.Context, id string, raw []byte
 		if size += int64(len(c.Raw)); size > receivingLimits.PayloadBytes {
 			return nil, ingress.ErrCapacity
 		}
+		if n := int64(len(c.Raw)); len(current) == 1 || kept+n <= spillAbove {
+			kept += n
+		} else if err := spill.take(&c); err != nil {
+			return nil, err
+		}
 		copies[m] = c
 	}
 	return copies, nil
+}
+
+// spillAbove is how much the sealed copies of one delivery may hold in memory together.
+const spillAbove = 4 << 20
+
+// unspilledMax is what the copies of all deliveries that found no room in a file may hold together.
+const unspilledMax = 64 << 20
+
+var unspilled = semaphore.NewWeighted(unspilledMax)
+
+// copySpill is a file without a name for sealed copies: ciphertext only, gone when it is closed
+// or the process ends.
+type copySpill struct {
+	file *os.File
+	full bool
+	held int64 // of unspilled
+}
+
+// take moves c to the file. Without room there c stays as it is, as long as unspilled has some:
+// else the delivery is refused for now.
+func (s *copySpill) take(c *ingress.Copy) error {
+	if s.file == nil && !s.full {
+		file, err := os.CreateTemp("", "kypost-sealed-")
+		if err == nil {
+			s.file = file
+			err = os.Remove(file.Name())
+		}
+		s.full = err != nil
+	}
+	s.full = s.full || c.Spill(s.file) != nil
+	if !s.full {
+		return nil
+	}
+	n := int64(len(c.Raw))
+	if !unspilled.TryAcquire(n) {
+		return imapadapter.ErrOpenBusy
+	}
+	s.held += n
+	return nil
+}
+
+func (s *copySpill) close() {
+	unspilled.Release(s.held)
+	if s.file != nil {
+		_ = s.file.Close()
+	}
 }
 
 // reservePoolMail spends each org's copies once, across every mailbox and replica.

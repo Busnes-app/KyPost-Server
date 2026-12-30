@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -89,10 +90,32 @@ func TestEdgeSealStoresOnlyCopies(t *testing.T) {
 			}
 		})
 	}
+	// Copies in a file count and are stored as those in memory are.
+	file, err := os.CreateTemp(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = file.Close() })
+	spilled := func(c Copy) Copy {
+		if err := c.Spill(file); err != nil || c.Raw != nil {
+			t.Fatalf("spilled: %d bytes left in memory, %v", len(c.Raw), err)
+		}
+		return c
+	}
+	full, err := os.Open(file.Name()) // takes no writes
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = full.Close() })
+	if c := sealed["alice"]; c.Spill(full) == nil || !bytes.Equal(c.Raw, alice) || c.length() != int64(len(alice)) {
+		t.Fatal("a copy the file has no room for lost its bytes")
+	}
 	// The received bytes as a copy, a missing copy or a foreign mailbox's: refused, and
 	// nothing is written.
 	for _, bad := range []map[string]Copy{
 		{"alice": sealed["alice"], "bob": {Raw: raw, Kind: CopyOrg}},
+		{"alice": sealed["alice"], "bob": spilled(Copy{Raw: raw, Kind: CopyOrg})},
+		{"alice": sealed["alice"], "bob": spilled(Copy{Kind: CopyOrg})},
 		{"alice": sealed["alice"], "bob": {Raw: reverse(raw), Kind: CopyOrg, Members: []string{"member-a"}}},
 		{"alice": sealed["alice"]},
 		{"alice": sealed["alice"], "carol": sealed["bob"]},
@@ -104,7 +127,12 @@ func TestEdgeSealStoresOnlyCopies(t *testing.T) {
 	if d, err := s.Get(ctx, "maddy", "d"); err != nil || d.State != "staged" || d.Copies != nil {
 		t.Fatalf("refused accept wrote: %+v %v", d.State, err)
 	}
-	if err := s.AcceptSealed(ctx, "maddy", "d", "sender@outside.test", raw, sealed); err != nil {
+	large := spilled(Copy{Raw: make([]byte, 2*proofLimits.MessageBytes+1), Kind: CopyOrg})
+	if err := s.AcceptSealed(ctx, "maddy", "d", "sender@outside.test", raw, map[string]Copy{"alice": sealed["alice"], "bob": large}); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("a copy over the limit: %v", err)
+	}
+	inFile := map[string]Copy{"alice": spilled(sealed["alice"]), "bob": spilled(sealed["bob"])}
+	if err := s.AcceptSealed(ctx, "maddy", "d", "sender@outside.test", raw, inFile); err != nil {
 		t.Fatal(err)
 	}
 	// Exact replay: nothing written again. Other bytes: a conflict.
@@ -115,7 +143,7 @@ func TestEdgeSealStoresOnlyCopies(t *testing.T) {
 		t.Fatalf("changed bytes replayed: %v", err)
 	}
 	d, err := s.Get(ctx, "maddy", "d")
-	if err != nil || d.State != "pending" || d.Raw != nil || len(d.Copies) != 2 || !bytes.Equal(d.Copies["alice"].Raw, alice) {
+	if err != nil || d.State != "pending" || d.Raw != nil || len(d.Copies) != 2 || !bytes.Equal(d.Copies["alice"].Raw, alice) || !bytes.Equal(d.Copies["bob"].Raw, sealed["bob"].Raw) {
 		t.Fatalf("delivery %+v %v", d.State, err)
 	}
 	if held, err := s.HeldBytes(ctx, "alice"); err != nil || held != int64(len(alice)) {
