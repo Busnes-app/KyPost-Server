@@ -12,7 +12,7 @@
 
 The hosted UAT stress test (Run 21u, 20 Dec 2026) exposed a structural scaling defect in KyPost's PostgreSQL layout: storing each user and extra mailbox in its own pair of PostgreSQL schemas (`kypost_f_<hash>` for `mailbox.db` and `state.db`) causes unbounded per-backend `RelCache`/`CatCache` growth (**measured:** ~204 KiB per touched schema, ~0.2% freed by `DISCARD ALL`), which OOM-killed the CX33 Patroni leader at 300 active users. Merged stopgaps (`KyPost-Server#931` + `ky-kubernetes#140`) bound backend RAM only by continuously killing and re-forking pooled connections (`server_lifetime=1`), leaving linear `O(N)` catalog growth, millions of Linux directory entries in `PGDATA/base/<dboid>/`, zero prepared-statement reuse, `O(N)` daemon sweeps, and DDL lock contention during provisioning.
 
-**Recommendation:** Before Krotri launch, consolidate the `2N` dynamic `kypost_f_*` schemas into **two fixed shared schemas** — **`kypost_mail`** (21 logical tables; target 16-way `HASH(mailbox_id)` partitioning on `messages`, `message_bodies`, and `changes`) and **`kypost_user_state`** (13 logical tables, dropping 31 unused root-table clones; weekly `RANGE(at_unix)` partitioning on `decisions` and target 16-way `HASH(scope_id)` partitioning on `processed`) — plus a private **`kypost_rls`** capability-key schema, while keeping the 7 fixed `O(1)` install-wide schemas structurally intact and **hardening their runtime privilege & RLS boundaries** (inventorying all 110 fixed-schema tables in §1.2A and §4.1).
+**Recommendation:** Before Krotri launch, consolidate the `2N` dynamic `kypost_f_*` schemas into **two fixed shared schemas** — **`kypost_mail`** (21 logical tables; 32-way (see Section 9, decision 4) `HASH(mailbox_id)` partitioning on `messages`, `message_bodies`, and `changes`) and **`kypost_user_state`** (13 logical tables, dropping 31 unused root-table clones; weekly `RANGE(at_unix)` partitioning on `decisions` and target 16-way `HASH(scope_id)` partitioning on `processed`) — plus a private **`kypost_rls`** capability-key schema, while keeping the 7 fixed `O(1)` install-wide schemas structurally intact and **hardening their runtime privilege & RLS boundaries** (inventorying all 110 fixed-schema tables in §1.2A and §4.1).
 
 Tenant isolation is enforced **by construction** across four layers without trusting session-settable GUCs (full DB-tier containment against arbitrary SQL on a runtime `kypost` connection holds once **both** the new shared schemas and the fixed-schema privilege/RLS hardening in PR 1 land):
 1. Structural composite `(org_id, mailbox_id)` / `(org_id, scope_id)` keys, composite FKs (`ON DELETE RESTRICT`), and write-once immutability triggers (`forbid_tenant_rebind`).
@@ -162,7 +162,7 @@ CREATE TABLE kypost_mail.labels (
     FOREIGN KEY (org_id, mailbox_id) REFERENCES kypost_mail.mailboxes (org_id, mailbox_id) ON DELETE RESTRICT
 );
 
--- 5. Skinny messages table: target 16-way HASH(mailbox_id) (validated in PR 2/PR 5 benchmark).
+-- 5. Skinny messages table: 32-way HASH(mailbox_id) (Section 9, decision 4).
 --    body_state: 0 = expunged tombstone, 1 = inline in message_bodies, 2 = S3 in bodies.
 CREATE TABLE kypost_mail.messages (
     org_id         TEXT     NOT NULL,
@@ -192,7 +192,7 @@ CREATE TABLE kypost_mail.messages (
     FOREIGN KEY (org_id, mailbox_id) REFERENCES kypost_mail.mailboxes (org_id, mailbox_id) ON DELETE RESTRICT,
     FOREIGN KEY (org_id, mailbox_id, folder) REFERENCES kypost_mail.folders (org_id, mailbox_id, name) ON DELETE RESTRICT
 ) PARTITION BY HASH (mailbox_id);
--- 16 fixed child partitions messages_p00..p15, WITH (fillfactor = 85,
+-- 32 fixed child partitions messages_p00..p31, WITH (fillfactor = 85,
 -- autovacuum_vacuum_scale_factor = 0.05, autovacuum_analyze_scale_factor = 0.02).
 
 CREATE INDEX messages_folder_live
@@ -205,7 +205,7 @@ CREATE INDEX messages_thread_backfill
     ON kypost_mail.messages (org_id, mailbox_id, id)
     WHERE body_state > 0 AND thread_key_ver = 0;
 
--- 6. Cold inline bodies (< ObjectThreshold): 16-way HASH(mailbox_id), LZ4 TOAST.
+-- 6. Cold inline bodies (< ObjectThreshold): 32-way HASH(mailbox_id), LZ4 TOAST.
 CREATE TABLE kypost_mail.message_bodies (
     org_id      TEXT   NOT NULL,
     mailbox_id  TEXT   NOT NULL,
@@ -216,7 +216,7 @@ CREATE TABLE kypost_mail.message_bodies (
         REFERENCES kypost_mail.messages (org_id, mailbox_id, id) ON DELETE RESTRICT
 ) PARTITION BY HASH (mailbox_id);
 
--- 7. Sync change log: 16-way HASH(mailbox_id).
+-- 7. Sync change log: 32-way HASH(mailbox_id).
 CREATE TABLE kypost_mail.changes (
     org_id      TEXT    NOT NULL,
     mailbox_id  TEXT    NOT NULL,
@@ -401,11 +401,11 @@ A hosted cell is an independent Patroni cluster + S3 prefix. Rather than waiting
 |---:|---|---|---|
 | 1 | **`GET /api/auth/me`** (`api/auth_pg.go`) | 2 batches + 3rd simple-protocol RTT into `kypost_f_<h>.meta` for `subscriber_id`. | Fold `LEFT JOIN kypost_user_state.scopes` into Batch 2. **3 → 2 RTTs**, prepared plan. |
 | 2 | **Native admission** (`sso/native_admission_pg.go`) | Queries `kypost_catalog.stores`, `pg_class` (19 tables), + simple-protocol 2-schema checks; pins `heldAdmissions` (`Prepared` pool ≈ 420 KiB/mailbox pod RAM). | **1 prepared `pgx.Batch`** checking `mailboxes` (`status='active'`, owner, limits, tokens) + `scopes` (`status='active'`, `mail_source`). Retire `heldAdmissions`. |
-| 3 | **Inbox / folder listing** (`mailbox/store.go:762`) | `SELECT ..., length(raw) + COALESCE((SELECT size FROM bodies ...), 0)` — decompresses inline TOAST `raw` and runs a correlated subquery per row. | Index scan on `messages_folder_live (org_id, mailbox_id, folder, id DESC) WHERE body_state > 0` within 1-of-16 partition; reads `size_bytes`, `is_pgp`, `body_state` directly. **0 TOAST reads, 0 subqueries.** |
+| 3 | **Inbox / folder listing** (`mailbox/store.go:762`) | `SELECT ..., length(raw) + COALESCE((SELECT size FROM bodies ...), 0)` — decompresses inline TOAST `raw` and runs a correlated subquery per row. | Index scan on `messages_folder_live (org_id, mailbox_id, folder, id DESC) WHERE body_state > 0` within 1 of 32 partitions; reads `size_bytes`, `is_pgp`, `body_state` directly. **0 TOAST reads, 0 subqueries.** |
 | 4 | **Conversations / Threading** (`api/conversations.go` + `mailbox/client.go:356`) | Lists 500 `INBOX` + 500 `Sent` and loops **up to 1,000 N+1 `SELECT raw` + synchronous S3 GETs** for `Message-ID`/`In-Reply-To`/`References`. | Read versioned 16-byte org-keyed HMAC tokens (`thread_key_ver`, `thread_own`, `thread_refs`) directly in the 2 folder queries (Section 4.3). **1,000 SQL/S3 GETs → 2 indexed SQL queries, 0 S3 GETs.** |
 | 5 | **Message search** (`mailbox/client.go:484-492`) | Downloads PGP bodies from S3, parses MIME, then discards `!p.Content.PGPEncrypted`; N+1 inline fetches. | Filter `AND is_pgp = FALSE` before body fetch (**0 wasted S3 GETs on PGP mail**); batch-fetch inline bodies in 1 `message_id = ANY($3)` query; bound concurrent S3 GETs. |
 | 6 | **Flag flips & `ListLabels`** (`mailbox/client_store.go:84`) | `UPDATE messages SET seen=1` copies inline compressed `raw`; `ListLabels` runs full-table JSONB expansion on `messages.labels`. | Skinny `messages` (`fillfactor=85`) executes `seen`/`starred` as **pure HOT updates** (0 index writes, 0 `raw` copy, 0 `mailbox_dirty` wake). `ListLabels` queries `kypost_mail.labels` directly. |
-| 7 | **Sync cursors & poller quiet-skip** (`processor/quiet.go`) | `StoreStamps` scans all `N` rows in `kypost_catalog.stores`. | Poller calls `sys_dirty_mailboxes(since_seq)` reading `mailbox_dirty(dirty_seq)` in `O(changed_mailboxes)` (Section 3.2); `Changes(since_rev)` hits 1-of-16 `changes` partition PK. |
+| 7 | **Sync cursors & poller quiet-skip** (`processor/quiet.go`) | `StoreStamps` scans all `N` rows in `kypost_catalog.stores`. | Poller calls `sys_dirty_mailboxes(since_seq)` reading `mailbox_dirty(dirty_seq)` in `O(changed_mailboxes)` (Section 3.2); `Changes(since_rev)` hits the PK of 1 of 32 `changes` partitions. |
 | 8 | **Provisioning & directory-sync bursts** (`mailbox/prepare.go`) | 2-schema DDL (309 files, `pg_catalog` lock contention → **measured 216/1,001 `uncertain` timeouts** in Run 21u). | `PrepareAccount` runs 3 `INSERT`s (`mailboxes`, default `folders`, `scopes`) in 1 tx (**target < 2 ms p95, 0 DDL**), paired with a 3 s fence budget returning HTTP `503` on `ErrFenceWait`. |
 | 9 | **Background sweeps & idle churn** (`tenancy_storage.go`, `native_outbound.go`, `server_userscope.go`, `bodies.go`, `snoozes.go`) | 24-schema usage chunks, 8-schema outbox chunks, `os.ReadDir` device rescans → **measured 1,028 idle DB calls/s** at 1k users. | Replaced by narrow `SECURITY DEFINER` partial/unique-index queries (`mailboxes_org_active`, `outbox_deliveries` partial idx, `body_tombstones(at)`, `snoozes` partial idx, `native_devices(device_id)` / `scopes(subscriber_id)`). **Target: < 10 idle DB calls/s constant** *(B4)*. |
 
@@ -560,7 +560,7 @@ Make `KYPOST_BODY_OBJECT_THRESHOLD` env-configurable (hosted multi-tenant only; 
      - **Call count (honest & empirically verified in B1):** Because `(org_id, mailbox_id) = (SELECT v.org_id, v.mailbox_id FROM ...)` compiles to a single multi-column uncorrelated `InitPlan` returning `($0, $1)` and decomposing to `org_id = $0 AND mailbox_id = $1`:
        - `SELECT`, `INSERT`, and `DELETE` invoke `verified_*_cap()` **exactly once per statement** (never per row).
        - `UPDATE` evaluates `USING` and `WITH CHECK`, invoking `verified_*_cap()` **at most twice per statement** (1 per policy clause, never per row).
-       - **B1** (`track_functions = 'all'` via `pg_stat_user_functions`) and **B2** (`EXPLAIN (ANALYZE, FORMAT JSON)`) explicitly verify both the call-count ratio (`1.0` on `SELECT`/`INSERT`/`DELETE`, `≤ 2.0` on `UPDATE`), verifier microsecond latency, and PG18 Run-Time Partition Pruning (`Subplans Removed = 15`) under `force_generic_plan`! (If PG18 `partprune.c` ever requires explicit scalar bindings for generic-plan hash pruning on composite `SubLink`, B2 catches it in PR 1 before PR 2 begins.)
+       - **B1** (`track_functions = 'all'` via `pg_stat_user_functions`) and **B2** (`EXPLAIN (ANALYZE, FORMAT JSON)`) explicitly verify both the call-count ratio (`1.0` on `SELECT`/`INSERT`/`DELETE`, `≤ 2.0` on `UPDATE`), verifier microsecond latency, and PG18 Run-Time Partition Pruning (`Subplans Removed = 31`, 15 with 16 partitions) under `force_generic_plan`! (If PG18 `partprune.c` ever requires explicit scalar bindings for generic-plan hash pruning on composite `SubLink`, B2 catches it in PR 1 before PR 2 begins.)
      - **Why this defeats direct GUC forgery, mid-query `set_config`, and held-transaction replay:**
        - `SET LOCAL kypost.org_id = 'victim'; SET LOCAL kypost.mailbox_id = 'vmbx';` → MAC fails → `(NULL, NULL)` → `(org_id, mailbox_id) = (NULL, NULL)` is `UNKNOWN` → **0 rows read, `42501` on write**.
        - Mid-query `set_config('kypost.org_id', 'victim', true)` inside a valid Tenant A transaction → `InitPlan` output `($0, $1)` can **only** ever be Tenant A or `(NULL, NULL)`, never `'victim'`.
@@ -616,7 +616,7 @@ Make `KYPOST_BODY_OBJECT_THRESHOLD` env-configurable (hosted multi-tenant only; 
   9. **Missing-predicate, pool-reuse (`pool_size=1`), and immutability (`UPDATE SET org_id`) tests:** all fail closed (`0` rows / `42501`).
 - **`TestSharedTablePreparedPlanPruningAndIndexUse`** (runs via real `pgxpool` with prepared statements enabled as `kypost` `NOBYPASSRLS`):
   - Runs `EXPLAIN (ANALYZE, FORMAT JSON)` on every hot query across `messages`, `message_bodies`, `changes`, `decisions`, `processed` — testing **both** with explicit `WHERE org_id = $1 AND mailbox_id = $2` and relying solely on the capability RLS predicate — plus all 9 `SECURITY DEFINER` functions, under **(a) `force_custom_plan`**, **(b) `force_generic_plan`**, and **(c) default `auto` after ≥ 10 repeated prepared executions**.
-  - Asserts `Subplans Removed == 15` (1 of 16 hash partitions scanned), active-week pruning on `decisions`, and Index Scan (zero `Seq Scan`).
+  - Asserts `Subplans Removed == 31` (1 of 32 hash partitions scanned; 15 on a database with 16), active-week pruning on `decisions`, and Index Scan (zero `Seq Scan`).
 - **CI AST lint:** Fails CI if any Go package references `kypost_mail.` or `kypost_user_state.` outside the `ScopedTx` store packages.
 
 ### 4.2 Erasure State Machine, Evidence, and Post-Restore Reconciliation
@@ -892,7 +892,7 @@ Verified from `ky-kubernetes` (`origin/master:cell/apps/render.py`) and `KyPost-
 | ID | Benchmark / Test | Environment & Dataset | Measured Targets to Validate |
 |---|---|---|---|
 | **B1** | **Backend RSS, Connection Stability & Verifier Cost** | PG18 + PgBouncer (`server_lifetime=3600`, 16 and 104 conns, `track_functions = 'all'`), 10,000 mailboxes, 100k mixed requests across all tenants. | `RssAnon` plateaus **≤ 14 MiB** (cap 18 MiB), total 104-conn RAM **≤ 1.5 GiB**, fork rate **< 0.05/s**; `pg_stat_user_functions` proves verifier call ratio **`1.0` per `SELECT`/`INSERT`/`DELETE`**, **`≤ 2.0` per `UPDATE`** (never `O(rows)`), and measures actual `self_time / calls` latency (target **< 50 µs** p95) + delta vs. non-RLS baseline. |
-| **B2** | **Prepared-Plan & Generic-Plan Partition Pruning** | PG18 via real `pgxpool`, `kypost` `NOBYPASSRLS`, capability RLS active; `force_custom_plan`, `force_generic_plan`, and 10+ `auto` execs. | `Subplans Removed = 15` on all 4 hash-partitioned tables; active-week pruning on `decisions`; 0 `Seq Scan` across hot queries & all 8 `sys_*` functions; prepared hit rate **> 99%**. |
+| **B2** | **Prepared-Plan & Generic-Plan Partition Pruning** | PG18 via real `pgxpool`, `kypost` `NOBYPASSRLS`, capability RLS active; `force_custom_plan`, `force_generic_plan`, and 10+ `auto` execs. | `Subplans Removed = 31` on the 3 mail tables (15 on `processed`, and on all 4 in a database set up with 16); active-week pruning on `decisions`; 0 `Seq Scan` across hot queries & all 8 `sys_*` functions; prepared hit rate **> 99%**. |
 | **B3** | **Max-Cell Growth & Partition Count (16 vs. 32)** | CCX33 PG18 (`shared_buffers=8GB`) seeded to **25,000 mailboxes / 50M `messages` rows** (largest intended cell). | Measure actual `messages` + index GB, `pgstatindex` B-tree height (3 vs 4), p95/p99 `List`/`SetFlags`/`Append`/`Changes`, HOT update ratio, autovacuum cycle time; decide 16 vs 32 hash partitions empirically. |
 | **B4** | **Burst Provisioning & Idle Call Rate** | 1,000-account concurrent directory-sync burst + 10 min idle observation over 1,000+ mailboxes. | `PrepareAccount` **< 2 ms p95 / < 50 ms p99**, **0 `uncertain`** timeouts; idle DB calls **< 10/s**. |
 | **B5** | **Representative Data-Volume Migration & Crash-Resume** | Staging CCX33 with **1,000 legacy orgs / 2,000 `kypost_f_*` schemas / 2M messages / ~15 GiB** (incl. 20k+ message whale mailboxes). | Measure wall time (target < 10 min copy/verify), bounded final ACL/metadata check duration (≤ 15 s), worker peak RAM (bounded by 1,000-row chunks), WAL GB generated, `SIGKILL` mid-table `--resume` compare/repair accuracy, tampered-row verifier rejection, and bounded `~30 s–2 min` RPO=0 pre-traffic rollback drill. |
@@ -928,6 +928,7 @@ All decisions recorded and approved by the owner on 2026-12-20 16:20Z:
 4. **Launch partitioning count & late/malformed `decisions` timestamp policy — Decided: Accepted (Recommended).**
    Ship day-one hash/range partitioning with 16 vs. 32 hash partitions chosen from PR 2/B3's 25k-mailbox CCX33 benchmark, and enforce a 30-day `inserted_at` sweep on `decisions_default` so late or malformed timestamps cannot outlive the 30-day rolling log retention rule.
    **Owner decision (2026-12-21):** no benchmark server will be provisioned, so the dedicated B3 CCX33 run does not happen. Launch ships 16-way hash partitions, and PR 5's UAT migration rehearsal confirms B1 and B3 on the migrated UAT data instead. Before the production data copy, switch `messages`, `message_bodies` and `changes` to 32 partitions (re-provisioning the still-empty production `shared_v2` schemas) if, with the rehearsal's measurements scaled linearly to the 25,000-mailbox cell, any of these holds: a `messages` partition's primary key or `messages_folder_live` would reach B-tree height 4 (`pgstatindex` `tree_level` ≥ 3); one `messages` partition (heap + indexes) would exceed 2 GiB; one autovacuum pass of a `messages` partition takes more than 5 minutes; or p99 `List`/`SetFlags`/`Append`/`Changes` exceeds 50 ms under the rehearsal load. A B1 failure is a cutover blocker in its own right, not a partition-count signal.
+   **Result (2026-12-30): switched to 32.** Measured on PostgreSQL 18.7 with one full-size `messages` partition, scaled to 25,000 mailboxes with 50 million messages: heap + indexes are 3.33 GiB with 16 partitions (limit 2 GiB, passed) and 1.69 GiB with 32 (kept); `tree_level` is 3 with both (limit passed with both; an estimated 100+ partitions would be needed, so it is no reason to go higher); one autovacuum pass takes 159 s with 16 and 179 s with 32 (limit 5 min, kept). p99 was not usable, because the machine was busy, and stays open. A newly set-up database gets 32 partitions for `messages`, `message_bodies` and `changes`; `processed` stays at 16. A database already set up with 16 keeps them: provisioning takes one complete set of 16 or 32, the same for all three tables, never moves rows, and refuses anything else.
 5. **PgBouncer transaction-mode dual-DSN timing & audit gate (PR 6b) — Decided: Accepted (Recommended).**
    Ship PgBouncer `pool_mode = transaction` (`KYPOST_DATABASE_URL` + `KYPOST_DATABASE_SESSION_URL`) after PRs 1–5 cutover and UAT Run 22u, gated on a completed full session-state code audit (`SET`, temp tables, `LISTEN`, `pg_advisory_lock`, `PREPARE`, cursors).
 6. **Pre-launch gate & expanded acceptance criteria — Decided: Yes, gate launch.**

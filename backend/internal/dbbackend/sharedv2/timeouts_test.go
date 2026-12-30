@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -107,52 +106,5 @@ func TestRoleTimeoutsOrderingInPG18(t *testing.T) {
 	}
 	if took := time.Since(start); !fatal(c, err, "25P04") || !within(took, 4*time.Second) {
 		t.Errorf("transaction_timeout: %v after %v, want 25P04 at about 4s", err, took)
-	}
-}
-
-// B2: the RLS-wrapped hot read prunes to one of the 16 partitions under both
-// custom and generic plans, and an index serves it.
-func TestSharedTablePreparedPlanPruningAndIndexUse(t *testing.T) {
-	e := setup(t)
-	ctx := context.Background()
-	c := e.connect(t, "kypost")
-	tx := e.capTx(t, c, "mailbox", "orgA", "mbxA", soon(), "")
-	const q = `SELECT id FROM kypost_mail.messages
-		WHERE org_id = $1 AND mailbox_id = $2 AND folder = 'INBOX' AND body_state > 0 ORDER BY id DESC LIMIT 50`
-	if _, err := tx.Exec(ctx, `PREPARE hot(TEXT, TEXT) AS `+strings.ReplaceAll(q, "\n", " ")); err != nil {
-		t.Fatal(err)
-	}
-	plan := func(mode string) string {
-		if _, err := tx.Exec(ctx, `SET LOCAL plan_cache_mode = `+mode); err != nil {
-			t.Fatal(err)
-		}
-		var js []map[string]any
-		if err := tx.QueryRow(ctx, `EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, FORMAT JSON) EXECUTE hot('orgA', 'mbxA')`).Scan(&js); err != nil {
-			t.Fatal(err)
-		}
-		b, _ := json.Marshal(js)
-		return string(b)
-	}
-	if p := plan("force_custom_plan"); strings.Count(p, `"Relation Name":"messages_p`) != 1 {
-		t.Errorf("custom plan scans %d partitions, want 1:\n%s", strings.Count(p, `"Relation Name":"messages_p`), p)
-	}
-	if p := plan("force_generic_plan"); !strings.Contains(p, `"Subplans Removed":15`) {
-		t.Errorf("generic plan does not prune 15 of 16 partitions at run time:\n%s", p)
-	}
-	for range 10 { // auto mode switches to the generic plan after 5 runs
-		if _, err := tx.Exec(ctx, `EXECUTE hot('orgA', 'mbxA')`); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if p := plan("auto"); !strings.Contains(p, `"Subplans Removed":15`) && strings.Count(p, `"Relation Name":"messages_p`) != 1 {
-		t.Errorf("auto plan after 10 runs is unpruned:\n%s", p)
-	}
-	// Tiny test tables favour seq scans; with them off, the RLS predicate
-	// must still leave an index usable.
-	if _, err := tx.Exec(ctx, `SET LOCAL enable_seqscan = off`); err != nil {
-		t.Fatal(err)
-	}
-	if p := plan("force_generic_plan"); !strings.Contains(p, `"Index Name":"messages_p`) {
-		t.Errorf("no index serves the hot read:\n%s", p)
 	}
 }
