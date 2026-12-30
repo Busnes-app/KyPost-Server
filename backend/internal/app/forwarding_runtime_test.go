@@ -34,6 +34,8 @@ import (
 )
 
 func TestForwardRuntimeDelivery(t *testing.T) {
+	defer func(d time.Duration) { forwardPrepareFor = d }(forwardPrepareFor)
+	forwardPrepareFor = time.Minute // a slow machine must not leave a forward out
 	const sender, source, target = "one@origin.test", "one@example.test", "dest@recipient.test"
 	const subject = "private forward runtime marker"
 	const busyForward = "busy-pool-keeps-the-forward"

@@ -1241,13 +1241,16 @@ func (r *receivingRuntime) checkAcceptedRecipients(ctx context.Context, d ingres
 	return nil
 }
 
+// forwardPrepareFor bounds the preparing of an arrival's forwards; a variable for the tests.
+var forwardPrepareFor = 2 * time.Second
+
 // commitAccept stores scanned bytes for a staged delivery under its frozen
 // owners' current authority and their per-message limits. recipients is the envelope's, "" where
 // the gateway does not name them again.
 func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery, sender, recipients string, raw []byte, proofs []sso.NativeDomain, scan ingress.ScanVerdict, provenance receipt.Payload) error {
 	// Optional classification has its own short deadline. It must not use the
 	// time reserved for acknowledging the ordinary receiving transaction.
-	forwardCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	forwardCtx, cancel := context.WithTimeout(ctx, forwardPrepareFor)
 	clean := receipt.Strip(raw)
 	var spill copySpill
 	defer spill.close()
