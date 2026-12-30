@@ -56,6 +56,7 @@ type returnTx interface {
 	insert(folder string, raw, stored []byte, pending *pendingBody, digest string, sealed, draft bool, labels string) (message int64, err error)
 	compact(id string) error
 	used() (int64, error)
+	abandon(id, tail, claim string) (unsent, mine bool, err error)
 }
 
 // ReturnOutbound ends the deliveries of a message that won't be sent and tells the account, in
@@ -426,7 +427,7 @@ func (s *Store) UnfinishedOutbound(ctx context.Context, now time.Time) ([]string
 }
 
 // unfinishedWhere picks them; d is the delivery, o its job.
-const unfinishedWhere = `d.state='quarantined' OR (d.state IN ('submitting','uncertain') AND d.next_attempt<=?) OR (d.state='failed' AND (o.sent_reserved=1 OR d.next_attempt=2))` // owedFailed
+const unfinishedWhere = `d.state='quarantined' OR (d.state IN ('submitting','uncertain') AND d.next_attempt<=?) OR (d.state='failed' AND d.claim NOT LIKE ` + endedMarks + ` AND (o.sent_reserved=1 OR d.next_attempt=2))` // owedFailed
 
 func (s *Store) unfinishedFile(ctx context.Context, now, claimed int64) ([]string, error) {
 	const unnoted = " FROM outbox_deliveries WHERE state IN ('submitting','uncertain') AND next_attempt=0"

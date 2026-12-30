@@ -643,29 +643,22 @@ func (s *Store) claimOutbound(ctx context.Context, master []byte, id string, seq
 		return OutboundDelivery{}, "", ErrOutbound
 	}
 	status := statuses[sequence]
-	if (status.State != "queued" && status.State != "retryable") || (!s.table && status.NextAttempt > time.Now().Unix()) || status.Attempts >= 6 {
+	if (status.State != "queued" && status.State != "retryable") || status.Attempts >= 6 {
 		return OutboundDelivery{}, "", ErrOutbound
 	}
-	claim, err := fsutil.NewUUIDv4()
+	claim, own, err := newClaim(ctx)
 	if err != nil {
 		return OutboundDelivery{}, "", err
 	}
-	query := "UPDATE outbox_deliveries SET state='submitting',claim=?,attempts=attempts+1,next_attempt=unixepoch() WHERE job=? AND sequence=?" // see outboundProgress
-	if s.table {
-		query += " AND next_attempt<=unixepoch()"
-	}
-	result, err := tx.ExecContext(ctx, query, claim, id, sequence)
+	// next_attempt: see outboundProgress
+	result, err := tx.ExecContext(ctx, "UPDATE outbox_deliveries SET state='submitting',claim=?,"+claimAttempts+",next_attempt=unixepoch() WHERE job=? AND sequence=? AND (next_attempt<=unixepoch() OR substr(claim,9)=?)", claim, id, sequence, own)
 	if err != nil {
 		return OutboundDelivery{}, "", err
 	}
-	if s.table {
-		changed, err := result.RowsAffected()
-		if err != nil {
-			return OutboundDelivery{}, "", err
-		}
-		if changed != 1 {
-			return OutboundDelivery{}, "", ErrOutbound
-		}
+	if changed, err := result.RowsAffected(); err != nil {
+		return OutboundDelivery{}, "", err
+	} else if changed != 1 {
+		return OutboundDelivery{}, "", ErrOutbound
 	}
 	return job.Deliveries[sequence], claim, tx.Commit() // with an error, claim may be stored
 }
@@ -732,8 +725,9 @@ func (s *Store) DeferOutbound(ctx context.Context, id string, pause time.Duratio
 }
 
 // releaseSet restores the state before the claim. A delivery tried before keeps a claim: any but
-// a queued one needs it (checkOutbound), and only a submitting one is held by it.
-const releaseSet = "state=CASE WHEN attempts=1 THEN 'queued' ELSE 'retryable' END,claim=CASE WHEN attempts=1 THEN '' ELSE claim END,attempts=attempts-1"
+// a queued one needs it (checkOutbound), and only a submitting one is held by it. One that the
+// server stopped on before keeps that count (newClaim).
+const releaseSet = "state=CASE WHEN attempts=1 AND claim NOT LIKE 'taken-%' THEN 'queued' ELSE 'retryable' END,claim=CASE WHEN claim LIKE 'taken-%' THEN 'start-'||substr(claim,7) WHEN attempts=1 THEN '' ELSE claim END,attempts=CASE WHEN attempts=1 AND claim LIKE 'taken-%' THEN 1 ELSE attempts-1 END"
 
 // CompleteOutbound fences late/duplicate completions by the immutable attempt
 // token. Generic failures are conservatively uncertain. Only definite 4xx can
@@ -1330,7 +1324,7 @@ func (s *Store) QuarantineOutbound(ctx context.Context, id string, sequence int)
 	if s.shared != nil {
 		return s.quarantineOutboundShared(ctx, id, sequence)
 	}
-	result, err := s.db.ExecContext(ctx, "UPDATE outbox_deliveries SET state='quarantined',next_attempt=0 WHERE job=? AND sequence=? AND state IN ('queued','retryable','quarantined')", id, sequence)
+	result, err := s.db.ExecContext(ctx, "UPDATE outbox_deliveries SET "+quarantineSet+" WHERE job=? AND sequence=? AND state IN ('queued','retryable','quarantined')", id, sequence)
 	if err != nil {
 		return err
 	}
@@ -1647,13 +1641,13 @@ func HasPendingOutboundMany(ctx context.Context, dirs []string) (map[string]Outb
 				b.WriteString(q)
 				b.WriteString(".outbox_deliveries d ON d.job=o.id WHERE (d.state IN ('queued','retryable') AND d.next_attempt<=")
 				b.WriteString(nowExpr)
-				b.WriteString(") OR (d.state='accepted' AND (o.sent_reserved=1 OR EXISTS (SELECT 1 FROM ")
+				b.WriteString(") OR (d.state='accepted' AND d.claim NOT LIKE " + endedMarks + " AND (o.sent_reserved=1 OR EXISTS (SELECT 1 FROM ")
 				b.WriteString(q)
 				b.WriteString(".outbox_feedback f WHERE f.job=d.job AND f.sequence=d.sequence)))), EXISTS (SELECT 1 FROM ")
 				b.WriteString(q)
 				b.WriteString(".outbox o JOIN ")
 				b.WriteString(q)
-				b.WriteString(".outbox_deliveries d ON d.job=o.id WHERE d.state IN ('queued','retryable','submitting') OR (d.state='accepted' AND (o.sent_reserved=1 OR EXISTS (SELECT 1 FROM ")
+				b.WriteString(".outbox_deliveries d ON d.job=o.id WHERE d.state IN ('queued','retryable','submitting') OR (d.state='accepted' AND d.claim NOT LIKE " + endedMarks + " AND (o.sent_reserved=1 OR EXISTS (SELECT 1 FROM ")
 				b.WriteString(q)
 				b.WriteString(".outbox_feedback f WHERE f.job=d.job AND f.sequence=d.sequence)))), EXISTS (SELECT 1 FROM ")
 				b.WriteString(q)
@@ -1689,7 +1683,7 @@ func HasPendingOutboundMany(ctx context.Context, dirs []string) (map[string]Outb
 
 const pendingOutboundSelect = `SELECT DISTINCT o.id,o.created_at FROM outbox o JOIN outbox_deliveries d ON d.job=o.id
  WHERE (d.state IN ('queued','retryable') AND d.next_attempt<=`
-const pendingOutboundRest = ` AND (EXISTS (SELECT 1 FROM outbox_independent i WHERE i.job=o.id) OR d.sequence=0 OR EXISTS (SELECT 1 FROM outbox_deliveries p WHERE p.job=o.id AND p.sequence=0 AND p.state='accepted'))) OR (d.state='accepted' AND (o.sent_reserved=1 OR EXISTS(SELECT 1 FROM outbox_feedback f WHERE f.job=d.job AND f.sequence=d.sequence)))
+const pendingOutboundRest = ` AND (EXISTS (SELECT 1 FROM outbox_independent i WHERE i.job=o.id) OR d.sequence=0 OR EXISTS (SELECT 1 FROM outbox_deliveries p WHERE p.job=o.id AND p.sequence=0 AND p.state='accepted'))) OR (d.state='accepted' AND d.claim NOT LIKE ` + endedMarks + ` AND (o.sent_reserved=1 OR EXISTS(SELECT 1 FROM outbox_feedback f WHERE f.job=d.job AND f.sequence=d.sequence)))
  ORDER BY o.created_at,o.id LIMIT ?`
 const pendingOutboundSQL = pendingOutboundSelect + "?" + pendingOutboundRest
 const tablePendingOutboundSQL = pendingOutboundSelect + "unixepoch()" + pendingOutboundRest

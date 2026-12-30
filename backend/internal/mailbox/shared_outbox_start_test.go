@@ -1,0 +1,315 @@
+package mailbox_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"net/textproto"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/sharedv2/sharedv2test"
+	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+)
+
+// startBox is a mailbox whose outbox rows the test reads and ages.
+type startBox struct {
+	*mailbox.Store
+	// rows are "state claim-kind attempts due" of job, by sequence.
+	rows func(job string) []string
+	// lapse makes everything of job due, as time does.
+	lapse func(job string)
+}
+
+func eachStartBox(t *testing.T, test func(t *testing.T, b startBox)) {
+	line := func(state, claim string, attempts int, next int64) string {
+		if len(claim) > 8 {
+			claim = claim[:8]
+		}
+		if !strings.HasPrefix(claim, "start-") && !strings.HasPrefix(claim, "taken-") && !strings.HasPrefix(claim, "ended-") && claim != "" {
+			claim = "own"
+		}
+		due := "later"
+		if next <= time.Now().Unix() {
+			due = "due"
+		}
+		return fmt.Sprintf("%s %q %d %s", state, claim, attempts, due)
+	}
+	t.Run("per account", func(t *testing.T) {
+		b := startBox{Store: cutStore(t, "per account")}
+		b.rows = func(job string) (got []string) {
+			t.Helper()
+			rows, err := b.QueryForTest("SELECT state,claim,attempts,next_attempt FROM outbox_deliveries WHERE job=? ORDER BY sequence", job)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var state, claim string
+				var attempts int
+				var next int64
+				if err := rows.Scan(&state, &claim, &attempts, &next); err != nil {
+					t.Fatal(err)
+				}
+				got = append(got, line(state, claim, attempts, next))
+			}
+			return got
+		}
+		b.lapse = func(job string) {
+			t.Helper()
+			if err := b.ExecForTest("UPDATE outbox_deliveries SET next_attempt=0 WHERE job=?", job); err != nil {
+				t.Fatal(err)
+			}
+		}
+		test(t, b)
+	})
+	t.Run("shared", func(t *testing.T) {
+		dbbackend.RequirePostgres(t)
+		e := sharedv2test.Setup(t)
+		b := startBox{Store: sharedStore(t, "mbxA")}
+		b.rows = func(job string) (got []string) {
+			t.Helper()
+			rows, err := e.Super.Query(context.Background(), "SELECT state, claim, attempts::int, next_attempt FROM kypost_mail.outbox_deliveries WHERE job = $1 ORDER BY sequence", job)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var state, claim string
+				var attempts int
+				var next int64
+				if err := rows.Scan(&state, &claim, &attempts, &next); err != nil {
+					t.Fatal(err)
+				}
+				got = append(got, line(state, claim, attempts, next))
+			}
+			return got
+		}
+		b.lapse = func(job string) {
+			t.Helper()
+			if _, err := e.Super.Exec(context.Background(), "UPDATE kypost_mail.outbox_deliveries SET next_attempt = 0 WHERE job = $1", job); err != nil {
+				t.Fatal(err)
+			}
+		}
+		test(t, b)
+	})
+}
+
+func (b startBox) start(t *testing.T, alone bool) mailbox.OutboundStart {
+	t.Helper()
+	start, err := b.StartOutbound(t.Context(), mailbox.OutboxTestID, alone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return start
+}
+
+func (b startBox) stop(t *testing.T, start mailbox.OutboundStart) {
+	t.Helper()
+	if err := b.StopOutbound(t.Context(), mailbox.OutboxTestID, start); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (b startBox) want(t *testing.T, what string, rows ...string) {
+	t.Helper()
+	if got := b.rows(mailbox.OutboxTestID); !slices.Equal(got, rows) {
+		t.Fatalf("%s:\n got %q\nwant %q", what, got, rows)
+	}
+}
+
+// pending is whether a pass would look at the job.
+func (b startBox) pending(t *testing.T, want bool) {
+	t.Helper()
+	ids, err := b.PendingOutbound(t.Context(), 10)
+	if err != nil || slices.Contains(ids, mailbox.OutboxTestID) != want {
+		t.Fatalf("pending %q %v, want %v", ids, err, want)
+	}
+}
+
+// three queues a job with an accepted delivery that owes its Sent copy, one refused for now, and
+// one that nobody tried.
+func (b startBox) three(t *testing.T) {
+	t.Helper()
+	job := mailbox.OutboxTestJob()
+	for _, to := range []string{"second@outside.test", "third@outside.test"} {
+		job.Deliveries = append(job.Deliveries, mailbox.OutboundDelivery{Recipients: []string{to}, Raw: job.Deliveries[0].Raw})
+	}
+	if err := b.QueueOutbound(t.Context(), mailbox.OutboxMaster, mailbox.OutboxTestID, job); err != nil {
+		t.Fatal(err)
+	}
+	for sequence, outcome := range []error{nil, &textproto.Error{Code: 451}} {
+		b.send(t.Context(), t, sequence, outcome)
+	}
+	b.lapse(mailbox.OutboxTestID)
+}
+
+func (b startBox) send(ctx context.Context, t *testing.T, sequence int, outcome error) {
+	t.Helper()
+	_, claim, err := b.ClaimOutbound(ctx, mailbox.OutboxMaster, mailbox.OutboxTestID, sequence, mailbox.OutboxGeneration)
+	if err != nil {
+		t.Fatal(sequence, err)
+	}
+	if err := b.CompleteOutbound(ctx, mailbox.OutboxMaster, mailbox.OutboxTestID, sequence, claim, outcome); err != nil {
+		t.Fatal(sequence, err)
+	}
+}
+
+// A process that works on a queued message holds it, and gives it back as it was.
+func TestOutboundStartAndStop(t *testing.T) {
+	eachStartBox(t, func(t *testing.T, b startBox) {
+		b.three(t)
+		before := []string{`accepted "own" 1 due`, `retryable "own" 1 due`, `queued "" 0 due`}
+		b.want(t, "before", before...)
+		start := b.start(t, false)
+		if len(start.Due) != 3 || start.Stops != 0 || start.Alone || start.Size == 0 {
+			t.Fatalf("%+v", start)
+		}
+		b.want(t, "started", `accepted "start-a1" 1 later`, `retryable "start-r1" 1 later`, `retryable "start-q1" 1 later`)
+		if other := b.start(t, true); len(other.Due) != 0 || other.Alone {
+			t.Fatalf("started twice: %+v", other)
+		}
+		for _, ctx := range []context.Context{t.Context(), mailbox.InStart(t.Context(), mailbox.OutboundStart{})} {
+			if _, _, err := b.ClaimOutbound(ctx, mailbox.OutboxMaster, mailbox.OutboxTestID, 2, mailbox.OutboxGeneration); !errors.Is(err, mailbox.ErrOutbound) {
+				t.Fatalf("another process claimed it: %v", err)
+			}
+		}
+		b.stop(t, start)
+		b.want(t, "stopped", `accepted "own" 1 due`, `retryable "own" 1 due`, `queued "" 0 due`)
+		b.pending(t, true)
+
+		// A stop that comes late, or again, touches nobody else's start.
+		second := b.start(t, false)
+		b.stop(t, start)
+		b.want(t, "a late stop", `accepted "start-a1" 1 later`, `retryable "start-r1" 1 later`, `retryable "start-q1" 1 later`)
+
+		// Within the start both can be claimed, and count as they do without one.
+		ctx := mailbox.InStart(t.Context(), second)
+		b.send(ctx, t, 1, nil)
+		_, claim, err := b.ClaimOutbound(ctx, mailbox.OutboxMaster, mailbox.OutboxTestID, 2, mailbox.OutboxGeneration)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := b.ReleaseOutbound(t.Context(), mailbox.OutboxTestID, 2, claim); err != nil {
+			t.Fatal(err)
+		}
+		b.stop(t, second)
+		b.stop(t, second)
+		b.want(t, "sent and released", `accepted "own" 1 due`, `accepted "own" 2 due`, `queued "" 0 later`)
+	})
+}
+
+// A server that stops leaves its start behind. The next one counts it, works on the message
+// alone, and an orderly end in between forgets nothing.
+func TestOutboundStartCountsStops(t *testing.T) {
+	eachStartBox(t, func(t *testing.T, b startBox) {
+		b.three(t)
+		for stops := range 12 {
+			if stops > 0 {
+				if seen := b.start(t, false); !seen.Alone || len(seen.Due) != 0 {
+					t.Fatalf("%d: %+v", stops, seen)
+				}
+			}
+			start := b.start(t, true)
+			if start.Stops != min(stops, 9) || len(start.Due) != 3 {
+				t.Fatalf("%d: %+v", stops, start)
+			}
+			if stops == 2 { // it ends as it should, twice
+				for range 2 {
+					b.stop(t, start)
+					b.want(t, "stopped", `accepted "start-a2" 1 due`, `retryable "start-r2" 1 due`, `retryable "start-q2" 1 due`)
+					start = b.start(t, true)
+				}
+				// A claim that comes back keeps the count too.
+				ctx := mailbox.InStart(t.Context(), start)
+				_, claim, err := b.ClaimOutbound(ctx, mailbox.OutboxMaster, mailbox.OutboxTestID, 2, mailbox.OutboxGeneration)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := b.ReleaseOutbound(t.Context(), mailbox.OutboxTestID, 2, claim); err != nil {
+					t.Fatal(err)
+				}
+				b.stop(t, start)
+				b.want(t, "released", `accepted "start-a2" 1 due`, `retryable "start-r2" 1 due`, `retryable "start-r2" 1 later`)
+				b.lapse(mailbox.OutboxTestID)
+				start = b.start(t, true)
+			}
+			b.lapse(mailbox.OutboxTestID)
+		}
+		start := b.start(t, true)
+		ctx := mailbox.InStart(t.Context(), start)
+		b.send(ctx, t, 1, nil)
+		b.send(ctx, t, 2, nil)
+		if _, err := b.FileOutboundSent(t.Context(), mailbox.OutboxMaster, mailbox.OutboxTestID); err != nil {
+			t.Fatal(err)
+		}
+		b.stop(t, start)
+		b.pending(t, false)
+	})
+}
+
+// A large message starts only alone.
+func TestLargeOutboundStartsAlone(t *testing.T) {
+	eachStartBox(t, func(t *testing.T, b startBox) {
+		job := mailbox.OutboxTestJob()
+		job.Deliveries[0].Raw = append(job.Deliveries[0].Raw, bytes.Repeat([]byte("a line of a large message\r\n"), 40000)...)
+		if err := b.QueueOutbound(t.Context(), mailbox.OutboxMaster, mailbox.OutboxTestID, job); err != nil {
+			t.Fatal(err)
+		}
+		seen := b.start(t, false)
+		if !seen.Alone || len(seen.Due) != 0 || seen.Size < int64(len(job.Deliveries[0].Raw)) {
+			t.Fatalf("%+v", seen)
+		}
+		b.stop(t, seen)
+		b.want(t, "not started", `queued "" 0 due`)
+		if start := b.start(t, true); len(start.Due) != 1 || start.Alone {
+			t.Fatalf("%+v", start)
+		}
+		b.pending(t, false)
+	})
+}
+
+// A message that stops the server each time ends unread, with a word to its sender, once.
+func TestAbandonOutbound(t *testing.T) {
+	eachStartBox(t, func(t *testing.T, b startBox) {
+		b.three(t)
+		inbox := func(want int) {
+			t.Helper()
+			if list, err := b.List(t.Context(), "INBOX", 0, 10); err != nil || len(list) != want {
+				t.Fatalf("%d notices (%v), want %d", len(list), err, want)
+			}
+		}
+		told := func(unsent bool) []byte {
+			if !unsent {
+				t.Error("all of it is called sent")
+			}
+			return msg("ended", "body")
+		}
+		if err := b.AbandonOutbound(t.Context(), mailbox.OutboxTestID, mailbox.OutboundStart{}, told); !errors.Is(err, mailbox.ErrOutbound) {
+			t.Fatalf("without a start: %v", err)
+		}
+		start := b.start(t, true)
+		for range 2 {
+			if err := b.AbandonOutbound(t.Context(), mailbox.OutboxTestID, start, told); err != nil {
+				t.Fatal(err)
+			}
+			inbox(1)
+		}
+		b.stop(t, start)
+		b.want(t, "ended", `accepted "ended-r0" 1 due`, `failed "ended-r0" 1 due`, `failed "ended-r0" 1 due`)
+		b.pending(t, false)
+		if ids, err := b.UnfinishedOutbound(t.Context(), time.Now().Add(365*24*time.Hour)); err != nil || len(ids) != 0 {
+			t.Fatalf("a pass reads it again: %q %v", ids, err)
+		}
+		if again := b.start(t, true); len(again.Due) != 0 || again.Alone {
+			t.Fatalf("started again: %+v", again)
+		}
+		if job, _, _, err := b.ReadOutbound(t.Context(), mailbox.OutboxMaster, mailbox.OutboxTestID); err != nil || len(job.Deliveries) != 3 {
+			t.Fatalf("it isn't kept: %v", err)
+		}
+	})
+}

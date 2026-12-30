@@ -178,11 +178,12 @@ func (s *Store) claimOutboundShared(ctx context.Context, master []byte, id strin
 		if status := statuses[sequence]; (status.State != "queued" && status.State != "retryable") || status.Attempts >= 6 {
 			return ErrOutbound
 		}
-		if claim, err = fsutil.NewUUIDv4(); err != nil {
+		var own string
+		if claim, own, err = newClaim(ctx); err != nil {
 			return err
 		}
-		tag, err := tx.Exec(ctx, `UPDATE kypost_mail.outbox_deliveries SET state = 'submitting', claim = $5, attempts = attempts + 1, next_attempt = `+sharedNow+`
- WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND sequence = $4 AND next_attempt <= `+sharedNow, s.org(), s.mbx(), id, sequence, claim)
+		tag, err := tx.Exec(ctx, `UPDATE kypost_mail.outbox_deliveries SET state = 'submitting', claim = $5, `+claimAttempts+`, next_attempt = `+sharedNow+`
+ WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND sequence = $4 AND (next_attempt <= `+sharedNow+` OR substr(claim, 9) = $6)`, s.org(), s.mbx(), id, sequence, claim, own)
 		if err != nil {
 			return err
 		}
@@ -406,7 +407,7 @@ func (s *Store) queuedOutboundShared(ctx context.Context) ([]string, error) {
 
 func (s *Store) quarantineOutboundShared(ctx context.Context, id string, sequence int) error {
 	return s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `UPDATE kypost_mail.outbox_deliveries SET state = 'quarantined', next_attempt = 0
+		tag, err := tx.Exec(ctx, `UPDATE kypost_mail.outbox_deliveries SET `+quarantineSet+`
  WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND sequence = $4 AND state IN ('queued', 'retryable', 'quarantined')`,
 			s.org(), s.mbx(), id, sequence)
 		if err == nil && tag.RowsAffected() != 1 {
@@ -506,7 +507,7 @@ const sharedPendingOutbound = `SELECT DISTINCT o.id, o.created_at FROM kypost_ma
      OR d.sequence = 0
      OR EXISTS (SELECT 1 FROM kypost_mail.outbox_deliveries AS p
                 WHERE p.org_id = o.org_id AND p.mailbox_id = o.mailbox_id AND p.job = o.id AND p.sequence = 0 AND p.state = 'accepted')))
-   OR (d.state = 'accepted' AND (o.sent_reserved = 1 OR EXISTS (SELECT 1 FROM kypost_mail.outbox_feedback AS f
+   OR (d.state = 'accepted' AND d.claim NOT LIKE ` + endedMarks + ` AND (o.sent_reserved = 1 OR EXISTS (SELECT 1 FROM kypost_mail.outbox_feedback AS f
                 WHERE f.org_id = d.org_id AND f.mailbox_id = d.mailbox_id AND f.job = d.job AND f.sequence = d.sequence))))
  ORDER BY o.created_at, o.id LIMIT $3`
 
@@ -567,5 +568,47 @@ func (s *Store) acknowledgeOutboundFeedbackShared(ctx context.Context, master []
 			return err
 		}
 		return s.compactOutboundShared(ctx, tx, master, id)
+	})
+}
+
+func (s *Store) startOutboundShared(ctx context.Context, id string, alone bool) (OutboundStart, error) {
+	var start OutboundStart
+	const due = ` WHERE d.org_id = $1 AND d.mailbox_id = $2 AND d.job = $3 AND d.next_attempt <= ` + sharedNow + ` AND (d.state IN ('queued', 'retryable')
+  OR (d.state = 'accepted' AND d.claim NOT LIKE ` + endedMarks + ` AND (
+   EXISTS (SELECT 1 FROM kypost_mail.outbox AS o WHERE o.org_id = $1 AND o.mailbox_id = $2 AND o.id = $3 AND o.sent_reserved = 1)
+   OR EXISTS (SELECT 1 FROM kypost_mail.outbox_feedback AS f WHERE f.org_id = $1 AND f.mailbox_id = $2 AND f.job = $3 AND f.sequence = d.sequence))))`
+	err := s.txSettled(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT d.sequence, d.claim, (SELECT octet_length(o.ciphertext) FROM kypost_mail.outbox AS o WHERE o.org_id = $1 AND o.mailbox_id = $2 AND o.id = $3)
+ FROM kypost_mail.outbox_deliveries AS d`+due, s.org(), s.mbx(), id)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var sequence int
+			var claim string
+			if err := rows.Scan(&sequence, &claim, &start.Size); err != nil {
+				return err
+			}
+			start.started(sequence, claim)
+		}
+		if rows.Err() != nil {
+			return rows.Err()
+		}
+		if ok, err := start.mark(alone); !ok {
+			return err
+		}
+		_, err = tx.Exec(ctx, `UPDATE kypost_mail.outbox_deliveries AS d SET `+startSet(start.Stops+1, "$4::text")+`, next_attempt = `+sharedNow+` + $5::bigint`+due,
+			s.org(), s.mbx(), id, start.tail, int64(startHold/time.Second))
+		return err
+	})
+	return start, err
+}
+
+func (s *Store) stopOutboundShared(ctx context.Context, id string, start OutboundStart) error {
+	return s.tx(ctx, false, true, func(ctx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE kypost_mail.outbox_deliveries SET `+stopSet(start.Stops)+`, next_attempt = CASE WHEN state = 'accepted' THEN 0 ELSE `+sharedNow+` END
+ WHERE org_id = $1 AND mailbox_id = $2 AND job = $3 AND substr(claim, 9) = $4 AND `+startStates, s.org(), s.mbx(), id, start.tail)
+		return err
 	})
 }

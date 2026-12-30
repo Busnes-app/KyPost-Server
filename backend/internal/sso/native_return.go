@@ -29,10 +29,11 @@ const (
 	returnedUnconfirmed                     // nobody confirmed it: it may have arrived
 	returnedDomain                          // the organisation's own domain couldn't send for too long
 	returnedDomainGone                      // that domain isn't the organisation's any more
+	returnedCrashed                         // the server stopped too often while it worked on it
 )
 
 // logged names each reason in the log.
-var logged = [...]string{returnedUnsealed: "encryption_required", returnedUnread: "keys_unreadable", returnedStopped: "stopped", returnedRefused: "refused", returnedUnconfirmed: "unconfirmed", returnedDomain: "domain_waited", returnedDomainGone: "domain_gone"}
+var logged = [...]string{returnedUnsealed: "encryption_required", returnedUnread: "keys_unreadable", returnedStopped: "stopped", returnedRefused: "refused", returnedUnconfirmed: "unconfirmed", returnedDomain: "domain_waited", returnedDomainGone: "domain_gone", returnedCrashed: "server_stopped"}
 
 // Mail whose recipients' keys can't be read ends keysUnreadLimit after it was queued: the
 // owner's rule is that an outage of a day costs nobody a message, and nothing waits for ever
@@ -236,6 +237,7 @@ var reasons = [...]string{
 	returnedUnconfirmed: "Nobody confirmed in time that these people got the message. It may have arrived. Ask them before you send it again:",
 	returnedDomain:      "Your organisation's own mail domain couldn't send for five days, so the message didn't go to these people. Ask who manages the domain, or send it from your other address:",
 	returnedDomainGone:  "The address you sent this from is on a mail domain that isn't your organisation's any more, so the message didn't go to these people:",
+	returnedCrashed:     "This server stopped working several times while it handled the message, so it doesn't try again. These people didn't get it:",
 }
 
 // sentAt is the date of the sender's own copy, as " of 2 January 2006, 15:04 -0700", or "".

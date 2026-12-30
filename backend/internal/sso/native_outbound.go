@@ -1369,46 +1369,6 @@ func WillRetry(status mailbox.OutboundStatus, cause error) bool {
 	return (status.State == "queued" || status.State == "retryable") && !endsDelivery(cause)
 }
 
-// Recover attempts only due, definitely unsent work. A primary must be accepted
-// before follow-ons; ambiguous/crashed attempts never authorize an automatic retry.
-func (s NativeOutbound) Recover(ctx context.Context, mailboxID, id string) error {
-	ctx, done := mailbox.Sending(ctx)
-	defer done()
-	box, key, err := s.openStorage(mailboxID)
-	if err != nil {
-		return err
-	}
-	job, statuses, sent, err := box.ReadOutbound(ctx, key, id)
-	var accountingErr error
-	if err == nil {
-		accountingErr = s.reconcileOutboundFeedback(ctx, box, key, id)
-	}
-	_ = box.Close()
-	if err != nil {
-		return err
-	}
-	if len(statuses) == 0 {
-		return mailbox.ErrOutbound
-	}
-	primaryAccepted := statuses[0].State == "accepted"
-	accepted := primaryAccepted
-	if job.Independent {
-		for _, status := range statuses {
-			accepted = accepted || status.State == "accepted"
-		}
-	}
-	filingErr := accountingErr
-	if accepted && len(job.Sent) > 0 && sent == 0 || job.NoticeOwed() {
-		filingErr = errors.Join(filingErr, s.FileSent(ctx, mailboxID, id))
-	}
-	job.Sent, job.Deliveries = nil, nil // a delivery that waits for memory reads them again
-	refused, err := s.recoverDeliveries(ctx, mailboxID, id, job, statuses, primaryAccepted)
-	if len(refused) > 0 {
-		err = errors.Join(err, s.returnUnsealed(ctx, mailboxID, id, refused))
-	}
-	return errors.Join(filingErr, err)
-}
-
 // postpone sets when a message whose customer's domain can't send now is tried again: after half
 // the time it has been queued, within the same 30 seconds to 8 minutes as after a refusal.
 func (s NativeOutbound) postpone(ctx context.Context, mailboxID, id string) error {
@@ -1423,8 +1383,9 @@ func (s NativeOutbound) postpone(ctx context.Context, mailboxID, id string) erro
 
 // recoverDeliveries tries what is due, and lists what ends here instead of being sent: what
 // the send rule no longer allows, and what waited too long for keys that can't be read.
-func (s NativeOutbound) recoverDeliveries(ctx context.Context, mailboxID, id string, job mailbox.OutboundJob, statuses []mailbox.OutboundStatus, primaryAccepted bool) (refused map[int]returnReason, failed error) {
+func (s NativeOutbound) recoverDeliveries(ctx context.Context, mailboxID, id string, job mailbox.OutboundJob, statuses []mailbox.OutboundStatus, run recovery) (refused map[int]returnReason, failed error) {
 	refused = map[int]returnReason{}
+	primaryAccepted, until := statuses[0].State == "accepted", time.Now().Add(recoverFor)
 	recoverCtx := mailbox.WithLocalSortBudget(ctx)
 	for _, status := range statuses {
 		if ctx.Err() != nil {
@@ -1433,8 +1394,11 @@ func (s NativeOutbound) recoverDeliveries(ctx context.Context, mailboxID, id str
 		if !job.Independent && status.Sequence > 0 && !primaryAccepted {
 			break
 		}
-		if (status.State != "queued" && status.State != "retryable") || status.NextAttempt > time.Now().Unix() {
+		if (status.State != "queued" && status.State != "retryable") || !run.start.Due[status.Sequence] && status.NextAttempt > time.Now().Unix() {
 			continue
+		}
+		if time.Now().After(until) {
+			return refused, failed // the rest is due again
 		}
 		if job.Calendar != "" && job.ExpiresAt <= s.now().Unix() {
 			continue // its sweeper ends it (api StartSealedSendSweeper)
@@ -1472,6 +1436,7 @@ func (s NativeOutbound) recoverDeliveries(ctx context.Context, mailboxID, id str
 		if unknown := errors.Is(submitErr, errCustomerUnknown); unknown || errors.Is(submitErr, ErrCustomerDomainWaits) || errors.Is(submitErr, state.ErrNewDomainQuota) {
 			// All of it waits. Still due, it would keep newer mail of its mailbox out of the worker's
 			// passes (Pending).
+			run.stop() // it makes them due
 			failed = errors.Join(failed, s.postpone(ctx, mailboxID, id))
 			if unknown {
 				failed = errors.Join(failed, submitErr)
