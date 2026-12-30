@@ -16,7 +16,9 @@ func MailBlockScopes(ctx context.Context, current map[string]NativeAssignment, r
 	for id, a := range current {
 		scope := ingress.MailBlockScope{Account: a.UserID()}
 		if resolve != nil {
-			org, shared, err := resolve(ctx, a.Owner.Issuer, a.Owner.Subject, id)
+			read, end := context.WithTimeout(ctx, HeldReadWait) // every caller holds the domain fence
+			org, shared, err := resolve(read, a.Owner.Issuer, a.Owner.Subject, id)
+			end()
 			if err != nil {
 				return nil, err
 			}

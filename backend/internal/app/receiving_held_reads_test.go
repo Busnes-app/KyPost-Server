@@ -15,7 +15,9 @@ import (
 
 	"github.com/Busnes-app/kypost-server/backend/internal/config"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 	"github.com/Busnes-app/kypost-server/backend/internal/mailbox"
+	"github.com/Busnes-app/kypost-server/backend/internal/processor"
 	"github.com/Busnes-app/kypost-server/backend/internal/sso"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
@@ -57,7 +59,10 @@ func tableReceiving(t *testing.T) (*receivingRuntime, []users.User) {
 	release, err := startDocuments(t.Context(), configDir, stateDir, secretDir, config.TenancySingle)
 	ck(err)
 	t.Cleanup(release)
-	return receivingFixtureAt(t, configDir, stateDir, 5<<20, "", "")
+	r, created := receivingFixtureAt(t, configDir, stateDir, 5<<20, "", "")
+	r.policy = st
+	t.Cleanup(mailbox.InstallSeal(processor.IncomingSeal(r.accounts, stateDir, st, nil)))
+	return r, created
 }
 
 // Accepting and importing mail read beside the domain fence. Those reads come before callers
@@ -94,18 +99,28 @@ func TestReceivingBesideTheDomainFence(t *testing.T) {
 			t.Logf("behind others\n%s", debug.Stack())
 		}
 	})
+	ended := func(t *testing.T, err error, since time.Time) {
+		t.Helper()
+		if err == nil || receivingExit(err) != 1 {
+			t.Error("not a temporary failure:", err)
+		}
+		if took := freed.Load().Sub(since); took > sso.HeldReadWait+2*time.Second {
+			t.Error("the fence was held too long", took)
+		}
+	}
 	raw := []byte("From: sender@outside.test\r\nTo: one@example.test\r\nSubject: held\r\n\r\nbody\r\n")
 	const id = "full-pool"
 	for _, step := range []struct {
 		name string
 		do   func(context.Context) error
-		want string // the held mail's state after a try that found no connection
+		want string   // the held mail's state after a try that found no connection
+		late []string // functions that find none after earlier reads did
 	}{
-		{"recipient", func(ctx context.Context) error { return r.bind(ctx, id, "sender@outside.test", "one@example.test") }, ""},
+		{"recipient", func(ctx context.Context) error { return r.bind(ctx, id, "sender@outside.test", "one@example.test") }, "", nil},
 		{"message", func(ctx context.Context) error {
 			return r.accept(ctx, id, "sender@outside.test", bytes.NewReader(raw))
-		}, "staged"},
-		{"import", func(ctx context.Context) error { return r.importDelivery(ctx, id) }, "pending"},
+		}, "staged", []string{").GetMetadata(", ").BlockedMailboxes("}},
+		{"import", func(ctx context.Context) error { return r.importDelivery(ctx, id) }, "pending", nil},
 	} {
 		t.Run(step.name, func(t *testing.T) {
 			t.Run("full", func(t *testing.T) {
@@ -118,13 +133,31 @@ func TestReceivingBesideTheDomainFence(t *testing.T) {
 				if held.IsZero() {
 					t.Fatal("the domain fence was never held", err)
 				}
-				if err == nil || receivingExit(err) != 1 {
-					t.Error("not a temporary failure:", err)
-				}
-				if took := freed.Load().Sub(held); took > sso.HeldReadWait+2*time.Second {
-					t.Error("the fence was held too long", took)
-				}
+				ended(t, err, held)
 			})
+			for _, frame := range step.late {
+				t.Run(frame, func(t *testing.T) {
+					var since atomic.Pointer[time.Time]
+					t.Cleanup(pgdialect.BorrowFaultForTest(func(ctx context.Context, _ bool) error {
+						if holds.Load() == 0 || !bytes.Contains(debug.Stack(), []byte(frame)) {
+							return nil
+						}
+						now := time.Now()
+						since.CompareAndSwap(nil, &now)
+						select {
+						case <-ctx.Done():
+							return ctx.Err()
+						case <-time.After(sso.HeldReadWait + 4*time.Second):
+							return dbbackend.ErrPoolWait
+						}
+					}))
+					err := step.do(ctx)
+					if since.Load() == nil {
+						t.Fatal("it never asked for a connection", err)
+					}
+					ended(t, err, *since.Load())
+				})
+			}
 			if d, err := r.holding.Get(ctx, receivingGateway, id); step.want != "" && (err != nil || d.State != step.want) {
 				t.Fatal("held mail after a full pool:", d.State, err)
 			}

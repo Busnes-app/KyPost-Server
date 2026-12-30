@@ -186,7 +186,9 @@ func (r *receivingRuntime) sameOrgCopies(ctx context.Context, current map[string
 		if r.tenancy == nil {
 			continue
 		}
-		org, err := tenancy.SubjectOrg(ctx, r.tenancy, a.Owner.Issuer, a.Owner.Subject)
+		read, end := context.WithTimeout(ctx, sso.HeldReadWait)
+		org, err := tenancy.SubjectOrg(read, r.tenancy, a.Owner.Issuer, a.Owner.Subject)
+		end()
 		if err != nil {
 			return nil, err
 		}
@@ -1194,7 +1196,10 @@ func (r *receivingRuntime) checkAcceptedRecipients(ctx context.Context, d ingres
 	domains := sso.NativeDomainSet{}
 	if r.customDomains != nil {
 		var err error
-		if domains, err = r.domains.ReadSet(); err != nil {
+		read, end := context.WithTimeout(ctx, sso.HeldReadWait) // accept asks once more under the fences
+		domains, err = r.domains.ReadSetContext(read)
+		end()
+		if err != nil {
 			return err
 		}
 	}
@@ -1208,7 +1213,9 @@ func (r *receivingRuntime) checkAcceptedRecipients(ctx context.Context, d ingres
 		// On a customer's domain the binding holds the ledger's key. An address that ended
 		// since RCPT goes on: the import quarantines it, as on the platform's domains.
 		if tagged || r.customDomains != nil && !platform {
-			x, _, err := r.life.NativeAddressForContext(ctx, addr)
+			read, end := context.WithTimeout(ctx, sso.HeldReadWait)
+			x, _, err := r.life.NativeAddressForContext(read, addr)
+			end()
 			if err != nil {
 				return err
 			}
@@ -1258,7 +1265,9 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 		}
 		return r.quotaFence(ctx, current, func(ctx context.Context) error {
 			// Another accept may have completed since d was read. Replays never reserve again.
-			latest, err := r.holding.GetMetadata(ctx, r.gatewayID(), d.ID)
+			read, end := context.WithTimeout(ctx, sso.HeldReadWait)
+			latest, err := r.holding.GetMetadata(read, r.gatewayID(), d.ID)
+			end()
 			if err != nil {
 				return err
 			}
@@ -1274,7 +1283,9 @@ func (r *receivingRuntime) commitAccept(ctx context.Context, d ingress.Delivery,
 				if err != nil {
 					return err
 				}
-				drops, err = r.holding.BlockedMailboxes(ctx, scopes, sender, raw)
+				read, end := context.WithTimeout(ctx, sso.HeldReadWait)
+				drops, err = r.holding.BlockedMailboxes(read, scopes, sender, raw)
+				end()
 				if err != nil {
 					return err
 				}
@@ -1697,6 +1708,8 @@ func (r *receivingRuntime) junkAtArrival(ctx context.Context, a sso.NativeAssign
 	if sender == "" {
 		return false, nil
 	}
+	ctx, end := context.WithTimeout(ctx, sso.HeldReadWait) // its caller holds the receiving fences
+	defer end()
 	st := r.policy
 	if r.tenancy != nil {
 		members, err := tenancy.MailboxMembers(ctx, r.tenancy, a.Owner.Mailbox)
