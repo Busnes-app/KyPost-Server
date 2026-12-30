@@ -1583,44 +1583,7 @@ func (s *Server) withMailAuth(next http.HandlerFunc) http.HandlerFunc {
 		r = r.WithContext(withRequestAdmissionCache(r.Context()))
 		ac, err := s.resolveMailAuthContext(r)
 		if err != nil {
-			if errors.Is(err, errSharedUnavailable) {
-				writeUnavailable(w)
-				return
-			}
-			if s.refuseNativeAdministrator(w, r, ac.UserID, err) {
-				return
-			}
-			if mailboxBeingSetUp(err) {
-				// A tab of somebody signed in before must hear that first.
-				if refuseOtherSession(w, r, ac) {
-					return
-				}
-				writeOpenError(w, "mailbox", err)
-				return
-			}
-			var lockErr *mailLockedOutError
-			if errors.As(err, &lockErr) {
-				if lockErr.kdfBusy {
-					writeKDFBusy(w)
-					return
-				}
-				w.Header().Set("Retry-After", strconv.Itoa(retryAfterHeaderSeconds(lockErr.retryAfter)))
-				writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too many failed attempts, try again later"})
-				return
-			}
-			if errors.Is(err, errMailDeviceRevoked) {
-				writeNativeError(w, http.StatusUnauthorized, "device_revoked")
-				return
-			}
-			if errors.Is(err, errMailSessionExpired) {
-				writeNativeError(w, http.StatusUnauthorized, "session_expired")
-				return
-			}
-			if errors.Is(err, errMailOrgNotActive) {
-				writeNativeError(w, http.StatusForbidden, "org_not_active")
-				return
-			}
-			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+			s.refuseMailAuth(w, r, ac, err)
 			return
 		}
 		if !csrfCheckOK(r, ac) {
@@ -1641,6 +1604,48 @@ func (s *Server) withMailAuth(next http.HandlerFunc) http.HandlerFunc {
 		}
 		next(w, r.WithContext(withAuthContext(r.Context(), ac)))
 	}
+}
+
+// refuseMailAuth answers a request that resolveMailAuthContext refused with err.
+func (s *Server) refuseMailAuth(w http.ResponseWriter, r *http.Request, ac AuthContext, err error) {
+	if errors.Is(err, errSharedUnavailable) {
+		writeUnavailable(w)
+		return
+	}
+	if s.refuseNativeAdministrator(w, r, ac.UserID, err) {
+		return
+	}
+	if mailboxBeingSetUp(err) {
+		// A tab of somebody signed in before must hear that first.
+		if refuseOtherSession(w, r, ac) {
+			return
+		}
+		writeOpenError(w, "mailbox", err)
+		return
+	}
+	var lockErr *mailLockedOutError
+	if errors.As(err, &lockErr) {
+		if lockErr.kdfBusy {
+			writeKDFBusy(w)
+			return
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfterHeaderSeconds(lockErr.retryAfter)))
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too many failed attempts, try again later"})
+		return
+	}
+	if errors.Is(err, errMailDeviceRevoked) {
+		writeNativeError(w, http.StatusUnauthorized, "device_revoked")
+		return
+	}
+	if errors.Is(err, errMailSessionExpired) {
+		writeNativeError(w, http.StatusUnauthorized, "session_expired")
+		return
+	}
+	if errors.Is(err, errMailOrgNotActive) {
+		writeNativeError(w, http.StatusForbidden, "org_not_active")
+		return
+	}
+	writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 }
 
 // meterAccountWrite applies the per-account write meter to a mutating request,

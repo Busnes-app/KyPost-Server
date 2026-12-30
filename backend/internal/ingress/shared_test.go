@@ -9,6 +9,41 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/ingress"
 )
 
+// The sender blocks' audit keeps 24 hours and forwarding's 30 days, for every org.
+func TestIngressAuditsExpireShared(t *testing.T) {
+	e := sharedv2test.Setup(t)
+	ctx := context.Background()
+	now := time.Now().Unix()
+	const day, month = 86400, 30 * 86400
+	for _, org := range []string{"orgA", "orgB"} {
+		for id, at := range map[string]int64{"old": now - day - 60, "young": now - day + 60, "new": now} {
+			if _, err := e.Super.Exec(ctx, `INSERT INTO kypost_ingress.org_block_audit (org, account, operation_id, action, block_id, at) VALUES ($1, 'u', $2, 'add', 'b', $3)`, org, org+id, at); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := e.Super.Exec(ctx, `INSERT INTO kypost_ingress.forward_audit (owner, destination, action, revision, changed) SELECT $1, 'x@example.test', 'old', 1, $2::bigint FROM generate_series(1, 1200)
+ UNION ALL VALUES ($1, 'x@example.test', 'young', 1, $3::bigint), ($1, 'x@example.test', 'new', 1, $4::bigint)`, "u"+org, now-month-60, now-month+60, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	done := make(chan error, 4)
+	for range 2 { // two servers at once
+		go func() { _, _, err := ingress.ExpireOrgBlockAuditShared(ctx); done <- err }()
+		go func() { _, _, err := ingress.ExpireForwardAuditShared(ctx); done <- err }()
+	}
+	for range 4 {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := e.Int(t, `SELECT count(*) FROM kypost_ingress.org_block_audit`); n != 4 || e.Int(t, `SELECT count(*) FROM kypost_ingress.org_block_audit WHERE operation_id LIKE '%old'`) != 0 {
+		t.Errorf("%d sender block records left, want the four inside 24 hours", n)
+	}
+	if n := e.Int(t, `SELECT count(*) FROM kypost_ingress.forward_audit`); n != 4 || e.Int(t, `SELECT count(*) FROM kypost_ingress.forward_audit WHERE action = 'old'`) != 0 {
+		t.Errorf("%d forwarding records left, want the four inside 30 days", n)
+	}
+}
+
 // The shared ingress prunes remove exactly what the legacy prunes do, across
 // every org, from a runtime connection holding no capability, and take no
 // argument that could widen them.

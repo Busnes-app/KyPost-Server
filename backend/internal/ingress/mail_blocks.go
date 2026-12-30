@@ -10,6 +10,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend"
 	"github.com/Busnes-app/kypost-server/backend/internal/dbbackend/pgdialect"
 )
 
@@ -317,10 +318,15 @@ func settleMailBlocks(ctx context.Context, tx *sql.Tx, gateway, id, digest strin
 	return nil
 }
 
-// PurgeMailBlockScope erases an org's entire scope or a single immutable account.
+// PurgeMailBlockScope erases an org's entire scope or a single immutable account. The shared
+// layout's audit is not in it: only a signed erasure deletes there (sys_purge_audits).
 func (s *Store) PurgeMailBlockScope(ctx context.Context, scope MailBlockScope) error {
 	if !scope.valid() {
 		return ErrBlockInvalid
+	}
+	shared, err := dbbackend.ServesShared(ctx)
+	if err != nil {
+		return err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -328,6 +334,9 @@ func (s *Store) PurgeMailBlockScope(ctx context.Context, scope MailBlockScope) e
 	}
 	defer func() { _ = tx.Rollback() }()
 	for _, table := range []string{"mail_blocks", "mail_block_days", "org_block_requests", "org_block_audit"} {
+		if shared && table == "org_block_audit" {
+			continue
+		}
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE org=? AND (account=? OR ?='')", scope.Org, scope.Account, scope.Account); err != nil {
 			return err
 		}

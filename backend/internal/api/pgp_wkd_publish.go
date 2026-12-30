@@ -46,7 +46,7 @@ func domainOfEmail(email string) string {
 func (s *Server) handleWKDDomains(w http.ResponseWriter, r *http.Request) {
 	store, err := s.wkdPublishStore()
 	if err != nil {
-		http.Error(w, "failed to open wkd store", http.StatusInternalServerError)
+		http.Error(w, "failed to open wkd store", failed(w, err))
 		return
 	}
 
@@ -58,7 +58,7 @@ func (s *Server) handleWKDDomains(w http.ResponseWriter, r *http.Request) {
 		// answers that question wrongly.
 		claims, err := store.List()
 		if err != nil {
-			http.Error(w, "failed to read wkd claims", http.StatusInternalServerError)
+			http.Error(w, "failed to read wkd claims", failed(w, err))
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -80,7 +80,7 @@ func (s *Server) handleWKDDomains(w http.ResponseWriter, r *http.Request) {
 		}
 		claim, err := store.Create(domain)
 		if err != nil {
-			http.Error(w, "failed to create claim", http.StatusInternalServerError)
+			http.Error(w, "failed to create claim", failed(w, err))
 			return
 		}
 		writeJSON(w, http.StatusOK, wkdClaimResponse{

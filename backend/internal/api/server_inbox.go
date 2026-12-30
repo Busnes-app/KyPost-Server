@@ -23,6 +23,7 @@ import (
 	"github.com/Busnes-app/kypost-server/backend/internal/mailcache"
 	"github.com/Busnes-app/kypost-server/backend/internal/state"
 	"github.com/Busnes-app/kypost-server/backend/internal/users"
+	"github.com/Busnes-app/kypost-server/backend/internal/vol"
 )
 
 type inboxEmail struct {
@@ -731,7 +732,7 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 		if ierr := cache.InvalidatePGPVerdicts(); ierr != nil {
 			s.logger.Error("could not drop cached PGP verdicts after a failed address-book read",
 				"user_id", userID, "error", ierr.Error())
-			http.Error(w, "failed to reconcile cached signature verdicts", http.StatusInternalServerError)
+			http.Error(w, "failed to reconcile cached signature verdicts", failed(w, ierr))
 			return
 		}
 		contactKeyGen, settled = 0, false
@@ -766,12 +767,12 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 		// probe.
 		entries, warmed, err := cache.Snapshot(cacheKey, limit)
 		if err != nil {
-			http.Error(w, "failed to read mail cache", http.StatusInternalServerError)
+			http.Error(w, "failed to read mail cache", failed(w, err))
 			return
 		}
 		if warmed && s.reconcileWarmInbox(ctx, userID, mailClient, cache, cacheKey, mailbox, entries, pins) {
 			if entries, warmed, err = cache.Snapshot(cacheKey, limit); err != nil {
-				http.Error(w, "failed to read mail cache", http.StatusInternalServerError)
+				http.Error(w, "failed to read mail cache", failed(w, err))
 				return
 			}
 		}
@@ -852,7 +853,11 @@ func (s *Server) serveInbox(w http.ResponseWriter, ctx context.Context, userID s
 	}
 	result, err := cache.Sync(windowKey, limit, live, since)
 	if err != nil {
-		http.Error(w, "failed to sync mail cache", http.StatusInternalServerError)
+		status := failed(w, err)
+		if errors.Is(err, vol.ErrBusy) { // other writers were faster at every try
+			status = documentStatus(w, err, status)
+		}
+		http.Error(w, "failed to sync mail cache", status)
 		return
 	}
 	// A keyword change made in another IMAP client surfaces here and nowhere

@@ -465,6 +465,9 @@ func (s *Store) ByUID(mailboxKey string) (map[int]Entry, error) {
 	return out, nil
 }
 
+// syncPause bounds the random pauses between the tries of a Sync: at most 20, 40, 80 and 160 ms.
+const syncPause = 10 * time.Millisecond
+
 // Sync reconciles mailboxKey's cached window against a freshly fetched live
 // overview snapshot (the current top-`limit` from IMAP, source of truth),
 // replacing the stored window, and returns the delta relevant to a caller whose
@@ -501,7 +504,14 @@ func (s *Store) ByUID(mailboxKey string) (map[int]Entry, error) {
 // and every live entry is reported as New.
 func (s *Store) Sync(mailboxKey string, limit int, live []Overview, since int64) (SyncResult, error) {
 	var result0 SyncResult
+	most := syncPause
 	retryErr := vol.Retry(func() error {
+		if most > syncPause {
+			// Nothing is held here, neither s.mu nor a connection. Without the pause two
+			// replicas that met once meet again at every try.
+			time.Sleep(rand.N(most))
+		}
+		most *= 2
 		var callErr error
 		result0, callErr = s.attemptSync(mailboxKey, limit, live, since)
 		return callErr

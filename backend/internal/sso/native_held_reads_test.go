@@ -98,10 +98,14 @@ func TestReadsBesideTheDomainFenceComeFirst(t *testing.T) {
 			if !on.Load() || fence.holds.Load() == 0 {
 				return
 			}
+			stack := debug.Stack()
+			if bytes.Contains(stack, []byte("dbbackend.payOwed")) {
+				return // an earlier test's claim, given back in the background: it holds no fence
+			}
 			beside.Add(1)
 			if !first {
 				behind.Add(1)
-				t.Logf("%s: behind others\n%s", what, debug.Stack())
+				t.Logf("%s: behind others\n%s", what, stack)
 			}
 		})
 		on.Store(true)

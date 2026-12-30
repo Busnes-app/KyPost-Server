@@ -143,7 +143,7 @@ func (s *Server) handleExemptNetworksGet(w http.ResponseWriter, r *http.Request)
 	w.Header().Set("Cache-Control", "no-store")
 	stored, err := s.storedExemptNetworks()
 	if err != nil && s.globalStore != nil {
-		http.Error(w, "could not read the office networks", http.StatusInternalServerError)
+		http.Error(w, "could not read the office networks", failed(w, err))
 		return
 	}
 	writeJSON(w, http.StatusOK, s.exemptNetworksStatus(stored))

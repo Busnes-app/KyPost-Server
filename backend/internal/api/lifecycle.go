@@ -249,7 +249,7 @@ func answerWithin(next http.Handler, d time.Duration, late func(http.ResponseWri
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), d)
 		defer cancel()
-		tw := &bufferedWriter{h: http.Header{}, rc: http.NewResponseController(w)}
+		tw := &bufferedWriter{h: http.Header{}, rc: http.NewResponseController(w), outer: w}
 		done, panicked := make(chan struct{}), make(chan any, 1)
 		go func() {
 			defer func() {
@@ -287,8 +287,10 @@ type bufferedWriter struct {
 	// rc is the real connection's controller: an upload route still extends its read
 	// deadline through it (withUploadDeadline). Nothing else reaches the connection.
 	rc *http.ResponseController
-	mu sync.Mutex
-	h  http.Header
+	// outer only hears why a request failed.
+	outer http.ResponseWriter
+	mu    sync.Mutex
+	h     http.Header
 	// sent is h as it stood at WriteHeader: as with net/http, later changes are not sent.
 	sent                  http.Header
 	buf                   bytes.Buffer
@@ -297,6 +299,14 @@ type bufferedWriter struct {
 }
 
 func (tw *bufferedWriter) Header() http.Header { return tw.h }
+
+func (tw *bufferedWriter) noteFailure(err error) {
+	tw.mu.Lock()
+	defer tw.mu.Unlock()
+	if !tw.timedOut {
+		failed(tw.outer, err)
+	}
+}
 
 func (tw *bufferedWriter) SetReadDeadline(t time.Time) error { return tw.rc.SetReadDeadline(t) }
 

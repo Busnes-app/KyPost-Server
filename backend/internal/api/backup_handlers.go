@@ -92,9 +92,9 @@ func backupError(w http.ResponseWriter, err error) {
 	case errors.Is(err, backup.ErrTopologyPinned):
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "this key is already pinned with another custodian topology; the stored topology is unchanged"})
 	case errors.Is(err, backup.ErrPinNotRecorded):
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "the key is pinned but its record was not stored; pin the same key again to store it"})
+		writeJSON(w, failed(w, err), map[string]any{"error": "the key is pinned but its record was not stored; pin the same key again to store it"})
 	case errors.Is(err, backup.ErrAnchor):
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": msg})
+		writeJSON(w, failed(w, err), map[string]any{"error": msg})
 	case errors.Is(err, recoveryclient.ErrNotPaired):
 		writeJSON(w, http.StatusPreconditionFailed, map[string]any{"error": "no recovery key: pair with KyRecovery or pin the suite public key first"})
 	case errors.Is(err, recoveryclient.ErrNoDestination):
@@ -104,7 +104,7 @@ func backupError(w http.ResponseWriter, err error) {
 	case errors.Is(err, recoveryclient.ErrInProgress):
 		writeJSON(w, http.StatusConflict, map[string]any{"code": "busy", "error": "a backup is already running"})
 	case errors.Is(err, recoveryclient.ErrKeyPinMissing), errors.Is(err, recoveryclient.ErrKeyMismatch):
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": msg})
+		writeJSON(w, failed(w, err), map[string]any{"error": msg})
 	case errors.Is(err, recoveryclient.ErrRemote):
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": msg})
 	default:

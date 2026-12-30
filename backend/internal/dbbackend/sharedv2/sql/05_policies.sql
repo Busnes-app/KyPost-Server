@@ -150,11 +150,13 @@ GRANT SELECT, INSERT, UPDATE ON
     kypost_mail.mailboxes, kypost_mail.messages, kypost_mail.outbox, kypost_mail.outbox_deliveries,
     kypost_user_state.scopes
 TO kypost;
+-- Decisions leave only through their retention and an erasure, so their time never changes.
+GRANT SELECT, INSERT, UPDATE (subject) ON kypost_user_state.decisions TO kypost;
 GRANT SELECT, INSERT, UPDATE, DELETE ON
     kypost_mail.message_bodies, kypost_mail.bodies, kypost_mail.body_tombstones, kypost_mail.body_orphans,
     kypost_mail.folders, kypost_mail.labels, kypost_mail.shared_reads, kypost_mail.import_verdicts,
     kypost_mail.outbox_feedback, kypost_mail.outbox_independent,
-    kypost_user_state.scope_meta, kypost_user_state.decisions, kypost_user_state.processed,
+    kypost_user_state.scope_meta, kypost_user_state.processed,
     kypost_user_state.notifications, kypost_user_state.native_devices, kypost_user_state.pull_notifications,
     kypost_user_state.pending_notifications, kypost_user_state.deferrals, kypost_user_state.sorter_predictions, kypost_user_state.sorter_corrections,
     kypost_user_state.snoozes, kypost_user_state.ooo_messages, kypost_user_state.ooo_senders

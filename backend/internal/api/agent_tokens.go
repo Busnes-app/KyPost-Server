@@ -123,13 +123,13 @@ func (s *Server) handleListAgentTokens(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	if s.multiTenant() {
 		if err := s.globalStore.BackfillAgentTokenExpiry(r.Context(), now.Unix(), int64(agentTokenMaxLifetime/time.Second), ac.UserID, ""); err != nil {
-			http.Error(w, "could not list AI agent tokens", http.StatusInternalServerError)
+			http.Error(w, "could not list AI agent tokens", failed(w, err))
 			return
 		}
 	}
 	list, err := s.globalStore.AgentTokens(r.Context(), ac.UserID)
 	if err != nil {
-		http.Error(w, "could not list AI agent tokens", http.StatusInternalServerError)
+		http.Error(w, "could not list AI agent tokens", failed(w, err))
 		return
 	}
 	out := make([]agentTokenView, 0, len(list))

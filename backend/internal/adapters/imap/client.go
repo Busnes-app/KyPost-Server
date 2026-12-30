@@ -99,6 +99,9 @@ type MessageContent struct {
 	// read now (native mail in object storage). A page shows the message without its body and
 	// asks again; a caller that needs the body must not take it for an empty message.
 	Unavailable bool
+	// Silent is set with Unavailable when object storage did not answer in time: another try
+	// soon may well work.
+	Silent bool
 	// Lost is set with Unavailable when the body is gone for good (ErrBodyLost).
 	Lost bool
 	Body string

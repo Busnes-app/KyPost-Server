@@ -1080,3 +1080,215 @@ func TestPurgedParentCannotBeReadmitted(t *testing.T) {
 		t.Errorf("insert racing a whole-org authorization: %v", err)
 	}
 }
+
+// The two ingress audits lose young records only to a signed erasure, and only those of the
+// people whom it names.
+func TestAuditsLeaveWithASignedErasure(t *testing.T) {
+	e := setup(t)
+	ctx := t.Context()
+	system, p := e.connect(t, "kypost_system"), e.connect(t, "kypost_purge")
+	if _, err := e.super.Exec(ctx, `
+		INSERT INTO kypost_ingress.org_block_audit (org, account, operation_id, action, block_id, at) VALUES
+			('orgA', 'userA', '1', 'add', 'b', date_part('epoch', now())), ('orgA', 'userC', '2', 'add', 'b', date_part('epoch', now())), ('orgB', 'userB', '3', 'add', 'b', date_part('epoch', now()));
+		INSERT INTO kypost_ingress.forward_audit (owner, destination, action, revision, changed) VALUES
+			('userA', 'x@example.test', 'confirm', 1, date_part('epoch', now())), ('userB', 'x@example.test', 'confirm', 1, date_part('epoch', now()));
+		INSERT INTO kypost_tenancy.org_purges (org_id, subject, step, started_at) VALUES ('orgA', 'subjectA', 0, 0);
+		INSERT INTO kypost_tenancy.org_purge_members (org_id, subject, kind, issuer, id) VALUES ('orgA', 'subjectA', 'user', '', 'userA')`); err != nil {
+		t.Fatal(err)
+	}
+	purge := func(org, subject string) (n int, err error) {
+		err = system.QueryRow(ctx, `SELECT kypost_ingress.sys_purge_audits($1, $2, 1000)`, org, subject).Scan(&n)
+		return n, err
+	}
+	for _, s := range [][2]string{{"orgA", "subjectA"}, {"orgB", ""}} { // unsigned, and none at all
+		if _, err := purge(s[0], s[1]); sqlState(err) != "42501" {
+			t.Errorf("%v without a signed order: %v", s, err)
+		}
+	}
+	left := func() (blocks, forwards string) {
+		t.Helper()
+		if err := e.super.QueryRow(ctx, `SELECT (SELECT COALESCE(string_agg(account, ',' ORDER BY account), '') FROM kypost_ingress.org_block_audit),
+			(SELECT COALESCE(string_agg(owner, ',' ORDER BY owner), '') FROM kypost_ingress.forward_audit)`).Scan(&blocks, &forwards); err != nil {
+			t.Fatal(err)
+		}
+		return blocks, forwards
+	}
+	if err := authorize(p, e.memberPurge(t, "A")); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := purge("orgA", "subjectA"); err != nil || n != 2 {
+		t.Errorf("the member's erasure: %d, %v", n, err)
+	}
+	if b, f := left(); b != "userB,userC" || f != "userB" {
+		t.Errorf("after the member's erasure: %q, %q", b, f)
+	}
+	if err := authorize(p, sharedv2test.NewPurgeOrder(t, e.super, "orgA", "", "")); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := purge("orgA", ""); err != nil || n != 1 {
+		t.Errorf("the organization's erasure: %d, %v", n, err)
+	}
+	if b, f := left(); b != "userB" || f != "userB" {
+		t.Errorf("after the organization's erasure: %q, %q", b, f)
+	}
+}
+
+// An erasure takes several thousand records in batches, each a transaction of its own. A stop
+// between two loses nothing, two servers at once leave nothing, and an index serves each batch.
+func TestAuditsLeaveInBatches(t *testing.T) {
+	e := setup(t)
+	ctx := t.Context()
+	const seed = `INSERT INTO kypost_ingress.org_block_audit (org, account, operation_id, action, block_id, at)
+			SELECT $1, $2, $4 || i::text, 'add', 'b', date_part('epoch', now()) FROM generate_series(1, $3::int) AS i`
+	const seedForward = `INSERT INTO kypost_ingress.forward_audit (owner, destination, action, revision, changed)
+			SELECT $1, 'x@example.test', 'confirm', 1, date_part('epoch', now()) FROM generate_series(1, $2::int)`
+	add := func(org, account, name string, blocks, forwards int) {
+		t.Helper()
+		if _, err := e.super.Exec(ctx, seed, org, account, blocks, name); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.super.Exec(ctx, seedForward, account, forwards); err != nil {
+			t.Fatal(err)
+		}
+	}
+	left := func(account string) int {
+		t.Helper()
+		return count(t, e.super, `SELECT (SELECT count(*) FROM kypost_ingress.org_block_audit WHERE account = '`+account+`') + (SELECT count(*) FROM kypost_ingress.forward_audit WHERE owner = '`+account+`')`)
+	}
+	add("orgA", "userA", "a", 2500, 2600)
+	add("orgA", "userC", "c", 1200, 1200)
+	add("orgB", "userB", "b", 20000, 20000)
+	if _, err := e.super.Exec(ctx, `ANALYZE kypost_ingress.org_block_audit; ANALYZE kypost_ingress.forward_audit;
+		INSERT INTO kypost_tenancy.org_purges (org_id, subject, step, started_at) VALUES ('orgA', 'subjectA', 0, 0);
+		INSERT INTO kypost_tenancy.org_purge_members (org_id, subject, kind, issuer, id) VALUES ('orgA', 'subjectA', 'user', '', 'userA')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := authorize(e.connect(t, "kypost_purge"), e.memberPurge(t, "A")); err != nil {
+		t.Fatal(err)
+	}
+	purge := func(q interface {
+		QueryRow(context.Context, string, ...any) pgx.Row
+	}, limit any) int {
+		t.Helper()
+		var n int
+		if err := q.QueryRow(ctx, `SELECT kypost_ingress.sys_purge_audits('orgA', 'subjectA', $1::int)`, limit).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	one, two := e.connect(t, "kypost_system"), e.connect(t, "kypost_system")
+	for _, limit := range []any{nil, -1, 0} {
+		if n := purge(one, limit); n != 0 || left("userA") != 5100 {
+			t.Fatalf("limit %v: %d found, %d left", limit, n, left("userA"))
+		}
+	}
+	for _, want := range []int{4100, 3100} {
+		if n := purge(one, 1<<30); n != 1000 || left("userA") != want {
+			t.Fatalf("a batch: %d found, %d left, want 1000 and %d", n, left("userA"), want)
+		}
+	}
+
+	// A server that stops in a batch loses that batch only.
+	tx, err := one.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := purge(tx, 1000); n != 1000 { // the end of one table and the start of the other
+		t.Fatalf("a batch over both tables: %d", n)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := left("userA"); n != 3100 {
+		t.Fatalf("%d left after a stop, want 3100", n)
+	}
+
+	// The next one goes on, with another beside it.
+	done := make(chan error, 2)
+	for _, c := range []*pgx.Conn{one, two} {
+		go func() {
+			for n := 1; n != 0; {
+				if err := c.QueryRow(ctx, `SELECT kypost_ingress.sys_purge_audits('orgA', 'subjectA', 1000)`).Scan(&n); err != nil {
+					done <- err
+					return
+				}
+			}
+			done <- nil
+		}()
+	}
+	for range 2 {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+	if n := left("userA"); n != 0 {
+		t.Errorf("%d records of the member left", n)
+	}
+
+	// Of two on the same rows the slower deletes none, and yet does not take that for the end.
+	add("orgA", "userA", "again", 300, 300)
+	if tx, err = one.Begin(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := purge(tx, 1000); n != 600 {
+		t.Fatalf("the faster of two found %d, want 600", n)
+	}
+	var slower int
+	go func() {
+		done <- two.QueryRow(ctx, `SELECT kypost_ingress.sys_purge_audits('orgA', 'subjectA', 1000)`).Scan(&slower)
+	}()
+	waitForLock(t, e, two)
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// It waited at the first table, so it no longer sees the second one's rows.
+	if err := <-done; err != nil || slower != 300 {
+		t.Errorf("the slower of two found %d, %v; want 300", slower, err)
+	}
+	if n := purge(two, 1000); n != 0 || left("userA") != 0 {
+		t.Errorf("after both: %d found, %d left", n, left("userA"))
+	}
+	if c, b := left("userC"), left("userB"); c != 2400 || b != 40000 {
+		t.Errorf("a colleague has %d records and another organization %d, want 2400 and 40000", c, b)
+	}
+
+	// The plans of the function's own statements.
+	add("orgA", "userA", "plan", 10, 10)
+	cfg := e.super.Config().Copy()
+	var plans strings.Builder
+	cfg.OnNotice = func(_ *pgconn.PgConn, n *pgconn.Notice) { plans.WriteString(n.Message + "\n") }
+	explained, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer explained.Close(ctx)
+	if _, err := explained.Exec(ctx, `LOAD 'auto_explain'; SET auto_explain.log_min_duration = 0; SET auto_explain.log_nested_statements = on; SET auto_explain.log_level = notice`); err != nil {
+		t.Fatal(err)
+	}
+	if n := purge(explained, 1000); n != 20 {
+		t.Fatalf("found %d, want 20", n)
+	}
+	for _, want := range []string{"org_block_audit_pkey", "forward_audit_owner"} {
+		if !strings.Contains(plans.String(), want) {
+			t.Errorf("%s serves no batch", want)
+		}
+	}
+	if strings.Contains(plans.String(), "Seq Scan on org_block_audit") || strings.Contains(plans.String(), "Seq Scan on forward_audit") {
+		t.Error("a batch reads a whole table")
+	}
+	if t.Failed() {
+		t.Log(plans.String())
+	}
+}
+
+// waitForLock returns once c's statement waits for a lock.
+func waitForLock(t *testing.T, e *env, c *pgx.Conn) {
+	t.Helper()
+	for range 200 {
+		if count(t, e.super, fmt.Sprintf(`SELECT count(*) FROM pg_stat_activity WHERE pid = %d AND wait_event_type = 'Lock'`, c.PgConn().PID())) == 1 {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatal("the second statement never waited")
+}

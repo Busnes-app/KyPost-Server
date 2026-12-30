@@ -166,7 +166,28 @@ cell; a release that rewrites a large table says so in the changelog. It is one 
 It changes no password.
 
 To go back, start the release before again. The database still lists it, and nothing has to be undone. Provisioning with an older image is refused.
+"The release before" is one that this database was provisioned with. An update may skip a release, but the one it skipped does not start on the database.
 A release that moves data has its own rules for going back:
+
+##### Going back from release 21
+
+Release 21 (`backend/internal/dbbackend/sharedv2/release.txt`) shortens how long some records are kept. No dump and no step
+down is needed: stop every KyPost process, then start the image the database came from.
+
+| The database was provisioned with | Goes back to |
+|---|---|
+| 19, then 21 | 19. An image of 20 refuses to start: the database was never provisioned for it. |
+| 20, then 21 | 20 |
+| 19, then 20, then 21 | 20 or 19 |
+
+To keep 20 as a way back from an update that starts at 19, provision with the image of 20 and then with that of 21, in the same
+stop. How many parts the mail tables have makes no difference. To go forward again, stop every process, provision with the
+image of 21 and start it.
+
+While the older release runs, records that 21 deleted stay gone, and two things are different:
+
+- a message that has been retried for more than 24 hours can be reported as failed a second time;
+- the erasure of a person or an organization stops after their access has ended, and finishes once 21 runs again.
 
 ##### Going back past the masked address table
 
@@ -570,6 +591,19 @@ Stored mail that is encrypted later, once the person has a key, is stepped over 
 the same way: a lost message is logged once, the rest is encrypted, and the lost
 one is encrypted when the hourly check has found it again.
 
+#### Slow object storage
+
+When a message body doesn't arrive from the bucket, the server logs `object storage did not
+give a message body`, at most once every 10 seconds. `skipped` is how many more there were
+since the line before. The mail itself is not lost, and the person who opened it is told so.
+
+| Field | Meaning |
+|---|---|
+| `phase` | Where the last try stopped: `connect`, `first_byte`, `body`, or `error_answer` (the storage answered with an error) |
+| `status` | The storage's HTTP status, 0 if there was none |
+| `duration_ms`, `attempts` | The time all tries took together, and how many there were |
+| `storage_request_id` | The storage's own number for the last request, for its support; empty if it never answered |
+
 ### PostgreSQL failover
 
 Run a cell's PostgreSQL with a synchronous standby, and promote only that one. When a
@@ -741,6 +775,17 @@ inside the container. On systems without systemd, schedule
 `KYPOST_AUTO_UPDATE=true` in the scheduler environment.
 
 ## Troubleshooting
+
+### A request answered 500
+
+Every such answer leaves one log line, `a request failed`, with the route's pattern
+(`route`), the time taken (`duration_ms`) and the kind of error (`error_kind`): `pool_wait`
+(no free database connection), `document_busy` (other writers were faster at every try),
+`lock_wait`, `database_<SQLSTATE>`, `deadline`, `transaction_ended`, `connection_ended`,
+`missing`, `network` and some more, or the error's type in the program. `unstated` means
+that the route gave no reason; often a line just before has it. The line never has the
+error's text, an address, a person or an object's name. A request whose caller left is
+not logged.
 
 ### Ollama or model issues
 

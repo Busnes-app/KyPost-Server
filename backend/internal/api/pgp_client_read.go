@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 	"github.com/Busnes-app/kypost-server/backend/internal/pgpmail"
@@ -40,7 +41,7 @@ func (s *Server) handlePGPPayload(w http.ResponseWriter, r *http.Request) {
 
 	u, err := s.users.Get(ac.UserID)
 	if err != nil {
-		http.Error(w, "user unavailable", http.StatusInternalServerError)
+		http.Error(w, "user unavailable", failed(w, err))
 		return
 	}
 	// The protection gate is applied further down, once this UID's shape is
@@ -66,12 +67,15 @@ func (s *Server) handlePGPPayload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	contents, err := mailClient.GetMessageBodies(r.Context(), mailbox, []int{uid})
+	began := time.Now()
+	contents, err := mailClient.GetMessageBodies(openingOne(r.Context()), mailbox, []int{uid})
 	if writeOpenBusy(w, err) {
 		return
 	}
 	if err != nil {
-		s.logger.Error("pgp payload fetch failed", "uid", strconv.Itoa(uid), "error_kind", imapadapter.ErrorKind(err))
+		if !hungUp(r) {
+			s.logger.Error("pgp payload fetch failed", "uid", strconv.Itoa(uid), "error_kind", imapadapter.ErrorKind(err))
+		}
 		http.Error(w, "failed to fetch message", http.StatusBadGateway)
 		return
 	}
@@ -85,8 +89,7 @@ func (s *Server) handlePGPPayload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if content.Unavailable {
-		s.logger.Error("message body unavailable", "uid", strconv.Itoa(uid))
-		http.Error(w, "failed to fetch message", http.StatusBadGateway)
+		s.writeBodyUnavailable(w, r, uid, content.Silent)
 		return
 	}
 	if content.TooLarge {
@@ -174,7 +177,7 @@ func (s *Server) handlePGPPayload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if !s.stillServed(w, r) {
+	if !s.stillLetIn(w, r, began) {
 		return
 	}
 

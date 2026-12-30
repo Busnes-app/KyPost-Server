@@ -151,6 +151,7 @@ var (
 	_ = kylog.DeclareString("source")
 	_ = kylog.DeclareString("src")
 	_ = kylog.DeclareString("stage")
+	_ = kylog.DeclareString("storage_request_id")
 	_ = kylog.DeclareString("subscriber_id")
 	_ = kylog.DeclareString("subscriptions")
 	_ = kylog.DeclareString("table")

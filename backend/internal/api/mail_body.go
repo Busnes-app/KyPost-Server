@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"time"
 
 	imapadapter "github.com/Busnes-app/kypost-server/backend/internal/adapters/imap"
 )
@@ -57,12 +58,15 @@ func (s *Server) handleMailBody(w http.ResponseWriter, r *http.Request) {
 	// this body whenever the window is warm, but exposing a by-UID getter is
 	// only worth it if opening a message measures slow — add mailcache.Store.Body
 	// and try it here first if it does.
-	contents, err := mailClient.GetMessageBodies(r.Context(), mailbox, []int{uid})
+	began := time.Now()
+	contents, err := mailClient.GetMessageBodies(openingOne(r.Context()), mailbox, []int{uid})
 	if writeOpenBusy(w, err) {
 		return
 	}
 	if err != nil {
-		s.logger.Error("message body fetch failed", "uid", strconv.Itoa(uid), "error_kind", imapadapter.ErrorKind(err))
+		if !hungUp(r) {
+			s.logger.Error("message body fetch failed", "uid", strconv.Itoa(uid), "error_kind", imapadapter.ErrorKind(err))
+		}
 		http.Error(w, "failed to fetch message", http.StatusBadGateway)
 		return
 	}
@@ -76,8 +80,7 @@ func (s *Server) handleMailBody(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if content.Unavailable {
-		s.logger.Error("message body unavailable", "uid", strconv.Itoa(uid))
-		http.Error(w, "failed to fetch message", http.StatusBadGateway)
+		s.writeBodyUnavailable(w, r, uid, content.Silent)
 		return
 	}
 	if content.ParseError {
@@ -97,7 +100,7 @@ func (s *Server) handleMailBody(w http.ResponseWriter, r *http.Request) {
 	} else if content.PGPSignaturePayload != "" {
 		content = s.markSignedOnlyMessageContent(content)
 	}
-	if !s.stillServed(w, r) {
+	if !s.stillLetIn(w, r, began) {
 		return
 	}
 	answer := map[string]any{

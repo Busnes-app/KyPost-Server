@@ -178,7 +178,7 @@ func (s *Server) mintSSOStepUp(w http.ResponseWriter, r *http.Request, userID, s
 	}
 	id, err := sso.RandomToken(16)
 	if err != nil {
-		http.Error(w, "reauthentication unavailable", http.StatusInternalServerError)
+		http.Error(w, "reauthentication unavailable", failed(w, err))
 		return false
 	}
 	id = "rea_" + id

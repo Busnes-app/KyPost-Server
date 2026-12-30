@@ -86,8 +86,8 @@ func TestProvisionIsIdempotentAndHardened(t *testing.T) {
 			}
 		}
 	}
-	if definers != 33 { // 3 verifiers + the 11 audited system/purge functions + 2 bootstrap resolvers + 2 ingress prunes + 2 dispatch resolvers + the thread backfill list + the unsettled-mailbox list + the missing-body list + the unfinished-outbox list + the sealed-push check + the 2 restore checks + the forgetting of deleted messages + the purge list, ledger and state + the other-org check and the hand-over trigger of an erasure
-		t.Errorf("%d SECURITY DEFINER functions, want 33", definers)
+	if definers != 38 { // 3 verifiers + the 11 audited system/purge functions + 2 bootstrap resolvers + 2 ingress prunes + 2 dispatch resolvers + the thread backfill list + the unsettled-mailbox list + the missing-body list + the unfinished-outbox list + the sealed-push check + the 2 restore checks + the forgetting of deleted messages + the purge list, ledger and state + the other-org check and the hand-over trigger of an erasure + the 3 audit sweeps + an erasure's audits + the mark for a reported failure
+		t.Errorf("%d SECURITY DEFINER functions, want 38", definers)
 	}
 
 	// Shared tables: owned by kypost_owner, FORCE RLS, one tenant_iso policy each.
@@ -466,6 +466,47 @@ ALTER TABLE kypost_mail.messages DROP COLUMN expunged_at`); err != nil {
 	}
 	if n := count(t, e.super, `SELECT count(*) FROM pg_attribute WHERE attrelid = 'kypost_mail.messages'::regclass AND attname = 'expunged_at'`); n != 1 {
 		t.Fatal("expunged_at was not added")
+	}
+}
+
+// A failure counts as reported only if a decision says so: in a database from before the column,
+// and again after a time with the release that writes only the decision.
+func TestProvisionMarksOnlyReportedFailures(t *testing.T) {
+	e := setup(t)
+	ctx := t.Context()
+	add := func(message, status string) {
+		t.Helper()
+		if _, err := e.super.Exec(ctx, `INSERT INTO kypost_user_state.deferrals (org_id, scope_id, message_id, attempts, first_at, last_at)
+			SELECT org_id, scope_id, $1, 1, 1, 1 FROM kypost_user_state.scopes WHERE scope_id IN ('userA', 'userB')`, message); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.super.Exec(ctx, `INSERT INTO kypost_user_state.decisions (org_id, scope_id, at_unix, id, message_id, status)
+			SELECT 'orgA', 'userA', 1, 100 + count(*), $1, $2 FROM kypost_user_state.deferrals WHERE $2 <> ''`, message, status); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reported := func() string {
+		t.Helper()
+		var got string
+		if err := e.super.QueryRow(ctx, `SELECT COALESCE(string_agg(scope_id || ' ' || message_id, ',' ORDER BY scope_id, message_id), '') FROM kypost_user_state.deferrals WHERE reported`).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if _, err := e.super.Exec(ctx, `ALTER TABLE kypost_user_state.deferrals DROP COLUMN reported`); err != nil {
+		t.Fatal(err)
+	}
+	add("quiet", "")
+	add("sorted", "applied")
+	add("told", "failed")
+	e.provision(t)
+	if got := reported(); got != "userA told" {
+		t.Fatalf("reported after the update: %q", got)
+	}
+	add("back", "failed")
+	e.provision(t)
+	if got := reported(); got != "userA back,userA told" {
+		t.Fatalf("reported after going back and updating again: %q", got)
 	}
 }
 

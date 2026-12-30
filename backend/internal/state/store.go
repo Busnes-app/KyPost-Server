@@ -931,6 +931,17 @@ func (s *Store) HasDecisionWithStatus(messageID, status string) (bool, error) {
 	return n > 0, nil
 }
 
+// FailureReported says whether messageID's failure was already recorded and
+// notified. The shared layout keeps decisions for 24 hours only, so there the
+// deferral, which lasts as long as the retries do, remembers it too.
+func (s *Store) FailureReported(messageID string) (reported bool, err error) {
+	if s.shared == nil {
+		return s.HasDecisionWithStatus(messageID, "failed")
+	}
+	err = s.row(sharedFailureReported, []any{messageID}, &reported)
+	return reported, err
+}
+
 // DecisionsStrict returns the most recent decisions, newest first.
 //
 // Ordered by id, not at_utc: the previous implementation returned the tail of
