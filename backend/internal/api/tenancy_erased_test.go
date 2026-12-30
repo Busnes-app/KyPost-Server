@@ -241,17 +241,19 @@ func TestErasedListGoesOnPastAStuckEntry(t *testing.T) {
 }
 
 // TestErasedListGoesOnFromAStuckEntryPastOneCall: a first entry that cannot start keeps nobody
-// behind the 50,000 entries of one call waiting for good, and a restore read goes on with the
-// next poll and is recorded only when it has seen the end and nobody waits.
+// behind the 100 pages of one call waiting for good, and a restore read goes on with the next
+// poll and is recorded only when it has seen the end and nobody waits. The pages are small, so
+// that 100 of them hold 500 entries.
 func TestErasedListGoesOnFromAStuckEntryPastOneCall(t *testing.T) {
 	const orgC = "cccccccc-3333-4333-8333-cccccccccccc"
 	l := newErasedList(t)
 	setOrg(t, l.srv.tenancy, orgB, "deleted", false, `{}`) // whose people need nothing of their own
 	list := []suitedir.ErasedSubject{gone("early", orgC, 1)}
-	for rev := int64(2); rev <= 100_001; rev++ {
+	for rev := int64(2); rev <= 1001; rev++ {
 		list = append(list, gone("somebody", orgB, rev))
 	}
-	l.idp.setErased(append(list, gone("member-a2", orgA, 100_002))...)
+	l.idp.setErased(append(list, gone("member-a2", orgA, 1002))...)
+	l.idp.page = 5
 	requests := func(asked string) int { return len(strings.Fields(asked)) }
 	for range 3 {
 		if n := requests(l.read(errErasedOrgUnknown)); n > 100 {

@@ -667,7 +667,7 @@ type orgsIdP struct {
 	orgs   []suitedir.Org
 	status int
 	sinces []string
-	page   int // orgs per page; 0 lists everything on one page
+	page   int // orgs or erased people per page; 0 lists as many as asked for
 	erased []suitedir.ErasedSubject
 	asked  []string // since of every request for the erased list
 }
@@ -689,8 +689,14 @@ func newOrgsIdP(t *testing.T) *orgsIdP {
 			}
 			since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
 			limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+			if idp.page != 0 {
+				limit = min(limit, idp.page)
+			}
 			list := []suitedir.ErasedSubject{}
 			for _, e := range idp.erased {
+				if len(list) > limit {
+					break // one more than the page says that there is a next one
+				}
 				if e.Revision > since {
 					list = append(list, e)
 				}
