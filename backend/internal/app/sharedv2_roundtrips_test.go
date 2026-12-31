@@ -51,8 +51,19 @@ func TestRequestRoundTrips(t *testing.T) {
 	t.Setenv("KY_CELLS", "test-1")
 	e := sharedv2test.Setup(t)
 	e.Serve(t)
-	var trips atomic.Int64
-	count := func(byte) { trips.Add(1) }
+	// A connection prepares each statement the first time it runs it: a round trip that answers
+	// ParseComplete (1) and runs nothing (no BindComplete, 2). One that was idle is asked whether it
+	// still lives: an EmptyQueryResponse (I). Neither says anything about the request.
+	var trips, prepares atomic.Int64
+	count := func(_ byte, answered string) {
+		if answered == "I" {
+			return
+		}
+		if strings.Contains(answered, "1") && !strings.Contains(answered, "2") {
+			prepares.Add(1)
+		}
+		trips.Add(1)
+	}
 	dbbackend.SetURLsForTest(t, relayDatabase(t, e.RoleURL("kypost_system"), count), relayDatabase(t, e.RoleURL("kypost"), count))
 	runSharedCell(t, e, func(d runDeps, deliver func(users.User, string), members []users.User) {
 		paid := suitedir.Org{ID: "1a2b3c4d-0000-4000-8000-000000000001", Status: suitedir.OrgActive, Revision: 2, Enabled: true, Quotas: json.RawMessage(`{"storage_bytes":1073741824}`), HomeRegion: "test-1", MemberSendPerHour: 60, MemberRecipientsPerDay: 1000}
@@ -126,6 +137,15 @@ func TestRequestRoundTrips(t *testing.T) {
 			}
 			return n
 		}
+		// uncharged lets the member send again: an account sends 30 messages an hour, fewer than
+		// the test needs when many connections are cold.
+		uncharged := func() {
+			t.Helper()
+			quiet()
+			if _, err := e.Super.Exec(t.Context(), `DELETE FROM kypost_state.send_ledger WHERE user_id = $1`, members[0].ID); err != nil {
+				t.Fatal(err)
+			}
+		}
 		var inbox struct {
 			ByTab map[string][]struct{ MessageID string }
 		}
@@ -163,11 +183,8 @@ func TestRequestRoundTrips(t *testing.T) {
 				{"sending sealed to another organisation", http.MethodPost, "/api/mail/send-pgp", sealed, 304},                               // with the delivery behind it: 294 to 298
 			} {
 				c.name, c.budget = c.name+suffix, c.budget+extra
-				warm := 12 // every connection of the pools prepares the request's statements
-				if suffix != "" && c.method == http.MethodPost {
-					warm = 6 // which they have by now; an account sends 30 messages an hour
-				}
-				for range warm {
+				uncharged()
+				for range 12 { // most connections of the pools prepare the request's statements
 					do(c.method, c.path, c.body)
 				}
 				if c.path == page {
@@ -180,17 +197,28 @@ func TestRequestRoundTrips(t *testing.T) {
 						t.Fatalf("nothing changed: %s", answer)
 					}
 				}
-				var took []int64
-				for range 5 {
-					before := quiet()
+				// Only a request that met no connection with a statement yet to prepare counts: each
+				// costs a trip, and a read its connection hasn't run before two more. Which
+				// connections a request meets depends on how busy the machine is.
+				var took, cold []int64
+				for len(took) < 5 && len(cold) < 40 {
+					uncharged()
+					before, prepared := quiet(), prepares.Load()
 					do(c.method, c.path, c.body)
-					took = append(took, quiet()-before)
+					if n := quiet() - before; prepares.Load() == prepared {
+						took = append(took, n)
+					} else {
+						cold = append(cold, n)
+					}
 				}
-				t.Logf("%s: %d round trips", c.name, took)
-				// The least: the first use of a statement on a connection only ever adds trips, and on a
-				// slow machine most of the five may meet one that is new or has yet to prepare some.
-				if least := slices.Min(took); least > c.budget {
-					t.Errorf("%s takes %d round trips, more than %d", c.name, least, c.budget)
+				t.Logf("%s: %d round trips, and %d while connections prepared statements", c.name, took, cold)
+				if len(took) < 5 {
+					t.Errorf("%s keeps preparing statements: does its SQL text differ each time?", c.name)
+					continue
+				}
+				slices.Sort(took)
+				if took[2] > c.budget {
+					t.Errorf("%s takes %d round trips, more than %d", c.name, took[2], c.budget)
 				}
 			}
 		}

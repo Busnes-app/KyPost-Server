@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -41,7 +42,7 @@ const idleBudget = 2500
 func countTransactions(t *testing.T, rawURL string) *atomic.Int64 {
 	t.Helper()
 	n := new(atomic.Int64)
-	dbbackend.SetURLForTest(t, relayDatabase(t, rawURL, func(status byte) {
+	dbbackend.SetURLForTest(t, relayDatabase(t, rawURL, func(status byte, _ string) {
 		if status == 'I' {
 			n.Add(1)
 		}
@@ -51,8 +52,9 @@ func countTransactions(t *testing.T, rawURL string) *atomic.Int64 {
 
 // relayDatabase puts a relay before the database at rawURL, for the rest of the test, and returns
 // its URL. ready runs whenever the server has answered all it was sent and waits, so once per
-// round trip, with the state of the transaction: I (none), T (open) or E (failed).
-func relayDatabase(t *testing.T, rawURL string, ready func(status byte)) string {
+// round trip, with the state of the transaction: I (none), T (open) or E (failed), and the kinds
+// of messages the server answered with, each once (the first byte of each, as the protocol names it).
+func relayDatabase(t *testing.T, rawURL string, ready func(status byte, answered string)) string {
 	t.Helper()
 	u, err := url.Parse(rawURL)
 	if err != nil {
@@ -73,6 +75,7 @@ func relayDatabase(t *testing.T, rawURL string, ready func(status byte)) string 
 		defer db.Close()
 		go func() { _, _ = io.Copy(db, client); _ = db.Close() }()
 		in := bufio.NewReader(db)
+		answered := ""
 		for head := make([]byte, 5); ; { // a type, then the length of the rest and of itself
 			if _, err := io.ReadFull(in, head); err != nil {
 				return
@@ -82,7 +85,10 @@ func relayDatabase(t *testing.T, rawURL string, ready func(status byte)) string 
 				return
 			}
 			if head[0] == 'Z' && len(body) == 1 {
-				ready(body[0])
+				ready(body[0], answered)
+				answered = ""
+			} else if kind := string(head[:1]); !strings.Contains(answered, kind) {
+				answered += kind
 			}
 			if _, err := client.Write(append(head[:5:5], body...)); err != nil {
 				return
