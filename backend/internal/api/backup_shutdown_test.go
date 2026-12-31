@@ -61,3 +61,37 @@ func TestShutdownWaitsForBackupCompletionAfterHTTPDeadline(t *testing.T) {
 		t.Fatal("completed backup did not release shutdown")
 	}
 }
+
+// A canceled import writes its last message and its final status before Shutdown returns: the
+// caller gives up its liveness next.
+func TestShutdownWaitsForCanceledImports(t *testing.T) {
+	canceled := make(chan struct{})
+	api := &Server{httpServer: &http.Server{}, imports: map[string]*importJob{"u": {State: "running", cancel: func() { close(canceled) }}}}
+	api.importRuns.Add(1)
+	done := make(chan error, 1)
+	go func() { done <- api.Shutdown(context.Background()) }()
+	<-canceled
+	select {
+	case <-done:
+		t.Fatal("shutdown left a running import behind")
+	case <-time.After(30 * time.Millisecond):
+	}
+	api.importRuns.Done()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown never returned")
+	}
+
+	// One that doesn't end holds it only until the bound.
+	api.importRuns.Add(1)
+	defer api.importRuns.Done()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	if api.waitForImports(ctx) {
+		t.Fatal("a running import was read as ended")
+	}
+}

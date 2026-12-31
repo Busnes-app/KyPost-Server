@@ -467,3 +467,24 @@ func TestCalendarSendLeaveKeepsCount(t *testing.T) {
 	l.end("e", "failed", "superseded")
 	left(calendarNewPerPerson)
 }
+
+// Only an invitation that left counts as reached, until it ends, and so does a message that comes again.
+func TestCalendarInviteReached(t *testing.T) {
+	l := newLimits(t)
+	want := func(what, id, event string, at time.Time, want bool) {
+		t.Helper()
+		if got, err := l.CalendarInviteReached(t.Context(), id, event, at); err != nil || got != want {
+			t.Errorf("%s: %v %v", what, got, err)
+		}
+	}
+	want("nothing sent", "x", "e", l.at, false)
+	l.want(CalendarNew, nil)(l.send("u", "o", "e", "a", "REQUEST"))
+	want("it waits", "x", "e", l.at, false)
+	want("it comes again", l.ids["e"], "e", l.at, true)
+	want("its ID for another event", l.ids["e"], "f", l.at, false)
+	l.end("e", "handed_over", "")
+	want("it left", "x", "e", l.at, true)
+	want("it comes again after its end", l.ids["e"], "e", l.at.Add(48*time.Hour), true)
+	want("another event", "x", "f", l.at, false)
+	want("the event is over", "x", "e", l.at.Add(48*time.Hour), false)
+}

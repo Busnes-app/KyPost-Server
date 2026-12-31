@@ -26,15 +26,16 @@ import (
 // meSnapshot carries the extra read-only fields handleMe needs when loaded in
 // the same PostgreSQL snapshot as currentUser.
 type meSnapshot struct {
-	hasSettings    bool
-	settings       config.UserSettings
-	settingsErr    error
-	hasSubID       bool
-	subscriberID   string
-	hasFilePolicy  bool
-	localDomains   []string
-	outboundWarmup bool
-	filePolicyErr  error
+	hasSettings     bool
+	settings        config.UserSettings
+	settingsErr     error
+	hasSubID        bool
+	subscriberID    string
+	hasFilePolicy   bool
+	localDomains    []string
+	outboundWarmup  bool
+	outboundGranted bool
+	filePolicyErr   error
 }
 
 // readFilePolicy gives me what sso.FilePolicy answers for a member of org, from documents and the
@@ -49,6 +50,7 @@ func (s *Server) readFilePolicy(me *meSnapshot, docs map[string][]byte, authorit
 		me.filePolicyErr = errors.Join(me.filePolicyErr, err)
 	}
 	me.outboundWarmup = sso.FilesWarmup(org, allowed)
+	me.outboundGranted = row.Granted()
 }
 
 // meDetail is an optional request-scoped carrier populated by currentUser for

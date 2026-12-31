@@ -278,10 +278,14 @@ func (s *Server) handleImportUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	job.State, job.cancel = "running", cancel
 	started := *job
+	s.importRuns.Add(1)
 	s.importMu.Unlock()
 	s.publishImport(job)
 	s.auditImport(started, "started", "")
-	go s.runImport(ctx, job, im, path, size)
+	go func() {
+		defer s.importRuns.Done()
+		s.runImport(ctx, job, im, path, size)
+	}()
 	writeJSON(w, http.StatusAccepted, started)
 }
 
@@ -533,6 +537,23 @@ func (s *Server) cancelImports() {
 		if j.cancel != nil {
 			j.cancel()
 		}
+	}
+}
+
+// importStopWait is how long Shutdown waits for canceled imports: more than the final status
+// write takes at most (sharedTimeout).
+const importStopWait = 10 * time.Second
+
+// waitForImports reports whether every running import ended before ctx did, so that its last
+// message and its final status are written while this process still counts as running.
+func (s *Server) waitForImports(ctx context.Context) bool {
+	ended := make(chan struct{})
+	go func() { s.importRuns.Wait(); close(ended) }()
+	select {
+	case <-ended:
+		return true
+	case <-ctx.Done():
+		return false
 	}
 }
 

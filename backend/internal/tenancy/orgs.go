@@ -155,6 +155,7 @@ func lookupOrg(ctx context.Context, db interface {
 	if externalRevision != o.Revision {
 		o.External = ExternalSend{}
 	}
+	o.External.setStored(o.External.State, o.External.Since)
 	o.Export = exportRevision == o.Revision
 	return o, nil
 }
@@ -266,7 +267,7 @@ ON CONFLICT(id) DO UPDATE SET status = excluded.status, revision = excluded.revi
  external_send_per_hour = excluded.external_send_per_hour, external_recipients_per_day = excluded.external_recipients_per_day,
  export_revision = excluded.export_revision
 WHERE excluded.revision >= orgs.revision AND orgs.status <> 'deleted'`,
-		o.ID, o.Status, o.Revision, enabled, quotas, now.Unix(), o.HomeRegion, o.Revision, o.MemberSendPerHour, o.MemberRecipientsPerDay, o.Revision, external.State, external.Since, external.PerHour, external.RecipientsPerDay, export)
+		o.ID, o.Status, o.Revision, enabled, quotas, now.Unix(), o.HomeRegion, o.Revision, o.MemberSendPerHour, o.MemberRecipientsPerDay, o.Revision, external.State, external.date(), external.PerHour, external.RecipientsPerDay, export)
 	if err != nil || o.Status != "deleted" {
 		return err
 	}

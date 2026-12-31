@@ -841,6 +841,15 @@ func TestIMAPImport(t *testing.T) {
 	srv.imports[one.ID] = &importJob{State: "finished"}
 	srv.importMu.Unlock()
 
+	// Shutdown waits for a running job, through to its final status.
+	token = grant(account)
+	if w, _ = list(me, token, fake.pass); w.Code != 200 {
+		t.Fatal("list", w.Code)
+	}
+	if w = run(token, `{"folders":["INBOX"]}`); w.Code != 202 || !srv.waitForImports(ctx) || status().State != "finished" {
+		t.Fatal("wait for the running import", w.Code, status().State)
+	}
+
 	// No job starts once shutdown began.
 	token = grant(account)
 	if w, _ = list(me, token, fake.pass); w.Code != 200 {

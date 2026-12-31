@@ -199,6 +199,22 @@ func TestHostedCalendarReplyIsOnlyAnAnswer(t *testing.T) {
 	if queued, err := box.PendingOutbound(t.Context(), 10); err != nil || len(queued) != 0 {
 		t.Fatalf("a refused reply was queued: %v %v", queued, err)
 	}
+	// A grant before the first payment opens ordinary mail, not an answer.
+	external := func(state string, date time.Time) {
+		_, err := fx.srv.tenancy.Exec(`UPDATE orgs SET external_send = ?, external_send_since = ? WHERE id = ?`, state, date.Unix(), fx.a.OrgID)
+		check(fx, err)
+	}
+	external("granted", time.Now().Add(time.Hour))
+	if w := send(nil); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "external_send_blocked") || !strings.Contains(w.Body.String(), "Calendar mail can't be sent outside Krotri yet") {
+		t.Errorf("an answer under a grant: %d %s", w.Code, w.Body)
+	}
+	if queued, err := box.PendingOutbound(t.Context(), 10); err != nil || len(queued) != 0 {
+		t.Fatalf("it was queued: %v %v", queued, err)
+	}
+	if w := send(map[string]any{"calendarReply": nil}); !strings.Contains(w.Body.String(), "outboxId") {
+		t.Errorf("ordinary mail under a grant: %d %s", w.Code, w.Body)
+	}
+	external("plan", time.Now().Add(-8*24*time.Hour))
 	// The relay isn't reachable here; the queued message is what would go out.
 	w := send(nil)
 	var queued struct{ OutboxID string }

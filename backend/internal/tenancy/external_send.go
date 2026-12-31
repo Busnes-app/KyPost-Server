@@ -20,22 +20,61 @@ var ErrMessageRecipientLimit = config.ErrMessageRecipientLimit
 // ExternalSend is KyIdentity's KyPost-only, top-level payment entitlement.
 // It is never read from editable quotas or from a sending client's claims.
 type ExternalSend struct {
-	State            string `json:"external_send"`
-	Since            int64  `json:"external_send_since,omitempty"`
-	PerHour          int    `json:"externalSendPerHour,omitempty"`
-	RecipientsPerDay int    `json:"externalRecipientsPerDay,omitempty"`
+	State string `json:"external_send"`
+	Since int64  `json:"external_send_since,omitempty"`
+	// Both limits: 0 is the default, and below 0 is none at all. ListOrgs reads a grant's 0 as -1.
+	PerHour          int `json:"externalSendPerHour,omitempty"`
+	RecipientsPerDay int `json:"externalRecipientsPerDay,omitempty"`
+	// Until is when externalGranted ends, in Unix seconds. No other state reads it.
+	Until int64 `json:"external_send_until,omitempty"`
+}
+
+// externalGranted is outside mail until a date, for an organisation that hasn't paid.
+const externalGranted = "granted"
+
+// date is what the column external_send_since holds: the first payment or, for a grant, its end.
+// One column, so that no server writes a state beside the date of another.
+func (e ExternalSend) date() int64 {
+	if e.State == externalGranted {
+		return e.Until
+	}
+	return e.Since
+}
+
+// setStored reads the columns external_send and external_send_since (date).
+func (e *ExternalSend) setStored(state string, date int64) {
+	e.State, e.Since, e.Until = state, date, 0
+	if state == externalGranted {
+		e.Since, e.Until = 0, date
+	}
 }
 
 // ExternalSendError identifies every refused outside recipient. The entire send
 // is refused, so a mixed list is never silently shortened or partly submitted.
-type ExternalSendError struct{ Recipients []string }
+type ExternalSendError struct {
+	Recipients []string
+	// Calendar: ordinary mail may go out, calendar mail may not.
+	Calendar bool
+}
 
-func (*ExternalSendError) Error() string {
+func (e *ExternalSendError) Error() string {
+	if e.Calendar {
+		return "Calendar mail can't be sent outside Krotri yet"
+	}
 	return "Sending outside Krotri unlocks when your subscription starts"
 }
 
+// CalendarOnly tells package sso, which can't import this one, that only calendar mail is refused.
+func (e *ExternalSendError) CalendarOnly() bool { return e.Calendar }
+
 func (o Org) ExternalAllowed(now time.Time) (allowed, ramp bool) {
-	if !o.Served(now) || o.External.Since <= 0 || o.External.Since > now.Unix() {
+	if !o.Served(now) {
+		return false, false
+	}
+	if o.Granted() {
+		return o.External.Until > now.Unix(), false
+	}
+	if o.External.Since <= 0 || o.External.Since > now.Unix() {
 		return false, false
 	}
 	age := now.Sub(time.Unix(o.External.Since, 0))
@@ -49,9 +88,18 @@ func (o Org) ExternalAllowed(now time.Time) (allowed, ramp bool) {
 	}
 }
 
+// Granted reports whether o's outside mail rests on a grant, running or ended.
+func (o Org) Granted() bool { return o.External.State == externalGranted }
+
+// paidExternal is ExternalAllowed by a payment, so without a grant.
+func (o Org) paidExternal(now time.Time) bool {
+	allowed, _ := o.ExternalAllowed(now)
+	return allowed && !o.Granted()
+}
+
 // FilesAllowed reports whether o's members may send files: from ExternalRamp after the first
-// payment, as the terms say, and never without a payment date. Ask FilesAllowedAt, which knows
-// when nobody can tell.
+// payment, as the terms say, or while a grant runs, and never without a date. Ask
+// FilesAllowedAt, which knows when nobody can tell.
 func (o Org) FilesAllowed(now time.Time) bool {
 	allowed, ramp := o.ExternalAllowed(now)
 	return allowed && !ramp
@@ -98,19 +146,23 @@ func (g *Gate) FilesAllowedAt(org string, o Org, now time.Time) (bool, error) {
 // external_send_revision, external_send and external_send_since.
 func (o *Org) SetExternal(revision, externalRevision int64, state string, since int64) {
 	if revision == externalRevision {
-		o.External.State, o.External.Since = state, since
+		o.External.setStored(state, since)
 	}
 }
 
-// Ceiling is the plan's outside allowance, conservatively defaulted and
+// Ceiling is the plan's or the grant's outside allowance, conservatively defaulted and
 // bounded independently of the Krotri allowance and editable quotas.
 func (e ExternalSend) Ceiling(ramp bool) config.SendQuota {
-	q := config.SendQuota{MessagesPerHour: 10, RecipientsPerDay: 50}
+	q, most := config.SendQuota{MessagesPerHour: 10, RecipientsPerDay: 50}, config.SendQuota{MessagesPerHour: 30, RecipientsPerDay: 200}
+	if e.State == externalGranted {
+		q.RecipientsPerDay = 30
+		most = q
+	}
 	if e.PerHour != 0 {
-		q.MessagesPerHour = min(max(e.PerHour, 0), 30)
+		q.MessagesPerHour = min(max(e.PerHour, 0), most.MessagesPerHour)
 	}
 	if e.RecipientsPerDay != 0 {
-		q.RecipientsPerDay = min(max(e.RecipientsPerDay, 0), 200)
+		q.RecipientsPerDay = min(max(e.RecipientsPerDay, 0), most.RecipientsPerDay)
 	}
 	if ramp {
 		q.MessagesPerHour = min(q.MessagesPerHour, 10)
@@ -200,6 +252,17 @@ func storeNow(ctx context.Context, db *sql.DB, now time.Time) (time.Time, error)
 // CheckExternal returns the outside recipients and their current ceiling from
 // the same payment snapshot. Existing org admission remains independent.
 func (g *Gate) CheckExternal(ctx context.Context, org string, recipients, localDomains []string, now time.Time) ([]string, config.SendQuota, error) {
+	return g.checkExternal(ctx, org, recipients, localDomains, now, false)
+}
+
+// CheckCalendar is CheckExternal for calendar mail, which a grant doesn't include
+// (ExternalSendError.Calendar). The caller lets the cancellation of an invitation that reached its
+// guest through.
+func (g *Gate) CheckCalendar(ctx context.Context, org string, recipients, localDomains []string, now time.Time) ([]string, config.SendQuota, error) {
+	return g.checkExternal(ctx, org, recipients, localDomains, now, true)
+}
+
+func (g *Gate) checkExternal(ctx context.Context, org string, recipients, localDomains []string, now time.Time, calendar bool) ([]string, config.SendQuota, error) {
 	empty := config.SendQuota{}
 	if g == nil || g.DB == nil {
 		return nil, empty, ErrNotServed
@@ -230,6 +293,9 @@ func (g *Gate) CheckExternal(ctx context.Context, org string, recipients, localD
 	ceiling := o.External.Ceiling(ramp)
 	if !allowed || ceiling.MessagesPerHour <= 0 || ceiling.RecipientsPerDay <= 0 {
 		return external, empty, &ExternalSendError{Recipients: external}
+	}
+	if calendar && o.Granted() {
+		return external, empty, &ExternalSendError{Recipients: external, Calendar: true}
 	}
 	return external, ceiling, nil
 }

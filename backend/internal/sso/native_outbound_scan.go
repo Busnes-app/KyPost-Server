@@ -171,7 +171,7 @@ func (s NativeOutbound) checkSafety(ctx context.Context, mailboxID, id string, j
 		return ErrNativeOutboundStale
 	}
 	// Pay gate first: unpaid outside mail never reaches the scanner. Authority rechecks it.
-	if err := s.payGate(ctx, u.OrgID, recipients, retry); err != nil {
+	if err := s.payGate(ctx, u.OrgID, recipients, job, retry); err != nil {
 		return err
 	}
 	local, warmup, err := FilePolicy(ctx, s.Domains, s.Orgs, u.OrgID)

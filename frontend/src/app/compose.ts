@@ -7,7 +7,7 @@ import type { ComposeAttachment } from "./types";
 import { DRIVE_NAME } from "../brand";
 
 /** The server's file rule (GET /api/me outboundFiles); absent while outbound scanning is off. */
-export type OutboundFiles = { localDomains: string[]; allowed: boolean };
+export type OutboundFiles = { localDomains: string[]; allowed: boolean; /** Outside mail before a payment: Drive's public links are closed too. */ granted?: boolean };
 
 export const FILES_WARMUP = "New accounts can't send files until 7 days after their first payment.";
 
@@ -82,6 +82,7 @@ export function outboundFilesRefusal(rule: OutboundFiles | undefined, recipients
   if (!rule.allowed) return FILES_WARMUP;
   const local = new Set(rule.localDomains.map((d) => d.toLowerCase()));
   const outside = recipients.filter((r) => !local.has(r.slice(r.lastIndexOf("@") + 1).toLowerCase()));
+  if (outside.length > 0 && rule.granted) return `Files can't be sent to outside recipients (${outside.join(", ")}) during your free months. Remove them.`;
   return outside.length > 0
     ? `Files can't be sent to outside recipients (${outside.join(", ")}). Remove them and share them with ${DRIVE_NAME} instead.`
     : "";

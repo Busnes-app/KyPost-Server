@@ -285,6 +285,7 @@ kypost_state.direct_deliveries SELECT, INSERT, UPDATE, DELETE
 	state.Store.RecordDirectAttempt
 	state.directDelivery
 kypost_state.calendar_sealed_sends SELECT, INSERT, UPDATE, DELETE
+	state.Store.CalendarInviteReached
 	state.Store.CalendarSends
 	state.Store.ClaimCalendarSend
 	state.Store.ClaimSealedSend
@@ -309,6 +310,7 @@ kypost_state.calendar_sealed_sends SELECT, INSERT, UPDATE, DELETE
 	state.purgeDeletes
 	state.settleCalendarCount
 kypost_state.calendar_open_invites SELECT, INSERT, UPDATE, DELETE
+	state.Store.CalendarInviteReached
 	state.Store.CalendarInvitesLeft
 	state.Store.CountCalendarSend
 	state.Store.ProlongCalendarInvite

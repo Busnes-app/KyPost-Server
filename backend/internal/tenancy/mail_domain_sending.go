@@ -122,7 +122,7 @@ func (k DomainKeeper) SendGrant(ctx context.Context, domain, org string, cells [
 	if err != nil {
 		return SendGrant{}, err
 	}
-	if allowed, _ := o.ExternalAllowed(k.now()); !allowed {
+	if !o.paidExternal(k.now()) {
 		return waits("no settled payment")
 	}
 	keys, err := k.keys(ctx, l)

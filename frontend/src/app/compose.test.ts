@@ -235,6 +235,12 @@ describe("outboundFilesRefusal", () => {
   });
   it("names outside recipients, and refuses everyone in warm-up", () => {
     expect(outboundFilesRefusal(rule, ["ann@krotri.test", "bob@outside.test"], 1)).toMatch(/\(bob@outside.test\)/);
+    expect(outboundFilesRefusal(rule, ["bob@outside.test"], 1)).toMatch(/instead\.$/);
+    // Drive's public links are closed before a payment, so nothing points there.
+    const free = outboundFilesRefusal({ ...rule, granted: true }, ["ann@krotri.test", "bob@outside.test"], 1);
+    expect(free).toMatch(/\(bob@outside.test\) during your free months/);
+    expect(free).not.toMatch(/share|instead/);
+    expect(outboundFilesRefusal({ ...rule, granted: true }, ["ann@krotri.test"], 1)).toBe("");
     expect(outboundFilesRefusal({ ...rule, allowed: false }, ["ann@krotri.test"], 1)).toBe(FILES_WARMUP);
   });
 });

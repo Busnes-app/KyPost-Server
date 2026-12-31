@@ -245,7 +245,8 @@ type Server struct {
 	importGrants    map[string]importGrant
 	imports         map[string]*importJob
 	importListings  map[string]importListing
-	importClosed    bool // set at Shutdown: no new import job starts
+	importClosed    bool           // set at Shutdown: no new import job starts
+	importRuns      sync.WaitGroup // running jobs; Add only under importMu while !importClosed
 	importPublishMu sync.Mutex
 	// importPending is the upload bytes promised but not yet written; see uploadSpace.
 	importPending atomic.Int64
@@ -1419,7 +1420,8 @@ func (s *Server) Run() error {
 
 // Shutdown gracefully stops the HTTP server: it stops accepting new connections
 // immediately and drains ordinary requests up to ctx's deadline, then waits
-// separately for detached backups (including audit) for at most depositBudget.
+// for detached backups (including audit) for at most depositBudget and, beside
+// that, for the canceled imports for at most importStopWait.
 // Safe to call even if Prepare was never invoked (a no-op) or before Serve's
 // goroutine has started — the eventual Serve call observes the server is
 // already shutting down and returns promptly instead of blocking on Accept.
@@ -1431,6 +1433,17 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	httpErr := s.httpServer.Shutdown(ctx)
 	s.cancelImports()
 	s.stopNameChecks()
+	// Beside the two waits below, not before them: together they must stay within the api's
+	// stopwaitsecs (supervisord.conf).
+	var imports sync.WaitGroup
+	imports.Go(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), importStopWait)
+		defer cancel()
+		if !s.waitForImports(ctx) {
+			s.logger.Warn("mail import still running at shutdown")
+		}
+	})
+	defer imports.Wait()
 	provisionCtx, stopped := context.WithTimeout(context.Background(), provisionStopWait)
 	s.stopProvisioning(provisionCtx)
 	stopped()
